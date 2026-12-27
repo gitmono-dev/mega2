@@ -3692,7 +3692,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115, 136, 32})
+DELIVERED_CLOSURES = frozenset({131, 115, 136, 32, 77})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -4634,6 +4634,7 @@ def _update_lifecycle_handler(args, err):
 
 LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 LIFECYCLE_HANDLERS["UPDATE_CHECK_NOT_YET_ENABLED"] = _update_lifecycle_handler
+LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
@@ -5135,7 +5136,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "bfafb3c6ee20bc906592abc416e1d61c36fd80250ec13b7b9bb5b38ca579cccc"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "b0dad870aaadb328be9e53dbc2cc93d8a1762aa513ee73f16435f35807e37305"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -42366,10 +42367,18 @@ def plan_regular_entry(
 DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 
+def _update_cli_enabled():
+    try:
+        updater = _load_sibling("updater")
+    except Exception:
+        return False
+    return getattr(updater, "UPDATE_CLI_OPEN", False) is True
+
+
 def update_guidance_enabled():
-    """Update hints follow the shipped operations table, never a caller flag."""
+    """Update hints follow the shipped operations table or opened update CLI."""
     entry = OPERATIONS.get("update") or {}
-    return bool(entry.get("enabled"))
+    return bool(entry.get("enabled")) or _update_cli_enabled()
 
 
 def drift_blocked_hint(project, service):
@@ -42904,10 +42913,10 @@ def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
         raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply omitted the pinned override")
     for service, pin in pins.items():
         meta = validated_pin_metadata(service, pin)
-        tag_image = inspect_image(docker, pinned_tag(project, service))
-        if tag_image is None or not _image_ids_equal(tag_image.get("Id"), meta["image_id"]):
 DL667b050615828ca7
   cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
+        tag_image = inspect_image(docker, pinned_tag(project, service))
+        if tag_image is None or not _image_ids_equal(tag_image.get("Id"), meta["image_id"]):
             raise AuthorityError("IMAGE_DRIFT_BLOCKED", f"pinned tag for {service} was lost or redirected before apply")
 
 
@@ -43670,10 +43679,10 @@ def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_
         if fresh is None:
             raise ManifestError("MANIFEST_MISSING", "authority manifest disappeared during writeback")
         if (fresh.get("deployment_id"), fresh.get("project")) != identity[:2]:
-            raise ManifestError("MANIFEST_IDENTITY", "authority identity changed during writeback")
-        if (fresh.get("generation"), fresh.get("authority_tx_id")) != identity[2:]:
 DL27d79b7e86f78fd3
   cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
+            raise ManifestError("MANIFEST_IDENTITY", "authority identity changed during writeback")
+        if (fresh.get("generation"), fresh.get("authority_tx_id")) != identity[2:]:
             raise ManifestError("MANIFEST_CONCURRENT_MODIFICATION", "authority changed during post-deploy writeback")
         loaded = fresh
         updated = record_test_result(loaded, summary, run_id=run_id, mode=mode, at=at)
@@ -43930,7 +43939,7 @@ def record_update_adoption(authority_info, docker=None, *, now=None, dir_sync=No
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))
 DLacf47c1a07863681
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "1150a516f066a62c683f6dc60c293580e1611f761639e7d6d8c87bf70a0bcecf"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "8a67eba190a62cf9d62648f281c02517db4f5eb624074b69a495e235df3d57ba"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -81025,6 +81034,8 @@ from contextlib import contextmanager
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import secrets
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+import threading
+import time
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -81979,9 +81990,9 @@ def _recorded_baseline(authority, deploy):
         if text and re.fullmatch(r"[0-9a-f]{64}", text.strip()):
             return text.strip()
         stored = _read_bytes(Path(root) / "official-base-compose.yml")
-        if stored is not None:
 DL2fbc0ec31da9ee6c
   cat >> "$root/deploy_local/py/updater.py" <<'DLa5c43996200f2145'
+        if stored is not None:
             return hashlib.sha256(stored).hexdigest()
     return None
 
@@ -82810,9 +82821,9 @@ def prove_database_b(pg, spec, admin=None):
             user = _cell(session, "usename", 0)
             datname = _cell(session, "datname", 1)
             if user in managed_roles and datname == name:
-                raise UpdateError("MANAGED_ROLE_ON_FOREIGN_DB", "managed role has a live session on unrelated database B")
 DLa5c43996200f2145
   cat >> "$root/deploy_local/py/updater.py" <<'DL0a1ece7ef4218107'
+                raise UpdateError("MANAGED_ROLE_ON_FOREIGN_DB", "managed role has a live session on unrelated database B")
             if isinstance(user, str) and user:
                 active.append(user)
         instances[name] = {
@@ -83642,14 +83653,14 @@ class InMemoryPg:
         self.outbox = [("outbox-row",)]
         self.production_open = False
         self.production_opens = 0
+DL0a1ece7ef4218107
+  cat >> "$root/deploy_local/py/updater.py" <<'DL4c7f0ccaf28e4587'
         self.production_restores = 0
 
     def execute(self, sql, params=None):
         self._apply(sql, params)
         return []
 
-DL0a1ece7ef4218107
-  cat >> "$root/deploy_local/py/updater.py" <<'DL4c7f0ccaf28e4587'
     def query(self, sql, params=None):
         return self._apply(sql, params)
 
@@ -84516,11 +84527,11 @@ def phase_fencing(spec, root, docker, pg):
             if not control_rows or not control_rows[0][0]:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", "control role lost CONNECT")
         fence["stop_barrier_started"] = True
+DL4c7f0ccaf28e4587
+  cat >> "$root/deploy_local/py/updater.py" <<'DLf9840b253198fcb1'
         fence["subphase"] = "updating_intent"
         write_fence(root, fence)
         for service in spec.get("services") or []:
-DL4c7f0ccaf28e4587
-  cat >> "$root/deploy_local/py/updater.py" <<'DLf9840b253198fcb1'
             if not service.get("existed", True):
                 continue
             name = service["name"]
@@ -85330,11 +85341,11 @@ def _wait_stage_b_pg(docker, name, attempts=20):
 
 def enter_stage_b(spec, root, docker, pg):
     needs_m = bool(spec.get("needs_mega2_migration"))
+DLf9840b253198fcb1
+  cat >> "$root/deploy_local/py/updater.py" <<'DL45ae5d0d84507cdc'
     needs_w = bool(spec.get("needs_website_db_init_change"))
     needs = needs_m or needs_w
     env = helper_env(spec) if needs else {}
-DLf9840b253198fcb1
-  cat >> "$root/deploy_local/py/updater.py" <<'DL45ae5d0d84507cdc'
     doc = load_fence(root) or new_fence(spec)
     events = []
     if not needs:
@@ -86098,6 +86109,8 @@ def _publish_cold_pgdata(spec, docker, root, pg):
         identity_recorded=spec.get("pg_identity_recorded"),
         identity_live=spec.get("pg_identity_live"),
         needs_rebind=False,
+DL45ae5d0d84507cdc
+  cat >> "$root/deploy_local/py/updater.py" <<'DLa116785a6ec98350'
         dep_dl_07=True,
         physical_binding=False,
         pg=pg,
@@ -86106,8 +86119,6 @@ def _publish_cold_pgdata(spec, docker, root, pg):
 
 
 
-DL45ae5d0d84507cdc
-  cat >> "$root/deploy_local/py/updater.py" <<'DLa116785a6ec98350'
 def _owned_compose_names(spec):
     tx_id = spec["tx_id"]
     return ["rollback-compose-%s.yml" % tx_id, "candidate-compose-%s.yml" % tx_id]
@@ -86295,10 +86306,1438 @@ def prepare_commit(spec, root, docker, pg, observations=None):
         "latest_mutations": _own_latest_mutations(docker, start_calls),
     }
 
+
+
+def _acl_holders(raw):
+    text = str(raw or "").strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    holders = []
+    if not text or text == "revoked":
+        return holders
+    for item in text.split(","):
+        item = item.strip().strip('"')
+        if not item:
+            continue
+        name = item.split("=", 1)[0]
+        holders.append("PUBLIC" if name in ("", "public") else name)
+    return holders
+
+
+def _acl_connect_holders(raw):
+    if raw in (None, "", "revoked"):
+        return []
+    text = str(raw).strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    holders = []
+    if not text or text == "revoked":
+        return holders
+    for item in text.split(","):
+        item = item.strip().strip('"')
+        if not item or "=" not in item:
+            continue
+        name, rest = item.split("=", 1)
+        privs = rest.split("/", 1)[0]
+        if "c" not in privs.lower():
+            continue
+        holders.append("PUBLIC" if name in ("", "public") else name)
+    return holders
+
+
+def _refresh_tag_inventory(docker):
+    if docker is None:
+        return {}
+    refresh = getattr(docker, "refresh_tags", None)
+    if callable(refresh):
+        refresh()
+    tags = getattr(docker, "tags", None)
+    if tags is None:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "image inventory is unavailable")
+    return tags
+
+
+def _require_current_tags(spec, docker, pinned_ids):
+    tags = _refresh_tag_inventory(docker)
+    for svc in spec.get("services") or []:
+        if not svc.get("existed", True):
+            continue
+        tag = "mega2-active/%s/%s:current" % (spec["project"], svc["name"])
+        expected = pinned_ids.get(svc["name"])
+        live = tags.get(tag)
+        if live != expected:
+            rc, out, err = docker.run(["image", "inspect", tag, "--format", "{{.Id}}"])
+            inspected = (out or "").strip()
+            if rc != 0 or inspected != expected:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or "current tag readback failed for %s" % svc["name"])
+    return tags
+
+
+def _pin_object(spec, svc, image_id, previous=None):
+    prior = previous if isinstance(previous, dict) else {}
+    image_ref = prior.get("image_ref") or svc.get("tag") or svc.get("image") or image_id
+    repo_digests = list(svc.get("repo_digests") or [])
+    if not repo_digests and svc.get("repo_digest"):
+        repo_digests = [svc.get("repo_digest")]
+    if not repo_digests:
+        repo_digests = list(prior.get("repo_digests") or [])
+    entry = {
+        "image_id": image_id,
+        "image_ref": image_ref,
+        "repo_digests": repo_digests,
+    }
+    registry = svc.get("registry_digest") or svc.get("repo_digest")
+    if registry and str(registry) != str(image_id):
+        entry["digest"] = registry if str(registry).startswith("sha256:") else "sha256:" + str(registry).split(":")[-1]
+    elif prior.get("digest") and prior.get("image_id") == image_id and prior.get("digest") != image_id:
+        entry["digest"] = prior.get("digest")
+    return entry
+
+
+def _candidate_pins(spec, previous=None):
+    previous = dict(previous or {})
+    pinned = dict(previous)
+    ids = {}
+    for svc in spec["services"]:
+        if not svc.get("existed", True):
+            continue
+        image_id = _service_pin_id(spec, svc, candidate=True)
+        if not image_id or str(image_id).endswith(":latest"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate image id is missing or floating")
+        pinned[svc["name"]] = _pin_object(spec, svc, image_id, previous.get(svc["name"]))
+        ids[svc["name"]] = image_id
+    return pinned, ids
+
+
+def _pin_ids(pinned):
+    found = {}
+    for name, entry in dict(pinned or {}).items():
+        if isinstance(entry, dict):
+            found[name] = entry.get("image_id")
+        else:
+            found[name] = entry
+    return found
+
+
+def _writes_open_preimage(spec, root, pg):
+    doc = load_fence(root) or {}
+    preimage = dict(doc.get("orig_managed_db_acl") or {})
+    if preimage:
+        missing = [db for db in spec["managed_dbs"] if db not in preimage or preimage[db] in (None, "")]
+        if missing:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+        return preimage
+    for db in spec["managed_dbs"]:
+        live = _read_datacl(pg, db)
+        if live == "revoked":
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is missing")
+    captured = capture_preimage(pg, spec["managed_dbs"])
+    preimage = dict(captured.get("orig_managed_db_acl") or {})
+    missing = [db for db in spec["managed_dbs"] if db not in preimage or preimage[db] in (None, "")]
+    if missing:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+    return preimage
+
+
+def _commit_evidence(spec, document, fence):
+    commit = dict((fence or {}).get("writes_open_commit") or {})
+    if not commit:
+        return False
+    if document.get("project") != spec["project"] or commit.get("project") != spec["project"]:
+        return False
+    if commit.get("tx_id") != spec["tx_id"] or document.get("writes_open_tx") != spec["tx_id"]:
+        return False
+    if int(document.get("generation") or 0) != int(commit.get("generation") or -1):
+        return False
+    expected = dict(commit.get("pinned_ids") or {})
+    actual = _pin_ids(document.get("pinned_images"))
+    if not expected or any(actual.get(name) != image_id for name, image_id in expected.items()):
+        return False
+    for name, entry in dict(document.get("pinned_images") or {}).items():
+        if name in expected and not isinstance(entry, dict):
+            return False
+    return True
+
+
+def _fence_owned(spec, fence):
+    if not fence:
+        return False
+    return fence.get("project") in (None, spec["project"]) and fence.get("tx_id") in (None, spec["tx_id"])
+
+
+def reopen_production_services(spec, root, docker):
+    """Start each candidate service and read back image, restart policy, and health."""
+    if docker is None:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "docker client is required to reopen production")
+    doc = load_fence(root) or {}
+    for svc in spec.get("services") or []:
+        if not svc.get("existed", True):
+            continue
+        name = svc["name"]
+        candidate = _service_pin_id(spec, svc, candidate=True)
+        if not candidate:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate image id is missing for %s" % name)
+        policy, was_running, _old = _service_restart_record(spec, doc, svc)
+        recreate = getattr(docker, "recreate_service", None)
+        if callable(recreate):
+            recreate(name, candidate, policy, was_running)
+        else:
+            container = (getattr(docker, "containers", None) or {}).get(name)
+            if container is None:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "service container is missing for %s" % name)
+            container["image_id"] = candidate
+            container["Image"] = candidate
+            container["image"] = candidate
+            rc, out, err = docker.run(["update", "--restart=%s" % policy, name])
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "restart policy restore failed")
+            if was_running:
+                rc, out, err = docker.run(["start", name])
+                if rc != 0:
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service start failed")
+            elif container.get("running"):
+                rc, out, err = docker.run(["stop", name])
+                if rc != 0:
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop failed")
+        rc, out, err = docker.run(["inspect", name])
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or "service inspect failed for %s" % name)
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError) as exc:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service inspect was not JSON for %s" % name) from exc
+        if isinstance(payload, list):
+            payload = payload[0] if payload else {}
+        if not isinstance(payload, dict):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service inspect was not an object for %s" % name)
+        running = payload.get("running")
+        if running is None:
+            running = bool((payload.get("State") or {}).get("Running"))
+        restart = payload.get("restart_policy")
+        if restart is None:
+            restart = ((payload.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")
+        image = payload.get("image_id") or payload.get("Image")
+        if bool(running) != bool(was_running):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service running state drifted for %s" % name)
+        if restart != policy:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service restart policy drifted for %s" % name)
+        if image != candidate:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service image drifted for %s" % name)
+        health = ((payload.get("State") or {}).get("Health") or {}).get("Status")
+        if was_running and health not in (None, "", "healthy"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service health is not ready for %s" % name)
+    return True
+
+
+def _restore_saved_outbox(pg):
+    restore = getattr(pg, "restore_saved_outbox", None)
+    if callable(restore):
+        restore()
+        return
+    pg.outbox = list(getattr(pg, "saved_outbox", []) or [])
+
+
+def _open_production_entry(pg):
+    opener = getattr(pg, "open_production_entry", None)
+    if callable(opener):
+        opener()
+        return
+    if not getattr(pg, "production_open", False):
+        pg.production_opens = int(getattr(pg, "production_opens", 0) or 0) + 1
+        pg.production_open = True
+
+
+def _authority_root():
+    deploy_dir = os.environ.get("MEGA2_DEPLOY_DIR") or str(Path.home() / ".mega2")
+    project = os.environ.get("MEGA2_PROJECT") or "mega2"
+    return Path(deploy_dir) / "secrets" / project, project
+
+
+def _sql_literal(value):
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        inner = ",".join('"' + str(item).replace('"', '\\"') + '"' for item in value)
+        return "'{" + inner.replace("'", "''") + "}'"
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _psql_rowcount_footer(value):
+    text = str(value or "").strip()
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    parts = text[1:-1].split()
+    return len(parts) == 2 and parts[0].isdigit() and parts[1] in {"row", "rows"}
+
+
+def _coerce_sql_cell(value):
+    if value == "t":
+        return True
+    if value == "f":
+        return False
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    if (
+        isinstance(value, str)
+        and value.startswith("{")
+        and value.endswith("}")
+        and " " not in value
+        and "=" not in value
+    ):
+        body = value[1:-1]
+        if not body:
+            return []
+        return [part.strip().strip('"') for part in body.split(",")]
+    return value
+
+
+def _full_image_id(docker_run, image_id):
+    text = str(image_id or "")
+    if text.startswith("sha256:") and len(text) == len("sha256:") + 64:
+        return text
+    if not text:
+        return text
+    rc, out, err = docker_run("image", "inspect", "--format", "{{.Id}}", text)
+    if rc == 0 and (out or "").strip():
+        return out.strip()
+    return text
+
+
+def _public_dsn(dsn):
+    parts = urlsplit(dsn)
+    password = unquote(parts.password or "")
+    user = quote(unquote(parts.username or ""), safe="")
+    host = parts.hostname or "127.0.0.1"
+    netloc = "%s@%s" % (user, host) if user else host
+    if parts.port:
+        netloc += ":%s" % parts.port
+    return urlunsplit((parts.scheme or "postgresql", netloc, parts.path, parts.query, parts.fragment)), password
+
+
+class _CliDocker:
+    def __init__(self, project, client=None):
+        self.project = project
+        self.calls = []
+        self.tags = {}
+        self.containers = {}
+        self.help_images = {}
+        self._client = client if client is not None else _manifest().DockerClient()
+        self.refresh_tags()
+        self.refresh_containers()
+
+    def refresh_tags(self):
+        rc, out, err = self._client.run("image", "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}")
+        if rc != 0:
+            self.tags = None
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "image inventory is unavailable")
+        found = {}
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] != "<none>:<none>":
+                found[parts[0]] = _full_image_id(self._client.run, parts[1])
+        self.tags = found
+        return self.tags
+
+    def _service_ids(self, service):
+        rc, out, err = self._client.run(
+            "ps", "-aq", "--no-trunc",
+            "--filter", "label=com.docker.compose.project=%s" % self.project,
+            "--filter", "label=com.docker.compose.service=%s" % service,
+        )
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "container inventory is unavailable")
+        return [line.strip() for line in (out or "").splitlines() if line.strip()]
+
+    def _service_id(self, service):
+        ids = self._service_ids(service)
+        if not ids:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "no container owns service %s in project %s" % (service, self.project))
+        if len(ids) != 1:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service %s is owned by more than one container" % service)
+        return ids[0]
+
+    def _helper_rows(self):
+        rc, out, err = self._client.run(
+            "ps", "-a",
+            "--filter", "label=mega2.project=%s" % self.project,
+            "--filter", "label=mega2.stage-b",
+            "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"mega2.stage-b\"}}",
+        )
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B helper inventory is unavailable")
+        rows = []
+        for line in (out or "").splitlines():
+            cols = line.split("\t")
+            if len(cols) < 3:
+                continue
+            ref, name, tx_id = cols[0].strip(), cols[1].strip(), cols[2].strip()
+            if ref and name and tx_id:
+                rows.append((name, ref))
+        return rows
+
+    def _owned_container_id(self, name):
+        ids = self._service_ids(name)
+        if len(ids) > 1:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "service %s is owned by more than one container" % name)
+        if len(ids) == 1:
+            return ids[0]
+        helpers = [ref for helper, ref in self._helper_rows() if helper == name]
+        if len(helpers) > 1:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "helper %s is owned by more than one container" % name)
+        if len(helpers) == 1:
+            return helpers[0]
+        data = self._raw_inspect(name)
+        if not isinstance(data, dict):
+            return None
+        labels = ((data.get("Config") or {}).get("Labels") or {})
+        compose_project = labels.get("com.docker.compose.project")
+        helper_project = labels.get("mega2.project")
+        authority_project = labels.get("com.mega2.project")
+        if compose_project and compose_project != self.project:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "container %s belongs to another project" % name)
+        if helper_project and helper_project != self.project:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "container %s belongs to another project" % name)
+        if authority_project and authority_project != self.project:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "container %s belongs to another project" % name)
+        if (
+            compose_project == self.project
+            or helper_project == self.project
+            or authority_project == self.project
+        ):
+            return data.get("Id") or name
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "container %s is not owned by project %s" % (name, self.project))
+
+    def _container_ref(self, name):
+        ref = self._owned_container_id(name)
+        if ref:
+            return ref
+        return name
+
+    def refresh_containers(self):
+        found = {}
+        rc, out, err = self._client.run(
+            "ps", "-a",
+            "--filter", "label=com.docker.compose.project=%s" % self.project,
+            "--format", "{{.ID}} {{.Label \"com.docker.compose.service\"}} {{.Names}}",
+        )
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "container inventory is unavailable")
+        rows = []
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                rows.append((parts[1], parts[0]))
+        seen = {}
+        for service, ref in rows:
+            seen.setdefault(service, []).append(ref)
+        for service, refs in seen.items():
+            if len(refs) != 1:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "service %s is owned by more than one container" % service)
+            payload = self._inspect_payload(refs[0])
+            if payload:
+                payload["name"] = service
+                found[service] = payload
+        for name, ref in self._helper_rows():
+            if name in found:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "helper name %s collides with a project service" % name)
+            payload = self._inspect_payload(ref)
+            if payload:
+                payload["name"] = name
+                found[name] = payload
+        self.containers = found
+        return self.containers
+
+    def _raw_inspect(self, ref):
+        rc, out, err = self._client.run("inspect", ref)
+        if rc != 0:
+            return None
+        try:
+            data = json.loads(out)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        return data if isinstance(data, dict) else None
+
+    def _inspect_payload(self, name):
+        data = self._raw_inspect(name)
+        if not isinstance(data, dict):
+            return None
+        state = data.get("State") or {}
+        host = data.get("HostConfig") or {}
+        restart = ((host.get("RestartPolicy") or {}).get("Name")) or "no"
+        image_id = data.get("Image") or ""
+        data["id"] = data.get("Id") or ""
+        data["image"] = ((data.get("Config") or {}).get("Image")) or image_id
+        data["running"] = bool(state.get("Running"))
+        data["restart_policy"] = restart
+        data["state"] = state.get("Status") or ("running" if data["running"] else "exited")
+        data["status"] = state.get("Status") or ("running" if data["running"] else "exited")
+        data["image_id"] = image_id
+        data["Image"] = image_id
+        data["restart_count"] = data.get("RestartCount") or 0
+        data["exit_code"] = state.get("ExitCode") or 0
+        data["started_at"] = state.get("StartedAt") or ""
+        return data
+
+    def has_image(self, image_id):
+        rc, out, err = self._client.run("image", "inspect", image_id)
+        return rc == 0
+
+    def recreate_service(self, service, image_id, restart_policy, start):
+        ref = self._service_id(service)
+        data = self._raw_inspect(ref)
+        if not isinstance(data, dict):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "cannot inspect service %s before recreate" % service)
+        current = data.get("Image") or ""
+        name = str(data.get("Name") or "").lstrip("/")
+        if current != image_id:
+            config = data.get("Config") or {}
+            host = data.get("HostConfig") or {}
+            argv = ["create", "--name", name, "--restart", restart_policy or "no"]
+            entry = config.get("Entrypoint")
+            if isinstance(entry, list) and entry:
+                argv += ["--entrypoint", str(entry[0])]
+            elif isinstance(entry, str) and entry:
+                argv += ["--entrypoint", entry]
+            for key, value in (config.get("Labels") or {}).items():
+                argv += ["--label", "%s=%s" % (key, value)]
+            for item in config.get("Env") or []:
+                argv += ["--env", str(item)]
+            if config.get("User"):
+                argv += ["--user", str(config.get("User"))]
+            if config.get("WorkingDir"):
+                argv += ["--workdir", str(config.get("WorkingDir"))]
+            network = host.get("NetworkMode")
+            if network and network not in ("default", "bridge"):
+                argv += ["--network", str(network)]
+            for mount in data.get("Mounts") or []:
+                if not isinstance(mount, dict):
+                    continue
+                dest = mount.get("Destination")
+                if not dest:
+                    continue
+                source = mount.get("Name") if mount.get("Type") == "volume" else mount.get("Source")
+                if not source:
+                    continue
+                spec = "%s:%s" % (source, dest)
+                if mount.get("RW") is False:
+                    spec += ":ro"
+                argv += ["--volume", spec]
+            argv.append(image_id)
+            cmd = list(config.get("Cmd") or [])
+            if isinstance(entry, list) and len(entry) > 1:
+                cmd = list(entry[1:]) + cmd
+            argv += [str(part) for part in cmd]
+            rc, out, err = self._client.run("stop", ref)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop before recreate failed")
+            rc, out, err = self._client.run("rm", ref)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service remove before recreate failed")
+            rc, out, err = self._client.run(*argv)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service recreate failed")
+            ref = self._service_id(service)
+        rc, out, err = self._client.run("update", "--restart=%s" % (restart_policy or "no"), ref)
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "restart policy restore failed")
+        live = self._raw_inspect(ref) or {}
+        running = bool((live.get("State") or {}).get("Running"))
+        if start and not running:
+            rc, out, err = self._client.run("start", ref)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service start failed")
+        elif not start and running:
+            rc, out, err = self._client.run("stop", ref)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop failed")
+        self.refresh_containers()
+        self.refresh_tags()
+
+    def _ps_inventory(self, parts):
+        fmt = ""
+        if "--format" in parts and parts.index("--format") + 1 < len(parts):
+            fmt = parts[parts.index("--format") + 1]
+        rc, out, err = self._client.run(
+            "ps", "-a",
+            "--format", "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}",
+        )
+        if rc != 0:
+            return rc, out, err
+DLa116785a6ec98350
+  cat >> "$root/deploy_local/py/updater.py" <<'DL420e6dc66087108d'
+        lines = []
+        for line in (out or "").splitlines():
+            cols = line.split("\t")
+            if len(cols) < 3:
+                continue
+            docker_name, project_label, service = cols[0].strip(), cols[1].strip(), cols[2].strip()
+            if project_label != self.project or not service:
+                continue
+            shown = service
+            if "Names" in fmt and "com.docker.compose.project" in fmt:
+                lines.append("%s\t%s" % (shown, project_label))
+            else:
+                lines.append(shown)
+        return 0, ("\n".join(lines) + ("\n" if lines else "")), ""
+
+    def run(self, argv=None, *extra):
+        if argv is None:
+            parts = list(extra)
+        elif isinstance(argv, (list, tuple)):
+            parts = list(argv) + list(extra)
+        else:
+            parts = [argv] + list(extra)
+        parts = [str(part) for part in parts]
+        self.calls.append(parts)
+        if parts and parts[0] == "--help":
+            label = parts[1] if len(parts) > 1 else "old"
+            image = self.help_images.get(label)
+            if not image:
+                return 1, "", "help image is missing for %s" % label
+            rc, out, err = self._client.run("run", "--rm", "--network", "none", image, "--help")
+            if rc == 0 and (out or err):
+                return rc, out or err, err
+            rc, out, err = self._client.run(
+                "run", "--rm", "--network", "none", "--entrypoint", "postgres", image, "--help"
+            )
+            if rc == 0 and (out or err):
+                return rc, out or err, err
+            return rc, out, err
+        if parts and parts[0] == "ps" and "--format" in parts:
+            return self._ps_inventory(parts)
+        if parts[:2] == ["image", "ls"]:
+            result = self._client.run(*parts)
+            if result[0] == 0:
+                self.refresh_tags()
+            return result
+        if parts[:2] == ["image", "inspect"] and "--format" not in parts:
+            rc, out, err = self._client.run(*parts)
+            if rc != 0:
+                return rc, out, err
+            try:
+                payload = json.loads(out)
+            except (TypeError, ValueError):
+                return 1, "", "image inspect was not JSON"
+            if isinstance(payload, list):
+                payload = payload[0] if payload else {}
+            if not isinstance(payload, dict):
+                return 1, "", "image inspect was not an object"
+            return 0, json.dumps(payload), ""
+        if parts and parts[0] == "inspect":
+            name = parts[-1]
+            ref = self._owned_container_id(name)
+            if not ref:
+                return 1, "", "no such container"
+            payload = self._inspect_payload(ref)
+            if payload is None:
+                return 1, "", "no such container"
+            self.refresh_containers()
+            return 0, json.dumps(payload), ""
+        if parts and parts[0] == "exec" and len(parts) >= 2:
+            parts = list(parts)
+            parts[1] = self._container_ref(parts[1])
+        if parts and parts[0] in {"update", "stop", "start", "rm"} and len(parts) >= 2:
+            parts = list(parts)
+            parts[-1] = self._container_ref(parts[-1])
+        result = self._client.run(*parts)
+        if parts and parts[0] in {"tag", "rmi", "pull", "update", "stop", "start", "rm", "run", "create"}:
+            self.refresh_tags()
+            self.refresh_containers()
+        return result
+
+
+class _CliPg:
+    def __init__(self, dsn, spec=None):
+        self.dsn = dsn
+        self.spec = spec or {}
+        self.queries = []
+        self.grants = []
+        self.revokes = []
+        self.revoked = set()
+        self.datacl = {}
+        self.writers = []
+        self.outbox = []
+        self.saved_outbox = []
+        self.production_open = False
+        self.production_opens = 0
+        self.production_restores = 0
+        self.host_15433 = True
+        self.rustfs_writable = True
+        self.catalog_empty = False
+        self.connected_roles = []
+        self.current_db = None
+        self.query_database = None
+        self.current_role = None
+        self._client_name = None
+        self._session = None
+        self._session_db = None
+        self._session_headers = None
+        self._session_err = []
+        self._ensure_psql_client()
+        self._wait_ready()
+        self.refresh_state()
+        try:
+            self.saved_outbox = [tuple(row) for row in self._psql("SELECT * FROM cl_webhook_outbox")]
+            self.outbox = list(self.saved_outbox)
+        except UpdateError:
+            self.saved_outbox = []
+            self.outbox = []
+
+    def use(self, db, role=None):
+        self.current_db = db
+        self.query_database = db
+        if role:
+            self.current_role = role
+
+    def _dsn_for(self, database=None):
+        if not database:
+            return self.dsn
+        parts = urlsplit(self.dsn)
+        return urlunsplit((parts.scheme, parts.netloc, "/" + database, parts.query, parts.fragment))
+
+    def _business_db(self):
+        name = (urlsplit(self.dsn).path or "").lstrip("/")
+        return name or None
+
+    def _database_for(self, sql, params):
+        if "cl_webhook_outbox" in sql:
+            return self._business_db()
+        if self.query_database:
+            return self.query_database
+        params = list(params or [])
+        known = set(self.spec.get("managed_dbs") or []) | {self.spec.get("unrelated_db"), "postgres"}
+        if params and isinstance(params[0], str) and params[0] in known:
+            if any(token in sql for token in ("pg_class", "LOCK TABLE", "cl_webhook_outbox", "dl_b_probe")):
+                return params[0]
+        if "dl_b_probe" in sql and self.spec.get("unrelated_db"):
+            return self.spec.get("unrelated_db")
+        return None
+
+    def _client_command(self, dsn, headers=False, interactive=False):
+        public, password = _public_dsn(dsn)
+        flags = ["-v", "ON_ERROR_STOP=1", "-A", "-F", "\x1f", "-R", "\x1e"]
+        if not headers:
+            flags.append("-t")
+        if not interactive:
+            flags.append("-c")
+        psql = shutil.which("psql")
+        env = os.environ.copy()
+        if password:
+            env["PGPASSWORD"] = password
+        if psql:
+            return [psql, public, *flags], env
+        parts = urlsplit(public)
+        host = parts.hostname or "127.0.0.1"
+        if host in {"127.0.0.1", "localhost"}:
+            host = "host.docker.internal"
+        user = quote(unquote(parts.username or ""), safe="")
+        netloc = "%s@%s" % (user, host) if user else host
+        if parts.port:
+            netloc += ":%s" % parts.port
+        client_dsn = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        if self._client_name:
+            command = ["docker", "exec"]
+            if interactive:
+                command.append("-i")
+            if password:
+                command += ["-e", "PGPASSWORD"]
+            command += [self._client_name, "psql", client_dsn, *flags]
+            return command, env
+        command = ["docker", "run", "--rm"]
+        if interactive:
+            command.append("-i")
+        if password:
+            command += ["-e", "PGPASSWORD"]
+        command += ["postgres:16", "psql", client_dsn, *flags]
+        return command, env
+
+    def _sql_head(self, sql):
+        text = str(sql or "").strip()
+        return text.split(None, 1)[0].upper() if text else ""
+
+    def _close_session(self):
+        proc = self._session
+        self._session = None
+        self._session_db = None
+        self._session_headers = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+    def _open_session(self, database, headers):
+        self._close_session()
+        dsn = self._dsn_for(database)
+        command, env = self._client_command(dsn, headers=headers, interactive=True)
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self._session = proc
+        self._session_db = database
+        self._session_headers = headers
+        self._session_err = []
+
+        def _drain():
+            try:
+                self._session_err.append(proc.stderr.read() or "")
+            except Exception:
+                self._session_err.append("")
+
+        threading.Thread(target=_drain, daemon=True).start()
+
+    def _session_blob(self, rendered):
+        proc = self._session
+        marker = "DL77_SQL_DONE"
+        try:
+            proc.stdin.write(rendered.rstrip() + "\n\\echo " + marker + "\n")
+            proc.stdin.flush()
+        except Exception as exc:
+            err = "".join(self._session_err).strip()
+            self._close_session()
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or str(exc)) from exc
+        lines = []
+        while True:
+            line = proc.stdout.readline()
+            if line == "":
+                err = "".join(self._session_err).strip()
+                self._close_session()
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or "psql session ended")
+            if line.rstrip("\r\n") == marker:
+                break
+            lines.append(line)
+        return "".join(lines)
+
+    def _parse_psql(self, blob, headers=False):
+        rows = []
+        text = blob or ""
+        if text.endswith("\x1e"):
+            text = text[:-1]
+        records = []
+        if text:
+            for record in text.split("\x1e"):
+                if record == "":
+                    continue
+                records.append([_coerce_sql_cell(cell.strip()) for cell in record.split("\x1f")])
+        if records and len(records[-1]) == 1 and _psql_rowcount_footer(records[-1][0]):
+            records.pop()
+        if headers:
+            if not records:
+                return []
+            names = [str(item) for item in records[0]]
+            for record in records[1:]:
+                rows.append({names[index]: record[index] if index < len(record) else None for index in range(len(names))})
+            return rows
+        return records
+
+    def _psql(self, sql, params=None, database=None, headers=False):
+        rendered = sql
+        for value in list(params or []):
+            rendered = rendered.replace("%s", _sql_literal(value), 1)
+        head = self._sql_head(rendered)
+        if head == "BEGIN" or self._session is not None:
+            if self._session is None or self._session_db != database or self._session_headers != headers:
+                if self._session is not None and head != "BEGIN":
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", "read-only transaction changed database or result shape")
+                self._open_session(database, headers)
+            blob = self._session_blob(rendered)
+            if head in {"ROLLBACK", "COMMIT"}:
+                self._close_session()
+            return self._parse_psql(blob, headers=headers)
+        dsn = self._dsn_for(database)
+        command, env = self._client_command(dsn, headers=headers)
+        command = command + [rendered]
+        proc = subprocess.run(command, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", (proc.stderr or proc.stdout or "psql failed").strip())
+        return self._parse_psql(proc.stdout or "", headers=headers)
+
+    def _wait_ready(self):
+        last = "postgres is not ready"
+        for _ in range(40):
+            try:
+                rows = self._psql("SELECT 1")
+                if rows and rows[0] and rows[0][0] in (1, "1"):
+                    return
+            except UpdateError as exc:
+                last = exc.message
+            time.sleep(0.25)
+        raise UpdateError("UPDATE_PRECHECK_FAILED", last)
+
+    def refresh_state(self):
+        databases = list(self.spec.get("managed_dbs") or [])
+        unrelated = self.spec.get("unrelated_db")
+        if unrelated:
+            databases.append(unrelated)
+        databases.append("postgres")
+        for db in databases:
+            try:
+                rows = self._psql(
+                    "SELECT COALESCE(datacl::text, '') FROM pg_catalog.pg_database WHERE datname = %s" % _sql_literal(db)
+                )
+            except UpdateError:
+                continue
+            if rows and rows[0]:
+                self.datacl[db] = rows[0][0]
+        managed_roles = list(self.spec.get("managed_roles") or [])
+        self.revoked = set()
+        for db in self.spec.get("apply_order") or []:
+            if managed_roles and not self.can_connect(managed_roles[0], db):
+                self.revoked.add(db)
+        try:
+            rows = self._psql(
+                "SELECT usename FROM pg_catalog.pg_stat_activity WHERE usename = ANY(%s)"
+                % _sql_literal(managed_roles or ["mega_app"])
+            )
+            self.writers = [row[0] for row in rows if row]
+        except UpdateError:
+            self.writers = []
+        return self
+
+    def can_connect(self, role, db):
+        rows = self._psql(
+            "SELECT has_database_privilege(%s, %s, 'CONNECT')" % (_sql_literal(role), _sql_literal(db))
+        )
+        return bool(rows and rows[0] and rows[0][0])
+
+    def query_in(self, database, sql, params=None):
+        self.queries.append((sql, list(params or [])))
+        rows = self._psql(sql, params, database=database, headers=True)
+        if "has_schema_privilege" in sql:
+            for row in rows:
+                if isinstance(row, dict) and "create_priv" not in row and len(row) == 1:
+                    row["create_priv"] = next(iter(row.values()))
+        return rows
+
+    def execute_in(self, database, sql, params=None):
+        self.query_in(database, sql, params)
+        return []
+
+    def query(self, sql, params=None):
+        self.queries.append((sql, list(params or [])))
+        rows = self._psql(sql, params, database=self._database_for(sql, params))
+        if "datacl" in sql and rows and rows[0] and len(rows[0]) > 1 and rows[0][1] in ("", None):
+            name = params[0] if params else rows[0][0]
+            fallback = self._psql(
+                "SELECT COALESCE(datacl::text, acldefault('d', datdba)::text) FROM pg_catalog.pg_database WHERE datname = %s"
+                % _sql_literal(name)
+            )
+            if fallback and fallback[0]:
+                rows[0][1] = fallback[0][0]
+        if "cl_webhook_outbox" in sql:
+            self.outbox = [tuple(row) for row in rows]
+        if "REVOKE CONNECT" in sql and params:
+            self.revokes.append(params[0])
+        if "GRANT CONNECT" in sql and params:
+            self.grants.append(params[0])
+        if "REVOKE CONNECT" in sql or "GRANT CONNECT" in sql:
+            self.refresh_state()
+        return rows
+
+    def execute(self, sql, params=None):
+        self.query(sql, params)
+        return []
+
+    def restore_saved_outbox(self):
+        live = [tuple(row) for row in self._psql("SELECT * FROM cl_webhook_outbox")]
+        if live != list(self.saved_outbox):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "outbox changed during the update")
+        self.outbox = list(self.saved_outbox)
+
+    def open_production_entry(self):
+        roles = list(self.spec.get("managed_roles") or [])
+        for db in self.spec.get("managed_dbs") or []:
+            if roles and not self.can_connect(roles[0], db):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "production entry is still closed for %s" % db)
+        if not self.production_open:
+            self.production_opens += 1
+            self.production_open = True
+        self.host_15433 = True
+        self.rustfs_writable = True
+
+    def _ensure_psql_client(self):
+        if shutil.which("psql") or self._client_name:
+            return
+        name = os.environ.get("MEGA2_UPDATE_PSQL_CLIENT") or ("mega2-upd-psql-" + os.urandom(4).hex())
+        proc = subprocess.run(
+            ["docker", "run", "-d", "--name", name, "postgres:16", "sleep", "7200"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", (proc.stderr or proc.stdout or "psql client failed").strip())
+        self._client_name = name
+
+    def close(self):
+        self._close_session()
+        if not self._client_name:
+            return
+        subprocess.run(["docker", "rm", "-f", self._client_name], capture_output=True, text=True)
+        self._client_name = None
+
+
+def _image_repo_digest(docker, image_ref):
+    rc, out, err = docker.run(["image", "inspect", image_ref])
+    if rc != 0:
+        return None, None, []
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError):
+        return None, None, []
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    image_id = payload.get("Id")
+    digests = [str(item) for item in (payload.get("RepoDigests") or []) if "@sha256:" in str(item)]
+    digest = digests[0].split("@sha256:", 1)[1] if digests else None
+    return image_id, digest, digests
+
+
+def _repo_of(image_ref):
+    text = str(image_ref or "")
+    if "@sha256:" in text:
+        return text.split("@sha256:", 1)[0]
+    if ":" in text and not text.startswith("sha256:"):
+        return text.rsplit(":", 1)[0]
+    return text
+
+
+def _cli_spec(root, project, docker):
+    mf = _manifest()
+    document = mf.load_manifest(mf.manifest_path(root))
+    if document is None:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "deployment manifest is missing")
+    spec = base_spec(project=project, generation=int(document.get("generation") or 0))
+    fence = load_fence(root) or {}
+    if fence.get("tx_id"):
+        spec["tx_id"] = fence["tx_id"]
+    else:
+        spec["tx_id"] = "tx" + os.urandom(4).hex()
+    if os.environ.get("MEGA2_UPDATE_MODE"):
+        spec["mode"] = os.environ["MEGA2_UPDATE_MODE"]
+    if os.environ.get("MEGA2_UPDATE_MANAGED_DBS"):
+        spec["managed_dbs"] = [item for item in os.environ["MEGA2_UPDATE_MANAGED_DBS"].split(",") if item]
+        spec["apply_order"] = list(spec["managed_dbs"])
+    if os.environ.get("MEGA2_UPDATE_MANAGED_ROLES"):
+        spec["managed_roles"] = [item for item in os.environ["MEGA2_UPDATE_MANAGED_ROLES"].split(",") if item]
+    if os.environ.get("MEGA2_UPDATE_CONTROL_ROLE"):
+        spec["control_role"] = os.environ["MEGA2_UPDATE_CONTROL_ROLE"]
+    if os.environ.get("MEGA2_UPDATE_UNRELATED_DB"):
+        spec["unrelated_db"] = os.environ["MEGA2_UPDATE_UNRELATED_DB"]
+    if fence.get("old_image_id"):
+        spec["old_image_id"] = fence["old_image_id"]
+    if fence.get("candidate_image_id"):
+        spec["candidate_image_id"] = fence["candidate_image_id"]
+    if fence.get("candidate_digest"):
+        spec["candidate_digest"] = fence["candidate_digest"]
+    pins = document.get("pinned_images") or {}
+    services = []
+    live = getattr(docker, "containers", {}) if docker is not None else {}
+    names = sorted(live) if live else sorted(pins)
+    for name in names:
+        container = live.get(name) or {}
+        labels = ((container.get("Config") or {}).get("Labels") or {})
+        if isinstance(labels, dict) and labels.get("mega2.stage-b"):
+            continue
+        entry = pins.get(name) if isinstance(pins.get(name), dict) else {}
+        image_id = container.get("image_id") or entry.get("image_id") or spec["old_image_id"]
+        svc = make_container(
+            name,
+            running=bool(container.get("running", True)),
+            restart_policy=container.get("restart_policy") or "unless-stopped",
+            image_id=image_id,
+        )
+        image_ref = entry.get("image_ref") or container.get("image") or container.get("Config", {}).get("Image") or name
+        svc["tag"] = image_ref
+        svc["image"] = image_ref
+        svc["repo"] = os.environ.get("MEGA2_UPDATE_REPO") or _repo_of(image_ref) or spec.get("repo")
+        if docker is not None:
+            _image_id, repo_digest, digests = _image_repo_digest(docker, image_id)
+            if digests:
+                svc["repo_digests"] = digests
+            if repo_digest:
+                svc["repo_digest"] = "sha256:" + repo_digest
+        if entry.get("image_id") and fence.get("writes_open_commit"):
+            svc["candidate_image_id"] = entry.get("image_id")
+        services.append(svc)
+    if not services:
+        if docker is None:
+            return spec, document
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "no live update service was found")
+    spec["services"] = services
+    spec["old_image_id"] = services[0]["old_image_id"]
+    spec["repo"] = services[0].get("repo") or spec["repo"]
+    spec["tables"] = {}
+    spec["sequences"] = {}
+    if docker is not None:
+        docker.help_images = {
+            "old": services[0].get("image_id") or spec["old_image_id"],
+            "candidate": spec.get("candidate_image_id") or services[0].get("image_id"),
+        }
+    return spec, document
+
+
+def _manifest_usable(path):
+    mf = _manifest()
+    try:
+        document = mf.load_manifest(path)
+        mf.validate_manifest(document)
+    except Exception as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "deployment manifest is not usable: %s" % exc) from exc
+    return document
+
+
+def _cli_preflight(dry_run):
+    root, project = _authority_root()
+    before = file_snapshot(root) if root.exists() else {}
+    mf = _manifest()
+    path = mf.manifest_path(root)
+    if dry_run and not path.is_file():
+        if root.exists() and file_snapshot(root) != before:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "dry-run wrote disk")
+        return root, project, None, None
+    if not path.is_file():
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "deployment manifest is missing")
+    document = _manifest_usable(path)
+    if document.get("project") not in (None, project):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "manifest project does not match")
+    for name in ("backup-fence-state.json", "restore-fence-state.json"):
+        if (root / name).is_file():
+            raise UpdateError("RESIDUAL_FENCE_STATE", name)
+    fence_file = root / FENCE_NAME
+    proven_fence = fence_file.is_file() and mf._proven_update_fence(fence_file, project=project)
+    if fence_file.is_file() and (dry_run or not proven_fence):
+        raise UpdateError("RESIDUAL_FENCE_STATE", FENCE_NAME)
+    spec, _document = _cli_spec(root, project, None)
+    pending = mf.pending_sync(path)
+    # A write re-entry may hold a proven fence or a pending writes-open sync.
+    # Those are reconciled under the project lock; dry-run still fails closed.
+    if dry_run or (not pending and not proven_fence):
+        precheck_foundations(spec, root, None, None, argv=["update"], dry_run=True)
+    if dry_run and root.exists() and file_snapshot(root) != before:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "dry-run wrote disk")
+    return root, project, spec, document
+
+
+def cli_dry_run(args):
+    try:
+        _cli_preflight(True)
+    except UpdateError as exc:
+        return refuse(exc.code, exc.message)
+    print("UPDATE_DRY_RUN_PREFLIGHT")
+    return 0
+
+
+def _candidate_map():
+    raw = os.environ.get("MEGA2_UPDATE_CANDIDATES")
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "MEGA2_UPDATE_CANDIDATES is not JSON") from exc
+    if not isinstance(payload, dict):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "MEGA2_UPDATE_CANDIDATES must be an object")
+    return {str(key): str(value) for key, value in payload.items()}
+
+
+def _digest_text(value):
+    text = str(value or "")
+    if text.startswith("sha256:"):
+        text = text.split(":", 1)[1]
+    if "@sha256:" in text:
+        text = text.split("@sha256:", 1)[1]
+    return text
+
+
+def _ensure_candidate_image(spec, docker):
+    mapping = _candidate_map()
+    single = os.environ.get("MEGA2_UPDATE_CANDIDATE_DIGEST") or spec.get("candidate_digest")
+    existed = [svc for svc in spec.get("services") or [] if svc.get("existed", True)]
+    if not existed:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "no live update service was found")
+    if not mapping and not single:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "update requires MEGA2_UPDATE_CANDIDATE_DIGEST")
+    single_repo = None
+    if single and not mapping:
+        digest = _digest_text(single)
+        matched = []
+        for svc in existed:
+            repo = svc.get("repo")
+            ref = "%s@sha256:%s" % (repo, digest)
+            if docker.has_image(ref) or len(existed) == 1:
+                matched.append(svc["name"])
+                single_repo = repo
+        if len(existed) > 1 and len(matched) != 1:
+            # A single digest applies only to the repository that contains it.
+            matched = []
+            for svc in existed:
+                repo = svc.get("repo")
+                ref = "%s@sha256:%s" % (repo, digest)
+                if docker.has_image(ref):
+                    matched.append(svc["name"])
+            if not matched:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate digest does not match a live service repository")
+        targets = set(matched or [svc["name"] for svc in existed])
+    else:
+        targets = set(mapping) if mapping else {svc["name"] for svc in existed}
+    upgraded = None
+    for svc in existed:
+        repo = svc.get("repo")
+        if not repo:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate repository is missing for %s" % svc["name"])
+        if svc["name"] in targets:
+            digest = _digest_text(mapping.get(svc["name"]) or single)
+        else:
+            digest = _digest_text(svc.get("repo_digest") or "")
+            if not digest:
+                svc["candidate_image_id"] = svc.get("old_image_id") or svc.get("image_id")
+                svc["candidate_digest"] = None
+                svc["candidate_keep_current"] = True
+                continue
+        ref = "%s@sha256:%s" % (repo, digest)
+        if not docker.has_image(ref):
+            rc, out, err = docker.run(["pull", ref])
+            if rc != 0:
+                raise UpdateError("CANDIDATE_PULL_FAILED", err or out or "candidate pull failed")
+        image_id, found, digests = _image_repo_digest(docker, ref)
+        if not image_id:
+            raise UpdateError("CANDIDATE_PULL_FAILED", "candidate image id is missing after pull")
+        svc["candidate_digest"] = found or digest
+        svc["candidate_image_id"] = image_id
+        svc["registry_digest"] = "sha256:" + (found or digest)
+        svc["repo_digest"] = svc["registry_digest"]
+        if digests:
+            svc["repo_digests"] = digests
+        if svc["name"] in targets:
+            upgraded = svc
+    if upgraded is None:
+        upgraded = existed[0]
+    spec["candidate_digest"] = upgraded.get("candidate_digest")
+    spec["candidate_image_id"] = upgraded.get("candidate_image_id")
+    docker.help_images = {
+        "old": existed[0].get("image_id") or spec.get("old_image_id"),
+        "candidate": spec.get("candidate_image_id") or existed[0].get("image_id"),
+    }
+    return spec["candidate_image_id"]
+
+
+def _live_compose_version(docker):
+    rc, out, err = docker.run(["compose", "version", "--short"])
+    version = str(out or "").strip().splitlines()
+    if rc != 0 or not version:
+        raise UpdateError("COMPOSE_OVERRIDE_UNSUPPORTED", err or "Docker Compose version evidence is unavailable")
+    return version[0]
+
+
+def _admin_urls(dsn):
+    public, _password = _public_dsn(dsn)
+    parts = urlsplit(public)
+    admin = urlunsplit((parts.scheme, parts.netloc, "/postgres", parts.query, parts.fragment))
+    return {"storage-only": admin, "megaui": admin}
+
+
+def _probe_evidence(pg):
+    override = os.environ.get("MEGA2_UPDATE_EVIDENCE")
+    if override:
+        return override
+    try:
+        rows = pg.query("SELECT to_regclass(%s)", ["dl_update_stamp"])
+    except UpdateError:
+        return "absent"
+    if not rows or not rows[0] or rows[0][0] in (None, ""):
+        return "absent"
+    return "stamp_match"
+
+
+def _live_precheck(spec, docker, pg):
+    pre = _pgmod()
+    spec["compose_version"] = _live_compose_version(docker)
+    _wrap_pg(pre.require_old_images, docker, spec["services"], spec["project"])
+    _wrap_pg(pre.require_compose, spec["compose_version"])
+    _wrap_pg(pre.require_admin_urls, spec["external_admin_urls"])
+    if pg.revokes:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACCESS SHARE ran after a revoke")
+    _wrap_pg(pre.read_all_tables, pg, spec.get("tables") or {}, spec["managed_dbs"])
+    _wrap_pg(pre.require_sequences, pg, spec.get("sequences") or {}, spec["managed_dbs"])
+    _wrap_pg(pre.require_create, pg, spec["managed_dbs"], spec.get("business_dsn"))
+    _wrap_pg(pre.require_rls, pg, spec["managed_dbs"])
+    _wrap_pg(pre.require_no_prepared, pg, spec["managed_dbs"])
+
+
+def _lock_owner(root):
+    mf = _manifest()
+    identity = mf.host_identity()
+    exists, starttime = mf.process_state(os.getpid())
+    if not exists or starttime in (None, ""):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "cannot prove the update process identity")
+    return {
+        "host_id": identity.get("host_id"),
+        "boot_id": identity.get("boot_id"),
+        "pid": os.getpid(),
+        "pid_starttime": starttime,
+        "authority_root": str(root),
+    }
+
+
+def _reconcile_pending_sync(root, project):
+    mf = _manifest()
+    path = mf.manifest_path(root)
+    if not mf.pending_sync(path):
+        return
+    document = mf.load_manifest(path) or {}
+    fence = load_fence(root) or {}
+    spec = {"project": project, "tx_id": fence.get("tx_id")}
+    if fence.get("tx_id") and _commit_evidence(spec, document, fence):
+        mf.complete_pending_sync(path)
+        return
+    raise UpdateError(
+        "MANIFEST_DIR_SYNC_REQUIRED",
+        "parent directory sync failed after os.replace; only a proven writes-open commit can reconcile",
+    )
+
+
+def _writes_open_resume(spec, root, document, fence):
+    if not fence:
+        return False
+    if fence.get("writes_open_commit") or fence.get("subphase") == "writes-open":
+        return True
+    return bool(
+        document.get("writes_open_tx") == spec.get("tx_id")
+        and document.get("writes_open_unlocked") is not True
+        and fence.get("tx_id") == spec.get("tx_id")
+    )
+
+
+def _rollback_failed_update(spec, root, docker, pg):
+    mf = _manifest()
+    path = mf.manifest_path(root)
+    document = mf.load_manifest(path) or {}
+    fence = load_fence(root) or {}
+    if mf.pending_sync(path) or (
+        document.get("writes_open_tx") == spec.get("tx_id") and document.get("writes_open_unlocked") is not True
+    ):
+        return
+    if not fence:
+        return
+    try:
+        if fence.get("subphase") == "stage_b_mutating":
+            rollback_stage_b(spec, root, docker, pg)
+        else:
+            rollback_refusal(spec, root, docker, pg)
+    except UpdateError:
+        return
+
+
+def cli_update(args):
+    pg = None
+    docker = None
+    lock = None
+    lock_client = None
+    spec = None
+    root = None
+    try:
+        root, project, spec, document = _cli_preflight(False)
+        dsn = os.environ.get("MEGA2_UPDATE_PG_DSN") or os.environ.get("MEGA2_PG_DSN")
+        if not dsn:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "update requires MEGA2_UPDATE_PG_DSN")
+        mf = _manifest()
+        lock_client = mf.DockerClient()
+        anchor = "postgres:16"
+        lock = mf.acquire_lock(project, root, lock_client, anchor, _lock_owner(root))
+        _reconcile_pending_sync(root, project)
+        info = mf.inspect_local_write_authority(
+            mf.manifest_path(root),
+            "update",
+            read_only=True,
+            docker=lock_client,
+            authority_root=root,
+            project=project,
+        )
+        if not info.get("allowed"):
+            err = info.get("error") or {}
+            raise UpdateError(err.get("code") or "WRITE_AUTHORITY_FENCED", err.get("message") or "authority refused")
+        docker = _CliDocker(project)
+        spec, document = _cli_spec(root, project, docker)
+        spec["business_dsn"] = dsn
+        spec["external_admin_urls"] = _admin_urls(dsn)
+        spec["migrator_dsn"] = dsn
+        pg = _CliPg(dsn, spec)
+        fence = load_fence(root) or {}
+        if fence.get("saved_outbox") is not None:
+DL420e6dc66087108d
+  cat >> "$root/deploy_local/py/updater.py" <<'DL3ebfd7e44ee59939'
+            pg.saved_outbox = [tuple(row) for row in fence.get("saved_outbox")]
+        live = read_system_identifier(pg)
+        resume = _writes_open_resume(spec, root, document, fence)
+        if resume:
+            recorded = fence.get("pg_identity_recorded") or document.get("pg_identity_recorded")
+            if not recorded:
+                raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "recorded PostgreSQL identity is missing")
+            if str(recorded) != str(live):
+                raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system_identifier mismatch")
+            spec["pg_identity_recorded"] = recorded
+        else:
+            spec["pg_identity_recorded"] = live
+        spec["pg_identity_live"] = live
+        if resume:
+            result = resume_writes_open(spec, root, docker, pg)
+        else:
+            if fence and not resume:
+                raise UpdateError("RESIDUAL_FENCE_STATE", "an unfinished update fence is present")
+            spec["evidence"] = _probe_evidence(pg)
+            spec["website_evidence"] = spec["evidence"]
+            _ensure_candidate_image(spec, docker)
+            docker.refresh_tags()
+            _live_precheck(spec, docker, pg)
+            precheck_foundations(spec, root, docker, pg, argv=["update"], dry_run=False)
+            run_stage_a(spec, root, docker, pg)
+            enter_stage_b(spec, root, docker, pg)
+            prepare_commit(spec, root, docker, pg)
+            result = commit_writes_open(spec, root, docker, pg)
+        if not result.get("unlocked"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "writes-open did not unlock")
+    except UpdateError as exc:
+        if spec is not None and root is not None and docker is not None and pg is not None:
+            _rollback_failed_update(spec, root, docker, pg)
+        return refuse(exc.code, exc.message)
+    except Exception as exc:
+        if spec is not None and root is not None and docker is not None and pg is not None:
+            _rollback_failed_update(spec, root, docker, pg)
+        code = getattr(exc, "code", None) or "UPDATE_PRECHECK_FAILED"
+        return refuse(code, str(exc))
+    finally:
+        closer = getattr(pg, "close", None)
+        if callable(closer):
+            closer()
+        if lock is not None and lock_client is not None:
+            try:
+                _manifest().release_lock(lock, lock_client)
+            except Exception:
+                pass
+    print(json.dumps({"updated": True, "generation": result.get("generation"), "unlocked": result.get("unlocked")}, sort_keys=True))
+    return 0
+
 if __name__ == "__main__":
     raise SystemExit(main())
-DLa116785a6ec98350
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "d989e2f512c87ecedd817299811aa7a0eb520738e828b009a97bf2df9767f6c1"
+DL3ebfd7e44ee59939
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "d427f16b831f2213899fa95e7f657e924bc6fd958ce03c6707157421a8f6d91a"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -88305,6 +89744,50 @@ dl_compose_up_argv() {
   printf 'up\n-d\n--pull\n%s\n' "$flag"
 }
 
+# Print the pull policy for a later start. A deployment whose manifest pins
+# and pinned-images-override.yml are both present uses never.
+dl_pinned_pull_flag() {
+  local project="${1:-mega2}" requested="${2:-always}" root manifest override
+  root=$(dl_authority_root "$project")
+  manifest="$root/deployment-manifest.json"
+  override="$root/pinned-images-override.yml"
+  local pinned=0
+  if [[ -f "$manifest" ]]; then
+    if ! pinned=$(PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+pins = doc.get("pinned_images") or {}
+print("1" if pins else "0")
+' "$manifest"); then
+      printf 'pinned manifest is unreadable\n' >&2
+      return 2
+    fi
+  fi
+  if [[ "$pinned" == "1" && ! -f "$override" ]]; then
+    printf 'pinned deployment is missing pinned-images-override.yml\n' >&2
+    return 2
+  fi
+  if [[ "$pinned" != "1" && -f "$override" ]]; then
+    printf 'pinned-images-override.yml is present without manifest pins\n' >&2
+    return 2
+  fi
+  if [[ "$pinned" == "1" ]]; then
+    printf 'never\n'
+    return 0
+  fi
+  printf '%s\n' "$requested"
+}
+
+dl_pinned_override_for_up() {
+  local project="${1:-mega2}" root override flag
+  root=$(dl_authority_root "$project")
+  override="$root/pinned-images-override.yml"
+  flag=$(dl_pinned_pull_flag "$project" always) || return $?
+  if [[ -f "$override" && "$flag" == "never" ]]; then
+    printf '%s\n' "$override"
+  fi
+}
+
 dl_image_check() {
   dl_manifest image-check "$@"
 }
@@ -88805,6 +90288,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL113
 # Wave 5c adapter check: DL141
 # Wave 5c adapter check: DL69
+# Wave 5c adapter check: DL77
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier
@@ -90120,12 +91604,21 @@ apply_volume_env_overrides() {
 _dl_redis_chown() {
   local -a args=(run --rm --no-deps)
   local flag saved="${DL59_PULL_NEVER_FILE:-}" rc=0
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || return 2
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || return 2
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
     _dl_activate_pull_never redis || return 2
   fi
   while IFS= read -r flag; do
     [[ -n "$flag" ]] && args+=("$flag")
-  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   args+=(-T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target)
   dl_assert_engine_pin
   tui_run docker_compose "${args[@]}" || rc=$?
@@ -94460,9 +95953,20 @@ YAML
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
   up_args=(up -d --wait)
+  local pinned_pull pinned_override
+  pinned_pull="${DEPLOY_PULL_POLICY:-always}"
+  pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止启动。" "Pinned image state is incomplete; start stopped.")"
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止启动。" "Pinned override state is incomplete; start stopped.")"
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
   while IFS= read -r _pull_flag; do
     [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
-  done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags up "$pinned_pull")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
       ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
@@ -94919,13 +96423,22 @@ start_gateway() {
   dl_assert_engine_pin
   local -a nginx_run=(run --rm --no-deps)
   local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止 Nginx 配置检查。" "Pinned image state is incomplete; Nginx configuration check stopped.")"
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止 Nginx 配置检查。" "Pinned override state is incomplete; Nginx configuration check stopped.")"
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
     _dl_activate_pull_never nginx \
       || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx configuration check.")"
   fi
   while IFS= read -r flag; do
     [[ -n "$flag" ]] && nginx_run+=("$flag")
-  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
   tui_run docker_compose "${nginx_run[@]}" \

@@ -4253,3 +4253,58 @@ floating `:latest` reference. After migration completes,
 A storage-only layout omits that service. The external lock stays held
 until DL-77 `writes-open`. Non-check `update` stays closed with
 `UPDATE_NOT_YET_ENABLED`.
+
+#### Steady pin, writes-open, and the open update command (DL-77)
+
+A successful update points each project tag
+`mega2-active/<project>/<service>:current` at that service's candidate
+image id and stores the same id in the object-shaped
+`manifest.pinned_images` entry, keeping `image_ref`, `image_id`, and
+`repo_digests`. The shared floating `:latest` tag is listed only to
+detect a change. This update never tags, pulls, or removes `:latest`.
+Another project's `:latest` change on the same daemon is not attributed
+to this update. This operation refuses its own `tag`, `pull`, or `rmi`
+argument when that argument names `:latest`.
+
+`$AUTHORITY_ROOT/pinned-images-override.yml` pins every service with
+`pull_policy: never`. `website-db-init` appears once, with
+`env_file: !override []`, `environment: !override {}`, and
+`command: ["/bin/sh", "-c", "exit 0"]`. A later `deploy-local.sh`
+`deploy`, `start`, or `rebuild` that finds those pins passes
+`--pull never` and mounts the override. A bare `docker compose up`
+outside `deploy-local.sh` stays outside that boundary.
+
+The manifest commit is durable before the fence records `writes-open`.
+After that commit, each previously running service is recreated on its own
+candidate image, the recorded restart policy is restored, and the command
+reads back running state, image id, restart policy, and health before it
+declares success. External PostgreSQL is unlocked in reverse `apply_order`
+only after that commit, and the managed ACL preimage is restored by granting
+`CONNECT` only to the holders recorded in the fence. A crash
+before `os.replace`, or a directory `sync` failure after `os.replace`,
+does not grant `CONNECT`, reopen production, or restore the outbox until
+resume proves the manifest holds the candidate pins, the transaction,
+and the next generation. Resume completes that reconcile once. A second
+resume of the same transaction does not grant again. A later update
+starts with `writes_open_unlocked` false for its own transaction.
+Cleanup removes only this project and transaction's transition files and
+tags, and it keeps the pin file.
+
+`deploy-local.sh update` is open. `update --dry-run` runs the read-only
+preflight and prints `UPDATE_DRY_RUN_PREFLIGHT` only when that preflight
+succeeds. An empty deploy directory with no manifest is a successful
+dry-run and writes nothing. A corrupt manifest or a residual backup,
+restore, or update fence fails closed and writes nothing.
+`IMAGE_DRIFT_BLOCKED` names both `deploy-local.sh update` and
+`--accept-image-drift`.
+
+A non-check `update` needs `MEGA2_UPDATE_PG_DSN` or `MEGA2_PG_DSN`, a
+candidate digest in `MEGA2_UPDATE_CANDIDATE_DIGEST` or a per-service map
+in `MEGA2_UPDATE_CANDIDATES`, the live Compose services for
+`MEGA2_PROJECT`, and the labelled `mega2-auth-<project>` volume and
+running container. Each service is resolved and pinned on its own
+repository. The command holds the project lock, pulls those digests, runs
+the update transaction, restarts the candidate services, and prints a JSON
+result only after `writes-open` unlocks and the service readback matches.
+A missing DSN or candidate digest fails closed. The database password is
+passed through the client environment, not the process argument list.

@@ -1300,12 +1300,21 @@ apply_volume_env_overrides() {
 _dl_redis_chown() {
   local -a args=(run --rm --no-deps)
   local flag saved="${DL59_PULL_NEVER_FILE:-}" rc=0
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || return 2
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || return 2
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
     _dl_activate_pull_never redis || return 2
   fi
   while IFS= read -r flag; do
     [[ -n "$flag" ]] && args+=("$flag")
-  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   args+=(-T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target)
   dl_assert_engine_pin
   tui_run docker_compose "${args[@]}" || rc=$?
@@ -5640,9 +5649,20 @@ YAML
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
   up_args=(up -d --wait)
+  local pinned_pull pinned_override
+  pinned_pull="${DEPLOY_PULL_POLICY:-always}"
+  pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止启动。" "Pinned image state is incomplete; start stopped.")"
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止启动。" "Pinned override state is incomplete; start stopped.")"
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
   while IFS= read -r _pull_flag; do
     [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
-  done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags up "$pinned_pull")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
       ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
@@ -6099,13 +6119,22 @@ start_gateway() {
   dl_assert_engine_pin
   local -a nginx_run=(run --rm --no-deps)
   local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止 Nginx 配置检查。" "Pinned image state is incomplete; Nginx configuration check stopped.")"
+    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止 Nginx 配置检查。" "Pinned override state is incomplete; Nginx configuration check stopped.")"
+  fi
+  if [[ -n "$pinned_override" ]]; then
+    pinned_pull=never
+    DL59_PULL_NEVER_FILE="$pinned_override"
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
     _dl_activate_pull_never nginx \
       || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx configuration check.")"
   fi
   while IFS= read -r flag; do
     [[ -n "$flag" ]] && nginx_run+=("$flag")
-  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
   tui_run docker_compose "${nginx_run[@]}" \

@@ -389,9 +389,10 @@ class CliBundledDispatchTests(unittest.TestCase):
         }
         env.update({
             "TMPDIR": str(tmp),
+            "HOME": str(tmp),
             "MEGA2_DEPLOY_LANG": "en",
             "NO_COLOR": "1",
-            "MEGA2_DEPLOY_DIR": "/tmp/m2-test",
+            "MEGA2_DEPLOY_DIR": str(tmp),
         })
         return env
 

@@ -337,6 +337,50 @@ dl_compose_up_argv() {
   printf 'up\n-d\n--pull\n%s\n' "$flag"
 }
 
+# Print the pull policy for a later start. A deployment whose manifest pins
+# and pinned-images-override.yml are both present uses never.
+dl_pinned_pull_flag() {
+  local project="${1:-mega2}" requested="${2:-always}" root manifest override
+  root=$(dl_authority_root "$project")
+  manifest="$root/deployment-manifest.json"
+  override="$root/pinned-images-override.yml"
+  local pinned=0
+  if [[ -f "$manifest" ]]; then
+    if ! pinned=$(PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+pins = doc.get("pinned_images") or {}
+print("1" if pins else "0")
+' "$manifest"); then
+      printf 'pinned manifest is unreadable\n' >&2
+      return 2
+    fi
+  fi
+  if [[ "$pinned" == "1" && ! -f "$override" ]]; then
+    printf 'pinned deployment is missing pinned-images-override.yml\n' >&2
+    return 2
+  fi
+  if [[ "$pinned" != "1" && -f "$override" ]]; then
+    printf 'pinned-images-override.yml is present without manifest pins\n' >&2
+    return 2
+  fi
+  if [[ "$pinned" == "1" ]]; then
+    printf 'never\n'
+    return 0
+  fi
+  printf '%s\n' "$requested"
+}
+
+dl_pinned_override_for_up() {
+  local project="${1:-mega2}" root override flag
+  root=$(dl_authority_root "$project")
+  override="$root/pinned-images-override.yml"
+  flag=$(dl_pinned_pull_flag "$project" always) || return $?
+  if [[ -f "$override" && "$flag" == "never" ]]; then
+    printf '%s\n' "$override"
+  fi
+}
+
 dl_image_check() {
   dl_manifest image-check "$@"
 }
@@ -837,6 +881,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL113
 # Wave 5c adapter check: DL141
 # Wave 5c adapter check: DL69
+# Wave 5c adapter check: DL77
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

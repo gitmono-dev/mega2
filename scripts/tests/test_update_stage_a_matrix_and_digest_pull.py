@@ -1,5 +1,6 @@
 """DL-90: monotonic update phases through the fencing barrier."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,27 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import download_pull
 from deploy_local.py import updater
+
+
+def _isolated_update(argv):
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        os.chmod(home, 0o700)
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "MEGA2_DEPLOY_DIR": str(home),
+            "MEGA2_PROJECT": "mega2",
+        })
+        for key in (
+            "MEGA2_UPDATE_PG_DSN",
+            "MEGA2_PG_DSN",
+            "MEGA2_UPDATE_CANDIDATE_DIGEST",
+            "MEGA2_UPDATE_CANDIDATES",
+        ):
+            env.pop(key, None)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
 
 
 def _allow_authority():
@@ -306,7 +328,7 @@ class Dl90Tests(unittest.TestCase):
         self.assertIn("preimage", report)
         self.assertEqual(report["preimage"]["orig_managed_db_acl"]["mega"], pg.datacl["mega"])
         self.assertTrue(updater.UPDATE_CHECK_OPEN)
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         with tempfile.TemporaryDirectory() as root:
             Path(root, "backup-fence-state.json").write_text("{}", encoding="utf-8")
             with self.assertRaises(updater.UpdateError) as caught:
@@ -328,12 +350,13 @@ class Dl90Tests(unittest.TestCase):
         self.assertEqual(updater.pairing_for(updater.base_spec(release_evidence=[]))["status"], "unpaired")
 
     def test_dl90_cli_stays_closed(self):
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         self.assertTrue(updater.UPDATE_CHECK_OPEN)
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
-        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        plain = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(plain.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
 
 class Dl139Tests(unittest.TestCase):
@@ -664,7 +687,7 @@ class Dl139Tests(unittest.TestCase):
             self.assertEqual(set(result["help_probe"]), {"old", "candidate"})
             self.assertEqual(updater.load_fence(root)["help_probe"], result["help_probe"])
             self.assertIn("recheck", result["fencing"]["events"])
-            self.assertFalse(updater.UPDATE_CLI_OPEN)
+            self.assertTrue(updater.UPDATE_CLI_OPEN)
 
     def test_dl139_dl87_downgrade_guard_and_platform_passthrough_remain(self):
         pinned = {"mega2": {"image_ref": "genedna/mega2:1.4.0"}, "postgres": {"image_ref": "postgres:16"}}
@@ -679,12 +702,13 @@ class Dl139Tests(unittest.TestCase):
         self.assertIn("CANDIDATE_CLEANUP_FAILED", Path(download_pull.__file__).read_text(encoding="utf-8"))
 
     def test_dl139_cli_stays_closed(self):
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         self.assertTrue(updater.UPDATE_CHECK_OPEN)
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
-        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        plain = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(plain.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
 
 class ShellEntryPointTests(unittest.TestCase):
@@ -696,10 +720,11 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
         self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
-        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
+        plain = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(plain.returncode, 0, plain.stderr)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
     def test_dl139_update_entry_point_dispatches(self):
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
@@ -707,8 +732,9 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
         self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
-        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
+        closed = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(closed.returncode, 0, closed.stderr)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", closed.stdout + closed.stderr)
         self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)

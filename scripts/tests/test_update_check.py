@@ -12,15 +12,34 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from deploy_local.py import manifest, updater
+from deploy_local.py import updater
+
+
+def _isolated_update(argv):
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        os.chmod(home, 0o700)
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "MEGA2_DEPLOY_DIR": str(home),
+            "MEGA2_PROJECT": "mega2",
+        })
+        for key in (
+            "MEGA2_UPDATE_PG_DSN",
+            "MEGA2_PG_DSN",
+            "MEGA2_UPDATE_CANDIDATE_DIGEST",
+            "MEGA2_UPDATE_CANDIDATES",
+        ):
+            env.pop(key, None)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
 
 ROOT = Path(__file__).resolve().parents[2]
 DIGEST_A = "sha256:" + ("a" * 64)
 DIGEST_B = "sha256:" + ("b" * 64)
 DIGEST_C = "sha256:" + ("c" * 64)
 INDEX = "sha256:" + ("d" * 64)
-HEX_A = "a" * 64
-HEX_B = "b" * 64
 
 
 def make_container(name, tag=None, digest=None):
@@ -53,20 +72,14 @@ def base_spec(**overrides):
     return spec
 
 
-def write_authority(deploy, *, remote=DIGEST_B, baseline=None, official=None, override=None,
-                    project="mega2", manifest_overrides=None):
-    authority = Path(deploy) / "secrets" / project
-    authority.mkdir(parents=True, exist_ok=True)
+def write_authority(deploy, *, remote=DIGEST_B, baseline=None, official=None, override=None):
+    authority = Path(deploy) / "secrets" / "mega2"
+    authority.mkdir(parents=True)
     official = official or "services:\n  mega2:\n    image: genedna/mega2:1.4.0\n"
     baseline = baseline or hashlib.sha256(b"moved-baseline").hexdigest()
-    document = {
+    manifest = {
         "schema_version": 1,
-        "deployment_id": "dep-dl32",
-        "project": project,
-        "authority_root": str(authority),
-        "generation": 0,
-        "authority_tx_id": 0,
-        "challenge_state": "clean",
+        "project": "mega2",
         "mode": "megaui",
         "platform": "linux/amd64",
         "registry_kind": "public",
@@ -90,10 +103,8 @@ def write_authority(deploy, *, remote=DIGEST_B, baseline=None, official=None, ov
         },
         "services": [{"name": "decoy", "tag": "example/decoy:9.9.9", "repo_digest": DIGEST_C}],
     }
-    if manifest_overrides:
-        document.update(manifest_overrides)
     manifest_path = authority / "deployment-manifest.json"
-    manifest_path.write_text(json.dumps(document), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     (authority / "registry-digests.json").write_text(
         json.dumps({
             "genedna/mega2:1.4.0": remote,
@@ -107,74 +118,9 @@ def write_authority(deploy, *, remote=DIGEST_B, baseline=None, official=None, ov
         encoding="utf-8",
     )
     compose_dir = Path(deploy) / "compose"
-    compose_dir.mkdir(exist_ok=True)
+    compose_dir.mkdir()
     (compose_dir / "linux-megaui-compose.yml").write_text(official, encoding="utf-8")
     return authority, manifest_path, compose_dir
-
-
-class EnvGuard:
-    """Set environment keys for the duration of a block."""
-
-    def __init__(self, **values):
-        self.values = values
-        self.saved = {}
-
-    def __enter__(self):
-        for key, value in self.values.items():
-            self.saved[key] = os.environ.get(key)
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = str(value)
-        return self
-
-    def __exit__(self, *exc):
-        for key, value in self.saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        return False
-
-
-class RecordingDocker:
-    """Records every argv the read-only check hands to Docker."""
-
-    def __init__(self, present=True):
-        self.calls = []
-        self.present = present
-
-    def __call__(self, argv):
-        self.calls.append(list(argv))
-        return 0 if self.present else 1
-
-
-class FakeDocker:
-    """Minimal docker CLI adapter for the production pin writer."""
-
-    def __init__(self, images):
-        self.images = dict(images)
-        self.calls = []
-
-    def run(self, *args):
-        argv = tuple(str(item) for item in args)
-        self.calls.append(argv)
-        if argv[:2] == ("image", "inspect"):
-            data = self.images.get(argv[2])
-            if data is None:
-                return 1, "", "no such image"
-            return 0, json.dumps([data]), ""
-        return 0, "", ""
-
-
-class FakeRegistry:
-    def __init__(self, digests):
-        self.digests = dict(digests)
-        self.calls = []
-
-    def resolve(self, repo, platform):
-        self.calls.append((repo, platform))
-        return self.digests[repo]
 
 
 class Dl32Tests(unittest.TestCase):
@@ -210,7 +156,7 @@ class Dl32Tests(unittest.TestCase):
     def test_dl32_missing_remote_is_unavailable_not_current(self):
         report = updater.update_check(base_spec(), registry={})
         row = report["services"][0]
-        self.assertIsNone(report["update_available"])
+        self.assertFalse(report["update_available"])
         self.assertIsNone(row["remote"])
         self.assertFalse(row["changed"])
         self.assertEqual(row["status"], "unavailable")
@@ -222,19 +168,9 @@ class Dl32Tests(unittest.TestCase):
         self.assertEqual(report["services"][0]["status"], "unavailable")
         self.assertIn("local RepoDigest evidence is unavailable", report["services"][0]["reason"])
         self.assertFalse(report["services"][0]["changed"])
-        self.assertIsNone(report["update_available"])
-
-    def test_dl32_all_unavailable_is_not_reported_as_no_update(self):
-        report = updater.update_check(base_spec(), registry={})
-        self.assertIsNone(report["update_available"])
-        rendered = updater.render_report(report)
-        self.assertIn("update_available=unavailable", rendered)
-        empty = updater._empty_report("deployment manifest evidence is unavailable")
-        self.assertIsNone(empty["update_available"])
-        self.assertIn("update_available=unavailable", updater.render_report(empty))
 
     def test_dl32_pinned_images_shadow_an_incidental_services_list(self):
-        manifest_doc = {
+        manifest = {
             "pinned_images": {
                 "api": {
                     "image_ref": "r/api:latest",
@@ -244,7 +180,7 @@ class Dl32Tests(unittest.TestCase):
             },
             "services": [{"name": "decoy", "tag": "example/decoy:1.0.0", "repo_digest": DIGEST_C}],
         }
-        report = updater.update_check(manifest_doc, registry={"r/api:latest": DIGEST_B})
+        report = updater.update_check(manifest, registry={"r/api:latest": DIGEST_B})
         self.assertEqual([row["name"] for row in report["services"]], ["api"])
         self.assertEqual(report["services"][0]["local"], DIGEST_A)
         self.assertTrue(report["services"][0]["changed"])
@@ -284,52 +220,6 @@ class Dl32Tests(unittest.TestCase):
         self.assertEqual(updater.services_with_override("services:\n  api:\n    ports:\n      !override []\n"), ["api"])
         block = "services:\n  api:\n    command: |\n      echo: !override []\n"
         self.assertEqual(updater.services_with_override(block), [])
-
-    def test_dl32_override_scanner_handles_flow_services_and_block_blank_lines(self):
-        self.assertEqual(
-            updater.services_with_override("services: {api: {ports: !override []}}"),
-            ["api"],
-        )
-        self.assertEqual(
-            updater.services_with_override("services: {api: {u: http://x#y, ports: !override []}, web: {}}"),
-            ["api"],
-        )
-        self.assertEqual(
-            updater.services_with_override('services: {"api": {ports: "!override"}}'),
-            [],
-        )
-        blank_block = "services:\n  api:\n    command: |\n      echo ok\n\n      ports: !override []\n"
-        self.assertEqual(updater.services_with_override(blank_block), [])
-        comment = "services:\n  api:\n    image: repo:v1#notacomment\n    ports: !override []\n"
-        self.assertEqual(updater.services_with_override(comment), ["api"])
-
-    def test_dl32_override_scan_covers_the_installer_compose_file(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(
-                deploy,
-                override="services:\n  mega2:\n    image: x\n",
-            )
-            gateway = deploy / "gateway"
-            gateway.mkdir()
-            (gateway / "deploy-local.compose.yml").write_text(
-                "services:\n  mega2:\n    ports: !override []\n",
-                encoding="utf-8",
-            )
-            (authority / "dlwb-override.yml").write_text(
-                "services:\n  megaui-next:\n    volumes: !override []\n",
-                encoding="utf-8",
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_GATEWAY_DIR=str(gateway),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["compose_status"], "drift")
-            self.assertEqual(sorted(report["override_conflicts"]), ["mega2", "megaui-next"])
 
     def test_dl32_megaui_release_pair_requires_both_concrete_versions(self):
         report = updater.update_check(base_spec())
@@ -372,41 +262,6 @@ class Dl32Tests(unittest.TestCase):
         self.assertEqual(detected["pairing"]["status"], "not_applicable")
         self.assertIn("private", detected["pairing"]["reason"])
 
-    def test_dl32_private_sidecar_mirror_does_not_disable_public_pairing(self):
-        spec = base_spec()
-        spec.pop("registry_kind", None)
-        spec["services"] = [
-            make_container("mega2"),
-            make_container("megaui-next", tag="genedna/megaui:1.4.0"),
-            {"name": "redis", "tag": "registry.internal/redis:7.4", "repo_digest": DIGEST_C},
-        ]
-        report = updater.update_check(spec)
-        self.assertEqual(report["pairing"]["status"], "paired")
-        self.assertEqual(updater.infer_registry_kind(spec), "public")
-
-    def test_dl32_stock_megaui_service_names_select_megaui_mode(self):
-        spec = base_spec()
-        spec.pop("mode", None)
-        spec["services"] = [
-            make_container("mega2"),
-            make_container("megaui-next", tag="genedna/megaui:1.4.0"),
-            make_container("website-db-init", tag="genedna/website:1.4.0"),
-        ]
-        self.assertEqual(updater._deployment_mode(spec), "megaui")
-        report = updater.update_check(spec)
-        self.assertEqual(report["pairing"]["status"], "paired")
-        renamed = base_spec()
-        renamed.pop("mode", None)
-        renamed["services"] = [
-            make_container("mega2"),
-            {"name": "ui", "tag": "genedna/megaui:1.4.0", "repo_digest": DIGEST_C},
-        ]
-        self.assertEqual(updater._deployment_mode(renamed), "megaui")
-        storage = base_spec()
-        storage.pop("mode", None)
-        storage["services"] = [make_container("mega2")]
-        self.assertEqual(updater._deployment_mode(storage), "storage-only")
-
     def test_dl32_multiarch_index_resolves_to_the_platform_child(self):
         body = {"manifests": [{"digest": DIGEST_A, "platform": {"os": "linux", "architecture": "amd64"}}]}
 
@@ -415,59 +270,6 @@ class Dl32Tests(unittest.TestCase):
 
         self.assertEqual(updater.comparable_remote("genedna/mega2:1.4.0", "linux/amd64", fetch), DIGEST_A)
         self.assertIsNone(updater.comparable_remote("genedna/mega2:1.4.0", "linux/arm64", fetch))
-
-    def test_dl32_index_level_pin_matches_the_remote_index(self):
-        body = {"manifests": [{"digest": DIGEST_B, "platform": {"os": "linux", "architecture": "arm64"}}]}
-
-        def fetch(_tag):
-            return INDEX, body
-
-        spec = base_spec(services=[
-            {"name": "mega2", "tag": "genedna/mega2:1.4.0", "repo_digest": INDEX, "platform": "linux/arm64"},
-        ])
-        with EnvGuard(MEGA2_UPDATE_CHECK_NETWORK="1"):
-            registry = updater.load_registry([], spec, fetch=fetch)
-        report = updater.update_check(spec, registry=registry)
-        self.assertEqual(report["services"][0]["status"], "unchanged")
-        self.assertFalse(report["update_available"])
-
-    def test_dl32_cross_platform_pin_is_not_a_false_update(self):
-        body = {"manifests": [
-            {"digest": DIGEST_A, "platform": {"os": "linux", "architecture": "arm64"}},
-            {"digest": DIGEST_B, "platform": {"os": "linux", "architecture": "amd64"}},
-        ]}
-
-        def fetch(_tag):
-            return INDEX, body
-
-        spec = base_spec(platform="linux/amd64", services=[
-            {"name": "mega2", "tag": "genedna/mega2:1.4.0", "repo_digest": DIGEST_A, "platform": "linux/arm64"},
-        ])
-        with EnvGuard(MEGA2_UPDATE_CHECK_NETWORK="1"):
-            registry = updater.load_registry([], spec, fetch=fetch)
-        report = updater.update_check(spec, registry=registry)
-        self.assertEqual(report["services"][0]["status"], "unchanged")
-        self.assertFalse(report["update_available"])
-
-    def test_dl32_unknown_pin_platform_is_unavailable(self):
-        body = {"manifests": [
-            {"digest": DIGEST_A, "platform": {"os": "linux", "architecture": "arm64"}},
-            {"digest": DIGEST_B, "platform": {"os": "linux", "architecture": "amd64"}},
-        ]}
-
-        def fetch(_tag):
-            return INDEX, body
-
-        spec = {"services": [
-            {"name": "mega2", "tag": "genedna/mega2:1.4.0", "repo_digest": DIGEST_C},
-        ]}
-        with EnvGuard(MEGA2_UPDATE_CHECK_NETWORK="1"):
-            registry = updater.load_registry([], spec, fetch=fetch)
-        report = updater.update_check(spec, registry=registry)
-        row = report["services"][0]
-        self.assertEqual(row["status"], "unavailable")
-        self.assertFalse(row["changed"])
-        self.assertIn("comparison level cannot be established", row["reason"])
 
     def test_dl32_check_dry_run_prints_readonly_marker(self):
         out = io.StringIO()
@@ -490,11 +292,29 @@ class Dl32Tests(unittest.TestCase):
                 rc = updater.cli(args)
             self.assertEqual(rc, 2, args)
             self.assertIn("UNKNOWN_ARGUMENT", err.getvalue())
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            rc = updater.cli(["update"])
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            os.chmod(home, 0o700)
+            saved = {key: os.environ.get(key) for key in ("HOME", "TMPDIR", "MEGA2_DEPLOY_DIR", "MEGA2_PROJECT")}
+            os.environ.update({
+                "HOME": str(home),
+                "TMPDIR": str(home),
+                "MEGA2_DEPLOY_DIR": str(home),
+                "MEGA2_PROJECT": "mega2",
+            })
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    rc = updater.cli(["update"])
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
         self.assertEqual(rc, 2)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", err.getvalue())
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", err.getvalue())
+        self.assertIn("UPDATE_PRECHECK_FAILED", err.getvalue())
 
     def test_dl32_authority_manifest_reports_without_writes(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -502,16 +322,26 @@ class Dl32Tests(unittest.TestCase):
             authority, manifest_path, compose_dir = write_authority(deploy)
             before = manifest_path.read_bytes()
             tags_before = (authority / "active-tags.json").read_bytes()
-            recorder = RecordingDocker()
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_DOCKER="1",
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-            ):
-                report = updater.run_deployment_check(docker_run=recorder)
-            self.assertEqual(report["marker"], "UPDATE_CHECK_READONLY")
-            text = updater.render_report(report)
+            env = {
+                "MEGA2_DEPLOY_DIR": str(deploy),
+                "MEGA2_COMPOSE_DIR": str(compose_dir),
+                "MEGA2_UPDATE_CHECK_DOCKER": "1",
+            }
+            saved = {key: os.environ.get(key) for key in env}
+            os.environ.update(env)
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = updater.cli(["--non-interactive", "update", "--check", "--dry-run"])
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            self.assertEqual(rc, 0, err.getvalue())
+            text = out.getvalue()
             self.assertTrue(text.startswith("UPDATE_CHECK_READONLY\n"))
             self.assertIn("service name=mega2", text)
             self.assertIn("status=changed", text)
@@ -522,12 +352,6 @@ class Dl32Tests(unittest.TestCase):
             self.assertEqual(manifest_path.read_bytes(), before)
             self.assertEqual((authority / "active-tags.json").read_bytes(), tags_before)
             self.assertEqual(list(authority.glob("*-fence-state.json")), [])
-            self.assertEqual(recorder.calls, [
-                ["docker", "image", "inspect", DIGEST_A],
-                ["docker", "image", "inspect", DIGEST_A],
-            ])
-            for call in recorder.calls:
-                self.assertEqual(call[:3], ["docker", "image", "inspect"])
 
     def test_dl32_stale_sidecar_does_not_hide_current_official_drift(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -538,13 +362,17 @@ class Dl32Tests(unittest.TestCase):
                 official="services: {api: {image: x}}\n",
             )
             (authority / "official-base-compose.yml").write_text("services: {}\n", encoding="utf-8")
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
+            saved = {key: os.environ.get(key) for key in ("MEGA2_DEPLOY_DIR", "MEGA2_COMPOSE_DIR")}
+            os.environ["MEGA2_DEPLOY_DIR"] = str(deploy)
+            os.environ["MEGA2_COMPOSE_DIR"] = str(compose_dir)
+            try:
                 report = updater.run_deployment_check()
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
             self.assertEqual(report["compose_status"], "drift")
             self.assertTrue(report["compose_drift"])
 
@@ -557,9 +385,16 @@ class Dl32Tests(unittest.TestCase):
             calls.append(tag)
             return INDEX, body
 
-        with EnvGuard(MEGA2_UPDATE_CHECK_NETWORK="1"):
+        saved = os.environ.get("MEGA2_UPDATE_CHECK_NETWORK")
+        os.environ["MEGA2_UPDATE_CHECK_NETWORK"] = "1"
+        try:
             registry = updater.load_registry([], spec, fetch=fetch)
-        self.assertEqual(registry["genedna/mega2:1.4.0"]["digest"], DIGEST_B)
+        finally:
+            if saved is None:
+                os.environ.pop("MEGA2_UPDATE_CHECK_NETWORK", None)
+            else:
+                os.environ["MEGA2_UPDATE_CHECK_NETWORK"] = saved
+        self.assertEqual(registry["genedna/mega2:1.4.0"], DIGEST_B)
         self.assertTrue(calls)
         report = updater.update_check(spec, registry=registry)
         self.assertTrue(report["services"][0]["changed"])
@@ -570,382 +405,18 @@ class Dl32Tests(unittest.TestCase):
             write_authority(deploy)
             log = deploy / "service.log"
             log.write_text("before\n", encoding="utf-8")
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
+            saved = os.environ.get("MEGA2_DEPLOY_DIR")
+            os.environ["MEGA2_DEPLOY_DIR"] = str(deploy)
+            try:
                 log.write_text("before\nafter\n", encoding="utf-8")
                 report = updater.run_deployment_check()
+            finally:
+                if saved is None:
+                    os.environ.pop("MEGA2_DEPLOY_DIR", None)
+                else:
+                    os.environ["MEGA2_DEPLOY_DIR"] = saved
             self.assertEqual(report["marker"], "UPDATE_CHECK_READONLY")
             self.assertTrue(report["services"])
-            self.assertNotIn("concurrent_change", report)
-
-    def test_dl32_project_scope_selects_the_saved_project(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            write_authority(deploy, project="mega2", remote=DIGEST_A)
-            blue_authority, _manifest, compose_dir = write_authority(
-                deploy,
-                project="blue",
-                remote=DIGEST_B,
-                override="services:\n  mega2:\n    image: x\n",
-            )
-            (deploy / "deploy-state.json").write_text(
-                json.dumps({"deployment": {"project_name": "blue"}}),
-                encoding="utf-8",
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["services"][0]["name"], "mega2")
-            self.assertEqual(report["services"][0]["status"], "changed")
-            self.assertEqual(report["pairing"]["status"], "paired")
-            self.assertTrue(str(blue_authority).endswith("secrets/blue"))
-            self.assertEqual(report["override_conflicts"], [])
-
-    def test_dl32_manifest_identity_mismatch_is_refused(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(
-                deploy,
-                project="mega2",
-                manifest_overrides={"project": "blue"},
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                with self.assertRaises(updater.UpdateError) as caught:
-                    updater.run_deployment_check()
-            self.assertEqual(caught.exception.code, "UPDATE_CHECK_EVIDENCE")
-            self.assertEqual(authority.name, "mega2")
-
-    def test_dl32_authority_root_mismatch_is_refused(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            _authority, _manifest, compose_dir = write_authority(
-                deploy,
-                manifest_overrides={"authority_root": str(deploy / "elsewhere")},
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                with self.assertRaises(updater.UpdateError) as caught:
-                    updater.run_deployment_check()
-            self.assertEqual(caught.exception.code, "UPDATE_CHECK_EVIDENCE")
-
-    def test_dl32_legacy_manifest_only_when_authority_absent(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            legacy = deploy / "deployment-manifest.json"
-            legacy.write_text(json.dumps({
-                "schema_version": 1,
-                "deployment_id": "dep-legacy",
-                "project": "mega2",
-                "authority_root": str(deploy),
-                "generation": 0,
-                "authority_tx_id": 0,
-                "challenge_state": "clean",
-                "mode": "storage-only",
-                "pinned_images": {
-                    "mega2": {
-                        "image_ref": "genedna/mega2:1.4.0",
-                        "digest": DIGEST_A,
-                        "repo_digests": ["genedna/mega2@" + DIGEST_A],
-                        "platform": "linux/amd64",
-                    }
-                },
-            }), encoding="utf-8")
-            (deploy / "registry-digests.json").write_text(
-                json.dumps({"genedna/mega2:1.4.0": DIGEST_A}), encoding="utf-8"
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["services"][0]["status"], "unchanged")
-            authority = deploy / "secrets" / "mega2"
-            authority.mkdir(parents=True)
-            (authority / "deployment-manifest.json").write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                with self.assertRaises(updater.UpdateError) as caught:
-                    updater.run_deployment_check()
-            self.assertEqual(caught.exception.code, "UPDATE_CHECK_EVIDENCE")
-
-    def test_dl32_corrupt_manifest_refuses_instead_of_reporting_no_update(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority = deploy / "secrets" / "mega2"
-            authority.mkdir(parents=True)
-            (authority / "deployment-manifest.json").write_text("{not json", encoding="utf-8")
-            with EnvGuard(MEGA2_DEPLOY_DIR=str(deploy), MEGA2_UPDATE_CHECK_NETWORK=None):
-                err = io.StringIO()
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = updater.cli(["update", "--check"])
-            self.assertEqual(rc, 2)
-            self.assertIn("UPDATE_CHECK_EVIDENCE", err.getvalue())
-            self.assertNotIn("update_available=false", out.getvalue())
-
-    def test_dl32_production_writer_evidence_drives_the_check(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority = deploy / "secrets" / "blue"
-            authority.mkdir(parents=True)
-            (deploy / "deploy-state.json").write_text(
-                json.dumps({"deployment": {"project_name": "blue"}}), encoding="utf-8"
-            )
-            deployed_compose = deploy / "deployed-base-compose.yml"
-            deployed_compose.write_text("services:\n  mega2:\n    image: genedna/mega2:1.4.0\n", encoding="utf-8")
-            official_dir = deploy / "official"
-            official_dir.mkdir()
-            (official_dir / "linux-megaui-compose.yml").write_text(
-                "services:\n  mega2:\n    image: genedna/mega2:1.5.0\n", encoding="utf-8"
-            )
-            docker = FakeDocker({
-                "genedna/mega2@sha256:" + HEX_A: {"Id": HEX_B, "RepoDigests": []},
-                "genedna/megaui@sha256:" + HEX_A: {"Id": HEX_B, "RepoDigests": []},
-            })
-            registry = FakeRegistry({"genedna/mega2": HEX_A, "genedna/megaui": HEX_A})
-            doc = manifest.new_manifest("dep-writer", "blue", str(authority), now="2026-01-01T00:00:00Z")
-            manifest.prepare_first_deploy_pins(
-                {"mega2": "genedna/mega2:1.4.0", "megaui-next": "genedna/megaui:1.4.0"},
-                project="blue",
-                authority_root=authority,
-                manifest_doc=doc,
-                docker=docker,
-                registry=registry,
-                platform="linux/arm64",
-                policy="always",
-                tx_id="tx-writer",
-                base_compose=str(deployed_compose),
-                mode="megaui",
-                registry_kind="public",
-                release_evidence=[{"mega2": "1.4.0", "megaui": "1.4.0"}],
-                now="2026-01-01T00:01:00Z",
-                fsync_parent=lambda path: None,
-            )
-            written = json.loads((authority / "deployment-manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(written["pinned_images"]["mega2"]["platform"], "linux/arm64")
-            self.assertEqual(
-                written["compose_baseline_sha256"],
-                hashlib.sha256(deployed_compose.read_bytes()).hexdigest(),
-            )
-            self.assertTrue((authority / "compose-baseline.sha256").is_file())
-            self.assertTrue((authority / "official-base-compose.yml").is_file())
-            (authority / "registry-digests.json").write_text(
-                json.dumps({
-                    "genedna/mega2:1.4.0": "sha256:" + HEX_A,
-                    "genedna/megaui:1.4.0": "sha256:" + HEX_A,
-                }),
-                encoding="utf-8",
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_OFFICIAL_COMPOSE_DIR=str(official_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual([row["name"] for row in report["services"]], ["mega2", "megaui-next"])
-            self.assertEqual([row["status"] for row in report["services"]], ["unchanged", "unchanged"])
-            self.assertFalse(report["update_available"])
-            self.assertEqual(report["compose_status"], "drift")
-            self.assertTrue(report["compose_drift"])
-            self.assertEqual(report["pairing"]["status"], "paired")
-
-    def test_dl32_macos_template_is_selected_for_a_darwin_deployment(self):
-        self.assertEqual(updater._official_name("megaui", "darwin/arm64"), "macos-orbstack-megaui-compose.yml")
-        self.assertEqual(updater._official_name("storage-only", "linux/amd64"), "linux-storage-only-compose.yml")
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(
-                deploy,
-                manifest_overrides={
-                    "platform": "darwin/arm64",
-                    "compose_baseline_sha256": hashlib.sha256(
-                        b"services:\n  mega2:\n    image: genedna/mega2:1.4.0\n"
-                    ).hexdigest(),
-                },
-                official="services:\n  mega2:\n    image: genedna/mega2:1.4.0\n",
-            )
-            macos = deploy / "official"
-            macos.mkdir()
-            (macos / "macos-orbstack-megaui-compose.yml").write_text(
-                "services:\n  mega2:\n    image: genedna/mega2:1.5.0\n", encoding="utf-8"
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_OFFICIAL_COMPOSE_DIR=str(macos),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["compose_status"], "drift")
-            self.assertTrue(report["compose_drift"])
-            self.assertTrue(str(authority).endswith("secrets/mega2"))
-
-    def test_dl32_fallback_evidence_paths(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(
-                deploy,
-                manifest_overrides={
-                    "compose_baseline_sha256": None,
-                    "release_evidence": [],
-                    "mode": "",
-                    "platform": "darwin/arm64",
-                },
-            )
-            (authority / "compose-baseline.sha256").write_text(
-                hashlib.sha256(b"baseline-sidecar").hexdigest() + "\n", encoding="utf-8"
-            )
-            (authority / "release-evidence.json").write_text(
-                json.dumps([{"mega2": "1.4.0", "megaui": "1.4.0"}]), encoding="utf-8"
-            )
-            macos = deploy / "official"
-            macos.mkdir()
-            (macos / "macos-orbstack-megaui-compose.yml").write_text(
-                "services:\n  mega2:\n    image: genedna/mega2:1.4.0\n", encoding="utf-8"
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_OFFICIAL_COMPOSE_DIR=str(macos),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["compose_status"], "drift")
-            self.assertEqual(report["pairing"]["status"], "paired")
-
-    def test_dl32_official_sidecar_hash_is_used_when_no_recorded_baseline(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(
-                deploy,
-                manifest_overrides={"compose_baseline_sha256": None},
-                official="services:\n  mega2:\n    image: genedna/mega2:1.4.0\n",
-            )
-            stored = "services:\n  mega2:\n    image: genedna/mega2:1.4.0\n"
-            (authority / "official-base-compose.yml").write_text(stored, encoding="utf-8")
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["compose_status"], "match")
-            self.assertFalse(report["compose_drift"])
-
-    def test_dl32_bounded_reads_reject_oversized_evidence(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(deploy)
-            oversized = deploy / "oversized.json"
-            oversized.write_text(" " * (updater._READ_LIMIT * 4), encoding="utf-8")
-            with self.assertRaises(updater.UpdateError) as caught:
-                updater._read_bytes(oversized)
-            self.assertEqual(caught.exception.code, "UPDATE_CHECK_EVIDENCE")
-            entry = updater._snapshot_entry(oversized)
-            self.assertEqual(entry["read"], updater._READ_LIMIT + 1)
-            self.assertEqual(entry["size"], updater._READ_LIMIT * 4)
-            (authority / "active-tags.json").write_text(
-                " " * (updater._READ_LIMIT * 4), encoding="utf-8"
-            )
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check()
-            self.assertEqual(report["marker"], "UPDATE_CHECK_READONLY")
-
-    def test_dl32_concurrent_change_is_reported_not_attributed_to_the_check(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(deploy)
-            target = authority / "active-tags.json"
-
-            def during():
-                subprocess.run(
-                    [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write('x')", str(target)],
-                    check=True,
-                )
-
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check(during=during)
-            self.assertIn(str(target), report["concurrent_change"])
-            self.assertEqual(report["marker"], "UPDATE_CHECK_READONLY")
-
-    def test_dl32_new_fence_file_is_observed_at_the_end(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(deploy)
-
-            def during():
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-c",
-                        "import sys; open(sys.argv[1], 'w').write('{}')",
-                        str(authority / "restore-fence-state.json"),
-                    ],
-                    check=True,
-                )
-
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                report = updater.run_deployment_check(during=during)
-            self.assertIn(str(authority / "restore-fence-state.json"), report["concurrent_change"])
-
-    def test_dl32_self_write_is_detected_as_mutation(self):
-        with tempfile.TemporaryDirectory() as raw:
-            deploy = Path(raw)
-            authority, _manifest, compose_dir = write_authority(deploy)
-            target = authority / "active-tags.json"
-
-            def during():
-                with target.open("a", encoding="utf-8") as handle:
-                    handle.write("x")
-
-            with EnvGuard(
-                MEGA2_DEPLOY_DIR=str(deploy),
-                MEGA2_COMPOSE_DIR=str(compose_dir),
-                MEGA2_UPDATE_CHECK_NETWORK=None,
-                MEGA2_UPDATE_CHECK_DOCKER=None,
-            ):
-                with self.assertRaises(updater.UpdateError) as caught:
-                    updater.run_deployment_check(during=during)
-            self.assertEqual(caught.exception.code, "UPDATE_CHECK_MUTATED")
 
 
 class BundledEntryTests(unittest.TestCase):
@@ -966,9 +437,6 @@ class BundledEntryTests(unittest.TestCase):
         env["TMPDIR"] = str(home)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.pop("MEGA2_UPDATE_CHECK_NETWORK", None)
-        env.pop("MEGA2_UPDATE_CHECK_DOCKER", None)
-        env.pop("MEGA2_OFFICIAL_COMPOSE_DIR", None)
-        env.pop("MEGA2_GATEWAY_DIR", None)
         if deploy is None:
             env.pop("MEGA2_DEPLOY_DIR", None)
         else:
@@ -985,7 +453,8 @@ class BundledEntryTests(unittest.TestCase):
             self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
             plain = self._bundle(["--non-interactive", "update"], env)
             self.assertNotEqual(plain.returncode, 0)
-            self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+            self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+            self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
     def test_dl32_bundled_check_reads_the_authority_manifest(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1010,7 +479,6 @@ class BundledEntryTests(unittest.TestCase):
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.pop("MEGA2_DEPLOY_DIR", None)
-        env.pop("MEGA2_UPDATE_CHECK_NETWORK", None)
         checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True, env=env)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)

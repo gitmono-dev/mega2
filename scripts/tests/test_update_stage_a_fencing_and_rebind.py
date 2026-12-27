@@ -1,4 +1,5 @@
 """DL-108: rollback tag, zero-delta rows and rebind precheck."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,27 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import updater
+
+
+def _isolated_update(argv):
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        os.chmod(home, 0o700)
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "MEGA2_DEPLOY_DIR": str(home),
+            "MEGA2_PROJECT": "mega2",
+        })
+        for key in (
+            "MEGA2_UPDATE_PG_DSN",
+            "MEGA2_PG_DSN",
+            "MEGA2_UPDATE_CANDIDATE_DIGEST",
+            "MEGA2_UPDATE_CANDIDATES",
+        ):
+            env.pop(key, None)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
 
 
 class Dl108Tests(unittest.TestCase):
@@ -103,14 +125,15 @@ class Dl108Tests(unittest.TestCase):
             self.assertLess(trace.index("stop"), trace.index("inspect"))
             self.assertEqual(result["rebind"]["code"], "OK")
             self.assertEqual(result["row"]["row"], 2)
-            self.assertFalse(updater.UPDATE_CLI_OPEN)
+            self.assertTrue(updater.UPDATE_CLI_OPEN)
 
     def test_dl108_cli_stays_closed(self):
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
-        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        plain = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(plain.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
 
 class Dl140Tests(unittest.TestCase):
@@ -212,11 +235,12 @@ class Dl140Tests(unittest.TestCase):
             self.assertIn("mega2-rollback/other/api:tx999", docker.tags)
 
     def test_dl140_cli_stays_closed(self):
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
-        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        plain = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(plain.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
 
 class ShellEntryPointTests(unittest.TestCase):
@@ -228,8 +252,9 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
         self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
-        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
+        closed = _isolated_update(["bash", str(sh), "update"])
         self.assertNotEqual(closed.returncode, 0, closed.stderr)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", closed.stdout + closed.stderr)
         self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)

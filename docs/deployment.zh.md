@@ -3402,3 +3402,47 @@ DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 `command: ["/bin/sh", "-c", "exit 0"]`。storage-only 布局不包含该服务。
 外置锁保持到 DL-77 `writes-open`。非 `--check` 的 `update` 保持
 `UPDATE_NOT_YET_ENABLED`。
+
+#### 稳态固定、writes-open 与开放的 update 命令（DL-77）
+
+升级成功后，每个项目标签 `mega2-active/<project>/<service>:current`
+指向该服务自己的候选镜像 ID，对象形态的 `manifest.pinned_images`
+写入同一 ID，并保留 `image_ref`、`image_id` 与 `repo_digests`。
+共享浮动 `:latest` 只用于观察是否变化。本次升级不 tag、不 pull、
+也不删除 `:latest`。同一 daemon 上其他项目改动 `:latest` 不记到本次
+升级。本操作自己的 `tag`、`pull` 或 `rmi` 参数若点名 `:latest`，则拒绝。
+
+`$AUTHORITY_ROOT/pinned-images-override.yml` 以 `pull_policy: never`
+固定每个服务。`website-db-init` 只出现一次，并带
+`env_file: !override []`、`environment: !override {}` 与
+`command: ["/bin/sh", "-c", "exit 0"]`。之后的 `deploy-local.sh`
+`deploy`、`start` 或 `rebuild` 在命中这些钉扎时传入 `--pull never`
+并挂载该覆盖文件。`deploy-local.sh` 之外的裸 `docker compose up`
+不在该边界内。
+
+清单提交耐久之后，围栏才记录 `writes-open`。该提交之后，原先在运行的
+服务会按各自候选镜像重建，恢复记录中的重启策略，并在声明成功前读回
+运行状态、镜像 ID、重启策略与健康状态。外置 PostgreSQL 只在该
+提交之后按逆 `apply_order` 解锁，并且只向围栏记录的持有者授予
+`CONNECT`，以恢复受管 ACL 前像。
+`os.replace` 之前崩溃，或 `os.replace` 之后目录 `sync` 失败时，
+在 resume 证明清单持有候选钉扎、本事务与下一 generation 之前，
+不授予 `CONNECT`、不重开生产入口、也不恢复 outbox。resume 只完成
+一次对账。同一事务的第二次 resume 不再次授权。下一次升级以本事务
+的 `writes_open_unlocked` 为 false 开始。清理只删除本项目本事务的
+过渡文件与标签，并保留钉扎文件。
+
+`deploy-local.sh update` 已开放。`update --dry-run` 执行只读预检，
+仅在预检成功时打印 `UPDATE_DRY_RUN_PREFLIGHT`。没有清单的空部署目录
+视为 dry-run 成功且不写盘。清单损坏，或残留 backup、restore、update
+围栏时失败关闭且不写盘。`IMAGE_DRIFT_BLOCKED` 同时写明
+`deploy-local.sh update` 与 `--accept-image-drift`。
+
+非检查的 `update` 需要 `MEGA2_UPDATE_PG_DSN` 或 `MEGA2_PG_DSN`、
+`MEGA2_UPDATE_CANDIDATE_DIGEST` 中的候选摘要或
+`MEGA2_UPDATE_CANDIDATES` 中的按服务摘要、`MEGA2_PROJECT`
+的在线 Compose 服务，以及带标签的 `mega2-auth-<project>` 卷和
+正在运行的容器。每个服务按自己的仓库解析并钉扎。该命令持有项目锁，
+拉取这些摘要，执行升级事务，重启候选服务，并且只在 `writes-open`
+解锁且服务读回一致之后打印 JSON 结果。缺少 DSN 或候选摘要时失败关闭。
+数据库密码通过客户端环境传递，不进入进程参数列表。

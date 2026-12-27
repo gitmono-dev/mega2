@@ -4216,10 +4216,18 @@ def plan_regular_entry(
 DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 
+def _update_cli_enabled():
+    try:
+        updater = _load_sibling("updater")
+    except Exception:
+        return False
+    return getattr(updater, "UPDATE_CLI_OPEN", False) is True
+
+
 def update_guidance_enabled():
-    """Update hints follow the shipped operations table, never a caller flag."""
+    """Update hints follow the shipped operations table or opened update CLI."""
     entry = OPERATIONS.get("update") or {}
-    return bool(entry.get("enabled"))
+    return bool(entry.get("enabled")) or _update_cli_enabled()
 
 
 def drift_blocked_hint(project, service):

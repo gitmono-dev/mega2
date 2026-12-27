@@ -13,6 +13,27 @@ from deploy_local.py import manifest as mf
 from deploy_local.py import updater
 
 
+def _isolated_update(argv):
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        os.chmod(home, 0o700)
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "MEGA2_DEPLOY_DIR": str(home),
+            "MEGA2_PROJECT": "mega2",
+        })
+        for key in (
+            "MEGA2_UPDATE_PG_DSN",
+            "MEGA2_PG_DSN",
+            "MEGA2_UPDATE_CANDIDATE_DIGEST",
+            "MEGA2_UPDATE_CANDIDATES",
+        ):
+            env.pop(key, None)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+
 def write_manifest(root, **overrides):
     document = {
         "schema_version": 1,
@@ -903,7 +924,7 @@ class ShellEntryPointTests(unittest.TestCase):
         duplicate = subprocess.run(["bash", str(sh), "update", "--check", "--check"], capture_output=True, text=True)
         self.assertEqual(duplicate.returncode, 2, duplicate.stdout)
         self.assertIn("UNKNOWN_ARGUMENT", duplicate.stderr)
-        plain = subprocess.run(["bash", str(sh), "update", "--dry-run"], capture_output=True, text=True)
+        plain = _isolated_update(["bash", str(sh), "update", "--dry-run"])
         if updater.UPDATE_CLI_OPEN:
             self.assertEqual(plain.returncode, 0, plain.stderr)
             self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", plain.stdout)
@@ -911,10 +932,7 @@ class ShellEntryPointTests(unittest.TestCase):
             self.assertEqual(plain.returncode, 2, plain.stderr)
             self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stderr)
         bundle = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        closed = subprocess.run(
-            [str(bundle), "--non-interactive", "update"],
-            capture_output=True,
-            text=True,
-        )
+        closed = _isolated_update([str(bundle), "--non-interactive", "update"])
         self.assertNotEqual(closed.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", closed.stdout + closed.stderr)

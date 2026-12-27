@@ -13,6 +13,27 @@ from deploy_local.py import pg_precheck
 from deploy_local.py import updater
 
 
+def _isolated_update(argv):
+    with tempfile.TemporaryDirectory() as raw:
+        home = Path(raw)
+        os.chmod(home, 0o700)
+        env = os.environ.copy()
+        env.update({
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "MEGA2_DEPLOY_DIR": str(home),
+            "MEGA2_PROJECT": "mega2",
+        })
+        for key in (
+            "MEGA2_UPDATE_PG_DSN",
+            "MEGA2_PG_DSN",
+            "MEGA2_UPDATE_CANDIDATE_DIGEST",
+            "MEGA2_UPDATE_CANDIDATES",
+        ):
+            env.pop(key, None)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+
 def write_manifest(root):
     document = {
         "schema_version": 1,
@@ -668,34 +689,35 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
         self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
-        plain = subprocess.run(["bash", str(sh), "update", "--dry-run"], capture_output=True, text=True)
-        self.assertEqual(plain.returncode, 2, plain.stderr)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stderr)
+        plain = _isolated_update(["bash", str(sh), "update", "--dry-run"])
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", plain.stdout)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
         bundle = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        closed = subprocess.run(
-            [str(bundle), "--non-interactive", "update"],
-            capture_output=True,
-            text=True,
-        )
+        closed = _isolated_update([str(bundle), "--non-interactive", "update"])
         self.assertNotEqual(closed.returncode, 0)
-        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", closed.stdout + closed.stderr)
 
     def test_dl138_update_entry_stays_closed(self):
-        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
         root = Path(__file__).resolve().parents[2]
         sh = root / "scripts" / "deploy_local" / "sh_40_ops.sh"
         script = root / "deploy-local.sh"
-        for args in (["update"], ["update", "--dry-run"]):
-            adapter = subprocess.run(["bash", str(sh), *args], capture_output=True, text=True)
-            self.assertEqual(adapter.returncode, 2, adapter.stderr)
-            self.assertIn("UPDATE_NOT_YET_ENABLED", adapter.stderr)
-            front = subprocess.run(
-                [str(script), "--non-interactive", *args],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(front.returncode, 78, front.stderr)
-            self.assertIn("UPDATE_NOT_YET_ENABLED", front.stdout + front.stderr)
+        adapter = _isolated_update(["bash", str(sh), "update"])
+        self.assertEqual(adapter.returncode, 2, adapter.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", adapter.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", adapter.stderr)
+        dry = _isolated_update(["bash", str(sh), "update", "--dry-run"])
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", dry.stdout)
+        front = _isolated_update([str(script), "--non-interactive", "update"])
+        self.assertEqual(front.returncode, 2, front.stderr)
+        self.assertNotIn("UPDATE_NOT_YET_ENABLED", front.stdout + front.stderr)
+        self.assertIn("UPDATE_PRECHECK_FAILED", front.stdout + front.stderr)
+        front_dry = _isolated_update([str(script), "--non-interactive", "update", "--dry-run"])
+        self.assertEqual(front_dry.returncode, 0, front_dry.stderr)
+        self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", front_dry.stdout)
 
 
 class GuardTests(unittest.TestCase):
