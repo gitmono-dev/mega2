@@ -1482,6 +1482,14 @@ services:
 
 清单在 `manifest.pinned_images[service]` 记录原始 `image_ref`、解析得到的 `image_id`、摘要与 repo digest。整个首次部署流程绝不改写或重打宿主共享浮动 `:latest` 引用，只会创建或移动 `mega2-active/<project>/<service>:current` 标签。
 
-当已钉服务与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或调用方传入 `--pull always` / `--pull missing`），同一 `deploy`、`start`、`rebuild` 入口会跳过显式 `docker compose pull`，以 `--pull never` 执行 `compose up`，并把 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 放在最后一个 `--compose-file`，即使调用方已在前面提供过它。这个顺序保证规范钉值覆盖后面的陈旧镜像设置。下调之前，每个 `mega2-active/<project>/<service>:current` 标签都必须成功 inspect，且镜像 ID 与已钉值一致。inspect 结果不确定、`:current` 缺失或镜像 ID 不符时，以 `DAEMON_UNREACHABLE` 或 `CURRENT_TAG_UNVERIFIED` 失败关闭，不会回退到浮动拉取。只读 `--plan-only --pull never` 使用同一套本地解析，不查询 registry。这三个已注册命令在已钉且引用仍匹配的部署上，不会留下任何启用拉取的显式参数。
+当已钉服务与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或调用方传入 `--pull always` / `--pull missing`），同一 `deploy`、`start`、`rebuild` 入口会跳过显式 `docker compose pull`，以 `--pull never` 执行 `compose up`，并把 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 放在最后一个 `--compose-file`，即使调用方已在前面提供过它。这个顺序保证规范钉值覆盖后面的陈旧镜像设置。下调之前，每个 `mega2-active/<project>/<service>:current` 标签都必须成功 inspect，且镜像 ID 与已钉值一致。inspect 结果不确定时以 `DAEMON_UNREACHABLE` 失败关闭。在 `deploy`、`start`、`rebuild` 上，缺失的 `:current` 会依据仍在本地的钉住镜像 ID 补回，入口以 0 退出；若钉住镜像本身也已不在，则以 `PINNED_IMAGE_MISSING` 失败关闭。镜像 ID 不符时以 `IMAGE_DRIFT_BLOCKED` 失败关闭。这些结果都不会回退到浮动拉取。只读 `--plan-only --pull never` 使用同一套本地解析，不查询 registry。这三个已注册命令在已钉且引用仍匹配的部署上，不会留下任何启用拉取的显式参数。
 
 交互式安装路径位于 `sh_10_wizard.sh` 与 `app.py` 的安装辅助函数，不在本卡写集内。在后续卡片接入这些路径之前，默认的 `./deploy-local.sh` 首次安装仍可能构造历史上的浮动 `compose up` 参数。本卡交付的钉镜像决策是上述 `manifest deploy|start|rebuild` 入口。
+
+### 镜像漂移守卫与项目标签补回（DL-120）
+
+任何拉取或容器变更之前，已注册入口 `deploy-local.sh manifest deploy|start|rebuild` 会把配置镜像引用与已有的 `manifest.pinned_images` 比对，并核对清单中的项目与 `authority_root`。若已钉服务的配置 `image_ref` 发生漂移且未传入 `--accept-image-drift`，入口会在守护锁容器、shell 探测、registry 或任何工作负载容器之前以 `IMAGE_DRIFT_BLOCKED` 失败关闭。同一比对会在权威钉锁下再做一次。在已交付的操作表启用 `update` 之前，错误文案只提示 `--accept-image-drift`；调用方不能用 CLI 开关打开 `update` 指引。本卡上，`--accept-image-drift` 只用于 `manifest image-check` 的只读报告。`deploy`、`start`、`rebuild` 仍拒绝已接受的漂移，并且不会重钉。缺失的权威锚点不会把该漂移拒绝改写成 `ANCHOR_IMAGE_UNSUPPORTED`。
+
+`deploy-local.sh manifest image-check` 与独立执行的 `scripts/deploy_local/sh_40_ops.sh image-check` 只读，绝不补回 `:current` 标签。传入 `--accept-image-drift` 时，被移出的已钉服务会列入 `missing`，不会被静默省略。打包后的 CLI 不注册顶层 `image-check` 子命令。常规 `deploy`、`start`、`rebuild` 若发现引用一致但本地项目标签 `mega2-active/<project>/<service>:current` 被剪除，会在钉锁下依据仍在本地且已核对镜像 ID 的钉住镜像就地补打该标签。补回过程不检查、移动或重打共享浮动 `:latest`。若钉住的镜像 ID 本身已不在，即使传入 `--accept-image-drift`，也以 `PINNED_IMAGE_MISSING` 失败关闭，并且只给出经过校验的不可变恢复命令 `docker pull <repo>@sha256:<digest>`，其仓库与摘要必须和配置的 `image_ref` 一致。钉数据不完整或不一致时失败关闭，不建议浮动标签，也不建议其他仓库。活跃服务集合与已钉集合不一致时失败关闭，不会丢掉钉覆盖文件。
+
+在 `compose up` 之前，入口会在同一把锁下再次读取钉住的标签。`:current` 丢失或被改指向时以 `IMAGE_DRIFT_BLOCKED` 失败关闭，不会丢掉钉覆盖文件，也不会改成 `--pull always`。本地 `:current` 指向其他镜像 ID 时，同样以 `IMAGE_DRIFT_BLOCKED` 拒绝；只有只读的 `manifest image-check --accept-image-drift` 会改为报告该漂移。`--plan-only` 保持只读，不会补回标签。当配置引用仍一致且钉住镜像仍在时，被剪除的 `:current` 会列入 `recoverable_tags`，预览以 0 退出。随后的变更入口会补回该标签。

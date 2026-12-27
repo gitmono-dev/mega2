@@ -376,6 +376,10 @@ dl_ops_entry() {
   dl_manifest "$command" "$@"
 }
 
+dl_image_check() {
+  dl_manifest image-check "$@"
+}
+
 # Standalone entry point. The bundled installer reaches these adapters through
 # its own dispatch; executing this file directly keeps every wave4a subcommand
 # wired into the manifest helper instead of leaving the adapters orphaned.
@@ -399,6 +403,11 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
       ;;
     deploy|start|rebuild)
       dl_ops_entry "$@"
+      exit $?
+      ;;
+    image-check)
+      shift
+      dl_image_check "$@"
       exit $?
       ;;
   esac

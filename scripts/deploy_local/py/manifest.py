@@ -3971,12 +3971,18 @@ def prepare_first_deploy_pins(
         return body()
 
 
-def _verify_pinned_current_tags(project, pinned_images, docker):
+def _verify_pinned_current_tags(project, pinned_images, docker, *, recoverable_missing=None):
     """Fail closed unless every :current tag matches the pinned image id."""
+    allowed = set(recoverable_missing or [])
     for service, entry in sorted((pinned_images or {}).items()):
         tag_ref = pinned_tag(project, service)
         tag = inspect_image(docker, tag_ref)
         if tag is None or not tag.get("Id"):
+            if service in allowed:
+                pinned_id = _normalize_image_id(entry.get("image_id"))
+                pinned_image = _inspect_pinned_image(docker, pinned_id) if pinned_id else None
+                if pinned_image is not None and _image_ids_equal(pinned_image.get("Id"), pinned_id):
+                    continue
             raise AuthorityError(
                 "CURRENT_TAG_UNVERIFIED",
                 f"{tag_ref} is missing; refusing to fall back to a floating pull",
@@ -3988,7 +3994,7 @@ def _verify_pinned_current_tags(project, pinned_images, docker):
             )
 
 
-def plan_pull_policy(pull, manifest_doc, config_refs, *, project, authority_root, docker):
+def plan_pull_policy(pull, manifest_doc, config_refs, *, project, authority_root, docker, recoverable_missing=None):
     """Downgrade every pull to ``--pull never`` when all pinned refs match."""
     policy = _compose_gen().effective_pull_policy(pull, pinned=False)
     pinned_images = (manifest_doc or {}).get("pinned_images") or {}
@@ -4004,7 +4010,7 @@ def plan_pull_policy(pull, manifest_doc, config_refs, *, project, authority_root
     _bind_manifest_identity(manifest_doc, project, authority_root)
     if not _download_pull().should_downgrade(pinned_images, config_refs):
         return plan
-    _verify_pinned_current_tags(project, pinned_images, docker)
+    _verify_pinned_current_tags(project, pinned_images, docker, recoverable_missing=recoverable_missing)
     plan["skip_explicit_pull"] = True
     plan["cli_pull"] = "never"
     plan["pinned"] = True
@@ -4031,15 +4037,396 @@ def compose_up_argv_for(op, project, files, services, *, pull, plan):
     )
 
 
-def plan_regular_entry(op, project, files, services, image_refs, *, pull, authority_root, manifest_doc, docker):
-    """Plan a deploy/start/rebuild entry: pin plan plus downgraded compose argv."""
-    if op not in OPERATIONS:
-        raise AuthorityError("UNKNOWN_OPERATION", f"unknown operations command {op!r}")
-    plan = plan_pull_policy(
-        pull, manifest_doc, image_refs, project=project, authority_root=authority_root, docker=docker
+def plan_regular_entry(
+    op,
+    project,
+    files,
+    services,
+    image_refs,
+    *,
+    pull,
+    authority_root,
+    manifest_doc,
+    docker,
+    accept_image_drift=False,
+    recover_tags=True,
+    already_locked=False,
+):
+    """Plan a deploy/start/rebuild entry through the mandatory drift guard."""
+    return plan_pinned_entry(
+        op,
+        project,
+        files,
+        services,
+        image_refs,
+        pull=pull,
+        authority_root=authority_root,
+        manifest_doc=manifest_doc,
+        docker=docker,
+        accept_image_drift=accept_image_drift,
+        recover_tags=recover_tags,
+        already_locked=already_locked,
     )
+
+
+DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+
+
+def update_guidance_enabled():
+    """Update hints follow the shipped operations table, never a caller flag."""
+    entry = OPERATIONS.get("update") or {}
+    return bool(entry.get("enabled"))
+
+
+def drift_blocked_hint(project, service):
+    if update_guidance_enabled():
+        return (
+            f"Configured image reference for {service} in project {project} drifted from the pinned manifest. "
+            "Run `deploy-local.sh update` or re-run with --accept-image-drift."
+        )
+    return (
+        f"Configured image reference for {service} in project {project} drifted from the pinned manifest. "
+        "Re-run `manifest image-check --accept-image-drift` to report the drift. "
+        "deploy, start and rebuild still refuse accepted drift on this card."
+    )
+
+
+def _inspect_pinned_image(docker, pinned_id):
+    image = inspect_image(docker, pinned_id)
+    if image is not None:
+        return image
+    bare = _normalize_image_id(pinned_id)
+    if not bare:
+        return None
+    if bare != str(pinned_id):
+        image = inspect_image(docker, bare)
+        if image is not None:
+            return image
+    return inspect_image(docker, "sha256:" + bare)
+
+
+def _digest_ref_parts(text):
+    value = str(text or "")
+    if not DIGEST_REF_RE.match(value):
+        return None
+    repo, digest_hex = value.split("@sha256:", 1)
+    return repo, digest_hex
+
+
+def validated_pin_metadata(service, entry):
+    """Return normalized pin fields or fail closed before any mutation."""
+    if not isinstance(entry, dict):
+        raise AuthorityError("PIN_METADATA_INVALID", f"pinned metadata for {service} is incomplete")
+    image_ref = str(entry.get("image_ref") or "")
+    image_id = _normalize_image_id(entry.get("image_id"))
+    digest = str(entry.get("digest") or "")
+    digest_hex = digest.split(":", 1)[1] if digest.startswith("sha256:") else digest
+    digest_ref = str(entry.get("digest_ref") or "")
+    if not image_ref or not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
+        raise AuthorityError("PIN_METADATA_INVALID", f"pinned image id for {service} is not a full sha256 id")
+    try:
+        expected_repo, _ref_tag, ref_digest_hex = _split_ref(image_ref)
+    except ValueError as exc:
+        raise AuthorityError("PIN_METADATA_INVALID", f"pinned image_ref for {service} is invalid") from exc
+    if not expected_repo:
+        raise AuthorityError("PIN_METADATA_INVALID", f"pinned image_ref for {service} has no repository")
+    matching = []
+    for item in entry.get("repo_digests") or []:
+        parts = _digest_ref_parts(item)
+        if parts is None:
+            continue
+        repo, item_hex = parts
+        if repo != expected_repo:
+            continue
+        if item_hex not in matching:
+            matching.append(item_hex)
+    if len(matching) > 1:
+        raise AuthorityError(
+            "PIN_METADATA_INVALID",
+            f"pinned repo_digests for {service} name more than one digest for {expected_repo}",
+        )
+    if not DIGEST_HEX_RE.match(digest_hex or ""):
+        if len(matching) != 1:
+            raise AuthorityError(
+                "PIN_METADATA_INVALID",
+                f"pinned digest metadata for {service} is incomplete; refusing a floating recovery hint",
+            )
+        digest_hex = matching[0]
+    elif matching and matching[0] != digest_hex:
+        raise AuthorityError(
+            "PIN_METADATA_INVALID",
+            f"pinned digest for {service} does not match the repository digest",
+        )
+    if ref_digest_hex and ref_digest_hex != digest_hex:
+        # An explicit digest inside image_ref is authoritative: never recover or
+        # hint another immutable digest for the same repository.
+        raise AuthorityError(
+            "PIN_METADATA_INVALID",
+            f"pinned image_ref for {service} names digest {ref_digest_hex} "
+            f"instead of the resolved pinned digest {digest_hex}",
+        )
+    if digest_ref:
+        parts = _digest_ref_parts(digest_ref)
+        if parts is None or parts[0] != expected_repo or parts[1] != digest_hex:
+            raise AuthorityError(
+                "PIN_METADATA_INVALID",
+                f"pinned digest_ref for {service} is not an immutable reference for {expected_repo}",
+            )
+    else:
+        digest_ref = f"{expected_repo}@sha256:{digest_hex}"
+        if not DIGEST_REF_RE.match(digest_ref):
+            raise AuthorityError("PIN_METADATA_INVALID", f"cannot form an immutable digest reference for {service}")
+    return {"image_ref": image_ref, "image_id": image_id, "digest_hex": digest_hex, "digest_ref": digest_ref}
+
+
+def pinned_entry_digest_ref(entry):
+    return validated_pin_metadata("service", entry)["digest_ref"]
+
+
+def pinned_image_missing_message(project, service, entry):
+    digest_ref = validated_pin_metadata(service, entry)["digest_ref"]
+    return (
+        f"Pinned image for {service} in project {project} is missing locally "
+        f"({entry.get('image_id', '')}). Restore it with `docker pull {digest_ref}` and re-run."
+    )
+
+
+def check_image_drift(
+    manifest_doc,
+    config_refs,
+    docker,
+    *,
+    project=None,
+    authority_root=None,
+    accept_image_drift=False,
+    recover_tags=True,
+    already_locked=False,
+):
+    """Pre-pull drift guard. Tag recovery requires lock ownership and a fresh read."""
+    project = project or (manifest_doc or {}).get("project")
+    authority_root = authority_root or (manifest_doc or {}).get("authority_root")
+    if not project or not authority_root:
+        raise AuthorityError("AUTHORITY_CONFLICT", "project and authority root are required")
+
+    def body():
+        current = _reload_manifest_for_pin(authority_root, manifest_doc, project)
+        validate_manifest(current)
+        pinned_images = current.get("pinned_images") or {}
+        report = {
+            "project": project,
+            "drift": [],
+            "recovered_tags": [],
+            "recoverable_tags": [],
+            "missing": [],
+            "unpinned": [],
+            "accept_image_drift": bool(accept_image_drift),
+        }
+        if not pinned_images:
+            return report
+        validated = {}
+        for service, entry in pinned_images.items():
+            validated[service] = validated_pin_metadata(service, entry)
+        for service in sorted(config_refs):
+            ref = config_refs[service]
+            if service not in pinned_images:
+                report["unpinned"].append(service)
+                continue
+            if ref != validated[service]["image_ref"]:
+                report["drift"].append(
+                    {
+                        "service": service,
+                        "reason": "config_ref_drift",
+                        "config_ref": ref,
+                        "pinned_ref": validated[service]["image_ref"],
+                    }
+                )
+        missing = sorted(service for service in pinned_images if service not in config_refs)
+        report["missing"] = list(missing)
+        if (report["unpinned"] or missing) and not accept_image_drift:
+            raise AuthorityError(
+                "IMAGE_DRIFT_BLOCKED",
+                "Active services do not match the pinned set for project "
+                + str(project)
+                + ". Re-run `manifest image-check --accept-image-drift` to report the mismatch.",
+            )
+        if report["drift"] and not accept_image_drift:
+            first = report["drift"][0]
+            raise AuthorityError("IMAGE_DRIFT_BLOCKED", drift_blocked_hint(project, first["service"]))
+        drifted_services = {item["service"] for item in report["drift"]}
+        for service in sorted(pinned_images):
+            if service in drifted_services or service not in config_refs:
+                continue
+            meta = validated[service]
+            tag = pinned_tag(project, service)
+            pinned_id = meta["image_id"]
+            tag_image = inspect_image(docker, tag)
+            if tag_image is not None and not _image_ids_equal(tag_image.get("Id"), pinned_id):
+                if not accept_image_drift:
+                    raise AuthorityError(
+                        "IMAGE_DRIFT_BLOCKED",
+                        f"Project tag {tag} points to image id {tag_image.get('Id')} instead of the pinned {pinned_id}. "
+                        "Re-run `manifest image-check --accept-image-drift` to report the drift.",
+                    )
+                report["drift"].append(
+                    {"service": service, "reason": "current_tag_redirected", "tag_image_id": str(tag_image.get("Id"))}
+                )
+                continue
+            if tag_image is None:
+                pinned_image = _inspect_pinned_image(docker, pinned_id)
+                if pinned_image is None or not _image_ids_equal(pinned_image.get("Id"), pinned_id):
+                    # Matching refs stay PINNED_IMAGE_MISSING even when drift was accepted.
+                    raise AuthorityError(
+                        "PINNED_IMAGE_MISSING",
+                        pinned_image_missing_message(project, service, pinned_images[service]),
+                    )
+                if recover_tags:
+                    rc, out, err = docker.run("image", "tag", pinned_id, tag)
+                    if rc != 0:
+                        raise AuthorityError("PIN_FAILED", f"cannot restore {tag}: {err.strip() or out.strip()}")
+                    restored = inspect_image(docker, tag)
+                    if restored is None or not _image_ids_equal(restored.get("Id"), pinned_id):
+                        raise AuthorityError("PIN_FAILED", f"restored tag {tag} does not match the pinned image id")
+                    report["recovered_tags"].append(service)
+                else:
+                    report["recoverable_tags"].append(service)
+        return report
+
+    if recover_tags and not already_locked:
+        with pinned_images_lock(authority_root):
+            return body()
+    return body()
+
+
+def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker):
+    plan = entry.get("pull_plan") or {}
+    pinned_doc = entry.get("manifest") or {}
+    pins = (pinned_doc.get("pinned_images") if isinstance(pinned_doc, dict) else None) or {}
+    if not pins:
+        path = manifest_path(authority_root)
+        disk = load_manifest(path) if path.exists() else None
+        pins = (disk or {}).get("pinned_images") or {}
+    if not pins:
+        return
+    if set(pins) != set(image_refs) or any(image_refs[service] != pins[service].get("image_ref") for service in pins):
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", drift_blocked_hint(project, sorted(set(pins) | set(image_refs))[0]))
+    if not plan.get("pinned") or plan.get("cli_pull") != "never" or not plan.get("override_file"):
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply lost its override or pull downgrade")
+    argv = list(entry.get("argv") or [])
+    if "--pull" not in argv or argv[argv.index("--pull") + 1] != "never":
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply refused a floating pull")
+    if str(plan["override_file"]) not in [str(item) for item in argv]:
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply omitted the pinned override")
+    for service, pin in pins.items():
+        meta = validated_pin_metadata(service, pin)
+        tag_image = inspect_image(docker, pinned_tag(project, service))
+        if tag_image is None or not _image_ids_equal(tag_image.get("Id"), meta["image_id"]):
+            raise AuthorityError("IMAGE_DRIFT_BLOCKED", f"pinned tag for {service} was lost or redirected before apply")
+
+
+def plan_pinned_entry(
+    op,
+    project,
+    files,
+    services,
+    image_refs,
+    *,
+    pull,
+    authority_root,
+    manifest_doc,
+    docker,
+    accept_image_drift=False,
+    recover_tags=True,
+    already_locked=False,
+):
+    """Drift guard first, then the downgraded pull plan and compose argv."""
+    if op not in OPERATIONS or OPERATIONS[op].get("compose_op") is None:
+        raise AuthorityError("UNKNOWN_OPERATION", f"unknown operations command {op!r}")
+    drift = check_image_drift(
+        manifest_doc,
+        image_refs,
+        docker,
+        project=project,
+        authority_root=authority_root,
+        accept_image_drift=accept_image_drift,
+        recover_tags=recover_tags,
+        already_locked=already_locked,
+    )
+    if drift["drift"] or drift["unpinned"]:
+        raise AuthorityError(
+            "IMAGE_DRIFT_BLOCKED",
+            "accepted image drift cannot fall back to an unpinned floating pull",
+        )
+    current = load_manifest(manifest_path(authority_root)) or manifest_doc
+    recoverable = list(drift.get("recoverable_tags") or []) if not recover_tags else []
+    try:
+        plan = plan_pull_policy(
+            pull,
+            current,
+            image_refs,
+            project=project,
+            authority_root=authority_root,
+            docker=docker,
+            recoverable_missing=recoverable,
+        )
+    except AuthorityError as exc:
+        if exc.code == "CURRENT_TAG_UNVERIFIED":
+            raise AuthorityError(
+                "IMAGE_DRIFT_BLOCKED",
+                f"pinned tag verification failed before apply: {exc.message}",
+            ) from exc
+        raise
+    if current.get("pinned_images") and (not plan.get("pinned") or plan.get("cli_pull") != "never"):
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply refused a floating pull")
     argv = compose_up_argv_for(op, project, files, services, pull=pull, plan=plan)
-    return {"op": op, "pull_plan": plan, "argv": argv}
+    entry = {"op": op, "drift": drift, "pull_plan": plan, "argv": argv, "manifest": current}
+    if current.get("pinned_images") and recover_tags:
+        _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
+    elif current.get("pinned_images") and not recoverable:
+        _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
+    return entry
+
+
+def preflight_existing_pin_refs(authority_root, project, image_refs, docker, *, accept_image_drift=False):
+    """Compare an existing pin set before any lock container or shell probe."""
+    path = manifest_path(authority_root)
+    if not path.exists():
+        return None
+    doc = load_manifest(path)
+    doc = _bind_manifest_identity(doc, project, authority_root)
+    pinned = dict(doc.get("pinned_images") or {})
+    if not pinned:
+        return doc
+    validated = {service: validated_pin_metadata(service, entry) for service, entry in pinned.items()}
+    unpinned = sorted(service for service in image_refs if service not in pinned)
+    missing = sorted(service for service in pinned if service not in image_refs)
+    drifted = sorted(
+        service
+        for service, ref in image_refs.items()
+        if service in validated and ref != validated[service]["image_ref"]
+    )
+    if not accept_image_drift and (drifted or unpinned or missing):
+        service = (drifted or unpinned or missing)[0]
+        if drifted:
+            raise AuthorityError("IMAGE_DRIFT_BLOCKED", drift_blocked_hint(project, service))
+        raise AuthorityError(
+            "IMAGE_DRIFT_BLOCKED",
+            "Active services do not match the pinned set for project "
+            + str(project)
+            + ". Re-run `manifest image-check --accept-image-drift` to report the mismatch.",
+        )
+    if not accept_image_drift:
+        for service, meta in validated.items():
+            if service not in image_refs or service in drifted:
+                continue
+            tag_image = inspect_image(docker, pinned_tag(project, service))
+            if tag_image is not None and not _image_ids_equal(tag_image.get("Id"), meta["image_id"]):
+                raise AuthorityError(
+                    "IMAGE_DRIFT_BLOCKED",
+                    f"Project tag {pinned_tag(project, service)} points to image id {tag_image.get('Id')} "
+                    f"instead of the pinned {meta['image_id']}. "
+                    "Re-run `manifest image-check --accept-image-drift` to report the drift.",
+                )
+    return doc
 
 
 def _plan_ops_readonly(
@@ -4054,6 +4441,7 @@ def _plan_ops_readonly(
     docker,
     registry,
     platform,
+    accept_image_drift=False,
 ):
     """Read-only deploy/start/rebuild plan. Never pulls, tags or writes."""
     path = manifest_path(authority_root)
@@ -4117,6 +4505,9 @@ def _plan_ops_readonly(
         authority_root=authority_root,
         manifest_doc=doc,
         docker=docker,
+        accept_image_drift=accept_image_drift,
+        recover_tags=False,
+        already_locked=True,
     )
     entry["pull_plan"]["platform"] = resolved_platform
     entry["pull_plan"]["plan_only"] = True
@@ -4141,12 +4532,20 @@ def execute_ops_entry(
     tx_id="tx-ops",
     now=None,
     execute=True,
+    accept_image_drift=False,
 ):
     """Run the pinned deploy/start/rebuild path before any floating pull."""
     if op not in ("deploy", "start", "rebuild"):
         raise AuthorityError("UNKNOWN_OPERATION", f"unknown operations command {op!r}")
     docker = docker or DockerClient()
     registry = registry or DockerCliRegistry(docker)
+    preflight_existing_pin_refs(
+        authority_root,
+        project,
+        image_refs,
+        docker,
+        accept_image_drift=accept_image_drift,
+    )
     if not execute:
         return _plan_ops_readonly(
             op,
@@ -4159,6 +4558,7 @@ def execute_ops_entry(
             docker=docker,
             registry=registry,
             platform=platform,
+            accept_image_drift=accept_image_drift,
         )
     resolved_platform = resolve_ops_platform(docker, platform)
     with WriteAuthoritySession(op, project, docker=docker, authority_root=authority_root, allow_pull=False) as session:
@@ -4195,8 +4595,12 @@ def execute_ops_entry(
                 authority_root=authority_root,
                 manifest_doc=doc,
                 docker=docker,
+                accept_image_drift=accept_image_drift,
+                recover_tags=True,
+                already_locked=True,
             )
             session._ownership_guard()
+            _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
             rc, out, err = docker.run(*entry["argv"])
             ran = {"rc": rc, "stdout": out, "stderr": err}
             if rc != 0:
@@ -4230,6 +4634,7 @@ def _cli_parser(prog="deploy-local.sh manifest"):
         ops_p.add_argument("--pull", default="always", choices=("always", "missing", "never"))
         ops_p.add_argument("--platform", default=None)
         ops_p.add_argument("--plan-only", action="store_true", dest="plan_only")
+        ops_p.add_argument("--accept-image-drift", action="store_true", dest="accept_image_drift")
     inspect_p = sub.add_parser("inspect", help="read-only authority inspection")
     inspect_p.add_argument("--authority-root", required=True)
     inspect_p.add_argument("--project", required=True)
@@ -4256,6 +4661,11 @@ def _cli_parser(prog="deploy-local.sh manifest"):
     status_p.add_argument("--authority-root")
     status_p.add_argument("--project")
     status_p.add_argument("--json", action="store_true", dest="json_output")
+    image_p = sub.add_parser("image-check", help="read-only pre-pull image drift guard")
+    image_p.add_argument("--authority-root", required=True)
+    image_p.add_argument("--project", required=True)
+    image_p.add_argument("--config-refs", required=True, dest="config_refs")
+    image_p.add_argument("--accept-image-drift", action="store_true", dest="accept_image_drift")
     authority_p = sub.add_parser("authority", help="authority repair or unlock")
     authority_sub = authority_p.add_subparsers(dest="action")
     repair_p = authority_sub.add_parser("repair", help="rebuild the running mega2-auth anchors")
@@ -4303,6 +4713,7 @@ def cli(argv):
                 pull=args.pull,
                 platform=args.platform,
                 execute=not args.plan_only,
+                accept_image_drift=args.accept_image_drift,
             )
         except AuthorityError as exc:
             print(json.dumps({"error": exc.as_dict()}, sort_keys=True))
@@ -4316,6 +4727,8 @@ def cli(argv):
             "platform": result["pull_plan"].get("platform"),
             "plan_only": bool(args.plan_only),
         }
+        if args.plan_only:
+            payload["recoverable_tags"] = list((result.get("drift") or {}).get("recoverable_tags") or [])
         print(json.dumps(payload, sort_keys=True))
         return 0
     if args.command == "inspect":
@@ -4413,6 +4826,31 @@ def cli(argv):
             for service, item in report["services"].items():
                 print(f"{service} {item['classification']}")
         return 0 if report["overall"] in ("in_sync", "unmanaged") else 3
+    if args.command == "image-check":
+        try:
+            refs = json.loads(args.config_refs)
+            if not isinstance(refs, dict):
+                raise ValueError("config-refs must be a JSON object")
+        except ValueError as exc:
+            print(json.dumps({"error": {"code": "INVALID_ARGUMENT", "message": str(exc)}}, sort_keys=True))
+            return 2
+        try:
+            manifest_doc = load_manifest(manifest_path(args.authority_root))
+            _bind_manifest_identity(manifest_doc, args.project, args.authority_root)
+            report = check_image_drift(
+                manifest_doc,
+                refs,
+                DockerClient(),
+                project=args.project,
+                authority_root=args.authority_root,
+                accept_image_drift=args.accept_image_drift,
+                recover_tags=False,
+            )
+        except AuthorityError as exc:
+            print(json.dumps({"error": exc.as_dict()}, sort_keys=True))
+            return 3
+        print(json.dumps(report, sort_keys=True))
+        return 0
     if args.command == "authority":
         if args.action == "repair":
             root, project = resolve_cli_context(args.authority_root, args.project)
