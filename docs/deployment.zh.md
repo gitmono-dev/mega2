@@ -2720,3 +2720,15 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 **重启恢复与原子重签。** 进度记录保存完整候选文档、事务、目标代际与镜像表。若 `os.replace` 已成功而父目录 `sync` 失败，同一事务先完成挂起同步，再从记录的候选或已提交的磁盘代际继续；即使重新加载清单也不会锁死切代或重复增代。目标 `.mega2-authority.json` 按已提交清单原始字节原子重签，且不会改变数据目录权限。已完成事务的重试只读，绝不会撤销后续 re-pin。
 
 **清理与 pin 稳态。** 容器名经 `com.docker.compose.service` 映射为 Compose 服务，故只重设 `mega2-active/<project>/<service>:current`，共享 `:latest` 永不被触碰。清单保留全部既有 pin 服务，并记录 `image_id`、`digest`、`digest_ref`、`repo_digests` 与 `current_tag`。既有渲染器写出 `0600` 的 `pinned-images-override.yml`，使用这些专有标签与 `pull_policy: never`，并在适用时保留 `website-db-init` 绕过项。旧代 authority 残留只在重签、打标与覆盖文件完成后删除，随后同步目标目录；同步失败可重试。`restore` CLI 保持关闭，唯一首次开放卡是 DL-136。
+
+#### 公开 `restore --confirm-destroy`、正式地址终态重绑定与围栏退役（DL-136）
+
+**首次公开开放与归档权威。** DL-136 通过真正的应用分发器开放 `restore --confirm-destroy`。缺失归档返回 `RESTORE_ARCHIVE_MISSING` 与退出码 2。裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`。已确认归档、确认标志及 `--target-server-address` 绑定到执行过程，冲突的驱动值在任何改动之前拒行。已准入归档的摘要与身份会贯穿暂存；随后路径被替换时以 `ARCHIVE_IDENTITY_CHANGED` 拒行。已准入归档内的 `pg-physical-identity.json` 始终为权威；不一致的调用方文档拒行。绑定归档在打标、建围栏、REVOKE 或停流之前，必须具备正式生产地址与端口并成功通过冻结 DEP-DL-07 帮助探针。
+
+**驱动。** 单元测试注入 docker、PostgreSQL、runner、plan 与 transport 驱动。公开分发器仅在 `MEGA2_AUTHORITY_ROOT` 或 `MEGA2_DEPLOY_DIR` 含有 `deployment-manifest.json`，且已设置 `MEGA2_PG_HOST`、`MEGA2_PG_PORT` 与 `MEGA2_PG_USER` 时加载现场 docker 与 PostgreSQL 驱动。否则已存在的归档返回 `RESTORE_DRIVERS_REQUIRED`。隔离单元套件不对真实宿主执行成功的公开还原。归档中的 `<database>.sql` 由调用方提供的 `start_target` 回调加载；`run_restore` 自身不加载这些转储。
+
+**停流、clone 与生产边界。** `drain_old_generation` 位于复原边界之内。首次改动之后的停流失败会归还 CONNECT 前像；若停止屏障已关闭，则重建旧代；若屏障阻止安全重启，则在归还 CONNECT 后保持服务停止并给出明确错误。clone 地址重绑定、两次目标启动与新鲜目录读回先于 `verify-clone`。随后正式地址生产重绑定会在任何生产启动之前，按每个绑定数据库自己的 OID 与正式端点逐库核验。停流后 clone 失败时，复原先重绑回正式地址并读回，再启动旧容器；若该重绑定失败，服务保持停止。
+
+**日志化载荷提升与前滚。** 载荷提升在第一次 rename 之前写入 `.restore-payload-progress.json`，并同步两个受影响父目录。重试会检测 `.restore-previous-var-lib-mega2-<tx>` 以及任何 `promoting`/`promoted` 进度。若磁盘代际仍是源代际，则恢复先前载荷，包括原先没有现役载荷的情况。一旦可能已经发生 `generation + 1`，或切代进度处于 `manifest`/`signed`/`tagged`/`override`/`done`，还原严格前滚：绝不在新数据或含糊状态上恢复旧载荷或启动旧容器。同一事务的挂起目录同步会在准入之前完成。
+
+**固定重建、重启策略与残留退役。** 提交之后，生产容器从 `pinned-images-override.yml` 以 `compose up --no-start --force-recreate --pull never` 重建，恢复记录的 `restart_policy` 与 `max_retry_count`，inspect 每个运行镜像 id，然后才启动记录为运行中的服务。`promotable/` 的清理只在切代锁下、且当前围栏事务与所有者匹配时执行。回滚 compose 与 recovery 文件先于围栏删除，围栏最后移除。后续事务的围栏或 `promotable/` 树绝不会被删除。同一事务残留的 `promotable/` 在重试时被隔离，而不会在再次停流后以 `STAGING_RESIDUE` 失败。耐久运行进度记录归档摘要、正式端点与终态读回；已完成事务的重放要求这些证据一致。

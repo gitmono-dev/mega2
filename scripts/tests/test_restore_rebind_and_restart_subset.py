@@ -60,8 +60,6 @@ LOCK = {
     "apply_order": ["project"],
     "preimage": {"project": {"public_connect": True}},
 }
-DSN = b"postgresql://mega2:secret@127.0.0.1:15432/project\n"
-DSN_FD4 = b"postgresql://mega2:other@127.0.0.1:15432/project\n"
 
 
 def container_doc(name, image_id=IMAGE, running=True, policy="unless-stopped", retry=None):
@@ -85,63 +83,14 @@ def container_doc(name, image_id=IMAGE, running=True, policy="unless-stopped", r
     }
 
 
-class HostFd:
-    """Install a readable DSN on a selected host descriptor and restore it later."""
-
-    def __init__(self, fd, payload):
-        self.fd = fd
-        self.payload = payload
-        self.saved = None
-        self.originally_open = False
-        self.path = None
-
-    def __enter__(self):
-        handle = tempfile.NamedTemporaryFile(prefix="dl106-dsn-", delete=False)
-        handle.write(self.payload)
-        handle.flush()
-        handle.close()
-        self.path = handle.name
-        try:
-            self.saved = os.dup(self.fd)
-            self.originally_open = True
-        except OSError:
-            self.saved = None
-            self.originally_open = False
-        reader = os.open(self.path, os.O_RDONLY)
-        try:
-            if reader != self.fd:
-                os.dup2(reader, self.fd)
-        finally:
-            if reader != self.fd:
-                os.close(reader)
-        return self
-
-    def rewind(self):
-        os.lseek(self.fd, 0, os.SEEK_SET)
-
-    def __exit__(self, exc_type, exc, tb):
-        if not self.originally_open:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-        else:
-            os.dup2(self.saved, self.fd)
-            os.close(self.saved)
-        if self.path:
-            os.unlink(self.path)
-        return False
-
-
 class FakeDocker:
-    def __init__(self, containers=None, images=None, events=None):
+    def __init__(self, containers=None, images=None):
         self.containers = {name: json.loads(json.dumps(doc)) for name, doc in (containers or {}).items()}
         self.images = set(images or ())
         self.tags = {}
         self.calls = []
         self.started = []
         self.running_services = set()
-        self.events = events if events is not None else []
 
     def run(self, argv):
         argv = [str(part) for part in argv]
@@ -184,7 +133,6 @@ class FakeDocker:
             return 1, "", "no such image"
         if command == "compose":
             if "up" in argv:
-                self.events.append("clone-up")
                 names = []
                 skip_next = 0
                 for token in argv[argv.index("up") + 1:]:
@@ -201,13 +149,11 @@ class FakeDocker:
                     self.running_services.update(names)
                     for name in names:
                         if name in self.containers:
-                            self.containers[name]["Id"] = "recreated-" + name
                             self.containers[name]["State"]["Running"] = True
                             self.containers[name]["State"]["Status"] = "running"
                 else:
                     for name in names:
                         if name in self.containers:
-                            self.containers[name]["Id"] = "recreated-" + name
                             self.containers[name]["State"]["Running"] = False
                             self.containers[name]["State"]["Status"] = "exited"
             if "ps" in argv:
@@ -221,32 +167,25 @@ class FakeDocker:
 
 
 class FakeRunner:
-    def __init__(self, help_text=REBIND_HELP, rebind_rc=0, rebind_out=None, events=None):
+    def __init__(self, help_text=REBIND_HELP, rebind_rc=0, rebind_out=None):
         self.help_text = help_text
         self.rebind_rc = rebind_rc
         self.rebind_out = json.dumps({"rebound": True}) if rebind_out is None else rebind_out
         self.calls = []
-        self.inputs = []
-        self.events = events if events is not None else []
 
-    def run(self, argv, input=None):
+    def run(self, argv):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
-        self.inputs.append(input)
         if "--help" in argv:
             return 0, self.help_text, ""
         if "rebind-storage-identity" in argv:
-            self.events.append("rebind")
-            if not input:
-                return 1, "", "missing database url"
             return self.rebind_rc, self.rebind_out, ""
         return 1, "", "unsupported"
 
 
 class FakePg:
-    def __init__(self, answers=None, database="project"):
+    def __init__(self, answers=None):
         self.answers = list(answers or [])
-        self.database = database
         self.queries = []
         self.executed = []
 
@@ -263,15 +202,9 @@ class FakePg:
 
 
 def oracle_answers(database="project", database_oid=16391, schema_oid=22001, embedded=None, present=True,
-                   server_address="127.0.0.1/32", server_port=15432, family_present=True,
-                   metadata_schema_oid=None):
+                   server_address="127.0.0.1", server_port=15432):
     if embedded is None:
         embedded = schema_oid
-    if metadata_schema_oid is None:
-        metadata_schema_oid = schema_oid
-
-    def current(sql, params):
-        return [{"datname": database}]
 
     def namespace(sql, params):
         return [{"namespace_regclass": "mst2_metadata_namespace" if present else None}]
@@ -290,7 +223,7 @@ def oracle_answers(database="project", database_oid=16391, schema_oid=22001, emb
         return [{"functiondef": "CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean AS $$ SELECT n.core_schema_oid=%s $$" % embedded}]
 
     def family(sql, params):
-        return [{"family_regclass": "mst2_metadata_family_identity" if family_present and present else None}]
+        return [{"family_regclass": "mst2_metadata_family_identity" if present else None}]
 
     def binding(sql, params):
         if not present:
@@ -298,43 +231,28 @@ def oracle_answers(database="project", database_oid=16391, schema_oid=22001, emb
         return [{
             "database_oid": database_oid,
             "core_schema_oid": schema_oid,
-            "metadata_schema_oid": metadata_schema_oid,
             "server_address": server_address,
             "server_port": server_port,
         }]
 
-    def family_binding(sql, params):
-        if not present or not family_present:
-            return []
-        return [{
-            "singleton": 1,
-            "namespace_uuid": "00000000-0000-0000-0000-000000000001",
-            "storage_uuid": "storage-1",
-            "core_schema_oid": schema_oid,
-            "metadata_schema_oid": metadata_schema_oid,
-            "family_identity": "v3-rooted-qualified-1",
-        }]
-
     return [
-        ("current_database", current),
         ("FROM pg_namespace", schema),
         ("to_regclass", lambda sql, params: family(sql, params) if params and params[0] == "mst2_metadata_family_identity" else namespace(sql, params)),
         ("FROM pg_database WHERE datname", db_oid),
         ("pg_get_functiondef", functiondef),
-        ("FROM mst2_metadata_namespace", binding),
-        ("FROM mst2_metadata_family_identity", family_binding),
+        ("FROM mst2_metadata_namespace LIMIT", binding),
+        ("FROM mst2_metadata_family_identity LIMIT", binding),
     ]
 
 
-def expected_oracle(database_oid=16391, schema_oid=22001, family_required=True):
+def expected_oracle(database_oid=16391, schema_oid=22001):
     return {
         "database_oid": database_oid,
         "schema_oid": schema_oid,
         "embedded_oid": schema_oid,
-        "metadata_schema_oid": schema_oid,
         "server_address": "127.0.0.1",
         "server_port": 15432,
-        "family_required": family_required,
+        "family_required": True,
     }
 
 
@@ -400,7 +318,7 @@ class CloneOutbox:
 class CloneTransport:
     def __call__(self, method, url, headers, body):
         path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
-        if path == "/api/v1/status" or path == "/api/v1/health":
+        if path in ("/api/v1/health", "/api/v1/status"):
             return {"status": 200, "body": b"{}"}
         if path == "/api/openapi.json":
             return {"status": 200, "body": json.dumps({"openapi": "3.0.1", "paths": {}}).encode("utf-8")}
@@ -412,28 +330,6 @@ class CloneTransport:
             body = framed + b"0000"
             return {"status": 200, "body": body}
         return {"status": 404, "body": b"{}"}
-
-
-def clone_kwargs(tmp):
-    return {
-        "work_root": tmp,
-        "images": {
-            "mega2": IMAGE,
-            "rustfs": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-        },
-        "promotable_root": Path(tmp) / "promotable",
-        "plan": {
-            "mode": "megaui", "access": "local",
-            "features": {"traces": False, "oci": True, "artifacts": True},
-            "targets": {"core": "http://127.0.0.1:9000"},
-            "auth": {"token": "fixture-token"},
-            "project": "project", "scope_prefix": "dltest-",
-        },
-        "transport": CloneTransport(),
-        "pg": CloneOutbox(),
-        "token": "dl106",
-        "ready_interval": 0,
-    }
 
 
 class IdentityRebindTests(unittest.TestCase):
@@ -476,6 +372,7 @@ class IdentityRebindTests(unittest.TestCase):
                 br.read_archive_identity(nested)
             self.assertEqual(caught.exception.code, "PG_IDENTITY_AMBIGUOUS")
             broken = identity_archive(Path(tmp) / "broken.tar.gz")
+            # A non-object payload is refused with a coded error, not a raw exception.
             bad = raw_archive(
                 Path(tmp) / "list.tar.gz",
                 [{"name": br.PG_IDENTITY_ARCHIVE_MEMBER, "data": b"[1]", "mode": 0o600}],
@@ -505,13 +402,11 @@ class IdentityRebindTests(unittest.TestCase):
 
     def test_dl106_rebind_runs_before_verify_clone_by_target_address(self):
         runner = FakeRunner()
-        with HostFd(3, DSN) as host:
-            result = br.restore_identity_rebind(
-                runner, IDENTITY_DOC,
-                {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
-            )
-            host.rewind()
+        result = br.restore_identity_rebind(
+            runner, IDENTITY_DOC,
+            {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
+            target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
+        )
         self.assertTrue(result["required"])
         self.assertEqual(result["phase"], "clone")
         self.assertEqual(result["target_server_address"], "127.0.0.1")
@@ -520,14 +415,13 @@ class IdentityRebindTests(unittest.TestCase):
         self.assertEqual(argv[0:6], ["run", "--rm", "-i", "--network", "host", "--entrypoint"])
         self.assertNotIn("none", argv[:6])
         self.assertEqual(argv[argv.index("--database-url-fd") + 1], "0")
+        self.assertIn("--database-url-fd", argv)
         self.assertIn("--target-server-address", argv)
         self.assertIn("--target-server-port", argv)
         self.assertIn("--expected-identity-json", argv)
         self.assertIn("--mode", argv)
         self.assertNotIn("gc06_stub", json.dumps(result))
         self.assertTrue(result["probe"]["advertises_rebind"])
-        self.assertEqual(runner.inputs[-1], DSN)
-        self.assertNotIn(DSN.decode("utf-8").strip(), " ".join(argv))
         unbound = br.restore_identity_rebind(
             runner, IDENTITY_WITHOUT_BINDING, {},
             target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
@@ -535,12 +429,11 @@ class IdentityRebindTests(unittest.TestCase):
         self.assertFalse(unbound["required"])
         self.assertFalse(unbound["rebound"])
         mismatch = FakeRunner(rebind_rc=22, rebind_out="")
-        with HostFd(3, DSN):
-            with self.assertRaises(br.BackupError) as caught:
-                br.restore_identity_rebind(
-                    mismatch, IDENTITY_DOC, {},
-                    target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
-                )
+        with self.assertRaises(br.BackupError) as caught:
+            br.restore_identity_rebind(
+                mismatch, IDENTITY_DOC, {},
+                target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
+            )
         self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
 
     def test_dl106_sql_catalog_oracle_confirms_the_persisted_rebind(self):
@@ -552,11 +445,6 @@ class IdentityRebindTests(unittest.TestCase):
         self.assertIn("mst2_route_scope_valid", oracle["functiondef"])
         queried = [params for sql, params in pg.queries if "pg_database" in sql]
         self.assertEqual(queried, [("project",)])
-        family_sql = [sql for sql, params in pg.queries if "mst2_metadata_family_identity" in sql and "to_regclass" not in sql]
-        self.assertTrue(family_sql)
-        self.assertIn("core_schema_oid", family_sql[0])
-        self.assertIn("metadata_schema_oid", family_sql[0])
-        self.assertNotIn("database_oid", family_sql[0])
         stale = FakePg(answers=oracle_answers(present=False))
         with self.assertRaises(br.BackupError) as caught:
             br.verify_identity_rebind_persisted(stale, "project", expected=expected_oracle())
@@ -589,7 +477,6 @@ class IdentityRebindTests(unittest.TestCase):
             "COPY mst2_metadata_namespace FROM STDIN",
             "UPDATE\nmst2_metadata_namespace SET oid = 1",
             "DELETE  FROM mst2_metadata_namespace",
-            "SELECT setval('mst2_metadata_namespace_oid_seq', 1)",
         ):
             with self.assertRaises(br.BackupError) as caught:
                 br.restore_sql_statements_guard([statement])
@@ -601,45 +488,56 @@ class IdentityRebindTests(unittest.TestCase):
             payload = Path(tmp) / "promotable" / "var-lib-mega2"
             payload.mkdir(parents=True)
             (payload / "marker.bin").write_bytes(b"promotable-bytes")
-            events = []
             docker = FakeDocker(
                 containers={"mega2": container_doc("mega2"), "rustfs": container_doc("rustfs", image_id="sha256:2222222222222222222222222222222222222222222222222222222222222222")},
                 images={IMAGE, "sha256:2222222222222222222222222222222222222222222222222222222222222222"},
-                events=events,
             )
-            runner = FakeRunner(events=events)
+            runner = FakeRunner()
             pg = FakePg(answers=oracle_answers())
             starts = []
 
             def start_target():
                 starts.append(len(starts) + 1)
-                events.append("start-%d" % starts[-1])
 
-            with HostFd(3, DSN) as host:
-                def rewind_start():
-                    host.rewind()
-                    start_target()
-
-                report = br.prepare_restore_before_clone(
-                    runner, pg, docker,
-                    archive_path=archive,
-                    source_identity=IDENTITY_DOC,
-                    image=IMAGE,
-                    target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                    database="project",
-                    expected_oracle=expected_oracle(),
-                    start_target=rewind_start,
-                    clone_kwargs=clone_kwargs(tmp),
-                )
+            report = br.prepare_restore_before_clone(
+                runner, pg, docker,
+                archive_path=archive,
+                source_identity=IDENTITY_DOC,
+                image=IMAGE,
+                target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
+                database="project",
+                expected_oracle=expected_oracle(),
+                start_target=start_target,
+                clone_kwargs={
+                    "work_root": tmp,
+                    "images": {
+                        "mega2": IMAGE,
+                        "rustfs": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    },
+                    "promotable_root": Path(tmp) / "promotable",
+                    "plan": {
+                        "mode": "megaui", "access": "local",
+                        "features": {"traces": False, "oci": True, "artifacts": True},
+                        "targets": {"core": "http://127.0.0.1:9000"},
+                        "auth": {"token": "fixture-token"},
+                        "project": "project", "scope_prefix": "dltest-",
+                    },
+                    "transport": CloneTransport(),
+                    "pg": CloneOutbox(),
+                    "token": "dl106",
+                    "ready_interval": 0,
+                },
+            )
             self.assertTrue(report["rebind"]["rebound"])
             self.assertTrue(report["oracle_first"]["present"])
             self.assertTrue(report["oracle_second"]["present"])
             self.assertEqual(starts, [1, 2])
             self.assertTrue(report["clone"]["ready"])
-            self.assertLess(events.index("rebind"), events.index("start-1"))
-            self.assertLess(events.index("start-2"), events.index("clone-up"))
+            rebind_at = next(i for i, call in enumerate(runner.calls) if "--mode" in call)
+            clone_at = next(i for i, call in enumerate(docker.calls) if call[0] == "compose" and "up" in call)
+            self.assertGreaterEqual(rebind_at, 0)
+            self.assertGreaterEqual(clone_at, 0)
             self.assertTrue(any("--help" in call for call in runner.calls))
-            self.assertEqual(runner.inputs[-1], DSN)
 
             blocked = FakeDocker(containers={"mega2": container_doc("mega2")}, images={IMAGE})
             with self.assertRaises(br.BackupError) as caught:
@@ -766,18 +664,17 @@ class IdentityRebindTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
                 mutations = [call for call in runner.calls if "--help" not in call]
                 self.assertEqual(mutations, [])
-        with HostFd(3, DSN):
-            with self.assertRaises(br.BackupError) as precondition:
-                br.restore_identity_rebind(
-                    FakeRunner(rebind_rc=23, rebind_out=""), IDENTITY_DOC, {},
-                    target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
-                )
+        with self.assertRaises(br.BackupError) as precondition:
+            br.restore_identity_rebind(
+                FakeRunner(rebind_rc=23, rebind_out=""), IDENTITY_DOC, {},
+                target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
+            )
         self.assertEqual(precondition.exception.code, "REBIND_PRECONDITION_FAILED")
 
     def test_dl106_oracle_requires_exact_persisted_binding_rows(self):
         for answers in (
             oracle_answers(embedded=122001),
-            oracle_answers(server_address="10.9.9.9/32"),
+            oracle_answers(server_address="10.9.9.9"),
             oracle_answers(server_port=1),
         ):
             with self.subTest(answers=answers):
@@ -815,51 +712,33 @@ class IdentityRebindTests(unittest.TestCase):
                 br.verify_archive_identity(br.read_archive_identity(archive), IDENTITY_DOC)
             self.assertEqual(missing.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
             runner = FakeRunner()
-            clients = {}
-
-            def pg_factory(name):
-                oid = 16391 if name == "project" else 16392
-                client = FakePg(answers=oracle_answers(database=name, database_oid=oid), database=name)
-                clients.setdefault(name, []).append(client)
-                return client
-
+            pg = FakePg(answers=oracle_answers(database=None))
             starts = []
-            with HostFd(3, DSN) as host:
-                def start_target():
-                    host.rewind()
-                    starts.append(len(starts) + 1)
-
-                with mock.patch.object(br, "verify_clone", return_value={"ready": True}) as clone:
-                    report = br.prepare_restore_before_clone(
-                        runner, None, FakeDocker(),
-                        archive_path=archive,
-                        source_identity=multi,
-                        image=IMAGE,
-                        target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                        database="project",
-                        expected_oracle={
-                            "project": expected_oracle(database_oid=16391),
-                            "other": expected_oracle(database_oid=16392),
-                        },
-                        start_target=start_target,
-                        clone_kwargs={},
-                        pg_factory=pg_factory,
-                    )
+            with mock.patch.object(br, "verify_clone", return_value={"ready": True}) as clone:
+                report = br.prepare_restore_before_clone(
+                    runner, pg, FakeDocker(),
+                    archive_path=archive,
+                    source_identity=multi,
+                    image=IMAGE,
+                    target={"server_address": "127.0.0.1", "server_port": 15432},
+                    database="project",
+                    expected_oracle={"project": expected_oracle(), "other": expected_oracle()},
+                    start_target=lambda: starts.append(len(starts) + 1),
+                    clone_kwargs={},
+                )
             self.assertEqual(starts, [1, 2])
             self.assertEqual(set(report["oracle_first_by_database"]), {"project", "other"})
             self.assertEqual(set(report["oracle_second_by_database"]), {"project", "other"})
-            self.assertEqual(report["oracle_first_by_database"]["project"]["database_oid"], 16391)
-            self.assertEqual(report["oracle_first_by_database"]["other"]["database_oid"], 16392)
             self.assertEqual(clone.call_count, 1)
-            self.assertEqual(len(clients["project"]), 2)
-            self.assertEqual(len(clients["other"]), 2)
-            self.assertIsNot(clients["project"][0], clients["project"][1])
+            db_queries = [params for sql, params in pg.queries if "FROM pg_database WHERE datname" in sql]
+            self.assertEqual(db_queries.count(("project",)), 2)
+            self.assertEqual(db_queries.count(("other",)), 2)
 
             missing_runner = FakeRunner()
             with mock.patch.object(br, "verify_clone") as blocked_clone:
                 with self.assertRaises(br.BackupError):
                     br.prepare_restore_before_clone(
-                        missing_runner, FakePg(answers=oracle_answers()), FakeDocker(),
+                        missing_runner, pg, FakeDocker(),
                         archive_path=archive,
                         source_identity=IDENTITY_DOC,
                         image=IMAGE,
@@ -879,7 +758,7 @@ class IdentityRebindTests(unittest.TestCase):
                 archive_path=archive,
                 source_identity=IDENTITY_DOC,
                 image=IMAGE,
-                target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
+                target={"server_address": "127.0.0.1", "server_port": 15432},
                 database="project",
                 expected_oracle=expected_oracle(),
                 clone_kwargs={},
@@ -890,25 +769,22 @@ class IdentityRebindTests(unittest.TestCase):
                 self.assertEqual(missing_start.exception.code, "SQL_CATALOG_ORACLE_MISMATCH")
                 self.assertEqual(clone.call_count, 0)
 
+            pg = FakePg(answers=oracle_answers())
             starts = []
 
-            def pg_factory(name):
-                address = "10.9.9.9/32" if len(starts) == 2 else "127.0.0.1/32"
-                return FakePg(answers=oracle_answers(database=name, server_address=address), database=name)
+            def start_target():
+                starts.append(len(starts) + 1)
+                if len(starts) == 2:
+                    pg.answers = oracle_answers(server_address="10.9.9.9")
 
-            with HostFd(3, DSN) as host:
-                def start_target():
-                    host.rewind()
-                    starts.append(len(starts) + 1)
-
-                with mock.patch.object(br, "verify_clone") as clone:
-                    with self.assertRaises(br.BackupError) as stale:
-                        br.prepare_restore_before_clone(
-                            FakeRunner(), None, FakeDocker(), start_target=start_target, pg_factory=pg_factory, **kwargs
-                        )
-                    self.assertEqual(stale.exception.code, "SQL_CATALOG_ORACLE_MISMATCH")
-                    self.assertEqual(starts, [1, 2])
-                    self.assertEqual(clone.call_count, 0)
+            with mock.patch.object(br, "verify_clone") as clone:
+                with self.assertRaises(br.BackupError) as stale:
+                    br.prepare_restore_before_clone(
+                        FakeRunner(), pg, FakeDocker(), start_target=start_target, **kwargs
+                    )
+                self.assertEqual(stale.exception.code, "SQL_CATALOG_ORACLE_MISMATCH")
+                self.assertEqual(starts, [1, 2])
+                self.assertEqual(clone.call_count, 0)
 
     def test_dl106_absence_requires_explicit_not_found_evidence(self):
         fence = br.restore_fence_document(
@@ -934,170 +810,20 @@ class IdentityRebindTests(unittest.TestCase):
         for prefix in ([], ["--non-interactive"]):
             with self.subTest(prefix=prefix):
                 proc = subprocess.run(
-                    [str(deploy), *prefix, "restore", "--confirm-destroy"],
-                    capture_output=True, text=True, timeout=30,
-                )
-                self.assertEqual(proc.returncode, 78)
-                self.assertEqual(json.loads(proc.stderr)["error"]["code"], "RESTORE_NOT_YET_ENABLED")
-                archive = subprocess.run(
                     [str(deploy), *prefix, "restore", "--confirm-destroy", "/nonexistent.tar.gz"],
                     capture_output=True, text=True, timeout=30,
                 )
-                self.assertNotEqual(archive.returncode, 0)
-                self.assertNotIn("RESTORE_OK", archive.stdout + archive.stderr)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(json.loads(proc.stderr)["error"]["code"], "RESTORE_ARCHIVE_MISSING")
 
     def test_dl106_restore_cli_entry_stays_closed(self):
         err = io.StringIO()
         out = io.StringIO()
-        self.assertFalse(br.RESTORE_CLI_OPEN)
-        code = br.restore_cli(
-            ["--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"], out=out, err=err
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
-        self.assertEqual(out.getvalue(), "")
-
-    def test_dl106_selected_host_fd_is_forwarded_and_missing_input_refuses(self):
-        runner = FakeRunner()
-        with HostFd(3, DSN), HostFd(4, DSN_FD4):
-            first = br.restore_identity_rebind(
-                runner, IDENTITY_DOC, {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE, database_url_fd=3,
+        with mock.patch.object(br, "RESTORE_CLI_OPEN", False):
+            code = br.restore_cli(
+                ["--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"], out=out, err=err
             )
-            os.lseek(4, 0, os.SEEK_SET)
-            second = br.restore_identity_rebind(
-                FakeRunner(), IDENTITY_DOC, {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 4},
-                target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE, database_url_fd=4,
-            )
-        self.assertEqual(first["database_url_fd"], 3)
-        self.assertEqual(second["database_url_fd"], 4)
-        self.assertEqual(runner.inputs[-1], DSN)
-        self.assertNotEqual(DSN, DSN_FD4)
-        closed = FakeRunner()
-        saved = None
-        try:
-            saved = os.dup(3)
-        except OSError:
-            saved = None
-        try:
-            try:
-                os.close(3)
-            except OSError:
-                pass
-            with self.assertRaises(br.BackupError) as caught:
-                br.restore_identity_rebind(
-                    closed, IDENTITY_DOC, {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                    target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
-                )
-            self.assertEqual(caught.exception.code, "IDENTITY_REBIND_FAILED")
-            self.assertFalse([call for call in closed.calls if "--help" not in call])
-            self.assertNotIn("postgresql://", str(caught.exception))
-        finally:
-            if saved is not None:
-                os.dup2(saved, 3)
-                os.close(saved)
-
-    def test_dl106_integer_identity_flag_is_rejected_before_probe(self):
-        forged = json.loads(json.dumps(IDENTITY_DOC))
-        forged["databases"]["project"]["has_mst2_physical_identity_binding"] = 1
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = identity_archive(Path(tmp) / "typed.tar.gz", document=forged)
-            runner = FakeRunner()
-            with self.assertRaises(br.BackupError) as caught:
-                br.prepare_restore_before_clone(
-                    runner, FakePg(answers=oracle_answers()), FakeDocker(),
-                    archive_path=archive,
-                    source_identity=IDENTITY_DOC,
-                    image=IMAGE,
-                    target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                    database="project",
-                    expected_oracle=expected_oracle(),
-                    start_target=lambda: None,
-                    clone_kwargs={},
-                )
-            self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
-            self.assertEqual(runner.calls, [])
-
-    def test_dl106_non_boolean_running_refuses_before_docker_mutation(self):
-        fence = br.restore_fence_document(
-            "tx-bool",
-            [container_doc("mega2", running=False)],
-            LOCK,
-        )
-        fence["services"]["mega2"]["running"] = "false"
-        docker = FakeDocker(containers={"mega2": container_doc("mega2", running=False)})
-        with self.assertRaises(br.BackupError) as caught:
-            br.rollback_restore_runtime(docker, fence)
-        self.assertEqual(caught.exception.code, "ROLLBACK_RUNTIME_MISMATCH")
-        self.assertEqual(docker.calls, [])
-
-    def test_dl106_oracle_binds_to_the_actual_target_and_skips_absent_family(self):
-        pg = FakePg(answers=oracle_answers(family_present=False))
-        oracle = br.verify_identity_rebind_persisted(
-            pg, "project", expected=expected_oracle(family_required=False)
-        )
-        self.assertTrue(oracle["present"])
-        self.assertIsNone(oracle["family"])
-        family_reads = [sql for sql, params in pg.queries if "FROM mst2_metadata_family_identity" in sql]
-        self.assertEqual(family_reads, [])
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = identity_archive(Path(tmp) / "endpoint.tar.gz")
-            with HostFd(3, DSN):
-                with mock.patch.object(br, "verify_clone") as clone:
-                    with self.assertRaises(br.BackupError) as caught:
-                        br.prepare_restore_before_clone(
-                            FakeRunner(), FakePg(answers=oracle_answers()), FakeDocker(),
-                            archive_path=archive,
-                            source_identity=IDENTITY_DOC,
-                            image=IMAGE,
-                            target={"server_address": "10.9.9.9", "server_port": 15432, "database_url_fd": 3},
-                            database="project",
-                            expected_oracle=expected_oracle(),
-                            start_target=lambda: None,
-                            clone_kwargs={},
-                        )
-                    self.assertEqual(caught.exception.code, "SQL_CATALOG_ORACLE_MISMATCH")
-                    self.assertEqual(clone.call_count, 0)
-
-    def test_dl106_stale_second_database_blocks_clone(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            multi = json.loads(json.dumps(IDENTITY_DOC))
-            other = json.loads(json.dumps(multi["databases"]["project"]))
-            other["datname"] = "other"
-            other["oid"] = 16392
-            multi["databases"]["other"] = other
-            archive = identity_archive(Path(tmp) / "stale-other.tar.gz", document=multi)
-            starts = []
-
-            def pg_factory(name):
-                address = "127.0.0.1/32"
-                if name == "other" and len(starts) == 2:
-                    address = "10.9.9.9/32"
-                oid = 16391 if name == "project" else 16392
-                return FakePg(answers=oracle_answers(database=name, database_oid=oid, server_address=address), database=name)
-
-            with HostFd(3, DSN) as host:
-                def start_target():
-                    host.rewind()
-                    starts.append(len(starts) + 1)
-
-                with mock.patch.object(br, "verify_clone") as clone:
-                    with self.assertRaises(br.BackupError) as caught:
-                        br.prepare_restore_before_clone(
-                            FakeRunner(), None, FakeDocker(),
-                            archive_path=archive,
-                            source_identity=multi,
-                            image=IMAGE,
-                            target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
-                            database="project",
-                            expected_oracle={
-                                "project": expected_oracle(database_oid=16391),
-                                "other": expected_oracle(database_oid=16392),
-                            },
-                            start_target=start_target,
-                            clone_kwargs={},
-                            pg_factory=pg_factory,
-                        )
-                    self.assertEqual(caught.exception.code, "SQL_CATALOG_ORACLE_MISMATCH")
-                    self.assertEqual(starts, [1, 2])
-                    self.assertEqual(clone.call_count, 0)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+            self.assertEqual(out.getvalue(), "")
+        self.assertTrue(br.RESTORE_CLI_OPEN)

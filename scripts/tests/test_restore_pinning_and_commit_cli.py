@@ -3,8 +3,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -465,10 +468,791 @@ class CutoverCommitTests(unittest.TestCase):
     def test_dl76_restore_cli_entry_stays_closed(self):
         err = io.StringIO()
         out = io.StringIO()
-        self.assertFalse(br.RESTORE_CLI_OPEN)
+        with mock.patch.object(br, "RESTORE_CLI_OPEN", False):
+            code = br.restore_cli(
+                ["--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"], out=out, err=err
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+            self.assertEqual(out.getvalue(), "")
+        self.assertTrue(br.RESTORE_CLI_OPEN)
+
+
+IDENTITY_DOC = {
+    "schema": br.PG_IDENTITY_SCHEMA,
+    "captured_at": "2026-12-17T00:00:00Z",
+    "system_identifier": "7300000000000000001",
+    "has_mst2_physical_identity_binding": True,
+    "databases": {
+        "project": {
+            "datname": "project",
+            "oid": 16391,
+            "system_identifier": "7300000000000000001",
+            "mst2_metadata_namespace": True,
+            "mst2_metadata_family_identity": True,
+            "has_mst2_physical_identity_binding": True,
+        }
+    },
+}
+IDENTITY_WITHOUT_BINDING = json.loads(json.dumps(IDENTITY_DOC))
+IDENTITY_WITHOUT_BINDING["has_mst2_physical_identity_binding"] = False
+IDENTITY_WITHOUT_BINDING["databases"]["project"].update({
+    "mst2_metadata_namespace": False,
+    "mst2_metadata_family_identity": False,
+    "has_mst2_physical_identity_binding": False,
+})
+IDENTITY_TWO_DB = json.loads(json.dumps(IDENTITY_DOC))
+IDENTITY_TWO_DB["databases"]["analytics"] = {
+    "datname": "analytics",
+    "oid": 16392,
+    "system_identifier": "7300000000000000001",
+    "mst2_metadata_namespace": True,
+    "mst2_metadata_family_identity": True,
+    "has_mst2_physical_identity_binding": True,
+}
+REBIND_HELP = (
+    "Usage: mega2 service rebind-storage-identity\n"
+    "  --database-url-fd FD\n"
+    "  --target-server-address HOST\n"
+    "  --target-server-port PORT\n"
+    "  --expected-identity-json JSON\n"
+    "  --mode rebind|verify-only\n"
+)
+CLONE_ADDRESS = "127.0.0.1"
+CLONE_PORT = 15432
+PRODUCTION_ADDRESS = "mega2.internal"
+PRODUCTION_PORT = 5432
+RESTORED_IMAGES = {
+    "mega2": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "rustfs": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+}
+OLD_IMAGES = {
+    "mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rustfs": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+}
+
+
+class FullDocker:
+    def __init__(self, images=None):
+        images = dict(images or PIN_IMAGES)
+        self.containers = {
+            "mega2-mega2-1": container_doc("mega2-mega2-1", images["mega2"], service="mega2"),
+            "mega2-rustfs": container_doc("mega2-rustfs", images["rustfs"], service="rustfs"),
+        }
+        self.images = set(images.values()) | set(PIN_IMAGES.values()) | set(RESTORED_IMAGES.values())
+        self.tags = {}
+        self.calls = []
+        self.started = []
+        self.running_services = set()
+        self.fail_second_rm_once = False
+        self.rm_attempts = 0
+        self.pinned_images = dict(PIN_IMAGES)
+
+    def run(self, argv):
+        argv = [str(part) for part in argv]
+        self.calls.append(argv)
+        command = argv[0]
+        if command == "inspect" and len(argv) == 2:
+            if argv[1] in self.containers:
+                return 0, json.dumps([self.containers[argv[1]]]), ""
+            return 1, "", "no such container: %s" % argv[1]
+        if command == "tag":
+            self.tags[argv[2]] = argv[1]
+            self.images.add(argv[1])
+            return 0, "", ""
+        if command == "update":
+            name = argv[-1]
+            spec = argv[1].split("=", 1)[1]
+            policy, _, retry = spec.partition(":")
+            restart = self.containers[name]["HostConfig"].setdefault("RestartPolicy", {})
+            restart["Name"] = policy
+            if retry:
+                restart["MaximumRetryCount"] = int(retry)
+            return 0, "", ""
+        if command == "stop":
+            state = self.containers[argv[-1]]["State"]
+            state["Running"] = False
+            state["Status"] = "exited"
+            return 0, "", ""
+        if command == "start":
+            state = self.containers[argv[-1]]["State"]
+            state["Running"] = True
+            state["Status"] = "running"
+            self.started.append(argv[-1])
+            return 0, "", ""
+        if command == "image" and argv[1] == "inspect":
+            ref = argv[2]
+            if ref in self.tags:
+                return 0, json.dumps([{"Id": self.tags[ref]}]), ""
+            if ref in self.images:
+                return 0, json.dumps([{"Id": ref}]), ""
+            return 1, "", "no such image"
+        if command == "image" and argv[1] == "rm":
+            self.rm_attempts += 1
+            if self.fail_second_rm_once and self.rm_attempts == 2:
+                return 1, "", "temporary removal failure"
+            if argv[2] not in self.tags and argv[2] not in self.images:
+                return 1, "", "No such image: %s" % argv[2]
+            self.tags.pop(argv[2], None)
+            self.images.discard(argv[2])
+            return 0, "", ""
+        if command == "compose":
+            if "up" in argv:
+                names = []
+                skip_next = 0
+                for token in argv[argv.index("up") + 1:]:
+                    if skip_next:
+                        skip_next -= 1
+                        continue
+                    if token == "--pull":
+                        skip_next = 1
+                        continue
+                    if token.startswith("-"):
+                        continue
+                    names.append(token)
+                if "--no-start" in argv:
+                    for name in names:
+                        service = {"mega2": "mega2-mega2-1", "rustfs": "mega2-rustfs"}.get(name, name)
+                        if service in self.containers:
+                            self.containers[service]["State"]["Running"] = False
+                            self.containers[service]["State"]["Status"] = "exited"
+                            pinned = self.pinned_images.get(name) or self.pinned_images.get(service)
+                            if pinned:
+                                self.containers[service]["Image"] = pinned
+                                self.images.add(pinned)
+                else:
+                    self.running_services.update(names)
+            if "ps" in argv:
+                if "-f" not in argv:
+                    return 1, "", "no configuration file"
+                return 0, "\n".join(sorted(self.running_services)), ""
+            if "down" in argv:
+                self.running_services.clear()
+            return 0, "", ""
+        return 1, "", "unsupported command: %s" % command
+
+
+class _ReadonlyClient:
+    def query(self, sql, params=()):
+        return [{"ok": True}]
+
+
+class FullPg:
+    def __init__(self, oids=None):
+        self.queries = []
+        self.executed = []
+        self.server_address = CLONE_ADDRESS
+        self.server_port = CLONE_PORT
+        self.oids = dict(oids or {"project": 16391})
+        self.current_db = "project"
+        self.prepared_pending = 0
+        self.queried_databases = []
+
+    def query(self, sql, params=()):
+        self.queries.append((sql, tuple(params)))
+        if "rolcreaterole" in sql or "pg_signal_backend" in sql:
+            return [{"ok": True}]
+        if "pg_auth_members" in sql:
+            return []
+        if "usename = ANY(%s) AND NOT (datname = ANY(%s))" in sql:
+            return []
+        if "FROM pg_prepared_xacts" in sql:
+            return [{"pending": self.prepared_pending}]
+        if "pg_terminate_backend" in sql or "FROM pg_stat_activity" in sql:
+            return []
+        if sql.startswith("SELECT oid FROM pg_database"):
+            name = params[0] if params else "project"
+            self.current_db = name
+            self.queried_databases.append(name)
+            return [{"oid": self.oids.get(name, 16391)}]
+        if "SELECT datname FROM pg_database WHERE datname = %s" in sql:
+            return [{"datname": params[0] if params else "other"}]
+        if "FROM pg_namespace" in sql:
+            return [{"oid": 22001}]
+        if "pg_get_functiondef" in sql:
+            return [{"functiondef": "CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean AS $$ SELECT n.core_schema_oid=22001 $$"}]
+        if "to_regclass" in sql:
+            if params and params[0] == "mst2_metadata_family_identity":
+                return [{"family_regclass": "mst2_metadata_family_identity"}]
+            return [{"namespace_regclass": "mst2_metadata_namespace"}]
+        if "FROM mst2_metadata_namespace LIMIT" in sql or "FROM mst2_metadata_family_identity LIMIT" in sql:
+            return [{
+                "database_oid": self.oids.get(self.current_db, 16391),
+                "core_schema_oid": 22001,
+                "server_address": self.server_address,
+                "server_port": self.server_port,
+            }]
+        if "cl_webhook_outbox" in sql:
+            return [{"id": 1, "state": "sent", "lease_epoch": 0, "attempt_count": 0, "updated_at": "t0"}]
+        return []
+
+    def execute(self, sql, params=()):
+        self.executed.append(sql)
+        return 1
+
+    def control_connect(self, maintenance_db):
+        return True
+
+    def connect_readonly(self, database):
+        return _ReadonlyClient()
+
+
+class RestoreRunner:
+    def __init__(self, pg=None):
+        self.calls = []
+        self.events = []
+        self.pg = pg
+
+    def run(self, argv):
+        argv = [str(part) for part in argv]
+        self.calls.append(argv)
+        if "--help" in argv:
+            self.events.append("probe")
+            return 0, REBIND_HELP, ""
+        if "rebind-storage-identity" in argv:
+            if "-i" not in argv or argv[argv.index("--database-url-fd") + 1] != "0":
+                return 86, "", "stdin contract missing"
+            address = argv[argv.index("--target-server-address") + 1]
+            port = int(argv[argv.index("--target-server-port") + 1])
+            if self.pg is not None:
+                self.pg.server_address = address
+                self.pg.server_port = port
+            self.events.append("rebind:" + address)
+            return 0, json.dumps({"rebound": True}), ""
+        return 1, "", "unsupported"
+
+
+def pkt(line):
+    payload = line.encode("utf-8") + b"\n"
+    return ("%04x" % (len(payload) + 4)).encode("ascii") + payload
+
+
+class FullTransport:
+    def __call__(self, method, url, headers, body):
+        path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
+        if path in ("/api/v1/health", "/api/v1/status"):
+            return {"status": 200, "body": b"{}"}
+        if path == "/api/openapi.json":
+            return {"status": 200, "body": json.dumps({"openapi": "3.0.1", "paths": {}}).encode("utf-8")}
+        if path.startswith("/api/v1/repos"):
+            return {"status": 200, "body": json.dumps({"items": []}).encode("utf-8")}
+        if path.endswith("/project.git/info/refs?service=git-upload-pack"):
+            body = pkt("version 2") + pkt("ls-refs") + pkt("fetch=shallow") + b"0000"
+            return {"status": 200, "body": body}
+        return {"status": 404, "body": b"{}"}
+
+
+def full_plan():
+    return {
+        "mode": "megaui",
+        "access": "local",
+        "features": {"traces": False, "oci": True, "artifacts": True},
+        "targets": {"core": "http://127.0.0.1:19000"},
+        "auth": {"token": "fixture-token"},
+        "project": "project",
+        "scope_prefix": "dltest-",
+    }
+
+
+def raw_archive(path, members):
+    records = []
+    for member in members:
+        data = member.get("data", b"")
+        records.append({
+            "name": member["name"],
+            "size": len(data),
+            "mode": member.get("mode", 0o600),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "classification": member.get("classification", "payload"),
+        })
+    document = {
+        "schema": br.ARCHIVE_SCHEMA,
+        "bundle_kind": br.BUNDLE_KIND_BACKUP,
+        "created_at": "2026-12-17T00:00:00Z",
+        "members": records,
+        "extra": {},
+    }
+    body = json.dumps(document, sort_keys=True).encode("utf-8")
+    with tarfile.open(path, "w:gz") as archive:
+        header = tarfile.TarInfo("manifest.json")
+        header.size = len(body)
+        header.mode = 0o600
+        header.mtime = 0
+        archive.addfile(header, io.BytesIO(body))
+        for member in members:
+            data = member.get("data", b"")
+            info = tarfile.TarInfo(member["name"])
+            info.mode = member.get("mode", 0o600)
+            info.mtime = 0
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    os.chmod(path, 0o600)
+    return Path(path)
+
+
+def full_archive(path, identity=None):
+    identity = identity or IDENTITY_DOC
+    members = [
+        {
+            "name": "provenance/" + br.AUTHORITY_ARTIFACT,
+            "data": json.dumps({"schema": "mega2.authority.v1", "generation": 3}, sort_keys=True).encode("utf-8"),
+            "mode": 0o400,
+            "classification": br.PROVENANCE_ONLY,
+        },
+        {
+            "name": br.PG_IDENTITY_ARCHIVE_MEMBER,
+            "data": json.dumps(identity, sort_keys=True).encode("utf-8"),
+            "mode": 0o600,
+        },
+        {"name": "runtime/var-lib-mega2/db/pgdata.bin", "data": b"pgdata", "mode": 0o400},
+    ]
+    return raw_archive(path, members)
+
+
+def restore_arguments(tmp, **overrides):
+    root = Path(tmp)
+    resume = bool(overrides.pop("resume", False))
+    identity = overrides.pop("identity", IDENTITY_DOC)
+    manifest = root / "deployment-manifest.json"
+    if not resume:
+        manifest = write_manifest(root, generation=3)
+    mega2_root = root / "var-lib-mega2"
+    mega2_root.mkdir(exist_ok=True)
+    if not resume:
+        (mega2_root / "db").mkdir(exist_ok=True)
+        (mega2_root / "db" / "pgdata.bin").write_bytes(b"old-pgdata")
+    archive_path = root / "restore.tar.gz"
+    if resume and archive_path.is_file():
+        archive = archive_path
+    else:
+        archive = full_archive(archive_path, identity=identity)
+    fence = pin_fence("tx-full")
+    docker = FullDocker()
+    pg = FullPg()
+    runner = RestoreRunner(pg)
+    starts = []
+    real_docker_run = docker.run
+
+    def observed_docker_run(argv):
+        if argv and argv[0] == "start":
+            runner.events.append("production-start")
+        return real_docker_run(argv)
+
+    docker.run = observed_docker_run
+
+    def start_target():
+        starts.append(len(starts) + 1)
+        runner.events.append("target-start")
+
+    arguments = dict(
+        manifest_path=manifest,
+        authority_root=tmp,
+        archive_path=archive,
+        tx_id="tx-full",
+        docker=docker,
+        pg=pg,
+        fence_state=fence,
+        managed_dbs=["project"],
+        managed_roles=["mega2_app"],
+        maintenance_db="postgres",
+        unrelated_db="other",
+        mega2_root=mega2_root,
+        image_ids=dict(PIN_IMAGES),
+        manifest_document=manifest_doc(root, generation=3),
+        identity_document=identity,
+        source_identity=identity,
+        target={
+            "server_address": CLONE_ADDRESS,
+            "server_port": CLONE_PORT,
+            "database": "project",
+            "database_url_fd": 9,
+        },
+        target_server_address=CLONE_ADDRESS,
+        target_server_port=CLONE_PORT,
+        production_server_address=PRODUCTION_ADDRESS,
+        production_server_port=PRODUCTION_PORT,
+        expected_oracle={
+            "database_oid": 16391,
+            "schema_oid": 22001,
+            "embedded_oid": 22001,
+            "server_address": CLONE_ADDRESS,
+            "server_port": CLONE_PORT,
+            "family_required": True,
+        },
+        runner=runner,
+        plan=full_plan(),
+        transport=FullTransport(),
+        clone_work_root=str(root / "clone"),
+        existing_data=False,
+        confirm_destroy=True,
+        ready_interval=0,
+        start_target=start_target,
+    )
+    arguments.update(overrides)
+    if "pg" in overrides and "runner" not in overrides:
+        arguments["runner"] = RestoreRunner(arguments["pg"])
+    if "docker" in overrides:
+        docker = arguments["docker"]
+        real_docker_run = docker.run
+
+        def observed_override(argv):
+            if argv and argv[0] == "start":
+                arguments["runner"].events.append("production-start")
+            return real_docker_run(argv)
+
+        docker.run = observed_override
+    return arguments, arguments["docker"], arguments["pg"], arguments["runner"]
+
+
+def run_full_restore(tmp, **overrides):
+    arguments, docker, pg, runner = restore_arguments(tmp, **overrides)
+    return br.run_restore(**arguments), docker, pg, runner
+
+
+class FenceCleanupAndUnlockTests(unittest.TestCase):
+    def test_dl136_cleanup_is_idempotent_and_never_deletes_a_newer_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FullDocker()
+            fence = pin_fence("tx-residue")
+            br.tag_restore_containers(docker, fence, "tx-residue")
+            br.write_restore_rollback_compose(tmp, fence, "tx-residue")
+            recovery = Path(tmp) / "rollback-recovery-tx-residue.yml"
+            recovery.write_text("services: {}\n", encoding="utf-8")
+            br.open_restore_fence_state(tmp, fence)
+            removed = br.cleanup_fence_residue(docker, tmp, fence, "tx-residue")
+            self.assertTrue(removed["fence_state"])
+            self.assertEqual(len(removed["rollback_tags"]), 2)
+            self.assertEqual(
+                br.count_fence_residue(docker, tmp, "tx-residue", fence["rollback_tags"].values()),
+                {"fence_state": 0, "rollback_compose": 0, "rollback_recovery": 0, "rollback_tag": 0},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FullDocker()
+            fence_a = pin_fence("tx-A")
+            br.tag_restore_containers(docker, fence_a, "tx-A")
+            br.open_restore_fence_state(tmp, fence_a)
+            fence_b = pin_fence("tx-B")
+            br.write_private_file(br.restore_fence_state_path(tmp), json.dumps(fence_b), mode=0o600)
+            with self.assertRaises(br.BackupError) as mismatch:
+                br.cleanup_fence_residue(docker, tmp, fence_a, "tx-A")
+            self.assertEqual(mismatch.exception.code, "RESTORE_FENCE_TX_MISMATCH")
+            self.assertEqual(json.loads(br.restore_fence_state_path(tmp).read_text(encoding="utf-8"))["tx_id"], "tx-B")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FullDocker()
+            fence = pin_fence("tx-missing-tag")
+            br.tag_restore_containers(docker, fence, "tx-missing-tag")
+            br.open_restore_fence_state(tmp, fence)
+            docker.fail_second_rm_once = True
+            with self.assertRaises(br.BackupError):
+                br.cleanup_fence_residue(docker, tmp, fence, "tx-missing-tag")
+            removed = br.cleanup_fence_residue(docker, tmp, fence, "tx-missing-tag")
+            self.assertTrue(removed["fence_state"])
+            self.assertFalse(br.restore_fence_state_path(tmp).exists())
+
+    def test_dl136_public_and_internal_restore_missing_archive(self):
+        self.assertTrue(br.restore_cli_open())
+        self.assertIsNone(br.gate_refusal_code("restore"))
+        err = io.StringIO()
+        out = io.StringIO()
         code = br.restore_cli(
             ["--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"], out=out, err=err
         )
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_ARCHIVE_MISSING")
         self.assertEqual(out.getvalue(), "")
+        deploy = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(deploy), "--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(json.loads(proc.stderr)["error"]["code"], "RESTORE_ARCHIVE_MISSING")
+
+    def test_dl136_restore_entry_binds_the_confirmed_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_a = full_archive(Path(tmp) / "a.tar.gz")
+            archive_b = full_archive(Path(tmp) / "b.tar.gz")
+            err = io.StringIO()
+            code = br.restore_cli(
+                ["restore", "--confirm-destroy", str(archive_a)],
+                out=io.StringIO(), err=err,
+                drivers={"archive_path": archive_b, "confirm_destroy": True},
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_ARCHIVE_CONFLICT")
+            with mock.patch.object(br, "run_restore", return_value={"ok": True}) as run:
+                code = br.restore_cli(
+                    ["restore", "--confirm-destroy", str(archive_a)],
+                    out=io.StringIO(), err=io.StringIO(), drivers={"confirm_destroy": True},
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(run.call_args.kwargs["archive_path"], str(archive_a))
+            self.assertTrue(run.call_args.kwargs["confirm_destroy"])
+
+    def test_dl136_bound_archive_and_missing_production_fail_before_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(br.BackupError) as mismatch:
+                run_full_restore(tmp, identity_document=IDENTITY_WITHOUT_BINDING)
+            self.assertEqual(mismatch.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(br.BackupError) as missing:
+                run_full_restore(tmp, production_server_address=None, production_server_port=None)
+            self.assertEqual(missing.exception.code, br.PRODUCTION_REBIND_MISSING)
+            root = Path(tmp)
+            self.assertFalse((root / "restore-fence-state.json").exists())
+            self.assertFalse((root / "rollback-compose-tx-full.yml").exists())
+
+    def test_dl136_full_restore_promotes_payload_restores_acl_and_starts_production(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, docker, pg, runner = run_full_restore(tmp)
+            root = Path(tmp)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["final_rebind_missing"], 0)
+            self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
+            self.assertEqual(sorted(result["production_started"]), ["mega2-mega2-1", "mega2-rustfs"])
+            self.assertTrue(any(sql.startswith("GRANT CONNECT") for sql in pg.executed))
+            self.assertEqual(result["production_rebind"]["target_server_address"], PRODUCTION_ADDRESS)
+            self.assertEqual(result["rebind"]["target_server_address"], CLONE_ADDRESS)
+            rebind_events = [index for index, event in enumerate(runner.events) if event.startswith("rebind:")]
+            self.assertEqual(len(rebind_events), 2)
+            production_events = [index for index, event in enumerate(runner.events) if event == "production-start"]
+            self.assertEqual(len(production_events), 2)
+            self.assertGreater(min(production_events), max(rebind_events))
+            self.assertTrue(all(call[call.index("--database-url-fd") + 1] == "0" for call in runner.calls if "--database-url-fd" in call))
+            self.assertEqual(result["commit"]["generation"], 4)
+            self.assertFalse((root / "restore-fence-state.json").exists())
+            self.assertFalse((root / "rollback-compose-tx-full.yml").exists())
+            self.assertFalse((root / ".restore-previous-var-lib-mega2-tx-full").exists())
+            self.assertIn("pull_policy: never", (root / "pinned-images-override.yml").read_text(encoding="utf-8"))
+            self.assertEqual(docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+            self.assertEqual(docker.containers["mega2-rustfs"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+            resumed, docker, pg, runner = run_full_restore(tmp, resume=True, docker=docker, pg=pg, runner=runner)
+            self.assertTrue(resumed["ok"])
+            self.assertTrue(resumed["resumed_cleanup"])
+            self.assertEqual(resumed["commit"]["generation"], 4)
+            self.assertFalse((root / "promotable").exists())
+
+    def test_dl136_initially_revoked_connect_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = json.loads(json.dumps(PIN_LOCK))
+            lock["preimage"]["project"]["public_connect"] = False
+            fence = br.restore_fence_document(
+                "tx-full",
+                [
+                    container_doc("mega2-mega2-1", PIN_IMAGES["mega2"], service="mega2"),
+                    container_doc("mega2-rustfs", PIN_IMAGES["rustfs"], service="rustfs"),
+                ],
+                lock,
+                expected_services=["mega2-mega2-1", "mega2-rustfs"],
+            )
+            result, docker, pg, runner = run_full_restore(tmp, fence_state=fence)
+            self.assertTrue(result["ok"])
+            self.assertFalse(any(sql.startswith("GRANT CONNECT") for sql in pg.executed))
+            self.assertTrue(any(sql.startswith("REVOKE CONNECT") for sql in pg.executed))
+
+    def test_dl136_post_drain_clone_failure_recovers_old_generation(self):
+        class BrokenTransport(FullTransport):
+            def __call__(self, method, url, headers, body):
+                return {"status": 500, "body": b"failure"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FullDocker()
+            pg = FullPg()
+            runner = RestoreRunner(pg)
+            with self.assertRaises(br.BackupError):
+                run_full_restore(tmp, docker=docker, pg=pg, runner=runner, transport=BrokenTransport())
+            root = Path(tmp)
+            self.assertTrue((root / "restore-fence-state.json").exists())
+            self.assertTrue((root / "rollback-compose-tx-full.yml").exists())
+            self.assertTrue(any(sql.startswith("GRANT CONNECT") for sql in pg.executed))
+            self.assertTrue(docker.containers["mega2-mega2-1"]["State"]["Running"])
+            self.assertTrue(docker.containers["mega2-rustfs"]["State"]["Running"])
+            self.assertEqual(pg.server_address, PRODUCTION_ADDRESS)
+            self.assertEqual(pg.server_port, PRODUCTION_PORT)
+            self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"old-pgdata")
+
+    def test_dl136_open_entry_still_needs_drivers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = full_archive(Path(tmp) / "restore.tar.gz")
+            err = io.StringIO()
+            code = br.restore_cli(["--confirm-destroy", str(archive)], out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_DRIVERS_REQUIRED")
+
+    def test_dl136_confirm_destroy_file_e2e_with_injected_drivers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arguments, docker, pg, runner = restore_arguments(tmp)
+            archive = arguments["archive_path"]
+            drivers = dict(arguments)
+            drivers.pop("archive_path")
+            drivers.pop("confirm_destroy")
+            out = io.StringIO()
+            err = io.StringIO()
+            code = br.restore_cli(
+                ["restore", "--confirm-destroy", str(archive)],
+                out=out, err=err, drivers=drivers,
+            )
+            self.assertEqual(code, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["commit"]["generation"], 4)
+            self.assertEqual((Path(tmp) / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
+
+    def test_dl136_drain_failure_recovers_connect_and_running_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pg = FullPg()
+            pg.prepared_pending = 1
+            docker = FullDocker()
+            with self.assertRaises(br.BackupError) as caught:
+                run_full_restore(tmp, docker=docker, pg=pg)
+            self.assertEqual(caught.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+            self.assertTrue(any(sql.startswith("GRANT CONNECT") for sql in pg.executed))
+            self.assertTrue(docker.containers["mega2-mega2-1"]["State"]["Running"])
+            self.assertTrue(docker.containers["mega2-rustfs"]["State"]["Running"])
+            self.assertEqual(
+                docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"]["Name"],
+                "unless-stopped",
+            )
+
+    def test_dl136_promotion_journal_retry_restores_old_payload_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_promote = br._promote_verified_payload
+
+            def promote_then_die(*args, **kwargs):
+                real_promote(*args, **kwargs)
+                raise br.BackupError("RESTORE_FAILED", "simulated hard kill after promotion")
+
+            with mock.patch.object(br, "_promote_verified_payload", promote_then_die), \
+                    mock.patch.object(br, "_restore_payload_backup", return_value=False), \
+                    mock.patch.object(br, "cutover_failure_recovery", return_value={}), \
+                    mock.patch.object(br, "_restore_must_roll_forward", return_value=False):
+                with self.assertRaises(br.BackupError):
+                    run_full_restore(tmp)
+            root = Path(tmp)
+            self.assertTrue((root / ".restore-previous-var-lib-mega2-tx-full").exists())
+            self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
+            result, docker, pg, runner = run_full_restore(tmp)
+            self.assertTrue(result["ok"])
+            self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
+            self.assertEqual(result["commit"]["generation"], 4)
+
+    def test_dl136_promotion_sync_failure_without_live_payload_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_promote = br._promote_verified_payload
+
+            def promote_then_fail_sync(*args, **kwargs):
+                real_promote(*args, **kwargs)
+                raise br.BackupError("RESTORE_FAILED", "simulated parent sync failure after promotion")
+
+            arguments, docker, pg, runner = restore_arguments(tmp)
+            live = Path(tmp) / "var-lib-mega2"
+            if live.exists():
+                shutil.rmtree(live)
+            with mock.patch.object(br, "_promote_verified_payload", promote_then_fail_sync):
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_restore(**arguments)
+            self.assertEqual(caught.exception.code, "RESTORE_FAILED")
+            self.assertFalse((live / "db" / "pgdata.bin").exists())
+            self.assertTrue(docker.containers["mega2-mega2-1"]["State"]["Running"])
+            self.assertTrue(docker.containers["mega2-rustfs"]["State"]["Running"])
+            self.assertEqual(pg.server_address, PRODUCTION_ADDRESS)
+            self.assertEqual(pg.server_port, PRODUCTION_PORT)
+
+    def test_dl136_generation_plus_one_rolls_forward_without_old_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_commit = br.commit_restore_cutover
+
+            def commit_then_fail(*args, **kwargs):
+                real_commit(*args, **kwargs)
+                raise br.BackupError("RESTORE_FAILED", "simulated failure after generation+1")
+
+            with mock.patch.object(br, "commit_restore_cutover", commit_then_fail):
+                with self.assertRaises(br.BackupError):
+                    run_full_restore(tmp)
+            root = Path(tmp)
+            document = json.loads((root / "deployment-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(int(document["generation"]), 4)
+            self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
+            self.assertNotEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"old-pgdata")
+
+    def test_dl136_two_database_oracle_is_checked_before_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pg = FullPg(oids={"project": 16391, "analytics": 16392})
+            expected = {
+                "project": {
+                    "database_oid": 16391,
+                    "schema_oid": 22001,
+                    "embedded_oid": 22001,
+                    "server_address": CLONE_ADDRESS,
+                    "server_port": CLONE_PORT,
+                    "family_required": True,
+                },
+                "analytics": {
+                    "database_oid": 16392,
+                    "schema_oid": 22001,
+                    "embedded_oid": 22001,
+                    "server_address": CLONE_ADDRESS,
+                    "server_port": CLONE_PORT,
+                    "family_required": True,
+                },
+            }
+            result, docker, pg, runner = run_full_restore(
+                tmp,
+                identity=IDENTITY_TWO_DB,
+                identity_document=IDENTITY_TWO_DB,
+                source_identity=IDENTITY_TWO_DB,
+                expected_oracle=expected,
+                pg=pg,
+                managed_dbs=["project", "analytics"],
+                fence_state=br.restore_fence_document(
+                    "tx-full",
+                    [
+                        container_doc("mega2-mega2-1", PIN_IMAGES["mega2"], service="mega2"),
+                        container_doc("mega2-rustfs", PIN_IMAGES["rustfs"], service="rustfs"),
+                    ],
+                    {
+                        "apply_order": ["project", "analytics"],
+                        "preimage": {
+                            "project": {"public_connect": True},
+                            "analytics": {"public_connect": True},
+                        },
+                    },
+                    expected_services=["mega2-mega2-1", "mega2-rustfs"],
+                ),
+            )
+            self.assertTrue(result["ok"])
+            self.assertIn("project", pg.queried_databases)
+            self.assertIn("analytics", pg.queried_databases)
+
+    def test_dl136_production_recreates_restored_images_and_restart_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FullDocker(images=OLD_IMAGES)
+            docker.pinned_images = dict(RESTORED_IMAGES)
+            fence = br.restore_fence_document(
+                "tx-full",
+                [
+                    container_doc("mega2-mega2-1", OLD_IMAGES["mega2"], service="mega2"),
+                    container_doc("mega2-rustfs", OLD_IMAGES["rustfs"], service="rustfs"),
+                ],
+                PIN_LOCK,
+                expected_services=["mega2-mega2-1", "mega2-rustfs"],
+            )
+            result, docker, pg, runner = run_full_restore(
+                tmp, docker=docker, fence_state=fence, image_ids=dict(RESTORED_IMAGES),
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(docker.containers["mega2-mega2-1"]["Image"], RESTORED_IMAGES["mega2"])
+            self.assertEqual(docker.containers["mega2-rustfs"]["Image"], RESTORED_IMAGES["rustfs"])
+            self.assertEqual(docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+            self.assertTrue(any("--force-recreate" in call for call in docker.calls if call and call[0] == "compose"))
+
+    def test_dl136_admitted_archive_swap_is_refused_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_a = full_archive(Path(tmp) / "a.tar.gz")
+            archive_b = full_archive(Path(tmp) / "b.tar.gz", identity=IDENTITY_WITHOUT_BINDING)
+            admitted = br.archive_preflight(archive_a)
+            with self.assertRaises(br.BackupError) as caught:
+                br.extract_promotable(archive_b, tmp, admitted=admitted)
+            self.assertEqual(caught.exception.code, "ARCHIVE_IDENTITY_CHANGED")

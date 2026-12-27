@@ -736,7 +736,7 @@ class VerifyCloneTests(unittest.TestCase):
                 "GRANT CONNECT ON DATABASE project TO PUBLIC",
             ])
             self.assertTrue(any(call[0] == "compose" and "up" in call for call in docker.calls))
-            self.assertFalse(br.RESTORE_CLI_OPEN)
+            self.assertTrue(br.RESTORE_CLI_OPEN)
 
 class Dl135Tests(unittest.TestCase):
     def test_dl135_missing_rollback_image_reports_rollback_image_missing(self):

@@ -3537,6 +3537,8 @@ def main(argv):
             return cli_main(argv[1:])
         finally:
             _INSTALLER_ENTRY.reset(token)
+    if command == "restore":
+        return _lifecycle_route(argv, stage=None, err=sys.stderr, stdout=sys.stdout)
     if command == "image-check":
         return _unknown_deferred_command(command)
     if command in ("status", "authority"):
@@ -3690,7 +3692,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115})
+DELIVERED_CLOSURES = frozenset({131, 115, 136})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3945,13 +3947,29 @@ def _parse_lifecycle(args):
         return ("BACKUP_NOT_YET_ENABLED", None)
     if head == "restore":
         seen_confirm = False
-        for token in rest:
+        seen_archive = False
+        index = 0
+        while index < len(rest):
+            token = rest[index]
             if token == "--confirm-destroy":
                 if seen_confirm:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_confirm = True
-            else:
+                index += 1
+            elif token == "--target-server-address":
+                if index + 1 >= len(rest) or not rest[index + 1] or rest[index + 1].startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option requires a value."))
+                index += 2
+            elif token.startswith("-"):
                 return (None, _unregistered(token))
+            else:
+                if seen_archive:
+                    return (None, ("UNKNOWN_SUBCOMMAND", "The restore subcommand is not registered."))
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
+                seen_archive = True
+                index += 1
+        # DL-136 is the first public `restore --confirm-destroy` dispatch.
         return ("RESTORE_NOT_YET_ENABLED" if seen_confirm else None, None)
     if head == "update":
         seen_check = False
@@ -3968,8 +3986,6 @@ def _parse_lifecycle(args):
             return (None, ("UNKNOWN_SUBCOMMAND", "migrate requires a registered subcommand."))
         subcommand = rest[0]
         if subcommand not in MIGRATE_FLAGS:
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
             return (None, _unregistered(subcommand))
         allowed = MIGRATE_FLAGS[subcommand]
         seen = {}
@@ -4044,7 +4060,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED"):
+        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED"):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -4588,9 +4604,22 @@ def _backup_lifecycle_handler(args, err, stdout=None):
 
 
 LIFECYCLE_HANDLERS["BACKUP_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+def _restore_lifecycle_handler(args, err, stdout=None):
+    """Lifecycle handler for the opened public restore gate (DL-136)."""
+    if __package__:
+        from . import backup_restore
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import backup_restore
+    return int(backup_restore.restore_cli(list(args), out=stdout, err=err) or 0)
+
+
 LIFECYCLE_HANDLERS["BACKUP_VERIFY_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 
 
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -4618,8 +4647,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         if life and life[0] in LIFECYCLE_COMMANDS:
             return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out)
 
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:
             return err_rc
@@ -5092,7 +5119,7 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "0960e1429c5dee83f43e814a30003c4f00c8c5c84a590097b087aac1e05c99a2"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "d6761f0fd093f26651d1da283e1f21fab675e58eee1e77034b60b46dfdf26596"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -20735,6 +20762,1018 @@ def roll_forward_manifest_commit(manifest_path, *, dir_sync=None, tx_id=None, ca
         manifest_path, dir_sync=dir_sync, tx_id=tx_id, candidate_sha256=candidate_sha256,
     )
 
+
+
+PRODUCTION_REBIND_MISSING = "PRODUCTION_REBIND_MISSING"
+
+
+PAYLOAD_PROGRESS_NAME = ".restore-payload-progress.json"
+
+
+RUN_PROGRESS_NAME = ".restore-run-progress.json"
+
+
+PROMOTABLE_OWNER_NAME = ".restore-owner"
+
+
+class LiveDocker:
+    """Host `docker` CLI driver used when a live deployment is present."""
+
+    def run(self, argv):
+        completed = subprocess.run(
+            ["docker", *[str(part) for part in argv]],
+            capture_output=True,
+            text=True,
+        )
+        return completed.returncode, completed.stdout, completed.stderr
+
+
+class LivePg:
+    """Minimal `psql` driver for a live restore when connection env is present."""
+
+    def __init__(self, *, host, port, user, database="postgres"):
+        self.host = host
+        self.port = str(port)
+        self.user = user
+        self.database = database
+
+    def _psql(self, sql, params, *, tuples_only):
+        rendered = sql
+        for value in params:
+            if isinstance(value, (list, tuple)):
+                literal = "ARRAY[%s]" % ",".join("'%s'" % str(item).replace("'", "''") for item in value)
+            elif value is None:
+                literal = "NULL"
+            elif isinstance(value, (int, float)):
+                literal = str(value)
+            else:
+                literal = "'%s'" % str(value).replace("'", "''")
+            rendered = rendered.replace("%s", literal, 1)
+        argv = [
+            "psql", "-h", self.host, "-p", self.port, "-U", self.user, "-d", self.database,
+            "-v", "ON_ERROR_STOP=1", "-X",
+        ]
+        if tuples_only:
+            argv.extend(["-A", "-t", "-F", "\t"])
+        argv.extend(["-c", rendered])
+        completed = subprocess.run(argv, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise BackupError("EXTERNAL_PG_CONTROL_UNREACHABLE", completed.stderr.strip() or "psql failed")
+        return completed.stdout
+
+    def query(self, sql, params=()):
+        text = self._psql(sql, params, tuples_only=True)
+        rows = []
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            rows.append({"value": line, "ok": line.strip() in ("t", "true", "1"), "pending": line.strip()})
+        return rows
+
+    def execute(self, sql, params=()):
+        self._psql(sql, params, tuples_only=False)
+        return 1
+
+    def control_connect(self, maintenance_db):
+        probe = LivePg(host=self.host, port=self.port, user=self.user, database=maintenance_db)
+        probe.query("SELECT 1 AS ok", ())
+        return True
+
+
+def default_restore_drivers():
+    """Load live restore drivers only when a deployment manifest is present.
+
+    Isolated tests inject docker/pg/runner/plan/transport. A public restore
+    against a missing deployment returns `None` so the entry can refuse with
+    `RESTORE_DRIVERS_REQUIRED` after the archive existence check. Live PG
+    wiring requires `MEGA2_PG_HOST`, `MEGA2_PG_PORT` and `MEGA2_PG_USER`.
+    """
+    root = os.environ.get("MEGA2_AUTHORITY_ROOT") or os.environ.get("MEGA2_DEPLOY_DIR")
+    if not root:
+        return None
+    authority_root = Path(root).expanduser()
+    manifest_path = authority_root / "deployment-manifest.json"
+    if not manifest_path.is_file():
+        return None
+    host = os.environ.get("MEGA2_PG_HOST")
+    port = os.environ.get("MEGA2_PG_PORT")
+    user = os.environ.get("MEGA2_PG_USER")
+    if not host or not port or not user:
+        return None
+    document = _manifest_module().load_manifest(manifest_path)
+    docker = LiveDocker()
+    pg = LivePg(host=host, port=port, user=user, database=os.environ.get("MEGA2_PG_DATABASE") or "postgres")
+    project = (document or {}).get("project") or "mega2"
+    rc, out, err = docker.run([
+        "ps", "-a", "--filter", "label=com.docker.compose.project=%s" % project, "--format", "{{.Names}}",
+    ])
+    if rc != 0:
+        raise BackupError("RESTORE_DRIVERS_REQUIRED", "cannot list live restore containers: %s" % (err or out).strip())
+    containers = []
+    for name in [line.strip() for line in out.splitlines() if line.strip()]:
+        inspected = _inspect_restore_container(docker, name)
+        containers.append(inspected)
+    if not containers:
+        raise BackupError("RESTORE_DRIVERS_REQUIRED", "live restore found no compose containers")
+    managed_dbs = [item.strip() for item in (os.environ.get("MEGA2_RESTORE_DATABASES") or "project").split(",") if item.strip()]
+    managed_roles = [item.strip() for item in (os.environ.get("MEGA2_RESTORE_ROLES") or user).split(",") if item.strip()]
+    lock_state = capture_pg_lock_preimage(pg, managed_dbs, managed_dbs, maintenance_db=os.environ.get("MEGA2_PG_MAINTENANCE") or "postgres")
+    fence = restore_fence_document(
+        os.environ.get("MEGA2_RESTORE_TX") or ("tx-live-%s" % os.getpid()),
+        containers,
+        lock_state,
+        expected_services=[service_snapshot(item)["name"] for item in containers],
+    )
+    image_ids = {}
+    for raw in containers:
+        snapshot = service_snapshot(raw)
+        service = ((raw.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service") or snapshot["name"]
+        image_ids[service] = snapshot["image_id"]
+    return {
+        "manifest_path": str(manifest_path),
+        "authority_root": str(authority_root),
+        "tx_id": fence["tx_id"],
+        "docker": docker,
+        "pg": pg,
+        "fence_state": fence,
+        "managed_dbs": managed_dbs,
+        "managed_roles": managed_roles,
+        "maintenance_db": os.environ.get("MEGA2_PG_MAINTENANCE") or "postgres",
+        "unrelated_db": os.environ.get("MEGA2_RESTORE_UNRELATED_DB") or "other",
+        "mega2_root": str(authority_root / "var-lib-mega2"),
+        "image_ids": image_ids,
+        "manifest_document": document,
+        "production_server_address": os.environ.get("MEGA2_PRODUCTION_ADDRESS"),
+        "production_server_port": os.environ.get("MEGA2_PRODUCTION_PORT"),
+        "target_server_address": os.environ.get("MEGA2_CLONE_ADDRESS") or "127.0.0.1",
+        "target_server_port": os.environ.get("MEGA2_CLONE_PORT") or "15432",
+        "existing_data": True,
+        "project": project,
+        "runner": LiveDocker(),
+    }
+
+
+def _payload_progress_path(authority_root):
+    return Path(authority_root) / PAYLOAD_PROGRESS_NAME
+
+
+def _run_progress_path(authority_root):
+    return Path(authority_root) / RUN_PROGRESS_NAME
+
+
+def _read_json_file(path):
+    path = Path(path)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("CUTOVER_PROGRESS_CORRUPT", "restore progress is unreadable: %s" % exc)
+    if not isinstance(document, dict):
+        raise BackupError("CUTOVER_PROGRESS_CORRUPT", "restore progress must be an object")
+    return document
+
+
+def _write_json_file(path, document):
+    write_private_file(path, json.dumps(document, sort_keys=True, indent=2) + "\n")
+
+
+def _payload_backup_path(authority_root, tx_id):
+    return Path(authority_root) / (".restore-previous-var-lib-mega2-%s" % tx_id)
+
+
+def _disk_generation(manifest_path):
+    document = _manifest_module().load_manifest(manifest_path)
+    return int(_manifest_module().current_generation(document))
+
+
+def cleanup_fence_residue(docker, authority_root, fence_state, tx_id):
+    """Idempotently remove one transaction's fence, never a newer fence."""
+    lock_path = Path(authority_root) / CUTOVER_LOCK_NAME
+    lock = open(lock_path, "a+", encoding="utf-8")
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+        removed = {
+            "rollback_tags": [],
+            "rollback_compose": False,
+            "fence_state": False,
+            "rollback_recovery": False,
+        }
+        for service, tag in sorted((stored.get("rollback_tags") or {}).items()):
+            rc, out, err = docker.run(["image", "rm", tag])
+            if rc != 0:
+                detail = (err or out or "").strip()
+                if not re.search(r"no such image|image[^\n]*not found", detail, re.IGNORECASE):
+                    raise BackupError("ROLLBACK_TAG_CLEANUP_FAILED", "cannot drop rollback tag %s: %s" % (tag, detail))
+                continue
+            removed["rollback_tags"].append(tag)
+        compose = rollback_compose_path(authority_root, tx_id)
+        if compose.exists():
+            compose.unlink()
+            removed["rollback_compose"] = True
+        recovery = Path(authority_root) / ("%s%s.yml" % (ROLLBACK_RECOVERY_PREFIX, tx_id))
+        if recovery.exists():
+            recovery.unlink()
+            removed["rollback_recovery"] = True
+        _fsync_directory(authority_root)
+        current = read_restore_fence_state(authority_root)
+        if current.get("tx_id") != tx_id:
+            raise BackupError("RESTORE_FENCE_TX_MISMATCH", "refusing to clean another transaction's fence")
+        fence = restore_fence_state_path(authority_root)
+        if fence.exists():
+            fence.unlink()
+            removed["fence_state"] = True
+        _fsync_directory(authority_root)
+        return removed
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def count_fence_residue(docker, authority_root, tx_id, rollback_tags=()):
+    """Leftovers after a cutover: fence record, rollback file, recovery file, tags."""
+    residue = {
+        "fence_state": int(restore_fence_state_path(authority_root).exists()),
+        "rollback_compose": int(rollback_compose_path(authority_root, tx_id).exists()),
+        "rollback_recovery": int(
+            (Path(authority_root) / ("%s%s.yml" % (ROLLBACK_RECOVERY_PREFIX, tx_id))).exists()
+        ),
+        "rollback_tag": 0,
+    }
+    for tag in rollback_tags:
+        rc, out, err = docker.run(["image", "inspect", tag])
+        if rc == 0:
+            residue["rollback_tag"] += 1
+    return residue
+
+
+def final_production_rebind(
+    runner,
+    identity_document,
+    target,
+    *,
+    target_server_address,
+    target_server_port=None,
+    image=None,
+):
+    """The last rebind before production `mega2` starts on its official address."""
+    return restore_identity_rebind(
+        runner,
+        identity_document,
+        target,
+        target_server_address=target_server_address,
+        target_server_port=target_server_port,
+        image=image,
+        phase=PRODUCTION_REBIND_PHASE,
+    )
+
+
+def assert_final_production_rebind(identity_document, final_result, *, target_server_address=None, target_server_port=None):
+    """Require official-address production evidence for every bound restore."""
+    if not (identity_document or {}).get("has_mst2_physical_identity_binding"):
+        return True
+    if not isinstance(final_result, dict) or final_result.get("phase") != PRODUCTION_REBIND_PHASE or not final_result.get("rebound"):
+        raise BackupError(PRODUCTION_REBIND_MISSING, "production mega2 would start without the final official-address rebind")
+    if target_server_address is not None and final_result.get("target_server_address") != target_server_address:
+        raise BackupError(PRODUCTION_REBIND_MISSING, "production rebind used the wrong server address")
+    if target_server_port is not None and int(final_result.get("target_server_port") or 0) != int(target_server_port):
+        raise BackupError(PRODUCTION_REBIND_MISSING, "production rebind used the wrong server port")
+    return True
+
+
+def _verify_production_oracles(pg, identity, expected_oracle, *, server_address, server_port):
+    databases = sorted((identity.get("databases") or {}).keys())
+    if not databases:
+        raise BackupError("PG_IDENTITY_EMPTY", "bound archive names no database")
+    reports = {}
+    for name in databases:
+        expected = _expected_oracle_for(expected_oracle, name, databases)
+        expected["server_address"] = server_address
+        expected["server_port"] = int(server_port)
+        reports[name] = verify_identity_rebind_persisted(pg, name, expected=expected)
+    return reports
+
+
+def _promote_verified_payload(authority_root, mega2_root, tx_id, *, source_generation=None):
+    source = promotable_root(authority_root) / "var-lib-mega2"
+    target = Path(mega2_root)
+    if not source.is_dir() or source.is_symlink():
+        raise BackupError("RESTORE_PAYLOAD_MISSING", "verified promotable payload is missing")
+    backup = _payload_backup_path(authority_root, tx_id)
+    if backup.exists() or backup.is_symlink():
+        raise BackupError("RESTORE_PAYLOAD_CONFLICT", "previous payload backup already exists")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    had_live_payload = target.exists() or target.is_symlink()
+    progress = {
+        "tx_id": tx_id,
+        "phase": "promoting",
+        "source_generation": source_generation,
+        "target": str(target),
+        "backup": str(backup),
+        "had_live_payload": had_live_payload,
+    }
+    _write_json_file(_payload_progress_path(authority_root), progress)
+    _fsync_directory(authority_root)
+    if target.exists() or target.is_symlink():
+        os.replace(target, backup)
+        _fsync_directory(target.parent)
+        _fsync_directory(authority_root)
+        progress["phase"] = "promoting_backup"
+        _write_json_file(_payload_progress_path(authority_root), progress)
+    os.replace(source, target)
+    _fsync_directory(target.parent)
+    _fsync_directory(authority_root)
+    progress["phase"] = "promoted"
+    _write_json_file(_payload_progress_path(authority_root), progress)
+    return {"target": target, "backup": backup}
+
+
+def _restore_payload_backup(authority_root, mega2_root, tx_id):
+    backup = _payload_backup_path(authority_root, tx_id)
+    target = Path(mega2_root)
+    progress = _read_json_file(_payload_progress_path(authority_root)) or {"tx_id": tx_id}
+    if backup.exists():
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        os.replace(backup, target)
+        _fsync_directory(target.parent)
+        _fsync_directory(authority_root)
+        progress["phase"] = "rolled_back"
+        _write_json_file(_payload_progress_path(authority_root), progress)
+        return True
+    if progress.get("tx_id") == tx_id and progress.get("had_live_payload") is False:
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            _fsync_directory(target.parent)
+            _fsync_directory(authority_root)
+        progress["phase"] = "rolled_back"
+        _write_json_file(_payload_progress_path(authority_root), progress)
+        return True
+    return False
+
+
+def _restore_must_roll_forward(authority_root, manifest_path, tx_id):
+    progress = _read_cutover_progress(authority_root)
+    payload = _read_json_file(_payload_progress_path(authority_root))
+    run = _read_json_file(_run_progress_path(authority_root))
+    disk = _disk_generation(manifest_path)
+    if progress and progress.get("tx_id") == tx_id:
+        if progress.get("phase") in ("manifest", "signed", "tagged", "override", "done"):
+            return True
+        if disk == int(progress.get("to_generation") or -1):
+            return True
+        if _manifest_module().pending_sync(manifest_path):
+            return True
+    if payload and payload.get("tx_id") == tx_id and payload.get("phase") in ("promoted", "promoting", "promoting_backup"):
+        source = payload.get("source_generation")
+        if source is not None and disk != int(source):
+            return True
+    if run and run.get("tx_id") == tx_id:
+        source = run.get("source_generation")
+        if source is not None and disk == int(source) + 1:
+            return True
+    return False
+
+
+def _reconcile_restore_retry(authority_root, manifest_path, mega2_root, tx_id, *, dir_sync=None):
+    """Repair interrupted promotion or generation+1 before admission or rollback."""
+    if _manifest_module().pending_sync(manifest_path):
+        progress = _read_cutover_progress(authority_root)
+        if progress and progress.get("tx_id") == tx_id:
+            roll_forward_manifest_commit(manifest_path, dir_sync=dir_sync, tx_id=tx_id)
+    if _restore_must_roll_forward(authority_root, manifest_path, tx_id):
+        return "roll_forward"
+    backup = _payload_backup_path(authority_root, tx_id)
+    payload = _read_json_file(_payload_progress_path(authority_root))
+    if backup.exists() or (payload and payload.get("tx_id") == tx_id and payload.get("phase") in ("promoting", "promoting_backup", "promoted")):
+        source = None if not payload else payload.get("source_generation")
+        disk = _disk_generation(manifest_path)
+        if source is None or disk == int(source):
+            _restore_payload_backup(authority_root, mega2_root, tx_id)
+            return "rolled_back"
+    return "clean"
+
+
+def _promotable_owner(authority_root):
+    owner = promotable_root(authority_root) / PROMOTABLE_OWNER_NAME
+    if owner.is_file() and not owner.is_symlink():
+        return owner.read_text(encoding="utf-8").strip()
+    return None
+
+
+def _quarantine_same_tx_promotable(authority_root, tx_id):
+    root = promotable_root(authority_root)
+    if not _promotable_has_residue(root):
+        return None
+    owner = _promotable_owner(authority_root)
+    fence_tx = None
+    if restore_fence_state_path(authority_root).exists():
+        fence_tx = read_restore_fence_state(authority_root).get("tx_id")
+    if owner not in (None, tx_id) and fence_tx not in (None, tx_id):
+        raise BackupError("STAGING_RESIDUE", "promotable already holds another transaction's staging attempt")
+    if owner == tx_id or fence_tx == tx_id:
+        return quarantine_failed_promotable(authority_root, tx_id)
+    raise BackupError("STAGING_RESIDUE", "promotable already holds a previous staging attempt")
+
+
+def _cleanup_owned_promotable(authority_root, tx_id):
+    lock_path = Path(authority_root) / CUTOVER_LOCK_NAME
+    lock = open(lock_path, "a+", encoding="utf-8")
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        if restore_fence_state_path(authority_root).exists():
+            stored = read_restore_fence_state(authority_root)
+            if stored.get("tx_id") != tx_id:
+                raise BackupError("RESTORE_FENCE_TX_MISMATCH", "refusing to clean another transaction's promotable tree")
+        owner = _promotable_owner(authority_root)
+        root = promotable_root(authority_root)
+        if root.exists():
+            if owner not in (None, tx_id):
+                raise BackupError("STAGING_RESIDUE", "promotable belongs to another transaction")
+            shutil.rmtree(root)
+            _fsync_directory(authority_root)
+        return True
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def _find_production_compose(authority_root, compose_file=None):
+    if compose_file:
+        path = Path(compose_file)
+        if path.is_file():
+            return path
+    for name in ("deploy-local.compose.yml", "docker-compose.yml", "compose.yml"):
+        path = Path(authority_root) / name
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
+
+
+def _recreate_production_from_pinned(docker, authority_root, fence_state, image_ids, *, project="mega2", compose_file=None):
+    override = Path(authority_root) / PINNED_OVERRIDE_NAME
+    if not override.is_file():
+        raise BackupError("PINNED_OVERRIDE_MISSING", "production recreate requires pinned-images-override.yml")
+    compose = _find_production_compose(authority_root, compose_file)
+    mapping = _cutover_service_map(fence_state)
+    recreated = []
+    for name in _present_services(fence_state):
+        service = mapping[name]
+        recorded = (image_ids or {}).get(service)
+        if not recorded:
+            raise BackupError("SHARED_LATEST_MUTATION", "production recreate requires a fixed image id for %s" % service)
+        argv = ["compose"]
+        if compose is not None:
+            argv.extend(["-f", str(compose)])
+        argv.extend(["-f", str(override), "-p", project, "up", "--no-start", "--force-recreate", "--pull", "never", service])
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise BackupError("PRODUCTION_RECREATE_FAILED", "compose recreate failed for %s: %s" % (name, (err or out or "").strip()))
+        verify_container_image(docker, name, recorded)
+        recreated.append(name)
+    return recreated
+
+
+def _restore_production_restart_policies(docker, fence_state):
+    present = list(_present_services(fence_state))
+    limits = dict(fence_state.get("restart_retry_limits") or {})
+    policies = {}
+    retries = {}
+    for name in present:
+        policy = fence_state["services"][name]["restart_policy"] or "no"
+        retry = limits.get(name)
+        rc, out, err = docker.run(["update", "--restart=%s" % _restart_update_arg(policy, retry), name])
+        if rc != 0:
+            raise BackupError(
+                "ROLLBACK_RESTART_POLICY_FAILED",
+                "restart policy restore failed for %s: %s" % (name, (err or "").strip()),
+            )
+        policies[name] = policy
+        retries[name] = retry
+    return {"restart_policies": policies, "max_retry_counts": retries}
+
+
+def _start_production_services(docker, fence_state, image_ids=None):
+    started = []
+    mapping = dict(fence_state.get("compose_services") or {})
+    for name in _present_services(fence_state):
+        snapshot = fence_state["services"][name]
+        if not snapshot.get("running"):
+            continue
+        rc, out, err = docker.run(["start", name])
+        if rc != 0:
+            raise BackupError("PRODUCTION_START_FAILED", "cannot start %s: %s" % (name, (err or "").strip()))
+        raw = _inspect_restore_container(docker, name)
+        current = service_snapshot(raw)
+        if not current.get("running"):
+            raise BackupError("PRODUCTION_START_FAILED", "%s is not running after start" % name)
+        if current.get("restart_policy") != (snapshot.get("restart_policy") or "no"):
+            raise BackupError("PRODUCTION_START_FAILED", "%s restart policy was not restored" % name)
+        service = mapping.get(name) or name
+        wanted = (image_ids or {}).get(service)
+        if wanted and current.get("image_id") != wanted:
+            raise BackupError("PRODUCTION_START_FAILED", "%s is not running the restored image" % name)
+        started.append(name)
+    return started
+
+
+def _restore_image(image_ids):
+    images = dict(image_ids or {})
+    return images.get("mega2") or next(iter(images.values()), None)
+
+
+def _rebind_official_before_recovery(
+    runner, pg, identity, target, *, production_server_address, production_server_port, image, expected_oracle,
+):
+    final = final_production_rebind(
+        runner,
+        identity,
+        target,
+        target_server_address=production_server_address,
+        target_server_port=production_server_port,
+        image=image,
+    )
+    reports = _verify_production_oracles(
+        pg, identity, expected_oracle,
+        server_address=production_server_address,
+        server_port=production_server_port,
+    )
+    assert_final_production_rebind(
+        identity, final,
+        target_server_address=production_server_address,
+        target_server_port=production_server_port,
+    )
+    return final, reports
+
+
+def _require_resume_evidence(run, *, archive_sha256, production_server_address, production_server_port):
+    if not isinstance(run, dict):
+        raise BackupError("RESTORE_EVIDENCE_MISSING", "completed restore has no durable production evidence")
+    if run.get("archive_sha256") != archive_sha256:
+        raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume archive digest differs from the completed restore")
+    if production_server_address is not None and run.get("production_server_address") != production_server_address:
+        raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume official endpoint differs from the completed restore")
+    if production_server_port is not None and int(run.get("production_server_port") or 0) != int(production_server_port):
+        raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume official port differs from the completed restore")
+    if run.get("needs_rebind") and not run.get("final_rebind"):
+        raise BackupError(PRODUCTION_REBIND_MISSING, "completed restore has no official-address readback")
+    return True
+
+
+def _finish_committed_restore(
+    docker, pg, authority_root, document, tx_id, *,
+    maintenance_db, image_ids, project, compose_file, fence_state,
+):
+    _recreate_production_from_pinned(
+        docker, authority_root, document, image_ids, project=project, compose_file=compose_file,
+    )
+    _restore_production_restart_policies(docker, document)
+    acl = restore_external_pg_lock_state(
+        pg, document.get("external_pg_lock_state") or {}, maintenance_db=maintenance_db,
+    )
+    production_started = _start_production_services(docker, document, image_ids=image_ids)
+    cleanup = cleanup_fence_residue(docker, authority_root, document, tx_id)
+    backup = _payload_backup_path(authority_root, tx_id)
+    if backup.exists():
+        shutil.rmtree(backup)
+    _cleanup_owned_promotable(authority_root, tx_id)
+    payload_progress = _payload_progress_path(authority_root)
+    if payload_progress.exists():
+        payload_progress.unlink()
+    return acl, production_started, cleanup
+
+
+def run_restore(
+    *,
+    manifest_path,
+    authority_root,
+    archive_path,
+    tx_id,
+    docker,
+    pg,
+    fence_state,
+    managed_dbs=(),
+    managed_roles=(),
+    maintenance_db=None,
+    unrelated_db=None,
+    mega2_root=None,
+    image_ids=None,
+    manifest_document=None,
+    identity_document=None,
+    source_identity=None,
+    target=None,
+    target_server_address=None,
+    target_server_port=None,
+    production_server_address=None,
+    production_server_port=None,
+    expected_oracle=None,
+    runner=None,
+    plan=None,
+    transport=None,
+    clone_work_root=None,
+    project="mega2",
+    existing_data=False,
+    confirm_destroy=False,
+    assume_yes=False,
+    dir_sync=None,
+    start_target=None,
+    ready_interval=None,
+    compose_file=None,
+):
+    """The whole opened restore: admission, fence, drain, staging, clone, commit.
+
+    The order is fixed: reconcile any interrupted promotion or generation+1,
+    read-only admission, rollback tags and the fixed rollback compose, the
+    fence record, the unified drain, `promotable` staging bound to the admitted
+    archive, the clone-address rebind and readback, exclusive `verify-clone`,
+    the official-address production rebind with per-database oracle evidence,
+    journalled payload promotion, the `generation + 1` cutover commit, pinned
+    recreate with the original restart policy, and finally fence residue
+    cleanup. Once generation+1 may have occurred the restore strictly rolls
+    forward. The shared floating `:latest` tag is never rewritten. SQL dumps in
+    the archive are loaded by the caller-supplied `start_target` callback.
+    """
+    image_ids = dict(image_ids or {})
+    target = dict(target or {})
+DLe112091cb46206ac
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL8da233ca32083a69'
+    authority_root = str(Path(authority_root).expanduser().absolute())
+    mega2_root = Path(mega2_root or (Path(authority_root) / "var-lib-mega2"))
+    retry = _reconcile_restore_retry(
+        authority_root, manifest_path, mega2_root, tx_id, dir_sync=dir_sync,
+    )
+    admission = restore_admission(
+        manifest_path,
+        authority_root=authority_root,
+        archive_path=archive_path,
+        existing_data=existing_data,
+        confirm_destroy=confirm_destroy,
+        assume_yes=assume_yes,
+        pg=pg,
+        managed_dbs=managed_dbs,
+        managed_roles=managed_roles,
+        maintenance_db=maintenance_db,
+        unrelated_db=unrelated_db,
+    )
+    admitted = dict(admission["archive"])
+    identity = read_archive_identity(archive_path)
+    current = archive_preflight(archive_path)
+    if current.get("sha256") != admitted.get("sha256"):
+        raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive digest changed after admission")
+    if identity_document is not None and identity_document != identity:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "caller identity differs from the admitted archive")
+    verify_archive_identity(identity, source_identity or identity)
+    needs_rebind = bool(identity.get("has_mst2_physical_identity_binding"))
+    if needs_rebind:
+        if not production_server_address or production_server_port in (None, ""):
+            raise BackupError(PRODUCTION_REBIND_MISSING, "bound restore requires the official production address and port")
+        if not (target_server_address or target.get("server_address")):
+            raise BackupError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bound restore requires a clone target address")
+        if start_target is None:
+            raise BackupError("SQL_CATALOG_ORACLE_MISMATCH", "bound restore requires two target starts before verify-clone")
+        probe = frozen_help_probe(runner, _restore_image(image_ids))
+        if not probe["advertises_rebind"]:
+            raise BackupError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "the target image lacks DEP-DL-07 before the drain")
+
+    source_generation = _disk_generation(manifest_path)
+    run_progress = _read_json_file(_run_progress_path(authority_root))
+    prior_progress = _read_cutover_progress(authority_root)
+    if prior_progress and prior_progress.get("phase") == "done" and prior_progress.get("tx_id") == tx_id:
+        _require_resume_evidence(
+            run_progress,
+            archive_sha256=admitted.get("sha256"),
+            production_server_address=production_server_address,
+            production_server_port=production_server_port,
+        )
+        cleanup = {
+            "rollback_tags": [], "rollback_compose": False, "rollback_recovery": False, "fence_state": False,
+        }
+        production_started = []
+        acl_restored = []
+        if restore_fence_state_path(authority_root).exists():
+            document = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+            acl, production_started, cleanup = _finish_committed_restore(
+                docker, pg, authority_root, document, tx_id,
+                maintenance_db=maintenance_db, image_ids=image_ids, project=project,
+                compose_file=compose_file, fence_state=fence_state,
+            )
+            acl_restored = acl["restored"]
+        else:
+            backup = _payload_backup_path(authority_root, tx_id)
+            if backup.exists():
+                shutil.rmtree(backup)
+            if promotable_root(authority_root).exists():
+                _cleanup_owned_promotable(authority_root, tx_id)
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "resumed_cleanup": True,
+            "commit": {"generation": int(prior_progress["to_generation"])},
+            "production_rebind": None if not run_progress else run_progress.get("final_rebind"),
+            "final_rebind_missing": 0,
+            "acl_restored": acl_restored,
+            "production_started": production_started,
+            "cleanup": cleanup,
+            "shared_latest_touched": False,
+        }
+
+    if retry == "roll_forward" or _restore_must_roll_forward(authority_root, manifest_path, tx_id):
+        document = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+        evidence = dict((run_progress or {}).get("clone_evidence") or {})
+        if not evidence:
+            raise BackupError("VERIFY_CLONE_REQUIRED", "roll-forward requires the recorded verify-clone evidence")
+        commit = commit_restore_cutover(
+            docker,
+            authority_root=authority_root,
+            mega2_root=mega2_root,
+            manifest_path=manifest_path,
+            manifest_document=manifest_document,
+            fence_state=document,
+            tx_id=tx_id,
+            image_ids=image_ids,
+            clone_evidence=evidence,
+            project=project,
+            dir_sync=dir_sync,
+        )
+        acl, production_started, cleanup = _finish_committed_restore(
+            docker, pg, authority_root, document, tx_id,
+            maintenance_db=maintenance_db, image_ids=image_ids, project=project,
+            compose_file=compose_file, fence_state=fence_state,
+        )
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "rolled_forward": True,
+            "commit": commit,
+            "production_rebind": None if not run_progress else run_progress.get("final_rebind"),
+            "final_rebind_missing": 0,
+            "acl_restored": acl["restored"],
+            "production_started": production_started,
+            "cleanup": cleanup,
+            "shared_latest_touched": False,
+        }
+
+    _quarantine_same_tx_promotable(authority_root, tx_id)
+    tag_restore_containers(docker, fence_state, tx_id, project=project)
+    write_restore_rollback_compose(authority_root, fence_state, tx_id, project=project)
+    opened = open_restore_fence_after_preflight(admission, authority_root, fence_state)
+    document = opened["document"]
+    cutover_image_precheck(docker, document)
+    _write_json_file(_run_progress_path(authority_root), {
+        "tx_id": tx_id,
+        "archive_sha256": admitted.get("sha256"),
+        "archive_identity": admitted.get("identity"),
+        "production_server_address": production_server_address,
+        "production_server_port": None if production_server_port in (None, "") else int(production_server_port),
+        "source_generation": source_generation,
+        "needs_rebind": needs_rebind,
+        "phase": "admitted",
+    })
+    drain = None
+    staged = None
+    committed = False
+    promoted = False
+    clone_rebound = False
+    rebind = None
+    clone = None
+    final = None
+    try:
+        drain = drain_old_generation(
+            docker,
+            pg,
+            document,
+            managed_dbs,
+            managed_roles,
+            maintenance_db=maintenance_db,
+            unrelated_db=unrelated_db,
+            authority_root=authority_root,
+            tx_id=tx_id,
+            project=project,
+        )
+        staged = stage_promotable(
+            docker, pg, authority_root, document, tx_id, archive_path,
+            project=project, admitted=admitted,
+        )
+        current = archive_preflight(archive_path)
+        if current.get("sha256") != admitted.get("sha256"):
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive digest changed after staging")
+        _archive_still_admitted(archive_path, current)
+        clone_kwargs = {
+            "work_root": clone_work_root or (Path(authority_root) / "clone"),
+            "images": image_ids,
+            "promotable_root": promotable_root(authority_root),
+            "project": project,
+            "plan": plan,
+            "transport": transport,
+            "pg": pg,
+            "token": tx_id,
+        }
+        if ready_interval is not None:
+            clone_kwargs["ready_interval"] = ready_interval
+        if needs_rebind:
+            clone_rebound = True
+            clone_target = {
+                "server_address": target_server_address or target.get("server_address"),
+                "server_port": target_server_port if target_server_port is not None else target.get("server_port"),
+                "database_url_fd": target.get("database_url_fd", 0),
+            }
+            prepared = prepare_restore_before_clone(
+                runner,
+                pg,
+                docker,
+                archive_path=archive_path,
+                source_identity=source_identity or identity,
+                image=_restore_image(image_ids),
+                target=clone_target,
+                clone_kwargs=clone_kwargs,
+                database=target.get("database") or "project",
+                expected_oracle=expected_oracle,
+                start_target=start_target,
+            )
+            rebind = prepared["rebind"]
+            clone = prepared["clone"]
+            clone_rebound = True
+        else:
+            clone = verify_clone(docker, **clone_kwargs)
+        evidence = dict(clone)
+        evidence.update({
+            "ready": bool(clone.get("ready")),
+            "tx_id": tx_id,
+            "services": sorted(image_ids),
+            "image_ids": image_ids,
+        })
+        production_readback = None
+        if needs_rebind:
+            final = final_production_rebind(
+                runner,
+                identity,
+                target,
+                target_server_address=production_server_address,
+                target_server_port=production_server_port,
+                image=_restore_image(image_ids),
+            )
+            production_readback = _verify_production_oracles(
+                pg, identity, expected_oracle,
+                server_address=production_server_address,
+                server_port=production_server_port,
+            )
+        assert_final_production_rebind(
+            identity,
+            final,
+            target_server_address=production_server_address,
+            target_server_port=production_server_port,
+        )
+        run_progress = _read_json_file(_run_progress_path(authority_root)) or {}
+        run_progress.update({
+            "clone_evidence": evidence,
+            "final_rebind": final,
+            "final_readback": production_readback,
+            "phase": "verified",
+        })
+        _write_json_file(_run_progress_path(authority_root), run_progress)
+        _promote_verified_payload(
+            authority_root, mega2_root, tx_id, source_generation=source_generation,
+        )
+        promoted = True
+        commit = commit_restore_cutover(
+            docker,
+            authority_root=authority_root,
+            mega2_root=mega2_root,
+            manifest_path=manifest_path,
+            manifest_document=manifest_document,
+            fence_state=document,
+            tx_id=tx_id,
+            image_ids=image_ids,
+            clone_evidence=evidence,
+            project=project,
+            dir_sync=dir_sync,
+        )
+        committed = True
+        acl, production_started, cleanup = _finish_committed_restore(
+            docker, pg, authority_root, document, tx_id,
+            maintenance_db=maintenance_db, image_ids=image_ids, project=project,
+            compose_file=compose_file, fence_state=fence_state,
+        )
+        run_progress["phase"] = "done"
+        _write_json_file(_run_progress_path(authority_root), run_progress)
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "admission": {"committed": admission["committed"], "writes": admission["writes"]},
+            "fence": {"written": opened["written"], "reused": opened["reused"]},
+            "drain": {
+                "stopped": drain["stopped"],
+                "prepared_xacts": drain["prepared_xacts"],
+                "backends": drain["backends"],
+            },
+            "staged": {
+                "promotable": staged["staged"]["promotable"],
+                "quarantined": len(staged["staged"]["quarantined"]),
+            },
+            "clone": {
+                "ready": clone["ready"],
+                "outbox_unchanged": clone["outbox_unchanged"],
+                "probes": clone["probes"],
+                "temp_stack_removed": clone["temp_stack_removed"],
+            },
+            "rebind": rebind,
+            "production_rebind": final,
+            "final_rebind_missing": int(needs_rebind and final is None),
+            "commit": commit,
+            "payload_promoted": str(mega2_root),
+            "acl_restored": acl["restored"],
+            "production_started": production_started,
+            "cleanup": cleanup,
+            "shared_latest_touched": False,
+        }
+    except BaseException as exc:
+        roll_forward = committed or _restore_must_roll_forward(authority_root, manifest_path, tx_id)
+        if roll_forward:
+            recovery_error = None
+            try:
+                if _manifest_module().pending_sync(manifest_path):
+                    roll_forward_manifest_commit(manifest_path, dir_sync=dir_sync, tx_id=tx_id)
+                evidence = dict(((_read_json_file(_run_progress_path(authority_root)) or {}).get("clone_evidence")) or {})
+                if evidence:
+                    commit_restore_cutover(
+                        docker,
+                        authority_root=authority_root,
+                        mega2_root=mega2_root,
+                        manifest_path=manifest_path,
+                        manifest_document=manifest_document,
+                        fence_state=document,
+                        tx_id=tx_id,
+                        image_ids=image_ids,
+                        clone_evidence=evidence,
+                        project=project,
+                        dir_sync=dir_sync,
+                    )
+                    _finish_committed_restore(
+                        docker, pg, authority_root, document, tx_id,
+                        maintenance_db=maintenance_db, image_ids=image_ids, project=project,
+                        compose_file=compose_file, fence_state=fence_state,
+                    )
+            except Exception as recovery_exc:
+                recovery_error = recovery_exc
+            original = exc if isinstance(exc, BackupError) else BackupError("RESTORE_FAILED", str(exc))
+            if recovery_error is not None:
+                raise original from recovery_error
+            raise original
+        recovery_error = None
+        payload_progress = _read_json_file(_payload_progress_path(authority_root))
+        payload_moved = bool(
+            promoted
+            or _payload_backup_path(authority_root, tx_id).exists()
+            or (
+                payload_progress
+                and payload_progress.get("tx_id") == tx_id
+                and payload_progress.get("phase") in ("promoting", "promoting_backup", "promoted")
+            )
+        )
+        if payload_moved:
+            try:
+                if _disk_generation(manifest_path) == int(source_generation):
+                    _restore_payload_backup(authority_root, mega2_root, tx_id)
+            except Exception as payload_exc:
+                recovery_error = payload_exc
+        if needs_rebind and clone_rebound:
+            try:
+                _rebind_official_before_recovery(
+                    runner, pg, identity, target,
+                    production_server_address=production_server_address,
+                    production_server_port=production_server_port,
+                    image=_restore_image(image_ids),
+                    expected_oracle=expected_oracle,
+                )
+            except Exception as rebind_exc:
+                original = exc if isinstance(exc, BackupError) else BackupError("RESTORE_FAILED", str(exc))
+                raise BackupError(
+                    PRODUCTION_REBIND_MISSING,
+                    "recovery refused to start old containers without the official-address rebind",
+                ) from rebind_exc
+        try:
+            if drain is None and not _barrier_is_closed(docker, document):
+                restore_external_pg_lock_state(
+                    pg, document.get("external_pg_lock_state") or {}, maintenance_db=maintenance_db,
+                )
+            else:
+                cutover_failure_recovery(
+                    docker, pg, authority_root, document, tx_id, project=project, maintenance_db=maintenance_db,
+                )
+        except Exception as recovery_exc:
+            recovery_error = recovery_error or recovery_exc
+        original = exc if isinstance(exc, BackupError) else BackupError("RESTORE_FAILED", str(exc))
+        if recovery_error is not None:
+            raise original from recovery_error
+        raise original
+
 if __name__ == "__main__":
     sys.exit(main())
 
@@ -21101,6 +22140,8 @@ def _inspect_restore_container(docker, name):
         payload = json.loads(out)
     except json.JSONDecodeError:
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
+DL8da233ca32083a69
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe5b26e859a313d6e'
     raw = payload[0] if isinstance(payload, list) and payload else payload
     if not isinstance(raw, dict):
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
@@ -21348,8 +22389,6 @@ def abort_restore_staging(docker, pg, authority_root, fence_state, tx_id, *, pro
 
 
 def _claim_promotable_root(authority_root):
-DLe112091cb46206ac
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL8da233ca32083a69'
     """Atomically claim this attempt's staging directory; never rename another attempt's tree."""
     root = promotable_root(authority_root)
     if root.is_symlink():
@@ -21408,8 +22447,8 @@ def stage_promotable(
             raise staging_error from recovery_error
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
-DL8da233ca32083a69
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "a2e0aed63fb68d78eed4ad8b00703d4f350016cd632800b38ba9fa0ac50d53c6"
+DLe5b26e859a313d6e
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "1baf37c114b579a639928da639a1f6b0030c192ae0ba29ac7fe9553642c33b19"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -81004,9 +82043,9 @@ dl_backup_dry_run() { dl_ops_module backup_restore --dry-run "${1:-/nonexistent}
 # dl_backup_verify_cli: the opened `backup verify` entry; every argument is forwarded.
 dl_backup_verify_cli() { dl_ops_module backup_restore verify "$@"; }
 
-# Restore adapter (DL-20). The public app.py parser still accepts only
-# `restore --confirm-destroy`. This helper forwards every argument to the
-# closed Python entry, which answers RESTORE_NOT_YET_ENABLED.
+# Restore adapter (DL-136). The public app.py parser accepts
+# `restore --confirm-destroy FILE`. This helper forwards every argument to the
+# opened Python entry. A missing archive answers RESTORE_ARCHIVE_MISSING.
 dl_restore() { dl_ops_module backup_restore restore "$@"; }
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
 ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"

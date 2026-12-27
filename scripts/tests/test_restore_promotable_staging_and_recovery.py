@@ -465,11 +465,12 @@ class PromotableStagingTests(unittest.TestCase):
     def test_dl121_restore_cli_entry_stays_closed(self):
         err = io.StringIO()
         out = io.StringIO()
-        self.assertFalse(br.RESTORE_CLI_OPEN)
-        code = br.restore_cli(["--non-interactive", "restore", "/nonexistent"], out=out, err=err)
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
-        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(br, "RESTORE_CLI_OPEN", False):
+            code = br.restore_cli(["--non-interactive", "restore", "/nonexistent"], out=out, err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+            self.assertEqual(out.getvalue(), "")
+        self.assertTrue(br.RESTORE_CLI_OPEN)
 
     def test_dl121_extraction_fsync_failure_runs_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

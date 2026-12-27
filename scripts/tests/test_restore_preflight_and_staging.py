@@ -491,9 +491,9 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
             )
             self.assertNotIn("NameError", direct.stderr)
             self.assertEqual(direct.returncode, 2, direct.stderr)
-            self.assertEqual(json.loads(direct.stderr)["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+            self.assertEqual(json.loads(direct.stderr)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
             for adapter, marker in (
-                ("dl_restore /nonexistent", "RESTORE_NOT_YET_ENABLED"),
+                ("dl_restore /nonexistent", "CONFIRM_DESTROY_REQUIRED"),
                 ("dl_backup_verify /nonexistent", "BACKUP_ARCHIVE_MISSING"),
                 ("dl_backup_dry_run", "BACKUP_DRY_RUN_PREFLIGHT"),
                 ("dl_backup --dry-run /nonexistent", "BACKUP_DRY_RUN_PREFLIGHT"),
@@ -515,8 +515,8 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
                 [str(script), "--non-interactive", "restore", "/nonexistent"],
                 cwd=root, env=env, capture_output=True, text=True,
             )
-            self.assertNotEqual(probe.returncode, 0, probe.stderr)
-            self.assertEqual(json.loads(probe.stderr)["error"]["code"], "UNKNOWN_SUBCOMMAND")
+            self.assertEqual(probe.returncode, 2, probe.stderr)
+            self.assertEqual(json.loads(probe.stderr)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
             bare = subprocess.run(
                 [str(script), "--non-interactive", "restore"],
                 cwd=root, env=env, capture_output=True, text=True,
@@ -527,8 +527,8 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
                 [str(script), "--non-interactive", "restore", "--confirm-destroy"],
                 cwd=root, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(confirmed.returncode, 78, confirmed.stderr)
-            self.assertIn("RESTORE_NOT_YET_ENABLED", confirmed.stdout + confirmed.stderr)
+            self.assertEqual(confirmed.returncode, 2, confirmed.stderr)
+            self.assertEqual(json.loads(confirmed.stderr)["error"]["code"], "RESTORE_ARCHIVE_MISSING")
 
     def test_dl20_write_authority_uses_restore_operation(self):
         seen = []

@@ -2777,6 +2777,8 @@ def main(argv):
             return cli_main(argv[1:])
         finally:
             _INSTALLER_ENTRY.reset(token)
+    if command == "restore":
+        return _lifecycle_route(argv, stage=None, err=sys.stderr, stdout=sys.stdout)
     if command == "image-check":
         return _unknown_deferred_command(command)
     if command in ("status", "authority"):
@@ -2930,7 +2932,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115})
+DELIVERED_CLOSURES = frozenset({131, 115, 136})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3185,13 +3187,27 @@ def _parse_lifecycle(args):
         return ("BACKUP_NOT_YET_ENABLED", None)
     if head == "restore":
         seen_confirm = False
-        for token in rest:
+        seen_archive = False
+        index = 0
+        while index < len(rest):
+            token = rest[index]
             if token == "--confirm-destroy":
                 if seen_confirm:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_confirm = True
-            else:
+                index += 1
+            elif token == "--target-server-address":
+                if index + 1 >= len(rest) or not rest[index + 1] or rest[index + 1].startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option requires a value."))
+                index += 2
+            elif token.startswith("-"):
                 return (None, _unregistered(token))
+            else:
+                if seen_archive:
+                    return (None, ("UNKNOWN_SUBCOMMAND", "The restore subcommand is not registered."))
+                seen_archive = True
+                index += 1
+        # DL-136 is the first public `restore --confirm-destroy` dispatch.
         return ("RESTORE_NOT_YET_ENABLED" if seen_confirm else None, None)
     if head == "update":
         seen_check = False
@@ -3282,7 +3298,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED"):
+        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED"):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -3826,7 +3842,18 @@ def _backup_lifecycle_handler(args, err, stdout=None):
 
 
 LIFECYCLE_HANDLERS["BACKUP_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+def _restore_lifecycle_handler(args, err, stdout=None):
+    """Lifecycle handler for the opened public restore gate (DL-136)."""
+    if __package__:
+        from . import backup_restore
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import backup_restore
+    return int(backup_restore.restore_cli(list(args), out=stdout, err=err) or 0)
+
+
 LIFECYCLE_HANDLERS["BACKUP_VERIFY_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):

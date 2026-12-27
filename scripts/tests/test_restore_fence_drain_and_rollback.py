@@ -1085,13 +1085,16 @@ class RestoreDrainTests(unittest.TestCase):
     def test_dl134_restore_cli_entry_stays_closed(self):
         from deploy_local.py import app
 
-        self.assertIs(br.RESTORE_CLI_OPEN, False)
         self.assertEqual(app.GATES["RESTORE_NOT_YET_ENABLED"].unlock, 136)
-        self.assertEqual(br.gate_refusal_code("restore"), "RESTORE_NOT_YET_ENABLED")
-        err = io.StringIO()
-        helper = br.restore_cli(["restore", "--confirm-destroy", "/nonexistent.tar.gz"], err=err)
-        self.assertEqual(helper, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+        with mock.patch.object(br, "RESTORE_CLI_OPEN", False):
+            self.assertIs(br.RESTORE_CLI_OPEN, False)
+            self.assertEqual(br.gate_refusal_code("restore"), "RESTORE_NOT_YET_ENABLED")
+            err = io.StringIO()
+            helper = br.restore_cli(["restore", "--confirm-destroy", "/nonexistent.tar.gz"], err=err)
+            self.assertEqual(helper, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+        self.assertTrue(br.RESTORE_CLI_OPEN)
+        self.assertIsNone(br.gate_refusal_code("restore"))
 
         root = Path(__file__).resolve().parents[2]
         script = root / "deploy-local.sh"
@@ -1103,18 +1106,18 @@ class RestoreDrainTests(unittest.TestCase):
             )
             self.assertEqual(bare.returncode, 2, bare.stderr)
             self.assertEqual(json.loads(bare.stderr)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
-            closed = subprocess.run(
+            missing = subprocess.run(
                 [str(script), "--non-interactive", "restore", "--confirm-destroy"],
                 cwd=root, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(closed.returncode, 78, closed.stderr)
-            self.assertIn("RESTORE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+            self.assertEqual(missing.returncode, 2, missing.stderr)
+            self.assertEqual(json.loads(missing.stderr)["error"]["code"], "RESTORE_ARCHIVE_MISSING")
             archive = subprocess.run(
                 [str(script), "--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"],
                 cwd=root, env=env, capture_output=True, text=True,
             )
-            self.assertNotEqual(archive.returncode, 0, archive.stderr)
-            self.assertEqual(json.loads(archive.stderr)["error"]["code"], "UNKNOWN_SUBCOMMAND")
+            self.assertEqual(archive.returncode, 2, archive.stderr)
+            self.assertEqual(json.loads(archive.stderr)["error"]["code"], "RESTORE_ARCHIVE_MISSING")
 
     def test_dl134_drain_stops_every_existing_service(self):
         with tempfile.TemporaryDirectory() as tmp:
