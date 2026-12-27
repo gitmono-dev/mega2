@@ -3913,3 +3913,69 @@ or stop. The catalog oracle reads `pg_catalog.pg_control_system()`,
 `to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
 `pg_namespace.oid` and `pg_get_functiondef` for `mst2_route_scope_valid`.
 `update` without `--check` stays `UPDATE_NOT_YET_ENABLED`.
+
+#### Prepared intent and the fencing barrier (DL-90)
+
+`phase_prepared` writes `update-fence-state.json` at mode `0600` under a `0700`
+authority root. The service tuple has the canonical 11 fields. No tag is
+created and no container is stopped. A crash after that write is reconciled by
+re-reading the fence and deleting only that owned file.
+
+`phase_updating_intent` samples `pg_catalog.pg_database` and `pg_catalog.pg_class`,
+stores `orig_managed_db_acl` and `orig_role_connlimits`, and sets
+`acl_revert_intent` before any `REVOKE`. `stop_barrier_started` stays false.
+Recovery replays role grants to the recorded ACL. It does not grant `PUBLIC`
+unless the preimage had `PUBLIC`, and it does not touch the `postgres`
+maintenance ACL.
+
+`phase_fencing` revokes managed roles, sets `--restart=no`, stops, and inspects
+before it publishes `subphase=fencing_services_and_db`. Terminate uses
+`pg_stat_activity` with `usename = ANY(managed roles)` and never the control
+role. Database `B` is not revoked. Host port 15433 and the RustFS write flag
+close only after the marker. A stop that fails does not publish the fencing
+marker; ACL and restart policy are restored from the pre-stop snapshot.
+`update` stays `UPDATE_NOT_YET_ENABLED`.
+
+#### Candidate digest pull and verify-clone evidence (DL-139)
+
+After the managed-role kick, Stage A queries `pg_catalog.pg_prepared_xacts`
+again with `database = ANY(managed_dbs)`. A missing row refuses with
+`UPDATE_PRECHECK_FAILED`. A positive count refuses with
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` and `rollback_refusal` restores ACL,
+restart policy and running state before deleting only this transaction's
+compose files and tags.
+
+`pull_candidates` pulls `repo@sha256:<digest>` and tags only
+`mega2-candidate/<project>/<service>:<tx>`. The local image id comes from
+`docker image inspect`, not from the registry digest alone. Any change to an
+existing `:latest` mapping, including a retarget of a tag that already existed,
+refuses with `LATEST_TAG_MUTATED`.
+
+`needs_mega2_migration` and `needs_website_db_init_change` come from explicit
+verify-clone classes `absent`, `stamp_match` and `stamp_drift`. A missing key
+is `INIT_EVIDENCE_AMBIGUOUS`, not a silent match. Website evidence is not
+copied from the mega2 class, and storage-only never sets the website flag.
+Rows 3 and 4 require both a supported migrator command and
+`external_mega2_migrator_url`; either gap is
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`.
+The help probe runs `docker run --network none --help <image_id>` for the old
+image and the candidate image, and the fence stores both results before the
+pre-pull. `update` stays `UPDATE_NOT_YET_ENABLED`.
+
+#### Refusal rollback and the real-positive deferral (DL-140)
+
+A real positive rebind (`needs_rebind` with both images advertising
+`--target-server-address` and a concrete matching target) stays `DEFER-DL-04`.
+`run_stage_a` returns that code before `REVOKE`, tag, or stop. N/N and N/Y do
+not mutate ACL, tags, or the fence after the probe is recorded. Y/N, where the
+recorded probe lacks the capability, is `MEGA2_IDENTITY_REBIND_UNSUPPORTED`
+with the same zero-mutation rule.
+
+`rollback_refusal` is the refusal path of `run_stage_a`. It restores each
+recorded managed ACL by granting only the roles in the preimage, restarts
+services that were running, and deletes only `mega2-rollback/<project>/...:<tx>`
+and `mega2-candidate/<project>/...:<tx>` plus this transaction's compose files.
+The fence is removed last, and only after `docker update` and `docker start`
+both return 0. Shared `:latest` tags are never removed. A Y/Y Stage B
+interruption keeps `pre_stop_services` for the pre-stop image, restart policy
+and running bit. `update` stays `UPDATE_NOT_YET_ENABLED`.

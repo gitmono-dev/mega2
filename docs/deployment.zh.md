@@ -3136,3 +3136,53 @@ Stage A 返回 `DEFER-DL-04`，不回收、不停服。目录神谕读取
 `pg_catalog.pg_control_system()`、`to_regclass('mst2_metadata_namespace')`、
 `pg_database.oid`、`pg_namespace.oid` 以及 `mst2_route_scope_valid` 的
 `pg_get_functiondef`。不带 `--check` 的 `update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+
+#### 预备意图与停服屏障（DL-90）
+
+`phase_prepared` 在 `0700` 的权威根下以 `0600` 写入 `update-fence-state.json`。
+服务元组是规范的 11 个字段。不打标签，也不停容器。写入之后崩溃时，恢复先重读围栏，
+再只删除这份属于本事务的文件。
+
+`phase_updating_intent` 采样 `pg_catalog.pg_database` 与 `pg_catalog.pg_class`，
+保存 `orig_managed_db_acl` 和 `orig_role_connlimits`，并在任何 `REVOKE` 之前置
+`acl_revert_intent`。`stop_barrier_started` 保持为假。恢复按记录的角色授权回放 ACL，
+前像里没有 `PUBLIC` 时不授予 `PUBLIC`，也不改维护库 `postgres` 的 ACL。
+
+`phase_fencing` 先回收受管角色，再 `--restart=no`、停止并 inspect，然后才发布
+`subphase=fencing_services_and_db`。终止后端使用 `pg_stat_activity` 且
+`usename = ANY(受管角色)`，绝不包含控制角色。库 `B` 不回收。宿主端口 15433 与
+RustFS 可写标志只在标记之后关闭。停止失败时不发布 fencing 标记，并从停服前快照归还
+ACL 与重启策略。`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+
+#### 候选摘要拉取与隔离副本证据（DL-139）
+
+受管角色被踢出之后，Stage A 再次查询 `pg_catalog.pg_prepared_xacts`，条件是
+`database = ANY(managed_dbs)`。缺行以 `UPDATE_PRECHECK_FAILED` 拒行。计数为正以
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行，并由 `rollback_refusal` 归还 ACL、重启策略
+和运行状态，然后只删除本事务的 compose 文件和标签。
+
+`pull_candidates` 只拉取 `repo@sha256:<digest>`，并只打
+`mega2-candidate/<project>/<service>:<tx>`。本地镜像 id 来自 `docker image inspect`，
+而不是把仓库摘要当成 id。已有 `:latest` 映射若被改指，以 `LATEST_TAG_MUTATED` 拒行。
+
+`needs_mega2_migration` 与 `needs_website_db_init_change` 来自显式的隔离副本类别
+`absent`、`stamp_match`、`stamp_drift`。缺少键是 `INIT_EVIDENCE_AMBIGUOUS`，不是静默匹配。
+网站证据不从 mega2 类别抄来，storage-only 永不置网站标志。第 3 行和第 4 行同时要求
+可用的迁移命令和 `external_mega2_migrator_url`；缺任何一项都是
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。帮助探针在预拉之前对旧镜和候选镜分别执行
+`docker run --network none --help <image_id>`，并把两份结果写入围栏。
+`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+
+#### 拒行回滚与真正正向的延期（DL-140）
+
+真正的正向重绑定（`needs_rebind`，两镜都声明 `--target-server-address`，且目标地址
+是具体且一致的字符串）保持 `DEFER-DL-04`。`run_stage_a` 在 `REVOKE`、打标签或停服之前
+返回该码。N/N 与 N/Y 在探针落盘之后不再改 ACL、标签或围栏。Y/N 指围栏探针没有该能力，
+结果是 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`，同样零变更。
+
+`rollback_refusal` 是 `run_stage_a` 的拒行路径。它只授予前像里的角色来归还受管 ACL，
+重新启动原先在跑的服务，并且只删除 `mega2-rollback/<project>/...:<tx>`、
+`mega2-candidate/<project>/...:<tx>` 以及本事务的 compose 文件。围栏最后删除，且只有
+`docker update` 与 `docker start` 都返回 0 之后才删。共享 `:latest` 永不删除。
+Y/Y 在 Stage B 中断时保留 `pre_stop_services` 里的停服前镜像、重启策略和运行位。
+`update` 仍是 `UPDATE_NOT_YET_ENABLED`。

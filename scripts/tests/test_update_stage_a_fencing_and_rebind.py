@@ -113,6 +113,112 @@ class Dl108Tests(unittest.TestCase):
         self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
 
 
+class Dl140Tests(unittest.TestCase):
+    def test_dl140_real_positive_rebind_is_deferred(self):
+        spec, docker, pg = updater.open_world(needs_rebind=True, dep_dl_07=True)
+        with tempfile.TemporaryDirectory() as root:
+            updater.record_help_probe(docker, root)
+            result = updater.rebind_precheck(spec, docker, root, pg)
+            self.assertEqual(result["code"], "DEFER-DL-04")
+            self.assertEqual(result["acl_changes"], 0)
+            self.assertEqual(result["stops"], 0)
+            self.assertEqual(result["fence_writes"], 0)
+            self.assertEqual(pg.revokes, [])
+            self.assertEqual(updater.stop_count(docker), 0)
+
+    def test_dl140_rollback_does_not_touch_latest(self):
+        spec, docker, pg = updater.open_world()
+        preserved = "sha256:" + ("d" * 64)
+        docker.tags["other/project:latest"] = preserved
+        with tempfile.TemporaryDirectory() as root:
+            updater.arm_rollback(spec, root, docker)
+            fence = updater.new_fence(spec)
+            fence["subphase"] = "stage_b_mutating"
+            fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            updater.write_fence(root, fence)
+            updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(docker.tags["other/project:latest"], preserved)
+            self.assertFalse(any(argv and str(argv[-1]).endswith(":latest") for argv in docker.calls))
+
+    def test_dl140_negative_matrix_mutates_nothing(self):
+        cases = ((False, False), (False, True), (True, False))
+        for needs, dep in cases:
+            spec, docker, pg = updater.open_world(needs_rebind=needs, dep_dl_07=dep)
+            with tempfile.TemporaryDirectory() as root:
+                if needs and not dep:
+                    docker.help_text = "--pull never\n"
+                updater.record_help_probe(docker, root)
+                sentinel = Path(root) / "note.txt"
+                sentinel.write_text("same", encoding="utf-8")
+                before = updater.file_snapshot(root)
+                acl = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+                grants_before = list(pg.grants)
+                try:
+                    result = updater.rebind_precheck(spec, docker, root, pg)
+                except updater.UpdateError as exc:
+                    self.assertEqual(exc.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+                    self.assertTrue(needs and not dep)
+                else:
+                    self.assertFalse(needs and not dep)
+                    if needs and dep:
+                        self.assertEqual(result["code"], "DEFER-DL-04")
+                self.assertEqual(pg.revokes, [])
+                self.assertEqual(pg.grants, grants_before)
+                for db in spec["managed_dbs"]:
+                    self.assertEqual(updater._read_datacl(pg, db), acl[db])
+                self.assertEqual(updater.stop_count(docker), 0)
+                self.assertEqual(updater.file_snapshot(root), before)
+
+    def test_dl140_interrupt_keeps_same_gen_restore(self):
+        spec, docker, pg = updater.open_world(needs_rebind=True, dep_dl_07=True, delta=1, needs_website_db_init_change=True)
+        with tempfile.TemporaryDirectory() as root:
+            fence = updater.new_fence(spec)
+            fence["subphase"] = "stage_b_mutating"
+            fence["stop_barrier_started"] = True
+            fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            updater.write_fence(root, fence)
+            self.assertTrue(updater.same_gen_restore_applies(fence))
+            self.assertEqual(updater.recovery_snapshot(fence)["old_image_id"], spec["old_image_id"])
+            self.assertEqual(updater.recovery_snapshot(fence)["services"], fence["services"])
+            self.assertEqual(updater.recovery_snapshot(fence)["pre_stop_services"], fence["pre_stop_services"])
+            result = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertTrue(result["ran"])
+            self.assertEqual(docker.containers["mega2"]["image_id"], spec["old_image_id"])
+
+    def test_dl140_refusal_restores_preimage_and_clears_residue(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            original = pg.saved_acl["mega"]
+            fence = updater.new_fence(spec)
+            fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            updater.write_fence(root, fence)
+            pg.execute("REVOKE CONNECT ON DATABASE mega FROM mega_app", ["mega"])
+            docker.containers["mega2"]["restart_policy"] = "no"
+            docker.containers["mega2"]["running"] = False
+            (Path(root) / "rollback-compose-tx001.yml").write_text("services: {}\n", encoding="utf-8")
+            (Path(root) / "candidate-compose-tx001.yml").write_text("services: {}\n", encoding="utf-8")
+            docker.tags["mega2-rollback/mega2/mega2:tx001"] = spec["old_image_id"]
+            docker.tags["mega2-candidate/mega2/mega2:tx001"] = spec["candidate_image_id"]
+            docker.tags["mega2-rollback/other/api:tx999"] = spec["old_image_id"]
+            result = updater.rollback_refusal(spec, root, docker, pg)
+            self.assertFalse(result["fence"])
+            self.assertEqual(result["transition"], [])
+            self.assertEqual(result["datacl"]["mega"], original)
+            self.assertTrue(any("GRANT CONNECT" in sql for sql, _params in pg.queries))
+            self.assertEqual(docker.containers["mega2"]["restart_policy"], "unless-stopped")
+            self.assertTrue(docker.containers["mega2"]["running"])
+            self.assertNotIn("mega2-rollback/mega2/mega2:tx001", docker.tags)
+            self.assertNotIn("mega2-candidate/mega2/mega2:tx001", docker.tags)
+            self.assertIn("mega2-rollback/other/api:tx999", docker.tags)
+
+    def test_dl140_cli_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+
+
 class ShellEntryPointTests(unittest.TestCase):
     """`sh_40_ops.sh` keeps `update` wired into the updater module."""
 
