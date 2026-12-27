@@ -6578,6 +6578,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
     staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
     staged["challenge_state"] = "PENDING"
     staged["source_grant_key_sha256"] = str(source_grant_key_sha256)
+    staged["pinned_source_grant_key_sha256"] = str(source_grant_key_sha256)
     staged["target_prepare"] = {
         "target_id": str(target_id),
         "challenge": fresh,

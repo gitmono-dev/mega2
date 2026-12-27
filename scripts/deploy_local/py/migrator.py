@@ -33,6 +33,7 @@ import datetime
 import getpass
 import signal
 import tarfile
+import threading
 
 try:
     from . import backup_restore as br
@@ -17608,6 +17609,223 @@ def _finish_reprepare(manifest_path, authority_root, document, *, dir_sync=None)
     voided = invalidate_old_receipt(authority_root)
     published = read_revoke_secret(authority_root)
     return document, published, voided
+
+
+
+GRANT_RECEIPT_PRODUCTION_KEYS = (
+    "signature_hex",
+    "receipt_sha256",
+    "source_grant_key_sha256",
+    "source_grant_pubkey_pem",
+    "bundle_kind",
+)
+
+
+def receipt_public_key(receipt):
+    """Decode the DL-36 receipt PEM and require its declared fingerprint."""
+    pem = str((receipt or {}).get("source_grant_pubkey_pem") or "")
+    if not pem:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the grant receipt carries no source_grant_pubkey_pem")
+    try:
+        public = ed25519.decode_public_key_pem(pem)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the grant receipt public key PEM is invalid") from exc
+    if len(public) != ed25519.PUBLIC_KEY_BYTES:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the grant receipt public key is not 32 bytes")
+    fingerprint = ed25519.public_key_fingerprint(public)
+    declared = str((receipt or {}).get("source_grant_key_sha256") or "")
+    if not declared or len(declared) != len(fingerprint) or not hmac.compare_digest(declared, fingerprint):
+        raise MigrateError(
+            "PUBKEY_ANCHOR_MISMATCH",
+            "the receipt fingerprint does not match source_grant_pubkey_pem",
+        )
+    return public, fingerprint
+
+
+def target_grant_pin(document):
+    """The named pin a real prepare persists; every other copy must equal it.
+
+    `pinned_source_grant_key_sha256` is mandatory: `prepare_target` and
+    `reprepare_target` persist it, and an older record without it must be
+    re-prepared before a cutover import.
+    """
+    document = document or {}
+    named = str(document.get("pinned_source_grant_key_sha256") or "")
+    if not named:
+        raise MigrateError(
+            "PUBKEY_ANCHOR_MISMATCH",
+            "the target manifest carries no pinned_source_grant_key_sha256; re-prepare the target",
+        )
+    prepare = document.get(TARGET_PREPARE_SECTION) or {}
+    for name, value in (
+        ("source_grant_key_sha256", document.get("source_grant_key_sha256")),
+        ("target_prepare.source_grant_key_sha256", prepare.get("source_grant_key_sha256")),
+    ):
+        text = str(value or "")
+        if not text:
+            raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the target manifest carries no %s pin" % name)
+        if len(text) != len(named) or not hmac.compare_digest(text, named):
+            raise MigrateError(
+                "PUBKEY_ANCHOR_MISMATCH",
+                "three-way pubkey anchor diverges at %s: %s != %s" % (name, text, named),
+            )
+    return named
+
+
+def archive_grant_anchor(header):
+    """Derive the archive fingerprint from the header PEM and require the declared digest."""
+    header = header or {}
+    pem = str(header.get("source_grant_pubkey_pem") or "")
+    declared = str(header.get("source_grant_key_sha256") or "")
+    if not pem or not declared:
+        raise MigrateError(
+            "PUBKEY_ANCHOR_MISMATCH",
+            "the cutover archive header carries no source grant public key",
+        )
+    try:
+        public = ed25519.decode_public_key_pem(pem)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the archive public key PEM is invalid") from exc
+    derived = ed25519.public_key_fingerprint(public)
+    if len(declared) != len(derived) or not hmac.compare_digest(declared, derived):
+        raise MigrateError(
+            "PUBKEY_ANCHOR_MISMATCH",
+            "archive header source_grant_key_sha256 does not match source_grant_pubkey_pem",
+        )
+    return derived
+
+
+def openssl_decrypt_updating(data, k_enc, enc_salt, *, chunk=CUTOVER_PAYLOAD_CHUNK, on_chunk=None):
+    """Decrypt through openssl and hand each stdout chunk to `on_chunk` as it arrives."""
+    line = passphrase_line(k_enc)
+    read_fd, write_fd = os.pipe()
+    write_handle = write_fd
+    proc = None
+    try:
+        os.write(write_handle, line)
+        os.close(write_handle)
+        write_handle = None
+        argv = openssl_cipher_argv("decrypt", enc_salt, read_fd)
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            pass_fds=(read_fd,),
+        )
+    finally:
+        if write_handle is not None:
+            os.close(write_handle)
+        os.close(read_fd)
+    pieces = []
+    stderr = b""
+    returncode = None
+    writer_error = []
+
+    def feed_stdin():
+        try:
+            proc.stdin.write(bytes(data))
+            proc.stdin.close()
+        except Exception as exc:
+            writer_error.append(exc)
+
+    writer = threading.Thread(target=feed_stdin)
+    writer.start()
+    try:
+        step = max(1, int(chunk))
+        while True:
+            piece = proc.stdout.read(step)
+            if not piece:
+                break
+            pieces.append(piece)
+            if on_chunk is not None:
+                on_chunk(piece, proc)
+        stderr = proc.stderr.read()
+        returncode = proc.wait()
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        writer.join()
+        for handle in (proc.stdin, proc.stdout, proc.stderr):
+            if handle is not None and not handle.closed:
+                handle.close()
+    if writer_error:
+        raise writer_error[0]
+    if returncode != 0:
+        raise MigrateError(
+            "OPENSSL_CIPHER_FAILED",
+            "openssl enc failed: %s" % (stderr or b"").decode("utf-8", "replace").strip(),
+        )
+    return b"".join(pieces)
+
+
+def local_cross_end_record(document, header, authority_root, receipt):
+    """Build the cross-end record from the archive, the prepare record and revoke-secret.
+
+    `grant_tx_id` has no independent target value before the DL-97 binding. When a
+    binding already stores one, that value is required. Otherwise the verified
+    receipt supplies the grant id. A driver-supplied record cannot replace these
+    local checks.
+    """
+    document = document or {}
+    header = header or {}
+    prepare = document.get(TARGET_PREPARE_SECTION) or {}
+    if not prepare.get("target_id") or not prepare.get("challenge"):
+        raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "target_prepare is missing target_id or challenge")
+    if not authority_root:
+        raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "cross-end revoke_commit needs the target authority root")
+    secret = read_revoke_secret(authority_root)
+    if (str(secret.get("target_id") or "") != str(prepare.get("target_id"))
+            or str(secret.get("challenge") or "") != str(prepare.get("challenge"))):
+        raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "revoke-secret.json does not match target_prepare")
+    commit = revoke_commit_for(
+        secret.get("revoke_secret"),
+        target_id=prepare.get("target_id"),
+        target_challenge=prepare.get("challenge"),
+    )
+    binding = document.get(CUTOVER_BINDING_SECTION) or {}
+    grant_tx_id = binding.get("grant_tx_id") or (receipt or {}).get("grant_tx_id")
+    if not grant_tx_id:
+        raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "cross-end field grant_tx_id is missing")
+    for field in ("source_deployment_id", "source_generation", "final_snapshot_sha256"):
+        if header.get(field) in (None, ""):
+            raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "archive header is missing %s" % field)
+    return {
+        "grant_tx_id": grant_tx_id,
+        "source_deployment_id": header.get("source_deployment_id"),
+        "source_generation": header.get("source_generation"),
+        "target_id": prepare.get("target_id"),
+        "target_challenge": prepare.get("challenge"),
+        "revoke_commit": commit,
+        "final_snapshot_sha256": header.get("final_snapshot_sha256"),
+    }
+
+
+def _reload_cutover_snapshot(manifest_path, snapshot):
+    """Refuse a success result when any decision input of the inspected snapshot moved."""
+    current = mf.load_manifest(Path(manifest_path)) or {}
+    before = snapshot or {}
+    if str(current.get("challenge_state") or "") == "REVOKED":
+        raise MigrateError("TARGET_REVOKED", "the target challenge became REVOKED during cutover preflight")
+    comparisons = [
+        ("challenge_state", before.get("challenge_state"), current.get("challenge_state")),
+        ("generation", before.get("generation"), current.get("generation")),
+        ("active_grant", before.get("active_grant"), current.get("active_grant")),
+        ("source_grant_key_sha256", before.get("source_grant_key_sha256"),
+         current.get("source_grant_key_sha256")),
+        ("pinned_source_grant_key_sha256", before.get("pinned_source_grant_key_sha256"),
+         current.get("pinned_source_grant_key_sha256")),
+        (TARGET_PREPARE_SECTION, before.get(TARGET_PREPARE_SECTION), current.get(TARGET_PREPARE_SECTION)),
+        (CUTOVER_BINDING_SECTION, before.get(CUTOVER_BINDING_SECTION), current.get(CUTOVER_BINDING_SECTION)),
+    ]
+    for name, before_value, after_value in comparisons:
+        left = json.dumps(before_value, sort_keys=True, default=str)
+        right = json.dumps(after_value, sort_keys=True, default=str)
+        if left != right:
+            raise MigrateError(
+                "GRANT_CROSS_FIELD_MISMATCH",
+                "the target manifest changed during cutover preflight at %s" % name,
+            )
+    return current
 
 if __name__ == "__main__":
     sys.exit(main())
