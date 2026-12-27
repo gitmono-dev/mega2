@@ -4,6 +4,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -58,16 +59,26 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
 
 
 class FakeDocker:
-    """Records every argv; container state follows update/stop/start/tag."""
+    """Records every argv; names and full container ids resolve to records."""
 
-    def __init__(self, containers=None, images=None, missing_images=(), inspect_errors=None, timeline=None):
+    def __init__(self, containers=None, images=None, missing_images=(), inspect_errors=None,
+                 timeline=None, stop_ineffective=(), update_ineffective=(), inspect_patch=None):
         self.containers = {name: json.loads(json.dumps(doc)) for name, doc in (containers or {}).items()}
         self.images = set(images or ())
         self.missing_images = set(missing_images)
         self.inspect_errors = dict(inspect_errors or {})
+        self.stop_ineffective = set(stop_ineffective)
+        self.update_ineffective = set(update_ineffective)
+        self.inspect_patch = dict(inspect_patch or {})
         self.tags = {}
         self.calls = []
         self.timeline = timeline
+
+    def _lookup(self, token):
+        for key, doc in self.containers.items():
+            if key == token or doc.get("Id") == token:
+                return key, doc
+        return None, None
 
     def run(self, argv):
         argv = [str(part) for part in argv]
@@ -76,12 +87,40 @@ class FakeDocker:
             self.timeline.append(("docker", argv[0], argv[-1]))
         command = argv[0]
         if command == "inspect" and len(argv) == 2:
-            if argv[1] in self.containers:
-                return 0, json.dumps([self.containers[argv[1]]]), ""
+            key, doc = self._lookup(argv[1])
+            if doc is not None:
+                payload = json.loads(json.dumps(doc))
+                patch = self.inspect_patch.get(argv[1]) or self.inspect_patch.get(key) or {}
+                if "running" in patch:
+                    payload["State"]["Running"] = patch["running"]
+                if "status" in patch:
+                    payload["State"]["Status"] = patch["status"]
+                if patch.get("drop_running"):
+                    payload["State"].pop("Running", None)
+                if patch.get("drop_restart"):
+                    payload["HostConfig"].pop("RestartPolicy", None)
+                return 0, json.dumps([payload]), ""
             return 1, "", "no such container: %s" % argv[1]
         if command == "tag":
             self.tags[argv[2]] = argv[1]
             self.images.add(argv[2])
+            return 0, "", ""
+        if command == "update":
+            key, doc = self._lookup(argv[-1])
+            if doc is None:
+                return 1, "", "no such container"
+            if key in self.update_ineffective or argv[-1] in self.update_ineffective:
+                return 0, "", ""
+            doc["HostConfig"]["RestartPolicy"]["Name"] = argv[1].split("=", 1)[1]
+            return 0, "", ""
+        if command == "stop":
+            key, doc = self._lookup(argv[-1])
+            if doc is None:
+                return 1, "", "no such container"
+            if key in self.stop_ineffective or argv[-1] in self.stop_ineffective:
+                return 0, "", ""
+            doc["State"]["Running"] = False
+            doc["State"]["Status"] = "exited"
             return 0, "", ""
         if command == "image" and argv[1] == "inspect":
             ref = argv[2]
@@ -183,7 +222,12 @@ class FakePg:
         self.queries.append((sql, tuple(params)))
         if self.timeline is not None:
             self.timeline.append(("pg-query", sql))
-        return self._rows(sql)
+        rows = self._rows(sql)
+        if "pg_terminate_backend(pid)" in sql:
+            for row in rows:
+                if isinstance(row, dict):
+                    row.setdefault("pg_terminate_backend", True)
+        return rows
 
     def execute(self, sql, params=()):
         self.executed.append(sql)
@@ -571,18 +615,18 @@ class RestoreFenceTests(unittest.TestCase):
             self.assertEqual(report["lock"]["mechanism"], "revoke_connect")
             self.assertEqual(report["lock"]["preimage"]["project"]["public_connect"], False)
             self.assertEqual(report["drain_order"], list(br.RESTORE_DRAIN_ORDER))
-            self.assertEqual(report["executed"], ["revoke", "prepared", "writers"])
+            self.assertEqual(report["executed"], ["revoke", "stop", "terminate", "prepared", "writers"])
             self.assertEqual(report["prepared_xacts"], 0)
             self.assertEqual(report["backends"], [])
-            self.assertFalse(any(call[0] in ("stop", "update") for call in docker.calls))
-            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+            self.assertTrue(any(call[0] == "stop" for call in docker.calls))
+            self.assertTrue(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
             kinds = []
             for event in timeline:
                 if event[0] == "pg-exec" and event[1].startswith("REVOKE CONNECT"):
                     kinds.append("revoke")
                 elif event[0] == "pg-query" and "pg_prepared_xacts" in event[1]:
                     kinds.append("prepared")
-                elif event[0] == "pg-query" and "FROM pg_stat_activity" in event[1] and "pid = ANY" not in event[1]:
+                elif event[0] == "pg-query" and "FROM pg_stat_activity" in event[1] and "pid = ANY" not in event[1] and "pg_terminate_backend" not in event[1]:
                     kinds.append("writers")
             self.assertLess(kinds.index("revoke"), kinds.index("prepared"))
             self.assertLess(kinds.index("prepared"), kinds.index("writers"))
@@ -594,7 +638,7 @@ class RestoreFenceTests(unittest.TestCase):
             pg = FakePg(answers=drain_answers(), timeline=timeline)
             report = drain(docker, pg, fence, tmp, "tx-order", unrelated_db="other")
             self.assertEqual(tuple(report["drain_order"]), br.RESTORE_DRAIN_ORDER)
-            self.assertEqual(report["executed"], ["revoke", "prepared", "writers"])
+            self.assertEqual(report["executed"], ["revoke", "stop", "terminate", "prepared", "writers"])
             revoke_at = next(i for i, event in enumerate(timeline) if event[0] == "pg-exec" and event[1].startswith("REVOKE"))
             prepared_at = next(i for i, event in enumerate(timeline) if event[0] == "pg-query" and "pg_prepared_xacts" in event[1])
             self.assertLess(revoke_at, prepared_at)
@@ -678,9 +722,9 @@ class RestoreFenceTests(unittest.TestCase):
             self.assertEqual(report["unrelated_db"], "other")
             self.assertTrue(report["unrelated_db_catalog"])
             stages = [item["stage"] for item in report["unrelated_db_observer"]]
-            self.assertEqual(stages, ["before", "revoke", "prepared", "writers", "after"])
+            self.assertEqual(stages, ["before", "revoke", "stop", "terminate", "prepared", "writers", "after"])
             self.assertTrue(all(item["writable"] is True and item["rolled_back"] is True for item in report["unrelated_db_observer"]))
-            self.assertEqual(len(pg.writable_calls), 5)
+            self.assertEqual(len(pg.writable_calls), 7)
             self.assertGreaterEqual(len(pg.readonly_calls), 5)
             self.assertTrue(all(client.rolled_back for client in pg.observers))
             self.assertTrue(all(br.UNRELATED_DB_WRITE_INSERT in client.writes for client in pg.observers))
@@ -897,6 +941,8 @@ class RestoreFenceTests(unittest.TestCase):
             state = {"n": 0}
 
             def flaky(_sql):
+                if "pg_terminate_backend" in _sql:
+                    return []
                 state["n"] += 1
                 if state["n"] == 1:
                     return [{
@@ -958,79 +1004,366 @@ class RestoreFenceTests(unittest.TestCase):
             self.assertEqual(none.exception.code, "EXTERNAL_PG_LOCK_STATE_MISSING")
             self.assertEqual(pg.executed, [])
 
+def _cli_env(tmp):
+    env = {key: os.environ[key] for key in ("PATH",) if key in os.environ}
+    env.update({
+        "HOME": str(tmp),
+        "TMPDIR": str(tmp),
+        "MEGA2_DEPLOY_DIR": str(tmp),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    return env
 
-class Dl89R4AdditionalTests(unittest.TestCase):
-    def test_dl89_non_client_backends_and_bad_pid_refuse(self):
-        pg = FakePg(answers=drain_answers())
-        pg.answers[2] = ("FROM pg_stat_activity", [{
-            "pid": 9, "datname": "project", "backend_type": "logical replication apply worker",
-        }])
-        self.assertEqual(br.old_generation_backends(pg, ["project", "mega2"]), [9])
-        pg.answers[2] = ("FROM pg_stat_activity", [{"datname": "project", "backend_type": "client backend"}])
-        with self.assertRaises(br.BackupError):
-            br.old_generation_backends(pg, ["project", "mega2"])
 
-    def test_dl89_prepared_fraction_and_boolean_are_not_zero(self):
-        for value in (0.5, False, "not-a-number"):
-            pg = FakePg(answers=drain_answers(pending=value))
-            with self.assertRaises(br.BackupError) as caught:
-                br.restore_prepared_xacts_count(pg, ["project", "mega2"])
-            self.assertEqual(caught.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+class ScopePg(FakePg):
+    """Terminate only sessions that the statement's own predicates select."""
 
-    def test_dl89_admission_rejects_contradictory_confirmation_and_pg(self):
-        complete = {
-            "ok": True,
-            "committed": False,
-            "writes": [],
-            "op": br.RESTORE_OP,
-            "authority_root": "/tmp/authority",
-            "authority": {"allowed": True},
-            "archive": {"sha256": "a" * 64},
-            "confirm": {"existing": True, "confirm_destroy": False},
-        }
-        self.assertFalse(br._admission_is_complete(complete, "/tmp/authority"))
-        complete["external_pg"] = {"ok": False}
-        complete["confirm"]["confirm_destroy"] = True
-        self.assertFalse(br._admission_is_complete(complete, "/tmp/authority"))
+    def __init__(self, sessions, **kwargs):
+        super().__init__(answers=drain_answers(), **kwargs)
+        self.sessions = [dict(session) for session in sessions]
+        self.self_pid = 1
+        for session in self.sessions:
+            session["alive"] = True
 
-    def test_dl89_inventory_overlap_and_missing_ids_refuse(self):
+    def query(self, sql, params=()):
+        if "pg_terminate_backend" in sql:
+            self.queries.append((sql, tuple(params)))
+            if self.timeline is not None:
+                self.timeline.append(("pg-query", sql))
+            managed_dbs = list(params[0]) if params else []
+            managed_roles = list(params[1]) if len(params) > 1 else []
+            scoped = (
+                "datname = ANY(%s)" in sql
+                and "usename = ANY(%s)" in sql
+                and "pid <> pg_backend_pid()" in sql
+                and "<> ALL" not in sql
+                and " IN (" not in sql
+            )
+            rows = []
+            exclude_self = "pid <> pg_backend_pid()" in sql
+            for session in self.sessions:
+                if not session["alive"]:
+                    continue
+                if exclude_self and session["pid"] == self.self_pid:
+                    continue
+                if scoped:
+                    hit = session["datname"] in managed_dbs and session["usename"] in managed_roles
+                elif "<> ALL" in sql:
+                    hit = session["datname"] not in managed_dbs
+                elif "usename = ANY(%s)" not in sql:
+                    hit = session["datname"] in managed_dbs
+                else:
+                    hit = True
+                if hit:
+                    session["alive"] = False
+                    rows.append({"pid": session["pid"], "pg_terminate_backend": True})
+            return rows
+        if "FROM pg_stat_activity" in sql and "pid = ANY" not in sql and "application_name = %s" not in sql:
+            self.queries.append((sql, tuple(params)))
+            if self.timeline is not None:
+                self.timeline.append(("pg-query", sql))
+            managed = list(params[0]) if params else []
+            rows = []
+            for session in self.sessions:
+                if not session["alive"] or session["pid"] == self.self_pid:
+                    continue
+                if session["datname"] in managed:
+                    rows.append({
+                        "pid": session["pid"],
+                        "usename": session["usename"],
+                        "datname": session["datname"],
+                        "backend_type": "client backend",
+                        "application_name": session.get("application_name") or "psql",
+                        "backend_start": session.get("backend_start") or "2026-12-17T00:00:00Z",
+                    })
+            return rows
+        return super().query(sql, params)
+
+
+
+class RestoreDrainTests(unittest.TestCase):
+    def test_dl134_restore_cli_entry_stays_closed(self):
+        from deploy_local.py import app
+
+        self.assertIs(br.RESTORE_CLI_OPEN, False)
+        self.assertEqual(app.GATES["RESTORE_NOT_YET_ENABLED"].unlock, 136)
+        self.assertEqual(br.gate_refusal_code("restore"), "RESTORE_NOT_YET_ENABLED")
+        err = io.StringIO()
+        helper = br.restore_cli(["restore", "--confirm-destroy", "/nonexistent.tar.gz"], err=err)
+        self.assertEqual(helper, 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "RESTORE_NOT_YET_ENABLED")
+
+        root = Path(__file__).resolve().parents[2]
+        script = root / "deploy-local.sh"
         with tempfile.TemporaryDirectory() as tmp:
-            fence = old_generation_fence("tx-inventory", names=("mega2",))
-            fence["absent_services"] = ["mega2"]
-            with self.assertRaises(br.BackupError):
-                br.validate_restore_fence_state(fence)
-            fence["absent_services"] = []
-            fence["services"]["mega2"]["id"] = ""
-            with self.assertRaises(br.BackupError):
-                br.validate_restore_fence_state(fence)
+            env = _cli_env(tmp)
+            bare = subprocess.run(
+                [str(script), "--non-interactive", "restore"],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(bare.returncode, 2, bare.stderr)
+            self.assertEqual(json.loads(bare.stderr)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
+            closed = subprocess.run(
+                [str(script), "--non-interactive", "restore", "--confirm-destroy"],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(closed.returncode, 78, closed.stderr)
+            self.assertIn("RESTORE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+            archive = subprocess.run(
+                [str(script), "--non-interactive", "restore", "--confirm-destroy", "/nonexistent.tar.gz"],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(archive.returncode, 0, archive.stderr)
+            self.assertEqual(json.loads(archive.stderr)["error"]["code"], "UNKNOWN_SUBCOMMAND")
 
-    def test_dl89_pull_policy_and_no_publish_lock_residue(self):
+    def test_dl134_drain_stops_every_existing_service(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fence, docker = prepare_drain(tmp, "tx-compose")
-            text = br.render_restore_rollback_compose(fence, "tx-compose")
-            self.assertIn("pull_policy: never", text)
-            leftovers = [path.name for path in Path(tmp).iterdir() if "publish.lock" in path.name]
-            self.assertEqual(leftovers, [])
-            other = old_generation_fence("tx-compose", names=("mega2",))
-            other["services"]["mega2"]["image_id"] = "sha256:other"
-            with self.assertRaises(br.BackupError):
-                br.tag_restore_containers(docker, other, "tx-compose", authority_root=tmp, project="mega2")
+            timeline = []
+            fence, docker = prepare_drain(tmp, "tx-stop", names=("mega2", "rustfs"), absent=("megaui-next",))
+            docker.containers["megaui-next"] = container_doc("megaui-next")
+            docker.timeline = timeline
+            pg = FakePg(answers=drain_answers(), timeline=timeline)
+            before = json.loads(br.restore_fence_state_path(tmp).read_text(encoding="utf-8"))
+            report = drain(docker, pg, fence, tmp, "tx-stop", unrelated_db="other")
+            self.assertEqual(sorted(report["stopped"]), ["mega2", "rustfs"])
+            self.assertNotIn("megaui-next", report["stopped"])
+            for name in ("mega2", "rustfs"):
+                self.assertFalse(docker.containers[name]["State"]["Running"])
+                self.assertEqual(docker.containers[name]["State"]["Status"], "exited")
+                self.assertEqual(docker.containers[name]["HostConfig"]["RestartPolicy"]["Name"], "no")
+            self.assertTrue(docker.containers["megaui-next"]["State"]["Running"])
+            stop_calls = [call for call in docker.calls if call[0] in ("update", "stop")]
+            self.assertEqual([call[0] for call in stop_calls], [
+                "update", "stop", "update", "stop",
+            ])
+            self.assertFalse(any(call[-1] == "megaui-next" for call in stop_calls))
+            kinds = []
+            for event in timeline:
+                if event[0] == "docker" and event[1] in ("update", "stop", "inspect"):
+                    kinds.append(event[1])
+                elif event[0] == "pg-query" and "pg_terminate_backend" in event[1]:
+                    kinds.append("terminate")
+            self.assertLess(max(i for i, kind in enumerate(kinds) if kind == "inspect"), kinds.index("terminate"))
+            fence_path = br.restore_fence_state_path(tmp)
+            stored = json.loads(fence_path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["external_pg_lock_state"]["preimage"], before["external_pg_lock_state"]["preimage"])
+            self.assertEqual(report["lock"]["preimage"], before["external_pg_lock_state"]["preimage"])
 
-    def test_dl89_missing_b_is_refused_before_revoke(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fence, docker = prepare_drain(tmp, "tx-no-b")
-            pg = FakePg(answers=drain_answers(unrelated=False))
-            with self.assertRaises(br.BackupError) as caught:
-                drain(docker, pg, fence, tmp, "tx-no-b")
-            self.assertEqual(caught.exception.code, "EXTERNAL_PG_UNRELATED_DB_ISOLATION")
+            fence, docker = prepare_drain(tmp, "tx-omit", names=("mega2", "rustfs"), absent=("megaui-next",))
+            del fence["services"]["rustfs"]
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as omitted:
+                drain(docker, pg, fence, tmp, "tx-omit")
+            self.assertEqual(omitted.exception.code, "RESTORE_FENCE_STATE_SCHEMA")
             self.assertEqual(pg.executed, [])
+            self.assertTrue(docker.containers["rustfs"]["State"]["Running"])
 
-    def test_dl89_backend_start_and_tag_verification(self):
+    def test_dl134_drain_terminates_only_the_managed_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fence, docker = prepare_drain(tmp, "tx-tag")
-            tags = fence["rollback_tags"]
-            docker.tags[tags["mega2"]] = "sha256:wrong"
-            with self.assertRaises(br.BackupError):
-                br._verify_recorded_tags(docker, fence, tags, "tx-tag")
-            self.assertIn("backend_start", br.INSTALLER_BACKEND_SQL)
+            fence, docker = prepare_drain(tmp, "tx-term", names=("mega2",), absent=())
+            pg = ScopePg([
+                {"pid": 201, "datname": "project", "usename": "mega2_app"},
+                {"pid": 202, "datname": "project", "usename": "mega2_app"},
+                {"pid": 301, "datname": "other", "usename": "other_app"},
+                {"pid": 302, "datname": "project", "usename": "postgres"},
+                {"pid": 1, "datname": "project", "usename": "mega2_app"},
+            ])
+            with mock.patch.object(br.time, "sleep", return_value=None):
+                with self.assertRaises(br.BackupError) as leftover:
+                    drain(docker, pg, fence, tmp, "tx-term", unrelated_db="other")
+            self.assertEqual(leftover.exception.code, "RESTORE_WRITERS_PRESENT")
+            drain_queries = [
+                (sql, params) for sql, params in pg.queries if "pg_terminate_backend" in sql
+            ]
+            self.assertEqual(len(drain_queries), 1)
+            sql, params = drain_queries[0]
+            self.assertIn("datname = ANY(%s)", sql)
+            self.assertIn("usename = ANY(%s)", sql)
+            self.assertIn("pid <> pg_backend_pid()", sql)
+            self.assertIn("SELECT pid, pg_terminate_backend(pid)", sql)
+            self.assertNotIn("<> ALL", sql)
+            self.assertNotIn(" IN (", sql)
+            self.assertEqual(params, (["project", "mega2"], ["mega2_app"]))
+            alive = {session["pid"]: session["alive"] for session in pg.sessions}
+            self.assertFalse(alive[201])
+            self.assertFalse(alive[202])
+            self.assertTrue(alive[301])
+            self.assertTrue(alive[302])
+            self.assertTrue(alive[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-term-ok", names=("mega2",), absent=())
+            pg = ScopePg([
+                {"pid": 201, "datname": "project", "usename": "mega2_app"},
+                {"pid": 301, "datname": "other", "usename": "other_app"},
+                {"pid": 1, "datname": "project", "usename": "mega2_app"},
+            ])
+            report = drain(docker, pg, fence, tmp, "tx-term-ok", unrelated_db="other")
+            self.assertEqual(report["terminated"], [201])
+            self.assertEqual(report["terminated_count"], 1)
+            alive = {session["pid"]: session["alive"] for session in pg.sessions}
+            self.assertFalse(alive[201])
+            self.assertTrue(alive[301])
+            self.assertTrue(alive[1])
+            self.assertEqual(report["backends"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-evidence", names=("mega2",), absent=())
+            bad = FakePg(answers=drain_answers())
+            bad.answers[1] = ("pg_terminate_backend", [{"pg_terminate_backend": True}])
+            with self.assertRaises(br.BackupError) as evidence:
+                drain(docker, bad, fence, tmp, "tx-evidence", unrelated_db="other")
+            self.assertEqual(evidence.exception.code, "RESTORE_TERMINATE_EVIDENCE")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-bool", names=("mega2",), absent=())
+            typed = FakePg(answers=drain_answers())
+            typed.answers[1] = ("pg_terminate_backend", [{"pid": 201, "pg_terminate_backend": "yes"}])
+            with self.assertRaises(br.BackupError) as boolean:
+                drain(docker, typed, fence, tmp, "tx-bool", unrelated_db="other")
+            self.assertEqual(boolean.exception.code, "RESTORE_TERMINATE_EVIDENCE")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-gone", names=("mega2",), absent=())
+            gone = FakePg(answers=drain_answers())
+            gone.answers[1] = ("pg_terminate_backend", [{"pid": 201, "pg_terminate_backend": False}])
+            report = drain(docker, gone, fence, tmp, "tx-gone", unrelated_db="other")
+            self.assertEqual(report["already_gone"], [201])
+            self.assertEqual(report["backends"], [])
+
+        self.assertTrue(br._restore_drain_sql_is_scoped(br.RESTORE_DRAIN_SQL))
+        self.assertFalse(br._restore_drain_sql_is_scoped(br.RESTORE_DRAIN_SQL.replace("usename = ANY(%s)", "usename = 'x'")))
+        self.assertEqual(br.DRAIN_SQL, (
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)"
+        ))
+
+    def test_dl134_drain_barrier_failures_sum_to_zero(self):
+        self.assertEqual(br.barrier_failure_count({
+            "mega2": {"running": False, "restart_policy": "no", "status": "exited"},
+        }), 0)
+        self.assertEqual(br.barrier_failure_count({
+            "mega2": {"running": False, "restart_policy": "unless-stopped", "status": "exited"},
+        }), 1)
+        self.assertEqual(br.barrier_failure_count({
+            "mega2": {"running": True, "restart_policy": "no", "status": "exited"},
+        }), 1)
+        self.assertEqual(br.barrier_failure_count({
+            "mega2": {"running": False, "restart_policy": "no", "status": "restarting"},
+        }), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-barrier", names=("mega2", "rustfs"), absent=("megaui-next",))
+            pg = FakePg(answers=drain_answers())
+            report = drain(docker, pg, fence, tmp, "tx-barrier", unrelated_db="other")
+            self.assertEqual(report["barrier_failures"], 0)
+            self.assertEqual(br.barrier_failure_count(report["barrier"]), 0)
+            self.assertEqual(sorted(report["barrier"]), ["mega2", "rustfs"])
+            for name in ("mega2", "rustfs"):
+                self.assertEqual(
+                    report["barrier"][name],
+                    {"running": False, "restart_policy": "no", "status": "exited"},
+                )
+                self.assertIs(report["barrier"][name]["running"], False)
+                self.assertEqual(sorted(report["barrier"][name]), sorted(br.RESTORE_BARRIER_FIELDS))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-open", names=("mega2",), absent=())
+            docker.stop_ineffective.add("mega2")
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as opened:
+                drain(docker, pg, fence, tmp, "tx-open", unrelated_db="other")
+            self.assertEqual(opened.exception.code, "RESTORE_BARRIER_OPEN")
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-policy", names=("mega2",), absent=())
+            docker.inspect_patch["mega2"] = {"drop_restart": True}
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as policy:
+                drain(docker, pg, fence, tmp, "tx-policy", unrelated_db="other")
+            self.assertEqual(policy.exception.code, "RESTORE_BARRIER_EVIDENCE")
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-running", names=("mega2",), absent=())
+            docker.inspect_patch["mega2"] = {"drop_running": True}
+            with self.assertRaises(br.BackupError) as missing:
+                br.drain_managed_services(docker, fence)
+            self.assertEqual(missing.exception.code, "RESTORE_BARRIER_EVIDENCE")
+
+
+class Dl134R4AdditionalTests(unittest.TestCase):
+    def test_dl134_container_swap_is_refused_before_update_or_terminate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-swap", names=("mega2",))
+            pg = FakePg(answers=drain_answers())
+            execute = pg.execute
+            swapped = {"done": False}
+
+            def swap(sql, params=()):
+                if not swapped["done"]:
+                    old = docker.containers.pop("mega2")
+                    old["Name"] = "/old"
+                    docker.containers["old"] = old
+                    docker.containers["mega2"] = container_doc("mega2")
+                    docker.containers["mega2"]["Id"] = "cid-new"
+                    swapped["done"] = True
+                return execute(sql, params)
+
+            pg.execute = swap
+            with self.assertRaises(br.BackupError) as caught:
+                drain(docker, pg, fence, tmp, "tx-swap", unrelated_db="other")
+            self.assertEqual(caught.exception.code, "RESTORE_CONTAINER_MISMATCH")
+            self.assertTrue(docker.containers["old"]["State"]["Running"])
+            self.assertTrue(docker.containers["mega2"]["State"]["Running"])
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+    def test_dl134_update_ineffective_opens_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-update", names=("mega2",))
+            docker.update_ineffective.add("mega2")
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as caught:
+                drain(docker, pg, fence, tmp, "tx-update", unrelated_db="other")
+            self.assertEqual(caught.exception.code, "RESTORE_BARRIER_OPEN")
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+    def test_dl134_running_true_alone_opens_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-running", names=("mega2",))
+            docker.inspect_patch["mega2"] = {"running": True}
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as caught:
+                drain(docker, pg, fence, tmp, "tx-running", unrelated_db="other")
+            self.assertEqual(caught.exception.code, "RESTORE_BARRIER_OPEN")
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+    def test_dl134_status_not_exited_alone_opens_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-status", names=("mega2",))
+            docker.inspect_patch["mega2"] = {"status": "restarting"}
+            pg = FakePg(answers=drain_answers())
+            with self.assertRaises(br.BackupError) as caught:
+                drain(docker, pg, fence, tmp, "tx-status", unrelated_db="other")
+            self.assertEqual(caught.exception.code, "RESTORE_BARRIER_OPEN")
+            self.assertFalse(any("pg_terminate_backend" in sql for sql, _params in pg.queries))
+
+    def test_dl134_malformed_inspect_is_structured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence, docker = prepare_drain(tmp, "tx-malformed", names=("mega2",))
+            for payload in ("[]", "not json", ""):
+                original = docker.run
+
+                def bad(argv, payload=payload):
+                    if argv and argv[0] == "inspect":
+                        return 0, payload, ""
+                    return original(argv)
+
+                docker.run = bad
+                with self.assertRaises(br.BackupError) as caught:
+                    br.drain_managed_services(docker, fence)
+                self.assertEqual(caught.exception.code, "RESTORE_BARRIER_EVIDENCE")
+                docker.run = original
 

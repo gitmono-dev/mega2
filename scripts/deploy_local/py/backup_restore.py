@@ -13546,5 +13546,112 @@ def drain_old_generation(
         "unrelated_db_observer": observer,
     }
 
+
+
+RESTORE_DRAIN_SQL = (
+    "SELECT pid, pg_terminate_backend(pid) AS pg_terminate_backend FROM pg_stat_activity "
+    "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)"
+)
+
+
+RESTORE_DRAIN_SQL_PREDICATES = (
+    "datname = ANY(%s)",
+    "usename = ANY(%s)",
+    "pid <> pg_backend_pid()",
+)
+
+
+def _restore_drain_sql_is_scoped(sql):
+    if not isinstance(sql, str):
+        return False
+    if " IN (" in sql or "<> ALL" in sql or "datname <>" in sql:
+        return False
+    return all(predicate in sql for predicate in RESTORE_DRAIN_SQL_PREDICATES)
+
+
+def restore_drain_external_pg_sessions(pg, managed_dbs, managed_roles, *, maintenance_db=None):
+    """Scoped terminate; each result row must carry an integer PID and boolean signal."""
+    if maintenance_db and maintenance_db in set(managed_dbs):
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "drain scope must exclude the maintenance database")
+    if not _restore_drain_sql_is_scoped(RESTORE_DRAIN_SQL):
+        raise BackupError("DRAIN_SQL_SCOPE", "restore drain must stay on the managed database and role scope")
+    rows = pg.query(RESTORE_DRAIN_SQL, (list(managed_dbs), list(managed_roles)))
+    if not isinstance(rows, (list, tuple)):
+        raise BackupError("RESTORE_TERMINATE_EVIDENCE", "terminate returned no row set")
+    terminated = []
+    already_gone = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise BackupError("RESTORE_TERMINATE_EVIDENCE", "terminate result is not a row")
+        pid = row.get("pid")
+        signal = row.get("pg_terminate_backend")
+        if type(pid) is not int or (signal is not True and signal is not False):
+            raise BackupError("RESTORE_TERMINATE_EVIDENCE", "terminate result must carry an integer pid and boolean signal")
+        if signal is True:
+            terminated.append(pid)
+        else:
+            already_gone.append(pid)
+    return {"sql": RESTORE_DRAIN_SQL, "terminated": terminated, "already_gone": already_gone, "count": len(terminated)}
+
+
+def restore_barrier_evidence(raw, name):
+    """Require typed inspect fields; a missing Running is not treated as stopped."""
+    if not isinstance(raw, dict):
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s is not an object" % name)
+    state = raw.get("State")
+    host = raw.get("HostConfig")
+    if not isinstance(state, dict) or not isinstance(host, dict):
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s lacks State or HostConfig" % name)
+    if "Running" not in state or (state.get("Running") is not True and state.get("Running") is not False):
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s lacks a boolean Running" % name)
+    status = state.get("Status")
+    if not isinstance(status, str) or not status:
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s lacks Status" % name)
+    policy = host.get("RestartPolicy")
+    if not isinstance(policy, dict) or not isinstance(policy.get("Name"), str) or not policy.get("Name"):
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s lacks RestartPolicy" % name)
+    return {"running": state.get("Running"), "restart_policy": policy.get("Name"), "status": status}
+
+
+def _inspect_container_by_id(docker, name, expected_id):
+    rc, out, err = docker.run(["inspect", expected_id])
+    if rc != 0:
+        raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container id %s could not be inspected" % expected_id)
+    try:
+        payload = json.loads(out)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s is unreadable" % name) from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise BackupError("RESTORE_BARRIER_EVIDENCE", "inspect result for %s is not exactly one object" % name)
+    raw = payload[0]
+    if raw.get("Id") != expected_id or _container_name(raw) != name:
+        raise BackupError("RESTORE_CONTAINER_MISMATCH", "container %s was replaced or renamed during drain" % name)
+    return raw
+
+
+def drain_managed_services(docker, fence_state):
+    """update/stop/inspect by the persisted container ID, never by a reused name."""
+    stopped = []
+    barrier = {}
+    present = _present_services(fence_state)
+    for name in present:
+        snapshot = fence_state["services"][name]
+        expected_id = snapshot.get("id")
+        if not expected_id:
+            raise BackupError("RESTORE_CONTAINER_MISMATCH", "persisted container %s has no id" % name)
+        _inspect_container_by_id(docker, name, expected_id)
+        rc, out, err = docker.run(["update", "--restart=no", expected_id])
+        if rc != 0:
+            raise BackupError("RESTORE_STOP_UPDATE_FAILED", "docker update failed for %s: %s" % (name, err.strip()))
+        rc, out, err = docker.run(["stop", expected_id])
+        if rc != 0:
+            raise BackupError("RESTORE_STOP_FAILED", "docker stop failed for %s: %s" % (name, err.strip()))
+        raw = _inspect_container_by_id(docker, name, expected_id)
+        barrier[name] = restore_barrier_evidence(raw, name)
+        stopped.append(name)
+    if set(barrier) != set(present):
+        raise BackupError("RESTORE_BARRIER_OPEN", "stop barrier does not cover every persisted service")
+    return {"stopped": stopped, "barrier": barrier, "barrier_failures": barrier_failure_count(barrier)}
+
 if __name__ == "__main__":
     sys.exit(main())

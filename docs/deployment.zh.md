@@ -2610,3 +2610,7 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 #### 恢复围栏、回滚钉扎与排空（DL-89）
 
 排空执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，随后对每个受管角色/受管库读取 `has_database_privilege(role, db, 'CONNECT')` 并要求 `False`。围栏前像记录每个角色的 CONNECT 授权，供后续归还。零写者普查统计 `$managed_dbs` 上所有非安装器 `pg_stat_activity` 后端，不只 client backend；畸形 PID 行拒绝。`rollback-compose-<tx_id>.yml` 含 `pull_policy: never` 与 `network_mode: none`。回滚打标按 Docker 目标与命名空间串行，即使未提供权威根。备份发布不遗留 `.publish.lock`。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；只有 `restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。`dl_restore` 对转发参数返回关闭的恢复门码。
+
+#### 按容器 ID 钉死的停服围栏（DL-134）
+
+`REVOKE CONNECT` 之后，排空用持久化的完整容器 ID 执行 `update --restart=no`、`stop` 与 `inspect`。inspect 结果必须恰好是一个对象，且 ID 与服务名都吻合；重命名或替换容器是 `RESTORE_CONTAINER_MISMATCH`。畸形 inspect 输出是 `RESTORE_BARRIER_EVIDENCE`。`running=false`、`status=exited`、`restart=no` 分别独立要求；任一服务未停稳即以 `RESTORE_BARRIER_OPEN` 拒行，之后不会调用 `pg_terminate_backend`。

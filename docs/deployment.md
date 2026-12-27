@@ -3317,3 +3317,7 @@ Restore scans one `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` descriptor. The header wa
 #### Restore fence, rollback pins and the drain (DL-89)
 
 The drain emits `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`, then reads `has_database_privilege(role, db, 'CONNECT')` for every managed role/database pair and requires `False`. The fence preimage records each role's CONNECT grant so a later restore can return it. The zero-writer census counts every non-installer `pg_stat_activity` backend on `$managed_dbs`, not only client backends; malformed PID rows refuse. `rollback-compose-<tx_id>.yml` carries `pull_policy: never` and `network_mode: none`. Rollback tagging is serialized per Docker target and namespace even when no authority root is supplied. Backup publication leaves no `.publish.lock` residue. Public `restore <archive>` returns `UNKNOWN_SUBCOMMAND`; only `restore --confirm-destroy` returns `RESTORE_NOT_YET_ENABLED` with exit 78. `dl_restore` returns the closed restore code for its forwarded arguments.
+
+#### ID-pinned stop barrier (DL-134)
+
+After `REVOKE CONNECT`, the drain uses the persisted full container ID for `update --restart=no`, `stop`, and `inspect`. The inspect result must be exactly one object with that ID and the persisted service name; a renamed or replacement container is `RESTORE_CONTAINER_MISMATCH`. Malformed inspect output is `RESTORE_BARRIER_EVIDENCE`. `running=false`, `status=exited`, and `restart=no` are independently required; any open service refuses with `RESTORE_BARRIER_OPEN` before `pg_terminate_backend`.
