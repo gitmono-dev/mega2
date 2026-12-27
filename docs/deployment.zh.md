@@ -4485,6 +4485,12 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **公开 CLI 维持禁闭。** `migrate revoke-cutover` 继续应答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`migrate prepare-target` 继续应答 `MIGRATE_TARGET_NOT_YET_ENABLED`。两者在 `DL-112` 成对开放。`app.py` 登记 `revoke-cutover --wipe` 与 `--confirm-wipe`，因此公开入口返回的是禁闭门，而不是未知参数拒行。
 
+#### `revoke_history` 留存原 `challenge`（DL-151）
+
+**每次合法退出都追加回执绑定的 challenge。** 任一退出在删除任何文件之前，`exit_revoked()` 先校验 `revoke_history`，读取 `0600` 回执，核对其摘要与 `target_revoke.receipt_sha256`，并要求 `target_prepare.challenge` 等于回执中的 `target_challenge`。缺少已准备的 challenge 以 `REVOKE_HISTORY_MISSING` 拒行。被改写的 challenge、摘要不符或畸形历史分别以 `REVOKE_RECEIPT_MISMATCH` 或 `REVOKE_HISTORY_INVALID` 拒行，回执、密钥、已记录资产和清单字节都保持原样。此后 `commit_target_clean()` 才在把目标写回 `clean` 的同一次持久写入中追加一条 `revoke_history`（`seq`、`challenge`、`mode`、`revoke_commit`、`at`）。`prepare-target --abandon` 记录 `mode: "abandon"`，`wipe --confirm-wipe` 记录 `mode: "wipe"`。较早的条目按原顺序保留，后一次退出不会覆盖它们。两个出口都会删除 `revoke-secret.json` 与 `revoke-receipt.json`，因此提交之后，清单上原 challenge 的留存副本就是 `revoke_history`。
+
+**公开 CLI 维持禁闭。** `migrate prepare-target` 继续应答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 继续应答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-112`。
+
 #### Stage 3 committing、单向删除与免 TTL 重入（DL-54）
 
 **重启先校验目标并再同步，再做不可逆动作。** `enter_stage3()` 取得双锁后，先确认清单与锁定的 authority root 属于同一目标，并在再同步或删除前校验现存 secret 的 target 与 challenge。对于已为 `committing` 或 `COMMITTED` 的 schema 清单，使用 `sync_manifest_durable(path, None)` 对账，`authority_tx_id` 不会第二次递增，`generation` 保持不变。随后才单向删除 `revoke_secret`；secret 已不存在时保持幂等。

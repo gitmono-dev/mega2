@@ -6395,7 +6395,8 @@ def commit_target_revoked(path, document, *, revoke_commit, receipt_sha256, chal
     return staged
 
 
-def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=None, replace=os.replace):
+def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=None, replace=os.replace,
+                        challenge=None):
     """`REVOKED -> clean` after `--abandon` or `wipe --confirm-wipe`, keeping the generation."""
     path = Path(path)
     if path.is_symlink():
@@ -6422,6 +6423,25 @@ def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=Non
             "AUTHORITY_STATE_BLOCKED",
             "an active grant forbids a REVOKED target exit",
         )
+    source = on_disk or document or {}
+    verified = str(challenge or "")
+    prepare_challenge = str((source.get("target_prepare") or {}).get("challenge") or "")
+    if not verified or not prepare_challenge:
+        raise AuthorityError(
+            "REVOKE_HISTORY_MISSING",
+            "REVOKED exit needs the original target_prepare challenge",
+        )
+    if verified != prepare_challenge:
+        raise AuthorityError(
+            "REVOKE_RECEIPT_MISMATCH",
+            "the prepared challenge does not match the receipt-bound challenge",
+        )
+    history = revoke_history(source)
+    revoke = source.get(TARGET_REVOKE_SECTION) or {}
+    history.append(revoke_history_entry(
+        source, challenge=verified, mode=mode,
+        revoke_commit=revoke.get("revoke_commit") or "", at=at,
+    ))
     staged = copy.deepcopy(document or on_disk or {})
     staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
     staged["challenge_state"] = TARGET_CLEAN_STATE
@@ -6430,6 +6450,7 @@ def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=Non
     staged["active_grant"] = None
     staged["source_grant_key_sha256"] = None
     staged["target_exit"] = {"mode": str(mode), "at": at or utc_now()}
+    staged[REVOKE_HISTORY_SECTION] = history
     staged["generation"] = current_generation(on_disk if on_disk else staged)
     sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
     return staged
@@ -6449,6 +6470,48 @@ def target_revoke_residue(document):
 
 def target_revoke_residue_total(document):
     return sum(int(value) for value in target_revoke_residue(document).values())
+
+
+# ---------------------------------------------------------------------------
+# DL-151: `revoke_history` keeps the original `challenge` of every revoked
+# target after `--abandon` and after `wipe --confirm-wipe`.
+# ---------------------------------------------------------------------------
+
+REVOKE_HISTORY_SECTION = "revoke_history"
+
+
+def revoke_history(document):
+    """Return history entries, refusing a malformed section instead of raising a raw error."""
+    raw = (document or {}).get(REVOKE_HISTORY_SECTION)
+    if raw in (None, "", []):
+        return []
+    if not isinstance(raw, list):
+        raise AuthorityError("REVOKE_HISTORY_INVALID", "revoke_history must be a list of entries")
+    entries = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not str(entry.get("challenge") or ""):
+            raise AuthorityError("REVOKE_HISTORY_INVALID", "revoke_history contains a malformed entry")
+        entries.append(dict(entry))
+    return entries
+
+
+def revoke_history_original_challenge(document):
+    """The `challenge` recorded by the earliest revoke entry, or ``None``."""
+    entries = revoke_history(document)
+    if not entries:
+        return None
+    return str(entries[0].get("challenge") or "")
+
+
+def revoke_history_entry(document, *, challenge, mode, revoke_commit="", at=None):
+    history = revoke_history(document)
+    return {
+        "seq": len(history) + 1,
+        "challenge": str(challenge),
+        "mode": str(mode),
+        "revoke_commit": str(revoke_commit),
+        "at": at or utc_now(),
+    }
 
 
 if __name__ == "__main__":

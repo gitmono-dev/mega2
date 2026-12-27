@@ -384,5 +384,131 @@ class D96RevokeAndExitTests(unittest.TestCase):
         self.assertEqual(app.MIGRATE_FLAGS["revoke-cutover"]["--confirm-wipe"], "flag")
 
 
+class D151RevokeHistoryTests(unittest.TestCase):
+    """DL-151: `revoke_history` keeps the receipt-bound original `challenge` after both exits."""
+
+    def test_dl151_abandon_keeps_the_original_challenge_in_revoke_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = prepared_workspace(tmp)
+            prepared = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            mg.revoke_cutover({}, drivers=workspace)
+            mg.prepare_target({"abandon": True}, drivers=workspace)
+            document = mf.load_manifest(Path(workspace["manifest_path"]))
+            self.assertEqual(document["challenge_state"], "clean")
+            self.assertIsNone(document["target_prepare"])
+            self.assertEqual(mf.revoke_history_original_challenge(document), prepared["challenge"])
+            history = mg.target_revoke_history(document)
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["challenge"], prepared["challenge"])
+            self.assertEqual(history[0]["mode"], "abandon")
+            self.assertEqual(history[0]["seq"], 1)
+            self.assertTrue(history[0]["at"])
+            self.assertTrue(mg.assert_revoke_history_keeps_challenge(document, prepared["challenge"]))
+            self.assertFalse((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
+            self.assertFalse((Path(workspace["authority_root"]) / "revoke-secret.json").exists())
+
+    def test_dl151_wipe_keeps_the_original_challenge_in_revoke_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = revoked_workspace(tmp)
+            before = mf.load_manifest(Path(workspace["manifest_path"]))
+            original = before["target_prepare"]["challenge"]
+            mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
+            document = mf.load_manifest(Path(workspace["manifest_path"]))
+            self.assertEqual(document["challenge_state"], "clean")
+            self.assertEqual(mf.revoke_history_original_challenge(document), original)
+            history = mg.target_revoke_history(document)
+            self.assertEqual([entry["mode"] for entry in history], ["wipe"])
+            self.assertEqual(history[0]["challenge"], original)
+            self.assertEqual(history[0]["revoke_commit"], before["target_revoke"]["revoke_commit"])
+            self.assertEqual(mg.target_revoke_history_challenges(document), [original])
+
+    def test_dl151_history_appends_across_two_exit_cycles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = prepared_workspace(tmp)
+            first = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            mg.revoke_cutover({}, drivers=workspace)
+            mg.prepare_target({"abandon": True}, drivers=workspace)
+            second = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            self.assertNotEqual(second["challenge"], first["challenge"])
+            mg.revoke_cutover({}, drivers=workspace)
+            mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
+            document = mf.load_manifest(Path(workspace["manifest_path"]))
+            history = mg.target_revoke_history(document)
+            self.assertEqual([entry["challenge"] for entry in history], [first["challenge"], second["challenge"]])
+            self.assertEqual([entry["seq"] for entry in history], [1, 2])
+            self.assertEqual([entry["mode"] for entry in history], ["abandon", "wipe"])
+            self.assertEqual(mf.revoke_history_original_challenge(document), first["challenge"])
+
+    def test_dl151_missing_or_mutated_challenge_refuses_before_any_deletion(self):
+        for mode in ({"abandon": True}, {"wipe": True, "confirm_wipe": True}):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                asset = root / "stack"
+                asset.mkdir()
+                workspace = revoked_workspace(root, assets=[str(asset)])
+                path = Path(workspace["manifest_path"])
+                document = mf.load_manifest(path)
+                document["target_prepare"] = {"target_id": TARGET_ID}
+                path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.chmod(path, 0o600)
+                before = path.read_bytes()
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.exit_revoked(mode, drivers=workspace)
+                self.assertEqual(caught.exception.code, "REVOKE_HISTORY_MISSING")
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
+                self.assertTrue((Path(workspace["authority_root"]) / "revoke-secret.json").exists())
+                self.assertTrue(asset.exists())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                asset = root / "stack"
+                asset.mkdir()
+                workspace = revoked_workspace(root, assets=[str(asset)])
+                path = Path(workspace["manifest_path"])
+                document = json.loads(path.read_text(encoding="utf-8"))
+                original = document["target_prepare"]["challenge"]
+                document["target_prepare"]["challenge"] = ("0" if original[0] != "0" else "1") + original[1:]
+                path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.chmod(path, 0o600)
+                before = path.read_bytes()
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.exit_revoked(mode, drivers=workspace)
+                self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_MISMATCH")
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
+                self.assertTrue(asset.exists())
+                self.assertEqual(mf.load_manifest(path)["challenge_state"], "REVOKED")
+
+    def test_dl151_malformed_history_refuses_before_wipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            asset = root / "stack"
+            asset.mkdir()
+            workspace = revoked_workspace(root, assets=[str(asset)])
+            path = Path(workspace["manifest_path"])
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["revoke_history"] = [None]
+            path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(path, 0o600)
+            before = path.read_bytes()
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
+            self.assertEqual(caught.exception.code, "REVOKE_HISTORY_INVALID")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertTrue((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
+            self.assertTrue(asset.exists())
+
+    def test_dl151_public_clis_stay_closed(self):
+        self.assertFalse(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["prepare-target", "--abandon"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_TARGET_NOT_YET_ENABLED")
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["revoke-cutover", "--wipe", "--confirm-wipe"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED")
+
+
 if __name__ == "__main__":
     unittest.main()

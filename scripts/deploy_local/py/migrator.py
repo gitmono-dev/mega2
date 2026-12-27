@@ -17434,5 +17434,35 @@ def _refuse_incomplete_target_exit(manifest_path, document):
     if (document or {}).get("active_grant") not in (None, "", {}):
         raise MigrateError("AUTHORITY_STATE_BLOCKED", "an active grant forbids a REVOKED target exit")
 
+
+
+def verified_revoke_challenge(document, authority_root):
+    """Return the receipt-bound challenge, refusing inconsistent evidence before any deletion."""
+    try:
+        mf.revoke_history(document)
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    revoke = (document or {}).get(TARGET_REVOKE_SECTION) or {}
+    prepared = str(prepare.get("challenge") or "")
+    if not prepared:
+        raise MigrateError("REVOKE_HISTORY_MISSING", "REVOKED exit needs the original target_prepare challenge")
+    receipt = read_revoke_receipt(authority_root)
+    digest = revoke_receipt_sha256(receipt)
+    if str(revoke.get("receipt_sha256") or "") != digest:
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the revoke receipt digest does not match the REVOKED manifest")
+    bound = str(receipt.get("target_challenge") or receipt.get("challenge") or "")
+    if not bound or bound != prepared:
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the prepared challenge does not match the receipt-bound challenge")
+    if str(receipt.get("target_id") or "") != str(prepare.get("target_id") or revoke.get("target_id") or ""):
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the revoke receipt target does not match the REVOKED manifest")
+    secret = str(receipt.get("revoke_secret") or "")
+    if not secret:
+        raise MigrateError("REVOKE_RECEIPT_INVALID", "the revoke receipt lacks revoke_secret")
+    derived = derive_revoke_commit(receipt["target_id"], bound, secret)
+    if derived != str(receipt.get("revoke_commit") or ""):
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the revoke receipt secret does not match its commitment")
+    return bound
+
 if __name__ == "__main__":
     sys.exit(main())

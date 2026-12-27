@@ -5445,6 +5445,12 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **The public CLIs stay closed.** `migrate revoke-cutover` keeps answering `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` and `migrate prepare-target` keeps `MIGRATE_TARGET_NOT_YET_ENABLED`. Both open later, paired, in `DL-112`. `app.py` registers `revoke-cutover --wipe` and `--confirm-wipe` so the closed gate, not an unknown-argument refusal, is what the public entry returns.
 
+#### `revoke_history` keeps the original `challenge` (DL-151)
+
+**Every legal exit appends the receipt-bound challenge.** Before either exit deletes anything, `exit_revoked()` validates `revoke_history`, reads the `0600` receipt, checks its digest against `target_revoke.receipt_sha256`, and requires `target_prepare.challenge` to equal the receipt's `target_challenge`. A missing prepared challenge refuses `REVOKE_HISTORY_MISSING`. A mutated challenge, a digest mismatch, or a malformed history refuses `REVOKE_RECEIPT_MISMATCH` or `REVOKE_HISTORY_INVALID` and leaves the receipt, the secret, the recorded assets and the manifest bytes in place. Only then does `commit_target_clean()` append one `revoke_history` entry (`seq`, `challenge`, `mode`, `revoke_commit`, `at`) in the same durable write that returns the target to `clean`. `prepare-target --abandon` records `mode: "abandon"` and `wipe --confirm-wipe` records `mode: "wipe"`. Earlier entries stay in order; a later exit does not replace them. Both exits remove `revoke-secret.json` and `revoke-receipt.json`, so after the commit `revoke_history` is the surviving copy of the original challenge on the manifest.
+
+**The public CLIs stay closed.** `migrate prepare-target` keeps answering `MIGRATE_TARGET_NOT_YET_ENABLED` and `migrate revoke-cutover` keeps answering `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` until `DL-112`.
+
 #### Stage 3 committing, one-way unlink and TTL-free re-entry (DL-54)
 
 **Restart resyncs before anything irreversible.** `enter_stage3()` takes the dual authority locks, validates that the manifest and locked authority root are the same target, and validates any surviving secret's target and challenge before resync or deletion. A `committing` or `COMMITTED` schema manifest is reconciled with `sync_manifest_durable(path, None)`, so `authority_tx_id` is not incremented a second time and `generation` is unchanged. Only then is `revoke_secret` unlinked; a missing secret is idempotent.
