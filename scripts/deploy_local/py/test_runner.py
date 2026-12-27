@@ -17,8 +17,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MODES = ("read-only",)
-SUITES = {"read-only": "test_readonly"}
+MODES = ("read-only", "reversible-write")
+SUITES = {"read-only": "test_readonly", "reversible-write": "test_reversible"}
 DEFAULT_MODE = "read-only"
 NDJSON_VERSION = 1
 NDJSON_STREAM = "deploy-local-test"
@@ -318,6 +318,36 @@ def summarize(results, mode):
     }
 
 
+def _suite_secrets(plan):
+    secrets_ = []
+    auth = plan.get("auth") or {}
+    for key in ("token", "bearer", "cookie", "authorization"):
+        value = auth.get(key)
+        if isinstance(value, str) and value:
+            secrets_.append(value)
+            if key == "authorization" and value.lower().startswith("bearer "):
+                secrets_.append(value[7:].strip())
+    try:
+        suite = _suite("test_reversible")
+        secrets_.extend(suite.active_secrets())
+        redactor = suite.redact
+    except Exception:  # noqa: BLE001 - read-only runs have no reversible suite
+        redactor = None
+    return secrets_, redactor
+
+
+def _safe_text(text, plan):
+    secrets_, redactor = _suite_secrets(plan)
+    raw = str(text)
+    if redactor is not None:
+        return redactor(raw, secrets_)
+    out = raw
+    for secret in secrets_:
+        if secret:
+            out = out.replace(secret, "<redacted>")
+    return out
+
+
 def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
@@ -348,7 +378,7 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
         summary["ignored"] = 0
         if stream is not None:
             for item in results:
-                stream.write(item.line() + "\n")
+                stream.write(_safe_text(item.line(), plan) + "\n")
             stream.write("# ignored 0 foreign row(s)\n")
         return summary
     for entry in suite_cases(plan, mode):
@@ -358,7 +388,7 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
         try:
             outcome = entry.run(plan, transport)
         except Exception as exc:  # noqa: BLE001
-            detail = str(exc) or exc.__class__.__name__
+            detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
             record(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
         else:
@@ -372,7 +402,7 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
                 ignored = max(ignored, int(finished.get("ignored") or 0))
             record(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
         except Exception as exc:  # noqa: BLE001
-            detail = str(exc) or exc.__class__.__name__
+            detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
             record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
     elif bracket_error:
@@ -381,7 +411,7 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
     summary["ignored"] = ignored
     if stream is not None:
         for item in results:
-            stream.write(item.line() + "\n")
+            stream.write(_safe_text(item.line(), plan) + "\n")
         stream.write("# ignored " + str(ignored) + " foreign row(s)\n")
     return summary
 
@@ -506,6 +536,8 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         if args.skip_post_test and not args.post_deploy:
             raise TestConfigError("CONFLICTING_ARGUMENT", "--skip-post-test requires --post-deploy")
         plan = resolve_plan(args, stdin, environ)
+        if args.mode == "reversible-write" and not args.dry_run:
+            _suite("test_reversible").cli_gate()
         if args.post_deploy:
             return post_deploy_cli(args, plan, out, transport_factory, environ=environ)
         transport = transport_factory(plan) if transport_factory and not args.dry_run else None

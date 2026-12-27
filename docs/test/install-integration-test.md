@@ -1195,3 +1195,41 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 1
 | `access=local` | every external row is `SKIP(access-local)` |
 
 The command above must be sourced. A child `./deploy-local.sh` process cannot install the function in its parent. Nginx maps `497` to `400`.
+
+### Reversible-write checks (DL-17)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+The public `./deploy-local.sh test --mode=reversible-write` path stays closed with error code `REVERSIBLE_WRITE_NOT_YET_ENABLED` and exit code 78 until DL-128. Adding `--dry-run` or `--json` is `UNKNOWN_ARGUMENT` with exit code 2, because `app.py` is outside this write set. The sourced adapter prints the six-class matrix and sends nothing. Two of the six classes (SSH and GPG) are deferred. A live public CLI run is closed.
+
+| Shape | Auth | Resource | Decision |
+|---|---|---|---|
+| `megaui` | Bearer | tag | run |
+| `megaui` | none | tag | `SKIP(auth-required)` |
+| `megaui` | cookie | access token | run |
+| `megaui` | Bearer only | access token | `SKIP(session-required)` |
+| `megaui` | admin Bearer | webhook | run |
+| `megaui` | non-admin Bearer | webhook | `SKIP(admin-required)` |
+| `megaui` | none | webhook | `SKIP(auth-required)` |
+| `megaui` | any | SSH / GPG | `SKIP(ssh-disabled)`, `SKIP(gpg-disabled)`, or `SKIP(deferred-dl-128)` |
+| `storage-only` | Bearer | tag | run |
+| `storage-only` | none | tag | `SKIP(auth-required)` |
+| `storage-only` | Bearer | OCI upload | run when `oci` is enabled, otherwise `SKIP(oci-disabled)` |
+| `storage-only` | any | webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are set; otherwise `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | any | SSH / GPG | `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` when the feature is enabled |
+| any | `oci` disabled | OCI upload | `SKIP(oci-disabled)`, including when auth is also missing |
+| any | `oci` enabled, no Bearer | OCI upload | `SKIP(auth-required)` |
+
+| Resource | Create | Delete | Locator | Delete status | Auth |
+|---|---|---|---|---|---|
+| tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
+| access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id | 200 | cookie |
+| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie, deferred |
+| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie, deferred |
+| webhook | `POST /api/v1/webhooks` (`active: false`, no `name`) | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | admin Bearer |
+| OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+Token listings are matched with Mega2's mask, not the raw secret. The constant `******` and an unenveloped list are refused. The intent log is `test-intents.ndjson`. `targets.intent_root` is used when set; otherwise the log is the `0700` subdirectory `.deploy-local-test-intents` under `state_dir` or `authority_root`. Directory mode is `0700`, file mode is `0600`, and a unique `dltest-` marker is written before create. A read or validation error leaves earlier intent bytes unchanged. A failed `CommonResult` does not authorize a delete.

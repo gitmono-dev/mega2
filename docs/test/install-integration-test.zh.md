@@ -1211,3 +1211,41 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 1
 | `access=local` | 每个外部行都是 `SKIP(access-local)` |
 
 上面的命令必须先 source。子进程 `./deploy-local.sh` 不能把该函数装进父 shell。Nginx 把 `497` 映射为 `400`。
+
+### 可逆写入检查（DL-17）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+公开的 `./deploy-local.sh test --mode=reversible-write` 在 DL-128 之前保持关闭，错误码为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`，退出码为 78。再加上 `--dry-run` 或 `--json` 时，错误码为 `UNKNOWN_ARGUMENT`，退出码为 2，因为 `app.py` 不在本卡写集内。已 source 的适配器打印六类矩阵且不发送请求。六类中的两类（SSH 与 GPG）延后。公开 CLI 的在线执行保持关闭。
+
+| 形态 | 认证 | 资源 | 决定 |
+|---|---|---|---|
+| `megaui` | Bearer | 标签 | 运行 |
+| `megaui` | 无 | 标签 | `SKIP(auth-required)` |
+| `megaui` | cookie | 访问令牌 | 运行 |
+| `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
+| `megaui` | 管理员 Bearer | Webhook | 运行 |
+| `megaui` | 非管理员 Bearer | Webhook | `SKIP(admin-required)` |
+| `megaui` | 无 | Webhook | `SKIP(auth-required)` |
+| `megaui` | 任意 | SSH / GPG | `SKIP(ssh-disabled)`、`SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
+| `storage-only` | Bearer | 标签 | 运行 |
+| `storage-only` | 无 | 标签 | `SKIP(auth-required)` |
+| `storage-only` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
+| `storage-only` | 任意 | Webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | 任意 | SSH / GPG | 功能启用时为 `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` |
+| 任意 | `oci` 关闭 | OCI 上传 | `SKIP(oci-disabled)`，即使同时缺少认证 |
+| 任意 | `oci` 启用且无 Bearer | OCI 上传 | `SKIP(auth-required)` |
+
+| 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
+|---|---|---|---|---|---|
+| 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
+| 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 数值 id | 200 | cookie |
+| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
+| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
+| Webhook | `POST /api/v1/webhooks`（`active: false`，没有 `name`） | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | 管理员 Bearer |
+| OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+令牌列表按 Mega2 掩码匹配，而不是原始密钥。常量 `******` 和未包装的列表会被拒绝。意图日志是 `test-intents.ndjson`。设置了 `targets.intent_root` 时使用该目录，否则使用 `state_dir` 或 `authority_root` 下的 `0700` 子目录 `.deploy-local-test-intents`。目录模式 `0700`，文件模式 `0600`，并在创建前写入唯一的 `dltest-` 标记。读取或校验错误会保留先前的意图字节。失败的 `CommonResult` 不能授权删除。

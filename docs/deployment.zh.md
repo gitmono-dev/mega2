@@ -1556,3 +1556,41 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 客户端记录自己发出的 `Host` 头，并包含端口。该值不是上游证据。当连接器报告 `upstream_host` 时，它必须等于发出的头。否则必须从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析当前网关 `default.conf`，并确认对象 server 的 `/_mega_gateway_health` 传递了 `Host $http_host`。只出现在 Web server 中的 Host 行不算数。两种观察同时存在时必须一致。当连接器报告 `upstream_plaintext_count` 时，计数必须为 0。缺少计数表示证据不可用，而不是已验证的零。在线客户端看不到上游计数。
 
 `dl_external_probe` 只有在 source `scripts/deploy_local/sh_40_ops.sh` 或打包后的安装器之后才能调用。它接受连接主机、端口、可选 CA 文件、`--sni`、`--host-header`、`--web-port`、`--object-port`、`--mode megaui|storage-only` 和 `--gateway-config`。`--mode storage-only` 只探测对象监听口。探测失败返回非零。非数字端口返回 `EXTERNAL_PORT_INVALID`。`./deploy-local.sh test --external-probe` 仍被未改动的公开分发器拒绝。本树签发的自动 CA 叶子证书包含 `authorityKeyIdentifier`。更早签发且缺少该扩展的叶子证书无法通过严格校验，必须重新签发。客户端校验不会放宽。
+
+### 可逆写入矩阵（DL-17）
+
+写集内适配器 `dl_test_reversible` 运行 `test --mode=reversible-write`。公开命令 `./deploy-local.sh test --mode=reversible-write` 在 DL-128 之前保持关闭，错误码为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`，退出码为 78。额外的公开参数，包括 `--dry-run` 和 `--json`，由未改动的 `app.py` 解析器更早拒绝，错误码为 `UNKNOWN_ARGUMENT`，退出码为 2。形状矩阵由 `dl_test_reversible --dry-run --json` 打印，且不发送请求。部署后钩子从不选择该模式。
+
+认证按路由区分。标签、Webhook 和 OCI 上传发送 `Authorization: Bearer`。Webhook 的创建、列表和删除还要求管理员 Bearer，因为 `ensure_admin` 会以 403 拒绝非管理员令牌。访问令牌的生成、列表和删除使用 Mega2 `LoginUser` 的 cookie 会话，即 `auth.cookie`。单独的 Bearer 令牌不能认证令牌路由。SSH 与 GPG 也使用该 cookie 会话，并延后到 DL-128。缺少 Bearer 凭据时为 `SKIP(auth-required)`。未标记为管理员的 Bearer 在 Webhook 行为 `SKIP(admin-required)`。令牌行缺少 cookie 时为 `SKIP(session-required)`。字符串 `false` 使功能保持关闭。非字符串凭据视为不存在。OCI 关闭时，OCI 上传行先判定为 `SKIP(oci-disabled)`，再检查认证。
+
+| 形态 | 认证 | 资源 | 决定 |
+|---|---|---|---|
+| `megaui` | Bearer | 标签 | 运行 |
+| `megaui` | 无 | 标签 | `SKIP(auth-required)` |
+| `megaui` | cookie | 访问令牌 | 运行 |
+| `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
+| `megaui` | 管理员 Bearer | Webhook | 运行 |
+| `megaui` | 非管理员 Bearer | Webhook | `SKIP(admin-required)` |
+| `megaui` | 无 | Webhook | `SKIP(auth-required)` |
+| `megaui` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
+| `megaui` | 无 | OCI 上传 | `oci` 关闭时为 `SKIP(oci-disabled)`，否则 `SKIP(auth-required)` |
+| `megaui` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(deferred-dl-128)` |
+| `megaui` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
+| `storage-only` | Bearer | 标签 | 运行 |
+| `storage-only` | 无 | 标签 | `SKIP(auth-required)` |
+| `storage-only` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
+| `storage-only` | Bearer | Webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(storage-only-no-ssh)` |
+| `storage-only` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(storage-only-no-gpg)` |
+
+| 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
+|---|---|---|---|---|---|
+| 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
+| 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 掩码列表中的数值 id | 200 | cookie |
+| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
+| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
+| Webhook | `POST /api/v1/webhooks`，`active: false` 且没有 `name` | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | 管理员 Bearer |
+| OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+意图行写入 `test-intents.ndjson`。设置了 `targets.intent_root` 时使用该目录。否则日志位于 `state_dir` 或 `authority_root` 下的 `0700` 子目录 `.deploy-local-test-intents`。目录模式为 `0700`，文件模式为 `0600`。每个资产带有唯一的 `dltest-` 标记。该行在创建请求发出之前 fsync。重复资产会被拒绝。日志不是进程工作目录。只有在已经尝试追加之后，失败的追加才会截断回先前长度。读取或校验错误会保留先前字节。硬中断之后，下次运行前把日志截断到最后一个完整换行。失败的 `CommonResult`（`req_result` 不为 true），或回显了不同名称的标签创建，都不能授权删除。令牌 id 从成功的 `GET /api/v1/user/token/list` 信封解析，使用 Mega2 的掩码形式（令牌为 ASCII 且不少于 32 字符时为 `plaintext[:7] + "-******-" + plaintext[32:]`）。常量 `******`、未包装的列表以及多于一行的匹配都会被拒绝。明文不会出现在控制台文本中。

@@ -1931,3 +1931,41 @@ Without `ca_file`, the system trust roots must complete the handshake. With `ca_
 The client records the `Host` header it sends, including the port. That value is not upstream evidence. When the connector reports `upstream_host`, it must equal the sent header. Otherwise the active gateway `default.conf`, resolved from the Compose mount of `/etc/nginx/conf.d/default.conf` or from `targets.gateway_config`, must pass `Host $http_host` on the object server location `/_mega_gateway_health`. A Host line that appears only on the Web server does not count. When both observations exist they must agree. When the connector reports `upstream_plaintext_count`, the count must be 0. A missing count is unavailable evidence, not a verified zero. The live client cannot see the upstream counter.
 
 `dl_external_probe` is available only after `scripts/deploy_local/sh_40_ops.sh` or the bundled installer is sourced. It accepts the connect host, port, optional CA file, `--sni`, `--host-header`, `--web-port`, `--object-port`, `--mode megaui|storage-only`, and `--gateway-config`. `--mode storage-only` probes only the object listener. A failed probe returns non-zero. A non-numeric port returns `EXTERNAL_PORT_INVALID`. `./deploy-local.sh test --external-probe` stays rejected by the unchanged public dispatcher. Auto-CA leaves issued by this tree include `authorityKeyIdentifier`. A leaf issued earlier without that extension fails strict verification and must be reissued. The client is not relaxed.
+
+### Reversible-write matrix (DL-17)
+
+The in-set adapter `dl_test_reversible` runs `test --mode=reversible-write`. The public command `./deploy-local.sh test --mode=reversible-write` stays closed with error code `REVERSIBLE_WRITE_NOT_YET_ENABLED` and exit code 78 until DL-128. Extra public flags, including `--dry-run` and `--json`, are rejected earlier by the unchanged `app.py` parser with `UNKNOWN_ARGUMENT` and exit code 2. The shape matrix is printed by `dl_test_reversible --dry-run --json`, which does not send requests. The post-deploy hook never selects this mode.
+
+Authentication is per route. Tag, webhook, and OCI upload send `Authorization: Bearer`. Webhook create, list, and delete also require an admin Bearer, because `ensure_admin` rejects a non-admin token with 403. Access-token generate, list, and delete use the Mega2 `LoginUser` cookie session in `auth.cookie`. A Bearer token alone does not authenticate the token routes. SSH and GPG also use that cookie session and stay deferred to DL-128. A missing Bearer credential is `SKIP(auth-required)`. A Bearer that is not marked admin is `SKIP(admin-required)` on the webhook row. A missing cookie on a token row is `SKIP(session-required)`. String `false` keeps a feature disabled. A non-string credential is treated as absent. When OCI is disabled, the OCI upload row is `SKIP(oci-disabled)` before any auth check.
+
+| Shape | Auth | Resource | Decision |
+|---|---|---|---|
+| `megaui` | Bearer | tag | run |
+| `megaui` | none | tag | `SKIP(auth-required)` |
+| `megaui` | cookie | access token | run |
+| `megaui` | Bearer only | access token | `SKIP(session-required)` |
+| `megaui` | admin Bearer | webhook | run |
+| `megaui` | non-admin Bearer | webhook | `SKIP(admin-required)` |
+| `megaui` | none | webhook | `SKIP(auth-required)` |
+| `megaui` | Bearer | OCI upload | run when `oci` is enabled, otherwise `SKIP(oci-disabled)` |
+| `megaui` | none | OCI upload | `SKIP(oci-disabled)` when `oci` is disabled; otherwise `SKIP(auth-required)` |
+| `megaui` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(deferred-dl-128)` |
+| `megaui` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(deferred-dl-128)` |
+| `storage-only` | Bearer | tag | run |
+| `storage-only` | none | tag | `SKIP(auth-required)` |
+| `storage-only` | Bearer | OCI upload | run when `oci` is enabled, otherwise `SKIP(oci-disabled)` |
+| `storage-only` | Bearer | webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are all set; otherwise `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(storage-only-no-ssh)` |
+| `storage-only` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(storage-only-no-gpg)` |
+
+| Resource | Create | Delete | Locator | Delete status | Auth |
+|---|---|---|---|---|---|
+| tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
+| access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id from the masked list | 200 | cookie |
+| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie, deferred |
+| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie, deferred |
+| webhook | `POST /api/v1/webhooks` with `active: false` and no `name` | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | admin Bearer |
+| OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+An intent line is written to `test-intents.ndjson`. When `targets.intent_root` is set, that directory is used. Otherwise the log lives in the `0700` subdirectory `.deploy-local-test-intents` under `state_dir` or `authority_root`. The directory mode is `0700` and the file mode is `0600`. Each asset carries a unique `dltest-` marker. The line is fsynced before the create is sent. Duplicate assets are refused. The log is not the process working directory. A failed append is truncated to the previous length only after that append was attempted. A read or validation error leaves the previous bytes unchanged. After a hard kill, truncate the log to the last complete newline before the next run. A failed `CommonResult` (`req_result` not true) or a tag create that echoes a different name does not authorize a delete. Token ids are resolved from a successful `GET /api/v1/user/token/list` envelope using Mega2's masked form (`plaintext[:7] + "-******-" + plaintext[32:]` when the token is ASCII and at least 32 characters). The constant `******`, an unenveloped list, and more than one matching row are refused. The plaintext stays out of console text.

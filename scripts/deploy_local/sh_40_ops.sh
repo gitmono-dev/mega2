@@ -417,6 +417,23 @@ dl_test() { dl_ops_module test_runner "$@"; }
 # CLI entry for the test adapter. The default mode is read-only.
 dl_test_cli() { dl_test "$@"; }
 
+# dl_test_reversible: opt-in reversible-write entry. The public CLI stays closed
+# with REVERSIBLE_WRITE_NOT_YET_ENABLED until DL-128. The post-deploy hook never
+# selects this mode.
+dl_test_reversible() {
+  local arg has_mode=0
+  for arg in "$@"; do
+    if [[ "$arg" == --mode=* || "$arg" == --mode ]]; then
+      has_mode=1
+    fi
+  done
+  if [[ "$has_mode" -eq 1 ]]; then
+    dl_ops_module test_runner "$@"
+  else
+    dl_ops_module test_runner --mode=reversible-write "$@"
+  fi
+}
+
 # The whitelist matrix is computed from the effective configuration only.
 dl_test_matrix() { dl_test --dry-run --json "$@"; }
 
