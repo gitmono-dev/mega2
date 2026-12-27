@@ -3709,7 +3709,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95})
+DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3747,8 +3747,15 @@ MIGRATE_FLAGS = {
     "import": {"--intent": "value"},
     "unfreeze": {"--revoke-receipt": "optional"},
     "drill-cleanup": {},
-    "prepare-target": {"--source-grant-key-sha256": "value", "--reprepare": "flag", "--abandon": "flag"},
-    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag"},
+    "prepare-target": {
+        "--source-grant-key-sha256": "value",
+        "--reprepare": "flag",
+        "--abandon": "flag",
+        "--wipe": "flag",
+        "--confirm-wipe": "flag",
+        "--dry-run": "flag",
+    },
+    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
     "authorize-cutover": {},
     "cutover": {},
 }
@@ -3982,11 +3989,11 @@ def _parse_lifecycle(args):
         mode = None
         index = 0
         while index < len(rest):
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
             token = rest[index]
             if token == "--mode" or token.startswith("--mode="):
                 if mode is not None:
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 if token == "--mode":
                     if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
@@ -4200,6 +4207,8 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
             "MIGRATE_EXPORT_NOT_YET_ENABLED",
             "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED",
             "MIGRATE_DRILL_NOT_YET_ENABLED",
+            "MIGRATE_TARGET_NOT_YET_ENABLED",
+            "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED",
         ):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
@@ -4612,11 +4621,11 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
 
         rp_path = Path(resolved_parent)
         saved_path = config_loader.resolve_saved_state_path(environ=environment, config_values=parsed_cfg, cli_ops=non_secret_ops)
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
         saved_pre = config_loader.resolve_saved_state_path(environ=environment, config_values=parsed_cfg, cli_ops=())
         for prot in (saved_path.parent, saved_pre.parent):
             if config_loader._path_inside_or_same(rp_path, prot):
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
         if cfg_err is not None:
             raise cfg_err
@@ -4810,6 +4819,8 @@ LIFECYCLE_HANDLERS["MIGRATE_UNFREEZE_NOT_YET_ENABLED"] = _migrate_lifecycle_hand
 LIFECYCLE_HANDLERS["MIGRATE_EXPORT_NOT_YET_ENABLED"] = _migrate_drill_export_handler
 LIFECYCLE_HANDLERS["MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_DRILL_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_TARGET_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
@@ -5255,6 +5266,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     saved_keys = schema.read_saved_values(saved_path, environ=environment)
                     persisted_unsets = [k for k in pending_unsets if k in saved_keys]
                     if persisted_unsets:
+DLa85786a016e9f830
+  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                         raise schema.ConfigError(
                             "CONFLICTING_ARGUMENT",
                             "--unset of persisted settings cannot be combined with --regenerate-secrets.",
@@ -5262,8 +5275,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         )
                 if is_dry:
                     if is_regen:
-DLa85786a016e9f830
-  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                         _run_regenerate_secrets(resolved_state, dry_run=True, saved_path=saved_path)
                     else:
                         _run_secrets_dry_run_probe(resolved_state)
@@ -5319,7 +5330,7 @@ DLa85786a016e9f830
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL503dafadd41fd8d5
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "a1a40b3c440e3415039ea80c158296f93baf5120d31e48471784b51cc01d4a48"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "c17adcfa844aeea1a7466174d74a158697a686c37acc37709903bccb7e13f6c7"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -45162,10 +45173,92 @@ def revoke_history_entry(document, *, challenge, mode, revoke_commit="", at=None
     }
 
 
+# ---------------------------------------------------------------------------
+# DL-112: `--reprepare` mints a fresh challenge and records the previous
+# revoke commitment so the old receipt and any grant bound to it are void.
+# ---------------------------------------------------------------------------
+
+INVALIDATED_RECEIPTS_SECTION = "invalidated_receipts"
+
+
+def invalidated_receipts(document):
+    """Return the recorded invalidated revoke commitments, refusing a malformed list."""
+    raw = (document or {}).get(INVALIDATED_RECEIPTS_SECTION)
+    if raw in (None, "", []):
+        return []
+    if not isinstance(raw, list):
+        raise AuthorityError("INVALIDATED_RECEIPTS_INVALID", "invalidated_receipts must be a list")
+    commits = []
+    for item in raw:
+        text = str(item or "")
+        if not text:
+            raise AuthorityError("INVALIDATED_RECEIPTS_INVALID", "invalidated_receipts contains an empty entry")
+        commits.append(text)
+    return commits
+
+
+def receipt_is_invalidated(document, revoke_commit):
+    wanted = str(revoke_commit or "")
+    return bool(wanted) and wanted in invalidated_receipts(document)
+
+
+def commit_target_reprepared(path, document, *, challenge, target_id, source_grant_key_sha256,
+                             dir_sync=None, replace=os.replace, assets=None):
+    """`REVOKED -> PENDING` with a fresh challenge, zero generation bump, old receipt void."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "MANIFEST_DIR_SYNC_REQUIRED",
+            "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state != TARGET_REVOKED_STATE:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids --reprepare" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError("AUTHORITY_STATE_BLOCKED", "an active grant forbids --reprepare")
+    previous = str(((on_disk or {}).get("target_prepare") or {}).get("challenge") or "")
+    fresh = str(challenge or "")
+    if not fresh or not previous:
+        raise AuthorityError("TARGET_CHALLENGE_REUSED", "--reprepare needs the prior challenge and a fresh one")
+    if fresh == previous:
+        raise AuthorityError("TARGET_CHALLENGE_REUSED", "--reprepare could not mint a fresh challenge")
+    history = revoke_history(on_disk or document or {})
+    prior = invalidated_receipts(on_disk or document or {})
+    old_commit = str(((on_disk or {}).get(TARGET_REVOKE_SECTION) or {}).get("revoke_commit") or "")
+    if old_commit and old_commit not in prior:
+        prior.append(old_commit)
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = "PENDING"
+    staged["source_grant_key_sha256"] = str(source_grant_key_sha256)
+    staged["target_prepare"] = {
+        "target_id": str(target_id),
+        "challenge": fresh,
+        "source_grant_key_sha256": str(source_grant_key_sha256),
+        "prepared_at": utc_now(),
+    }
+    recorded = [str(item) for item in (assets or ()) if str(item)]
+    if recorded:
+        staged["target_prepare"]["assets"] = recorded
+    staged[TARGET_REVOKE_SECTION] = None
+    staged["active_grant"] = None
+    staged[REVOKE_HISTORY_SECTION] = history
+    staged[INVALIDATED_RECEIPTS_SECTION] = prior
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DL4edaab64f693668b
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "c9c9205d8c133fab8beac539ed13bf4b7f3b7d570a7720bc4d0031df248e2bf6"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "af70c5c3543daf446c9289d47a721e8db7c793f64a3be91de54e74c63649ead4"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -62679,10 +62772,155 @@ def verified_revoke_challenge(document, authority_root):
         raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the revoke receipt secret does not match its commitment")
     return bound
 
+
+
+def _refuse_target_dry_run(options, command):
+    if (options or {}).get("dry_run"):
+        raise MigrateError(
+            "DRY_RUN_FORBIDDEN",
+            "%s does not accept --dry-run; the opened path writes nothing under that flag" % command,
+        )
+
+
+def _deploy_root():
+    deploy = os.environ.get("MEGA2_DEPLOY_DIR")
+    if not deploy:
+        home = os.environ.get("HOME")
+        if home:
+            deploy = str(Path(home) / ".mega2")
+    return deploy
+
+
+def _live_target_manifests():
+    """Every readable `secrets/<project>/deployment-manifest.json` under the deploy root."""
+    deploy = _deploy_root()
+    if not deploy:
+        return []
+    secrets = Path(deploy) / "secrets"
+    if not secrets.is_dir():
+        return []
+    found = []
+    for child in sorted(secrets.iterdir()):
+        path = child / mf.MANIFEST_NAME
+        if child.is_dir() and path.is_file() and not path.is_symlink():
+            found.append((child.name, path, child))
+    return found
+
+
+def _receipt_needs_reissue(manifest_path, authority_root, document):
+    """A persisted `REVOKED` target re-enters while durability or the receipt is unfinished."""
+    if mf.pending_sync(Path(manifest_path)):
+        return True
+    receipt_path = Path(authority_root) / REVOKE_RECEIPT_NAME
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        return True
+    recorded = str(((document or {}).get(TARGET_REVOKE_SECTION) or {}).get("receipt_sha256") or "")
+    try:
+        payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not recorded or revoke_receipt_sha256(payload) != recorded:
+        return True
+    if (receipt_path.stat().st_mode & 0o777) != REVOKE_RECEIPT_MODE:
+        return True
+    return False
+
+
+REVOKE_SECRET_NEXT_NAME = "revoke-secret.next.json"
+
+
+def _read_next_revoke_secret(authority_root):
+    path = Path(authority_root) / REVOKE_SECRET_NEXT_NAME
+    if path.is_symlink() or not path.is_file():
+        return None
+    if (path.stat().st_mode & 0o777) != REVOKE_SECRET_MODE:
+        raise MigrateError("REVOKE_SECRET_PERMISSION_DENIED", "revoke-secret.next.json must be 0600")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != REVOKE_SECRET_SCHEMA or not document.get("revoke_secret"):
+        raise MigrateError("REVOKE_SECRET_REQUIRED", "staged reprepare secret is incomplete")
+    return document
+
+
+def _write_next_revoke_secret(authority_root, *, revoke_secret, target_id, challenge):
+    root = Path(authority_root)
+    path = root / REVOKE_SECRET_NEXT_NAME
+    payload = json.dumps({
+        "schema": REVOKE_SECRET_SCHEMA,
+        "target_id": str(target_id),
+        "challenge": str(challenge),
+        "revoke_secret": str(revoke_secret),
+    }, sort_keys=True) + "\n"
+    path.write_text(payload, encoding="utf-8")
+    os.chmod(path, REVOKE_SECRET_MODE)
+    mf.fsync_dir(root)
+    return path
+
+
+def _publish_reprepare_secret(authority_root, staged, *, dir_sync=None):
+    path = write_revoke_secret(
+        authority_root, revoke_secret=staged["revoke_secret"], target_id=staged["target_id"],
+        challenge=staged["challenge"], dir_sync=dir_sync,
+    )
+    next_path = Path(authority_root) / REVOKE_SECRET_NEXT_NAME
+    if next_path.exists() or next_path.is_symlink():
+        next_path.unlink()
+    return path
+
+
+def _reprepare_recovery_needed(document, authority_root):
+    state = str((document or {}).get("challenge_state") or "")
+    if state != PENDING_STATE:
+        return False
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    challenge = str(prepare.get("challenge") or "")
+    if mf.invalidated_receipts(document):
+        secret_path = Path(authority_root) / REVOKE_SECRET_NAME
+        if not secret_path.is_file():
+            return True
+        try:
+            secret = read_revoke_secret(authority_root)
+        except MigrateError:
+            return True
+        if str(secret.get("challenge") or "") != challenge:
+            return True
+        receipt = Path(authority_root) / REVOKE_RECEIPT_NAME
+        if receipt.exists() or receipt.is_symlink():
+            return True
+    next_secret = _read_next_revoke_secret(authority_root)
+    return bool(next_secret and str(next_secret.get("challenge") or "") == challenge)
+
+
+def _finish_reprepare(manifest_path, authority_root, document, *, dir_sync=None):
+    """Publish the staged secret for the committed challenge and void the old receipt."""
+    if mf.pending_sync(Path(manifest_path)):
+        try:
+            mf.complete_pending_sync(Path(manifest_path), dir_sync=dir_sync)
+        except mf.ManifestSyncError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        except mf.AuthorityError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        document = mf.load_manifest(Path(manifest_path)) or document
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    challenge = str(prepare.get("challenge") or "")
+    target_id = str(prepare.get("target_id") or "")
+    staged = _read_next_revoke_secret(authority_root)
+    if staged is None or str(staged.get("challenge") or "") != challenge:
+        secret = secrets.token_hex(REVOKE_SECRET_BYTES)
+        staged = {
+            "schema": REVOKE_SECRET_SCHEMA,
+            "target_id": target_id,
+            "challenge": challenge,
+            "revoke_secret": secret,
+        }
+    _publish_reprepare_secret(authority_root, staged, dir_sync=dir_sync)
+    voided = invalidate_old_receipt(authority_root)
+    published = read_revoke_secret(authority_root)
+    return document, published, voided
+
 if __name__ == "__main__":
     sys.exit(main())
 DLe8e78cfdabd3cc5a
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "1c8f4e691b04674c6f913158e535ade26f3e3620405a22f31a8e155c92ea86c6"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "603cad96fbb2b1bc4bf92f970040ac5b2c8a75a5d4676cdcc0658c64a062b45c"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -110283,7 +110521,9 @@ dl_target_ca_floor() {
   python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
 }
 
-# Revoke adapters (DL-96). `migrate revoke-cutover` stays closed until DL-112.
+# Target adapters (DL-112). `migrate prepare-target` and `migrate revoke-cutover`
+# open together. `migrate authorize-cutover` stays closed until DL-154.
+dl_migrate_prepare_target() { dl_ops_module migrator prepare-target "$@"; }
 dl_migrate_revoke_cutover() { dl_ops_module migrator revoke-cutover "$@"; }
 
 # dl_revoke_receipt_path <authority-root>: the 0600 revoke receipt.

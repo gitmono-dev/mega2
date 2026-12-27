@@ -1084,7 +1084,9 @@ dl_target_ca_floor() {
   python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
 }
 
-# Revoke adapters (DL-96). `migrate revoke-cutover` stays closed until DL-112.
+# Target adapters (DL-112). `migrate prepare-target` and `migrate revoke-cutover`
+# open together. `migrate authorize-cutover` stays closed until DL-154.
+dl_migrate_prepare_target() { dl_ops_module migrator prepare-target "$@"; }
 dl_migrate_revoke_cutover() { dl_ops_module migrator revoke-cutover "$@"; }
 
 # dl_revoke_receipt_path <authority-root>: the 0600 revoke receipt.

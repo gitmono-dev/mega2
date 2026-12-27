@@ -383,14 +383,19 @@ class D53TargetCaTests(unittest.TestCase):
 
 class D53GateTests(unittest.TestCase):
     def test_dl53_prepare_target_and_cutover_clis_stay_closed(self):
+        self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
         for argv, code in (
-            (["prepare-target"], "MIGRATE_TARGET_NOT_YET_ENABLED"),
-            (["revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"),
+            (["prepare-target"], "SOURCE_GRANT_KEY_REQUIRED"),
+            (["revoke-cutover"], "REVOKE_TARGET_REQUIRED"),
             (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
         ):
             out, err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], code)
+            self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", err.getvalue())
+            self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
 
 
 def write_ca(root, *, days=30, name="ca"):
@@ -603,25 +608,29 @@ class D150TargetCaRenewalTests(unittest.TestCase):
             self.assertEqual(private["trust"], "private-ca")
 
     def test_dl150_prepare_target_cli_stays_gated(self):
-        self.assertFalse(mg.MIGRATE_TARGET_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
         self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_TARGET_NOT_YET_ENABLED")
-        with self.assertRaises(mg.MigrateError) as caught:
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "SOURCE_GRANT_KEY_REQUIRED")
+        self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", err.getvalue())
+        with self.assertRaises(Exception) as caught:
             mg.prepare_target_preflight(drivers={"target_tls_check": tg.target_external_tls_mode})
-        self.assertEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
+        self.assertIn("TLS_ARGUMENT_INVALID", str(caught.exception))
+        self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", str(caught.exception))
         with self.assertRaises(mg.MigrateError) as caught:
             mg.prepare_target_preflight(gate_open=True, drivers={})
-        self.assertEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
+        self.assertEqual(caught.exception.code, "TARGET_TLS_CHECK_REQUIRED")
+        self.assertNotEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
         for argv, code in (
-            (["revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"),
+            (["revoke-cutover"], "REVOKE_TARGET_REQUIRED"),
             (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
         ):
             closed_out, closed_err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(argv, out=closed_out, err=closed_err), 2)
             self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], code)
+            self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", closed_err.getvalue())
 
     def test_dl150_shell_adapters_report_floor_and_remaining_days(self):
         with tempfile.TemporaryDirectory() as tmp:

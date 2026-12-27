@@ -277,17 +277,25 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertTrue(receipt.is_file())
             self.assertTrue(mf.pending_sync(Path(workspace["manifest_path"])))
             before = Path(workspace["manifest_path"]).read_bytes()
+            first = json.loads(receipt.read_text(encoding="utf-8"))
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
             self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.exit_revoked({"abandon": True}, drivers=workspace)
             self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.revoke_cutover({}, drivers=workspace)
-            self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
             self.assertTrue(receipt.is_file())
+            reissued = mg.revoke_cutover({}, drivers=workspace)
+            self.assertTrue(reissued["reissued"])
+            self.assertEqual(reissued["challenge_state"], "REVOKED")
+            self.assertEqual(reissued["revoke_commit"], first["revoke_commit"])
+            self.assertFalse(reissued["bumped"])
+            self.assertFalse(mf.pending_sync(Path(workspace["manifest_path"])))
+            recovered = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(recovered["revoke_commit"], first["revoke_commit"])
+            self.assertEqual(mg.revoke_receipt_sha256(recovered), reissued["receipt_sha256"])
+            self.assertEqual(mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"], "REVOKED")
 
     def test_dl96_exit_refuses_a_conflicting_active_grant_before_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,17 +372,23 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertEqual(mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"], "REVOKED")
 
     def test_dl96_public_clis_stay_closed_and_wipe_flags_are_registered(self):
-        self.assertFalse(mg.MIGRATE_TARGET_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["revoke-cutover"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
+        self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["revoke-cutover", "--wipe", "--confirm-wipe"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target", "--abandon"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_TARGET_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
+        self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", err.getvalue())
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         parsed = mg.parse_migrate_args(["prepare-target", "--abandon"])
         self.assertTrue(parsed["abandon"])
         parsed = mg.parse_migrate_args(["revoke-cutover", "--wipe", "--confirm-wipe"])
@@ -500,14 +514,20 @@ class D151RevokeHistoryTests(unittest.TestCase):
             self.assertTrue(asset.exists())
 
     def test_dl151_public_clis_stay_closed(self):
-        self.assertFalse(mg.MIGRATE_TARGET_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target", "--abandon"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_TARGET_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
+        self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", err.getvalue())
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["revoke-cutover", "--wipe", "--confirm-wipe"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
+        self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
 
 
 if __name__ == "__main__":

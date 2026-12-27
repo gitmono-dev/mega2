@@ -17464,5 +17464,150 @@ def verified_revoke_challenge(document, authority_root):
         raise MigrateError("REVOKE_RECEIPT_MISMATCH", "the revoke receipt secret does not match its commitment")
     return bound
 
+
+
+def _refuse_target_dry_run(options, command):
+    if (options or {}).get("dry_run"):
+        raise MigrateError(
+            "DRY_RUN_FORBIDDEN",
+            "%s does not accept --dry-run; the opened path writes nothing under that flag" % command,
+        )
+
+
+def _deploy_root():
+    deploy = os.environ.get("MEGA2_DEPLOY_DIR")
+    if not deploy:
+        home = os.environ.get("HOME")
+        if home:
+            deploy = str(Path(home) / ".mega2")
+    return deploy
+
+
+def _live_target_manifests():
+    """Every readable `secrets/<project>/deployment-manifest.json` under the deploy root."""
+    deploy = _deploy_root()
+    if not deploy:
+        return []
+    secrets = Path(deploy) / "secrets"
+    if not secrets.is_dir():
+        return []
+    found = []
+    for child in sorted(secrets.iterdir()):
+        path = child / mf.MANIFEST_NAME
+        if child.is_dir() and path.is_file() and not path.is_symlink():
+            found.append((child.name, path, child))
+    return found
+
+
+def _receipt_needs_reissue(manifest_path, authority_root, document):
+    """A persisted `REVOKED` target re-enters while durability or the receipt is unfinished."""
+    if mf.pending_sync(Path(manifest_path)):
+        return True
+    receipt_path = Path(authority_root) / REVOKE_RECEIPT_NAME
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        return True
+    recorded = str(((document or {}).get(TARGET_REVOKE_SECTION) or {}).get("receipt_sha256") or "")
+    try:
+        payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not recorded or revoke_receipt_sha256(payload) != recorded:
+        return True
+    if (receipt_path.stat().st_mode & 0o777) != REVOKE_RECEIPT_MODE:
+        return True
+    return False
+
+
+REVOKE_SECRET_NEXT_NAME = "revoke-secret.next.json"
+
+
+def _read_next_revoke_secret(authority_root):
+    path = Path(authority_root) / REVOKE_SECRET_NEXT_NAME
+    if path.is_symlink() or not path.is_file():
+        return None
+    if (path.stat().st_mode & 0o777) != REVOKE_SECRET_MODE:
+        raise MigrateError("REVOKE_SECRET_PERMISSION_DENIED", "revoke-secret.next.json must be 0600")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != REVOKE_SECRET_SCHEMA or not document.get("revoke_secret"):
+        raise MigrateError("REVOKE_SECRET_REQUIRED", "staged reprepare secret is incomplete")
+    return document
+
+
+def _write_next_revoke_secret(authority_root, *, revoke_secret, target_id, challenge):
+    root = Path(authority_root)
+    path = root / REVOKE_SECRET_NEXT_NAME
+    payload = json.dumps({
+        "schema": REVOKE_SECRET_SCHEMA,
+        "target_id": str(target_id),
+        "challenge": str(challenge),
+        "revoke_secret": str(revoke_secret),
+    }, sort_keys=True) + "\n"
+    path.write_text(payload, encoding="utf-8")
+    os.chmod(path, REVOKE_SECRET_MODE)
+    mf.fsync_dir(root)
+    return path
+
+
+def _publish_reprepare_secret(authority_root, staged, *, dir_sync=None):
+    path = write_revoke_secret(
+        authority_root, revoke_secret=staged["revoke_secret"], target_id=staged["target_id"],
+        challenge=staged["challenge"], dir_sync=dir_sync,
+    )
+    next_path = Path(authority_root) / REVOKE_SECRET_NEXT_NAME
+    if next_path.exists() or next_path.is_symlink():
+        next_path.unlink()
+    return path
+
+
+def _reprepare_recovery_needed(document, authority_root):
+    state = str((document or {}).get("challenge_state") or "")
+    if state != PENDING_STATE:
+        return False
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    challenge = str(prepare.get("challenge") or "")
+    if mf.invalidated_receipts(document):
+        secret_path = Path(authority_root) / REVOKE_SECRET_NAME
+        if not secret_path.is_file():
+            return True
+        try:
+            secret = read_revoke_secret(authority_root)
+        except MigrateError:
+            return True
+        if str(secret.get("challenge") or "") != challenge:
+            return True
+        receipt = Path(authority_root) / REVOKE_RECEIPT_NAME
+        if receipt.exists() or receipt.is_symlink():
+            return True
+    next_secret = _read_next_revoke_secret(authority_root)
+    return bool(next_secret and str(next_secret.get("challenge") or "") == challenge)
+
+
+def _finish_reprepare(manifest_path, authority_root, document, *, dir_sync=None):
+    """Publish the staged secret for the committed challenge and void the old receipt."""
+    if mf.pending_sync(Path(manifest_path)):
+        try:
+            mf.complete_pending_sync(Path(manifest_path), dir_sync=dir_sync)
+        except mf.ManifestSyncError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        except mf.AuthorityError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        document = mf.load_manifest(Path(manifest_path)) or document
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    challenge = str(prepare.get("challenge") or "")
+    target_id = str(prepare.get("target_id") or "")
+    staged = _read_next_revoke_secret(authority_root)
+    if staged is None or str(staged.get("challenge") or "") != challenge:
+        secret = secrets.token_hex(REVOKE_SECRET_BYTES)
+        staged = {
+            "schema": REVOKE_SECRET_SCHEMA,
+            "target_id": target_id,
+            "challenge": challenge,
+            "revoke_secret": secret,
+        }
+    _publish_reprepare_secret(authority_root, staged, dir_sync=dir_sync)
+    voided = invalidate_old_receipt(authority_root)
+    published = read_revoke_secret(authority_root)
+    return document, published, voided
+
 if __name__ == "__main__":
     sys.exit(main())

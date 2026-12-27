@@ -6514,5 +6514,87 @@ def revoke_history_entry(document, *, challenge, mode, revoke_commit="", at=None
     }
 
 
+# ---------------------------------------------------------------------------
+# DL-112: `--reprepare` mints a fresh challenge and records the previous
+# revoke commitment so the old receipt and any grant bound to it are void.
+# ---------------------------------------------------------------------------
+
+INVALIDATED_RECEIPTS_SECTION = "invalidated_receipts"
+
+
+def invalidated_receipts(document):
+    """Return the recorded invalidated revoke commitments, refusing a malformed list."""
+    raw = (document or {}).get(INVALIDATED_RECEIPTS_SECTION)
+    if raw in (None, "", []):
+        return []
+    if not isinstance(raw, list):
+        raise AuthorityError("INVALIDATED_RECEIPTS_INVALID", "invalidated_receipts must be a list")
+    commits = []
+    for item in raw:
+        text = str(item or "")
+        if not text:
+            raise AuthorityError("INVALIDATED_RECEIPTS_INVALID", "invalidated_receipts contains an empty entry")
+        commits.append(text)
+    return commits
+
+
+def receipt_is_invalidated(document, revoke_commit):
+    wanted = str(revoke_commit or "")
+    return bool(wanted) and wanted in invalidated_receipts(document)
+
+
+def commit_target_reprepared(path, document, *, challenge, target_id, source_grant_key_sha256,
+                             dir_sync=None, replace=os.replace, assets=None):
+    """`REVOKED -> PENDING` with a fresh challenge, zero generation bump, old receipt void."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "MANIFEST_DIR_SYNC_REQUIRED",
+            "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state != TARGET_REVOKED_STATE:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids --reprepare" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError("AUTHORITY_STATE_BLOCKED", "an active grant forbids --reprepare")
+    previous = str(((on_disk or {}).get("target_prepare") or {}).get("challenge") or "")
+    fresh = str(challenge or "")
+    if not fresh or not previous:
+        raise AuthorityError("TARGET_CHALLENGE_REUSED", "--reprepare needs the prior challenge and a fresh one")
+    if fresh == previous:
+        raise AuthorityError("TARGET_CHALLENGE_REUSED", "--reprepare could not mint a fresh challenge")
+    history = revoke_history(on_disk or document or {})
+    prior = invalidated_receipts(on_disk or document or {})
+    old_commit = str(((on_disk or {}).get(TARGET_REVOKE_SECTION) or {}).get("revoke_commit") or "")
+    if old_commit and old_commit not in prior:
+        prior.append(old_commit)
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = "PENDING"
+    staged["source_grant_key_sha256"] = str(source_grant_key_sha256)
+    staged["target_prepare"] = {
+        "target_id": str(target_id),
+        "challenge": fresh,
+        "source_grant_key_sha256": str(source_grant_key_sha256),
+        "prepared_at": utc_now(),
+    }
+    recorded = [str(item) for item in (assets or ()) if str(item)]
+    if recorded:
+        staged["target_prepare"]["assets"] = recorded
+    staged[TARGET_REVOKE_SECTION] = None
+    staged["active_grant"] = None
+    staged[REVOKE_HISTORY_SECTION] = history
+    staged[INVALIDATED_RECEIPTS_SECTION] = prior
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
