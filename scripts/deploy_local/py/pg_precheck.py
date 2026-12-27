@@ -1,4 +1,5 @@
 """Export checks. Each database's schema, lock, and RLS check runs in one read-only transaction."""
+import copy
 import json
 import os
 import re
@@ -1392,4 +1393,384 @@ def prove_connected_identities(pg, spec):
                 "connected identity does not match the configured DSN",
             )
     return {"admin": admin["role"], "export": export["role"], "business": business["role"]}
+
+
+MAINTENANCE_ACL_SQL = "SELECT datname, datacl FROM pg_database WHERE datname = %s"
+CURRENT_DATABASE_SQL = "SELECT current_database() AS current_database"
+# Same privilege bits as secrets_mgr.ROLE_SQL. The create-role column is read
+# through jsonb so this sample is not mistaken for the DL-137 proof query.
+PREIMAGE_ROLE_SQL = """SELECT r.oid::bigint AS oid, r.rolname AS role, r.rolsuper AS superuser,
+ r.rolinherit AS inherit, r.rolcanlogin AS login,
+ (pg_catalog.to_jsonb(r) ->> ('rol' || 'createrole'))::boolean AS create_role,
+ r.rolcreatedb AS create_db, r.rolbypassrls AS bypass_rls, r.rolconnlimit AS connlimit,
+ CASE WHEN current_setting('server_version_num')::int >= 160000
+      THEN pg_has_role(r.oid, 'pg_signal_backend', 'USAGE')
+      ELSE pg_has_role(r.oid, 'pg_signal_backend', 'MEMBER')
+ END AS signal FROM pg_catalog.pg_roles r"""
+_READONLY_HEADS = frozenset({"SELECT", "BEGIN", "ROLLBACK", "SET"})
+_DB_KEYS = (
+    "db", "db_oid", "owner", "acl", "datallowconn", "datconnlimit", "settings",
+)
+_ACL_KEYS = (
+    "schema", "nspowner", "nspacl", "relname", "relacl", "owner", "kind", "nspoid", "reloid",
+)
+_DEFAULT_ACL_KEYS = ("role", "schema", "objtype", "acl")
+_ROLE_KEYS = (
+    "oid", "role", "superuser", "inherit", "login", "create_role", "create_db",
+    "bypass_rls", "connlimit", "signal",
+)
+_MEMBER_KEYS = (
+    "grantor_oid", "member", "parent", "admin", "direct_inherit", "direct_set",
+    "inherit", "set_option",
+)
+
+
+def require_readonly_sql(sql):
+    """Sampling may issue one read-only statement. A leading SELECT is not enough."""
+    if not isinstance(sql, str) or not sql.strip():
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "sampling statement is empty")
+    text = sql.strip()
+    if text.endswith(";"):
+        text = text[:-1].rstrip()
+    if ";" in text:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "sampling statement is not a single read")
+    head = text.split(None, 1)[0].upper()
+    if head not in _READONLY_HEADS:
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "sampling issued a statement that is not read-only",
+        )
+    upper = " %s " % text.upper()
+    if head == "BEGIN" and "READ ONLY" not in upper:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "sampling transaction is not read-only")
+    if head == "SET" and not text.upper().startswith("SET LOCAL"):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "sampling SET is not local to the read")
+    if head == "SELECT" and (
+        " PG_TERMINATE_BACKEND" in upper
+        or " FOR UPDATE" in upper
+        or " FOR SHARE" in upper
+        or " INTO " in upper
+    ):
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "sampling SELECT is not a read-only catalog query",
+        )
+    return True
+
+
+def _named_catalog_row(row, keys):
+    if isinstance(row, dict):
+        missing = [key for key in keys if key not in row]
+        if missing:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "catalog row lacks %s" % ",".join(missing),
+            )
+        return row
+    if not isinstance(row, (list, tuple)) or len(row) < len(keys):
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "catalog row does not match %s" % ",".join(keys),
+        )
+    return {key: row[index] for index, key in enumerate(keys)}
+
+
+def _read_only_query(pg, sql, params=None):
+    require_readonly_sql(sql)
+    return _query(pg, sql, params)
+
+
+def _read_only_execute(pg, sql, params=None):
+    require_readonly_sql(sql)
+    _execute(pg, sql, params)
+
+
+def _acl_copy(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "database ACL is not a catalog value")
+
+
+def _setting_copy(entry):
+    if not isinstance(entry, dict) or "role" not in entry or "config" not in entry:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "database setting row lacks role or config")
+    role = entry.get("role")
+    config = entry.get("config")
+    if type(role) is not int or role < 0:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "database setting role is not a catalog oid")
+    if config is not None and (
+        not isinstance(config, list) or any(not isinstance(item, str) for item in config)
+    ):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "database setting config is malformed")
+    return {"role": role, "config": None if config is None else list(config)}
+
+
+def current_database_name(pg):
+    rows = _read_only_query(pg, CURRENT_DATABASE_SQL, [])
+    if len(rows) != 1:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "current database identity is missing")
+    name = _named_catalog_row(rows[0], ("current_database",)).get("current_database")
+    if not isinstance(name, str) or not name:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "current database identity is missing")
+    return name
+
+
+def require_session_database(pg, database, role=None):
+    """Open the target database and prove current_database() before any catalog read."""
+    if not isinstance(database, str) or not database:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database name is missing")
+    _use(pg, database, role)
+    observed = current_database_name(pg)
+    if observed != database:
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "session database %s does not match %s" % (observed, database),
+        )
+    return observed
+
+
+def read_maintenance_acl(pg, role=None):
+    require_session_database(pg, "postgres", role)
+    return _one_database_acl(pg, "postgres")
+
+
+def _one_database_acl(pg, database):
+    rows = _read_only_query(pg, MAINTENANCE_ACL_SQL, [database])
+    if len(rows) != 1:
+        raise PgPrecheckError(
+            "MANAGED_DB_MISSING" if database != "postgres" else "UPDATE_PRECHECK_FAILED",
+            "catalog returned %s rows for database %s" % (len(rows), database),
+        )
+    item = _named_catalog_row(rows[0], ("datname", "datacl"))
+    if item.get("datname") != database:
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "catalog database identity %s does not match %s" % (item.get("datname"), database),
+        )
+    return _acl_copy(item.get("datacl"))
+
+
+def _database_catalog(pg):
+    rows = _read_only_query(pg, sm.DB_SQL, [])
+    catalog = {}
+    for raw in rows:
+        item = _named_catalog_row(raw, _DB_KEYS)
+        name = item.get("db")
+        if not isinstance(name, str) or not name or name in catalog:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "database catalog identity is malformed")
+        if type(item.get("datconnlimit")) is not int:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "database %s connection limit is missing" % name,
+            )
+        settings = item.get("settings")
+        if not isinstance(settings, list):
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "database %s settings are missing" % name,
+            )
+        catalog[name] = {
+            "acl": _acl_copy(item.get("acl")),
+            "datconnlimit": item.get("datconnlimit"),
+            "settings": [_setting_copy(entry) for entry in settings],
+        }
+    return catalog
+
+
+def _schema_catalog(pg, database):
+    rows = _read_only_query(pg, sm.ACL_SQL, [])
+    objects = []
+    for raw in rows:
+        item = _named_catalog_row(raw, _ACL_KEYS)
+        schema = item.get("schema")
+        if not isinstance(schema, str) or not schema:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "schema catalog for %s lacks a schema name" % database,
+            )
+        if type(item.get("nspowner")) is not int or type(item.get("nspoid")) is not int:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "schema catalog for %s lacks namespace identity" % database,
+            )
+        relname = item.get("relname")
+        if relname is None:
+            if item.get("relacl") is not None or item.get("owner") is not None or item.get("kind") is not None or item.get("reloid") is not None:
+                raise PgPrecheckError(
+                    "UPDATE_PRECHECK_FAILED",
+                    "empty schema row for %s is malformed" % database,
+                )
+        elif not isinstance(relname, str) or not relname:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "relation catalog for %s lacks a relation name" % database,
+            )
+        objects.append({
+            "schema": schema,
+            "nspowner": item.get("nspowner"),
+            "nspacl": _acl_copy(item.get("nspacl")),
+            "relname": relname,
+            "relacl": _acl_copy(item.get("relacl")),
+            "owner": item.get("owner"),
+            "kind": item.get("kind"),
+            "nspoid": item.get("nspoid"),
+            "reloid": item.get("reloid"),
+        })
+    return objects
+
+
+def _default_acl_catalog(pg, database):
+    rows = _read_only_query(pg, sm.DEFAULT_ACL_SQL, [])
+    objects = []
+    for raw in rows:
+        item = _named_catalog_row(raw, _DEFAULT_ACL_KEYS)
+        if not isinstance(item.get("role"), str) or not item.get("role"):
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "default ACL for %s lacks a role" % database,
+            )
+        if not isinstance(item.get("schema"), str) or not isinstance(item.get("objtype"), str):
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "default ACL for %s is malformed" % database,
+            )
+        objects.append({
+            "role": item.get("role"),
+            "schema": item.get("schema"),
+            "objtype": item.get("objtype"),
+            "acl": _acl_copy(item.get("acl")),
+        })
+    return objects
+
+
+def _role_privs(pg):
+    rows = _read_only_query(pg, PREIMAGE_ROLE_SQL, [])
+    privs = {}
+    connlimits = {}
+    for raw in rows:
+        item = _named_catalog_row(raw, _ROLE_KEYS)
+        role = item.get("role")
+        if not isinstance(role, str) or not role or role in privs:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "role catalog identity is malformed")
+        if type(item.get("oid")) is not int or item.get("oid") <= 0:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "role %s oid is malformed" % role)
+        if type(item.get("connlimit")) is not int:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "role %s connection limit is missing" % role)
+        for flag in ("superuser", "inherit", "login", "create_role", "create_db", "bypass_rls", "signal"):
+            if type(item.get(flag)) is not bool:
+                raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "role %s privilege %s is malformed" % (role, flag))
+        privs[role] = {
+            "oid": item.get("oid"),
+            "superuser": item.get("superuser"),
+            "inherit": item.get("inherit"),
+            "create_role": item.get("create_role"),
+            "create_db": item.get("create_db"),
+            "login": item.get("login"),
+            "bypass_rls": item.get("bypass_rls"),
+            "connlimit": item.get("connlimit"),
+            "signal": item.get("signal"),
+        }
+        connlimits[role] = item.get("connlimit")
+    if not privs:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "role catalog is empty")
+    return privs, connlimits
+
+
+def _role_memberships(pg):
+    rows = _read_only_query(pg, sm.MEMBER_SQL, [])
+    members = []
+    for raw in rows:
+        item = _named_catalog_row(raw, _MEMBER_KEYS)
+        if type(item.get("grantor_oid")) is not int or item.get("grantor_oid") <= 0:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "membership grantor is malformed")
+        if not isinstance(item.get("member"), str) or not isinstance(item.get("parent"), str):
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "membership identity is malformed")
+        for flag in ("admin", "direct_inherit", "direct_set", "inherit", "set_option"):
+            if type(item.get(flag)) is not bool:
+                raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "membership flag %s is malformed" % flag)
+        members.append({key: item.get(key) for key in _MEMBER_KEYS})
+    return members
+
+
+def capture_acl_preimage(pg, databases, role=None):
+    """Read a detached external_pg_lock_state preimage without writing ACLs or a fence.
+
+    Each managed database is opened on its own session. ``current_database()``
+    must equal that database even when the relation catalog is empty. Settings
+    keep ``setrole = 0``. Schema rows keep ``nspacl`` and ``nspowner``, including
+    schemas with no relations. Managed ACLs and the maintenance ``postgres`` ACL
+    are read again after the other samples.
+    """
+    if not isinstance(databases, (list, tuple)) or not databases:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
+    ordered = []
+    for db in databases:
+        if not isinstance(db, str) or not db or db == "postgres" or db in ordered:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
+        ordered.append(db)
+    role = role or getattr(pg, "current_role", None)
+    began = False
+    try:
+        _read_only_execute(pg, "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", [])
+        began = True
+        postgres_before = read_maintenance_acl(pg, role)
+        catalog = _database_catalog(pg)
+        if "postgres" not in catalog:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "maintenance database postgres is missing")
+        missing = [db for db in ordered if db not in catalog]
+        if missing:
+            raise PgPrecheckError("MANAGED_DB_MISSING", "managed database %s is not visible" % missing[0])
+        role_privs, role_connlimits = _role_privs(pg)
+        memberships = _role_memberships(pg)
+        state = {
+            "orig_managed_db_acl": {},
+            "orig_datacl": {},
+            "orig_managed_db_settings": {},
+            "orig_db_settings": {},
+            "orig_db_gucs": {},
+            "orig_connlimit": {},
+            "orig_schema_table_acl": {},
+            "orig_default_acl": {},
+            "orig_role_privs": copy.deepcopy(role_privs),
+            "orig_role_connlimits": copy.deepcopy(role_connlimits),
+            "orig_role_memberships": copy.deepcopy(memberships),
+            "lock_phase": "unmodified",
+            "apply_order": list(ordered),
+            "postgres_acl": copy.deepcopy(postgres_before),
+        }
+        for db in ordered:
+            info = catalog[db]
+            state["orig_managed_db_acl"][db] = copy.deepcopy(info["acl"])
+            state["orig_datacl"][db] = copy.deepcopy(info["acl"])
+            state["orig_managed_db_settings"][db] = copy.deepcopy(info["settings"])
+            state["orig_db_settings"][db] = copy.deepcopy(info["settings"])
+            state["orig_db_gucs"][db] = copy.deepcopy(info["settings"])
+            state["orig_connlimit"][db] = info["datconnlimit"]
+            require_session_database(pg, db, role)
+            state["orig_schema_table_acl"][db] = copy.deepcopy(_schema_catalog(pg, db))
+            state["orig_default_acl"][db] = copy.deepcopy(_default_acl_catalog(pg, db))
+        for db in ordered:
+            again = _one_database_acl(pg, db)
+            if again != state["orig_managed_db_acl"][db]:
+                raise PgPrecheckError(
+                    "POSTGRES_ACL_CHANGED",
+                    "managed database %s ACL changed during sampling" % db,
+                )
+        postgres_after = read_maintenance_acl(pg, role)
+        if postgres_after != postgres_before:
+            raise PgPrecheckError(
+                "POSTGRES_ACL_CHANGED",
+                "maintenance database ACL changed during sampling",
+            )
+        return copy.deepcopy(state)
+    finally:
+        if began:
+            try:
+                _read_only_execute(pg, "ROLLBACK", [])
+            except PgPrecheckError:
+                pass
 

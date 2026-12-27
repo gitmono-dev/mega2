@@ -2886,3 +2886,39 @@ RLS 以导出角色对每个合格关系做两次目录读取。两次快照必�
 `SEQUENCE_PRIVILEGE_MISSING`、`CREATE_PRIVILEGE_MISSING`、`RLS_READ_MISMATCH`、
 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`、`UPDATE_PRECHECK_FAILED`。
 `update` 本身仍是 `UPDATE_NOT_YET_ENABLED`。
+
+#### 受管 ACL 前像与 postgres 维护库（DL-138）
+
+这些证明在同一次 `precheck_runtime` 里、DL-107 读取之后、任何 `REVOKE CONNECT`
+之前执行。采样只读，不写围栏文件，也不改任何数据库 ACL。非检查形态的 `update`，
+包括 `./deploy-local.sh update` 与 `update --dry-run`，在 `DL-77` 之前仍以
+`UPDATE_NOT_YET_ENABLED` 关闭。以后开放该命令时，仍要先通过下面这些 DL-107 的
+Compose 与身份证明；本卡只记录后续阶段要归还的前像。
+
+Compose 能力以 DL-107 的实测为准，不以规格里的版本字符串、也不以
+`docker compose` 帮助文本为准。预检读取 `docker compose version --short`，要求
+最终版 `>= 2.24.4`，再渲染一份两文件模型：覆盖文件用 YAML `!override` 标签替换
+`env_file`、`environment` 与 `pull_policy`。渲染结果必须显示 `pull_policy=never`
+且环境字段为空。
+
+身份按库映射。管理、导出与业务 URL 仍分别证明连接上的 `current_user` 与
+`current_database()`。全表、序列与 RLS 读取以导出角色执行。前像随后为每个受管库
+单独打开会话，并在读取 `pg_namespace` 或 `pg_class` 之前要求
+`current_database()` 等于该库。会话若仍停在 `postgres`，即使关系查询返回零行也
+拒行。可选的 `external_export_url` 仍按部署形态检查；不可用时以
+`EXTERNAL_EXPORT_URL_INVALID` 拒行。
+
+脱离连接的前像保留规范 `external_pg_lock_state` 字段：`orig_managed_db_acl` 与
+`orig_datacl`（每个受管库恰好一行 `pg_database`；缺行是 `MANAGED_DB_MISSING`，
+行存在但 `datacl` 为 SQL NULL 时保留 NULL），`orig_managed_db_settings`、
+`orig_db_settings` 与 `orig_db_gucs` 保存 `{role, config}` 行并保留库级
+`setrole = 0`，`orig_connlimit`，带 `nspowner`、`nspacl` 且包含空 schema 的
+`orig_schema_table_acl`，`orig_default_acl`，`orig_role_privs`，
+`orig_role_connlimits`，`orig_role_memberships`，`lock_phase="unmodified"`，以及
+`apply_order`。键是 JSON 字符串。可变目录值会被复制。缺少投影键、或库名不匹配的
+行以 `UPDATE_PRECHECK_FAILED` 拒行，不会被当成 SQL NULL。
+
+采样在 `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` 中执行，并以 `ROLLBACK`
+结束。受管库 ACL 与维护库 `postgres` 的 ACL 在其余样本之前读取，之后再读一次。
+整次预检还会比较采样前到调用结束时的 `postgres` ACL。任一漂移以
+`POSTGRES_ACL_CHANGED` 拒行。维护库 ACL 不会被改写。

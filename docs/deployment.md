@@ -3633,3 +3633,48 @@ Other refusal codes from this card: `OLD_IMAGE_UNREADABLE`,
 `CREATE_PRIVILEGE_MISSING`, `RLS_READ_MISMATCH`,
 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`, `UPDATE_PRECHECK_FAILED`.
 `update` itself remains `UPDATE_NOT_YET_ENABLED`.
+
+#### Managed ACL preimage and the postgres database (DL-138)
+
+These proofs run inside the same `precheck_runtime` call, after the DL-107
+reads and before any `REVOKE CONNECT`. The sample is read-only. It does not
+write a fence file, and it does not change a database ACL. The non-check
+`update` command, including `./deploy-local.sh update` and `update --dry-run`,
+stays closed with `UPDATE_NOT_YET_ENABLED` until `DL-77`. Opening that command
+later still requires the DL-107 Compose and identity proofs below; this card
+only records the preimage those later phases will restore.
+
+Compose capability is the DL-107 probe, not the version string stored on the
+spec and not `docker compose` help text. The precheck reads
+`docker compose version --short`, requires a final `>= 2.24.4`, and then
+renders a two-file model whose override replaces `env_file`, `environment`,
+and `pull_policy` with the YAML `!override` tag. The rendered service must
+show `pull_policy=never` and empty environment fields.
+
+Identity is mapped per database. Admin, exporter, and business URLs are still
+proven as connected `current_user` and `current_database()`. Table, sequence,
+and RLS reads run as the exporter. The preimage then opens each managed
+database on its own session and requires `current_database()` to equal that
+database before reading `pg_namespace` or `pg_class`. A session that stays on
+`postgres` is refused even when the relation query returns no rows. Optional
+`external_export_url` is still checked per deployment shape; an unusable value
+refuses with `EXTERNAL_EXPORT_URL_INVALID`.
+
+The detached preimage keeps the canonical `external_pg_lock_state` fields:
+`orig_managed_db_acl` and `orig_datacl` (exactly one `pg_database` row per
+managed database; a missing row is `MANAGED_DB_MISSING`, while a present SQL
+NULL `datacl` is kept), `orig_managed_db_settings`, `orig_db_settings`, and
+`orig_db_gucs` as `{role, config}` rows that keep database-wide `setrole = 0`,
+`orig_connlimit`, `orig_schema_table_acl` with `nspowner`, `nspacl`, and empty
+schemas, `orig_default_acl`, `orig_role_privs`, `orig_role_connlimits`,
+`orig_role_memberships`, `lock_phase="unmodified"`, and `apply_order`. Keys are
+JSON strings. Mutable catalog values are copied. A row that lacks a projected
+key, or whose database name does not match, refuses with
+`UPDATE_PRECHECK_FAILED` and is not treated as SQL NULL.
+
+Sampling runs in `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` and ends in
+`ROLLBACK`. Managed ACLs and the maintenance database `postgres` ACL are read
+before the other samples and again afterwards. The whole precheck also
+compares the `postgres` ACL from before sampling through the end of the call.
+Any drift refuses with `POSTGRES_ACL_CHANGED`. The maintenance ACL is not
+rewritten.

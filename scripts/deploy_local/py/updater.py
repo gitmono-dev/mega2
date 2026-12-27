@@ -2959,5 +2959,10 @@ def _assert_reads_before_revoke(pg):
     if revoke_at is not None and any(index > revoke_at for index in read_at):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "a managed read ran after REVOKE CONNECT")
 
+
+
+def capture_preimage(pg, databases, role=None):
+    return _wrap_pg(_pgmod().capture_acl_preimage, pg, databases, role)
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -1,4 +1,4 @@
-"""DL-107: compose, image and PostgreSQL prechecks on the verified DL-137 tree."""
+"""DL-107 and DL-138: compose, image, PostgreSQL prechecks, and the ACL preimage."""
 import ast
 import json
 import os
@@ -438,6 +438,227 @@ class Dl107Tests(unittest.TestCase):
             self.assertEqual(docker.calls, [])
 
 
+def _seed_preimage(pg):
+    pg.role_oids["worker"] = 13
+    pg.role_connlimits = {"mega_app": -1, "worker": 5}
+    pg.db_connlimits = {"mega": 40, "megaui": 12}
+    pg.role_settings = {
+        "mega": [
+            {"role": 0, "config": ["work_mem=4MB"]},
+            {"role": 12, "config": ["search_path=public"]},
+        ],
+        "megaui": [{"role": 13, "config": ["statement_timeout=5s"]}],
+    }
+    pg.schema_acl_by_db = {
+        "mega": [
+            {
+                "schema": "public", "nspowner": 10, "nspacl": ["mega_app=U/mega_admin"],
+                "relname": None, "relacl": None, "owner": None, "kind": None,
+                "nspoid": 11, "reloid": None,
+            },
+            {
+                "schema": "public", "nspowner": 10, "nspacl": ["mega_app=U/mega_admin"],
+                "relname": "items", "relacl": ["mega_app=r/mega_admin"], "owner": "mega_admin",
+                "kind": "r", "nspoid": 11, "reloid": 101,
+            },
+            {
+                "schema": "empty", "nspowner": 10, "nspacl": ["app=UC/control"],
+                "relname": None, "relacl": None, "owner": None, "kind": None,
+                "nspoid": 14, "reloid": None,
+            },
+        ],
+        "megaui": [
+            {
+                "schema": "web", "nspowner": 10, "nspacl": None,
+                "relname": "accounts", "relacl": ["mega_app=r/mega_admin"], "owner": "mega_admin",
+                "kind": "r", "nspoid": 12, "reloid": 201,
+            },
+        ],
+    }
+    pg.default_acl_by_db = {
+        "mega": [{"role": "mega_admin", "schema": "public", "objtype": "r", "acl": ["mega_app=r/mega_admin"]}],
+        "megaui": [],
+    }
+
+
+def _readonly_statement(sql):
+    text = sql.strip().rstrip(";").lstrip()
+    head = text.split(None, 1)[0].upper()
+    if head in {"SELECT", "ROLLBACK"}:
+        upper = text.upper()
+        return (
+            "REVOKE " not in upper
+            and not upper.startswith("GRANT ")
+            and " GRANT " not in upper
+            and "PG_TERMINATE_BACKEND" not in upper
+        )
+    if head == "BEGIN":
+        return "READ ONLY" in text.upper()
+    if head == "SET":
+        return text.upper().startswith("SET LOCAL")
+    if head == "LOCK" or text.upper().startswith("DO "):
+        return "ACCESS SHARE" in text.upper() or "LOCK TABLE" in text.upper() or "SELECT 1 FROM" in text.upper()
+    return False
+
+
+class Dl138Tests(unittest.TestCase):
+    def test_dl138_precheck_runtime_returns_full_json_preimage(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        before = pg.postgres_acl
+        report = updater.precheck_runtime(spec, docker, pg)
+        captured = report["preimage"]
+        json.dumps(captured)
+        self.assertEqual(captured["orig_managed_db_acl"]["mega"], pg.datacl["mega"])
+        self.assertEqual(captured["orig_datacl"]["megaui"], pg.datacl["megaui"])
+        self.assertEqual(
+            captured["orig_managed_db_settings"]["mega"],
+            [{"role": 0, "config": ["work_mem=4MB"]}, {"role": 12, "config": ["search_path=public"]}],
+        )
+        self.assertEqual(captured["orig_connlimit"]["mega"], 40)
+        self.assertEqual(captured["orig_connlimit"]["megaui"], 12)
+        self.assertEqual(captured["orig_role_connlimits"]["worker"], 5)
+        empty = [
+            row for row in captured["orig_schema_table_acl"]["mega"]
+            if row["schema"] == "empty" and row["relname"] is None
+        ]
+        self.assertEqual(empty[0]["nspacl"], ["app=UC/control"])
+        self.assertEqual(captured["orig_default_acl"]["mega"][0]["objtype"], "r")
+        self.assertEqual(captured["lock_phase"], "unmodified")
+        self.assertEqual(captured["apply_order"], ["mega", "megaui"])
+        self.assertEqual(captured["postgres_acl"], before)
+        self.assertEqual(pg.postgres_acl, before)
+        self.assertEqual(pg.postgres_acl_writes, 0)
+        self.assertTrue(all(_readonly_statement(sql) for sql, _params in pg.queries))
+        self.assertFalse(any("REVOKE" in sql or "GRANT" in sql for sql, _params in pg.queries))
+        sessions = {
+            db for _role, db, sql in pg.sessions
+            if "nspacl" in sql or sql.strip() == "SELECT current_database() AS current_database"
+        }
+        self.assertTrue({"mega", "megaui"} <= sessions)
+
+    def test_dl138_null_datacl_is_kept_and_missing_row_is_not_null(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        pg.datacl["mega"] = None
+        nulled = updater.precheck_runtime(spec, docker, pg)["preimage"]
+        self.assertIsNone(nulled["orig_managed_db_acl"]["mega"])
+        self.assertIn("mega", nulled["orig_managed_db_acl"])
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        del pg.datacl["megaui"]
+        with self.assertRaises(updater.UpdateError) as missing:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(missing.exception.code, "MANAGED_DB_MISSING")
+
+    def test_dl138_malformed_rows_are_not_sql_null(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+
+        def missing_acl(sql, params):
+            if "datconnlimit" in sql:
+                return pg._database_rows()
+            return [{"datname": "mega"}]
+
+        pg.catalog_row_override = missing_acl
+        with self.assertRaises(updater.UpdateError) as missing_key:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(missing_key.exception.code, "UPDATE_PRECHECK_FAILED")
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+
+        def wrong_name(sql, params):
+            if "datconnlimit" in sql:
+                return pg._database_rows()
+            return [{"datname": "other", "datacl": pg.datacl.get("mega")}]
+
+        pg.catalog_row_override = wrong_name
+        with self.assertRaises(updater.UpdateError) as mismatched:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(mismatched.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl138_misrouted_session_is_refused_even_when_relations_are_empty(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        pg.schema_acl_by_db["megaui"] = []
+        pg.misroute_databases.add("megaui")
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        self.assertIn("megaui", caught.exception.message)
+
+    def test_dl138_snapshot_is_detached_from_later_catalog_mutation(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        captured = updater.capture_preimage(pg, spec["managed_dbs"])
+        pg.role_settings["mega"][0]["config"].append("work_mem=8MB")
+        pg.schema_acl_by_db["mega"][2]["nspacl"].append("extra=U/control")
+        self.assertEqual(captured["orig_managed_db_settings"]["mega"][0]["config"], ["work_mem=4MB"])
+        self.assertEqual(captured["orig_schema_table_acl"]["mega"][2]["nspacl"], ["app=UC/control"])
+        self.assertEqual(pg.revokes, [])
+
+    def test_dl138_acl_drift_and_postgres_acl_stay_visible_across_precheck(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        before = pg.postgres_acl
+        pg.postgres_acl_flip = True
+        with self.assertRaises(updater.UpdateError) as flipped:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(flipped.exception.code, "POSTGRES_ACL_CHANGED")
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        pg.managed_acl_flip = True
+        with self.assertRaises(updater.UpdateError) as drifted:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(drifted.exception.code, "POSTGRES_ACL_CHANGED")
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(pg.postgres_acl, before)
+        self.assertEqual(pg.postgres_acl_writes, 0)
+        self.assertTrue(pg.queries)
+        self.assertTrue(all(_readonly_statement(sql) for sql, _params in pg.queries))
+
+    def test_dl138_sampling_guard_rejects_writes_and_stacked_selects(self):
+        with self.assertRaises(pg_precheck.PgPrecheckError) as stacked:
+            pg_precheck.require_readonly_sql("SELECT 1; REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
+        self.assertEqual(stacked.exception.code, "UPDATE_PRECHECK_FAILED")
+        with self.assertRaises(pg_precheck.PgPrecheckError) as terminate:
+            pg_precheck.require_readonly_sql("SELECT pg_terminate_backend(1)")
+        self.assertEqual(terminate.exception.code, "UPDATE_PRECHECK_FAILED")
+        with self.assertRaises(pg_precheck.PgPrecheckError) as revoke:
+            pg_precheck.require_readonly_sql("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
+        self.assertEqual(revoke.exception.code, "UPDATE_PRECHECK_FAILED")
+        self.assertTrue(pg_precheck.require_readonly_sql("SELECT current_database() AS current_database"))
+        spec, _docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        updater.capture_preimage(pg, spec["managed_dbs"])
+        self.assertTrue(any(sql.startswith("BEGIN") and "READ ONLY" in sql for sql, _params in pg.queries))
+        self.assertTrue(any(sql.strip() == "ROLLBACK" for sql, _params in pg.queries))
+        self.assertEqual(pg.revokes, [])
+        self.assertEqual(pg.grants, [])
+
+    def test_dl138_invalid_export_url_is_refused_by_runtime_precheck(self):
+        spec, docker, pg = updater.open_world()
+        spec["external_export_urls"] = {"megaui": "not-a-url"}
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "EXTERNAL_EXPORT_URL_INVALID")
+        self.assertEqual(pg.revokes, [])
+
+    def test_dl138_connlimit_change_is_visible_in_the_preimage(self):
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        first = updater.precheck_runtime(spec, docker, pg)["preimage"]["orig_connlimit"]["mega"]
+        spec, docker, pg = updater.open_world()
+        _seed_preimage(pg)
+        pg.db_connlimits["mega"] = 7
+        second = updater.precheck_runtime(spec, docker, pg)["preimage"]["orig_connlimit"]["mega"]
+        self.assertEqual(first, 40)
+        self.assertEqual(second, 7)
+        self.assertNotEqual(first, second)
+
+
 class ShellEntryPointTests(unittest.TestCase):
     """`sh_40_ops.sh` keeps `update` wired into the updater module."""
 
@@ -458,6 +679,23 @@ class ShellEntryPointTests(unittest.TestCase):
         )
         self.assertNotEqual(closed.returncode, 0)
         self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+
+    def test_dl138_update_entry_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        root = Path(__file__).resolve().parents[2]
+        sh = root / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        script = root / "deploy-local.sh"
+        for args in (["update"], ["update", "--dry-run"]):
+            adapter = subprocess.run(["bash", str(sh), *args], capture_output=True, text=True)
+            self.assertEqual(adapter.returncode, 2, adapter.stderr)
+            self.assertIn("UPDATE_NOT_YET_ENABLED", adapter.stderr)
+            front = subprocess.run(
+                [str(script), "--non-interactive", *args],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(front.returncode, 78, front.stderr)
+            self.assertIn("UPDATE_NOT_YET_ENABLED", front.stdout + front.stderr)
 
 
 class GuardTests(unittest.TestCase):
