@@ -1,4 +1,5 @@
 from collections import deque
+import contextvars
 import json
 import string
 from pathlib import Path
@@ -7,6 +8,8 @@ import re
 import shlex
 import subprocess
 import sys
+
+_INSTALLER_ENTRY = contextvars.ContextVar("mega2_dl15_installer_entry", default=False)
 
 def ui_text(zh, en):
     return en if os.environ.get("MEGA2_DEPLOY_LANG") == "en" else zh
@@ -2641,12 +2644,143 @@ def load_choices(config, mode):
         sys.stdout.buffer.write(key.encode() + b"\0" + value.encode() + b"\0")
 
 
+def _manifest_mod():
+    if __package__:
+        from . import manifest as manifest_mod
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import manifest as manifest_mod
+    return manifest_mod
+
+
+def _manifest_cli(argv):
+    return _manifest_mod().cli(argv)
+
+
+def _unknown_deferred_command(command, err=None):
+    message = "The subcommand is not registered."
+    if err is None:
+        sys.stderr.write(json.dumps({"error": {"code": "UNKNOWN_SUBCOMMAND", "message": message}}, sort_keys=True) + "\n")
+        return 2
+    return _write_error(err, "UNKNOWN_SUBCOMMAND", message)
+
+
+def _deploy_images_from_state(state):
+    values = (state or {}).get("values") or {}
+    images = {}
+    for role, key in (
+        ("nginx", "images.nginx"),
+        ("redis", "images.redis"),
+        ("postgres", "images.postgres"),
+        ("mega2", "images.mega2"),
+    ):
+        value = values.get(key)
+        if value:
+            images[role] = value
+    return images or None
+
+
+def _authority_session_required(docker=None):
+    """Real installer entry and explicit doubles take the lock.
+
+    In-process callers that do not inject a docker double keep the historical
+    path. ``deploy-local.sh`` enters through ``main(['cli', ...])``.
+    """
+    manifest_mod = _manifest_mod()
+    if docker is not None:
+        return True
+    if manifest_mod.DockerClient is not manifest_mod.REAL_DOCKER_CLIENT:
+        return True
+    return bool(_INSTALLER_ENTRY.get())
+
+
+def _session_docker(docker, environ):
+    manifest_mod = _manifest_mod()
+    if docker is not None:
+        return docker
+    if manifest_mod.DockerClient is manifest_mod.REAL_DOCKER_CLIENT:
+        return manifest_mod.DockerClient(environ=environ)
+    return manifest_mod.DockerClient()
+
+
+def _authority_probe_values(resolved_state):
+    """Merge saved service credentials into the option-schema values.
+
+    Option state leaves ``database.password`` and ``secrets.*`` as None. The
+    DL-33 probe needs the installed credentials from ``saved_values``.
+    """
+    from deploy_local.py import secrets_mgr
+
+    values = dict((resolved_state or {}).get("values") or {})
+    root = values.get("paths.secrets_dir")
+    if not root:
+        return values
+    root_path = Path(root)
+    if not root_path.exists():
+        return values
+    try:
+        saved = secrets_mgr.saved_values(root_path, validate_dsns=False)
+    except secrets_mgr.Refusal:
+        saved = {}
+    for key, value in (saved or {}).items():
+        if values.get(key) in (None, ""):
+            values[key] = value
+    return values
+
+
+def _authority_live_probe(resolved_state):
+    """Read-only DL-33 probe using saved credentials.
+
+    A local stack calls ``secrets_mgr.live_probe`` with the saved database
+    password. An external PostgreSQL stack has no local postgres container, so
+    the probe uses the existing read-only external verifier instead.
+    """
+    from deploy_local.py import secrets_mgr
+
+    def probe(**_kwargs):
+        values = _authority_probe_values(resolved_state)
+        project = values.get("deployment.project_name")
+        root = values.get("paths.secrets_dir")
+        if values.get("database.mode") == "external":
+            secrets_mgr._verify_external_with_migrator(values)
+            return True
+        return bool(secrets_mgr.live_probe(project, values, read_only=True, root=root))
+
+    return probe
+
+
+def _run_with_write_authority(op, project, environ, mutate, *, docker=None, deploy_dir=None, deploy_images=None, precommit=None, live_probe=None):
+    manifest_mod = _manifest_mod()
+    try:
+        with manifest_mod.WriteAuthoritySession(
+            op,
+            project,
+            docker=docker,
+            environ=environ,
+            deploy_dir=deploy_dir,
+            deploy_images=deploy_images,
+            precommit=precommit,
+            live_probe=live_probe,
+        ):
+            return mutate()
+    except manifest_mod.AuthorityError as exc:
+        raise schema.ConfigError(exc.code, exc.message) from exc
+
+
 def main(argv):
     if not argv:
         return die(ui_text("缺少子命令", "Missing subcommand"))
     command = argv[0]
     if command == "cli":
-        return cli_main(argv[1:])
+        token = _INSTALLER_ENTRY.set(True)
+        try:
+            return cli_main(argv[1:])
+        finally:
+            _INSTALLER_ENTRY.reset(token)
+    if command in ("image-check", "status", "authority"):
+        return _unknown_deferred_command(command)
+    if command == "manifest":
+        return _manifest_cli(argv[1:])
     if command == "platform-preflight":
         rest = argv[1:]
         if not rest or rest[0] == "--dry-run":
@@ -3629,7 +3763,7 @@ def _run_secrets_dry_run_probe(resolved_state):
         ) from exc
 
 
-def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
@@ -3637,6 +3771,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     environment = os.environ if environ is None else environ
     if args and args[0] in ("platform", "platform-preflight"):
         return main(args)
+    if args and args[0] == "manifest":
+        return _manifest_cli(args[1:])
+    if args and args[0] in ("status", "authority", "image-check"):
+        return _unknown_deferred_command(args[0], err)
     try:
         if legacy_wizard_arguments(args):
             if wizard is None:
@@ -3729,7 +3867,55 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         "deployment.project_name",
                     )
                 project = state["values"]["deployment.project_name"]
-                return effective_confirm, project, dry_run
+                deploy_dir = state["values"].get("deployment.deploy_dir")
+                return effective_confirm, project, dry_run, deploy_dir, _deploy_images_from_state(state), state
+
+            def _wipe_mutate(effective_confirm, project, dry_run, deploy_dir, deploy_images, resolved_state=None):
+                def _do_wipe():
+                    return config_loader.wipe_managed(
+                        True,
+                        effective_confirm,
+                        yes=yes_flag,
+                        project=project,
+                        dry_run=dry_run,
+                        runner=wipe_runner,
+                        environ=environment,
+                    )
+
+                if dry_run or not _authority_session_required(authority_docker):
+                    return _do_wipe()
+                manifest_mod = _manifest_mod()
+                probe_docker = _session_docker(authority_docker, environment)
+
+                def _recheck_wipe(_info):
+                    root = manifest_mod.authority_root_for(project, environment, deploy_dir=deploy_dir)
+                    if _info.get("state") == "first_claim" or not manifest_mod.wipe_target_visible(project, root, probe_docker):
+                        raise manifest_mod.AuthorityError(
+                            "WIPE_PROJECT_NOT_FOUND",
+                            "No managed Compose resources were found for the specified project.",
+                        )
+
+                try:
+                    manifest_mod.daemon_probe(probe_docker)
+                    root = manifest_mod.authority_root_for(project, environment, deploy_dir=deploy_dir)
+                    if not manifest_mod.wipe_target_visible(project, root, probe_docker):
+                        raise manifest_mod.AuthorityError(
+                            "WIPE_PROJECT_NOT_FOUND",
+                            "No managed Compose resources were found for the specified project.",
+                        )
+                except manifest_mod.AuthorityError as exc:
+                    raise schema.ConfigError(exc.code, exc.message) from exc
+                return _run_with_write_authority(
+                    "wipe",
+                    project,
+                    environment,
+                    _do_wipe,
+                    docker=probe_docker,
+                    deploy_dir=deploy_dir,
+                    deploy_images=deploy_images,
+                    precommit=_recheck_wipe,
+                    live_probe=_authority_live_probe(resolved_state or {"values": {"deployment.project_name": project}}),
+                )
 
             if non_interactive:
                 resolved_holder = []
@@ -3739,27 +3925,11 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 
                 config_loader.run_non_interactive(
                     _capture_preflight,
-                    lambda: config_loader.wipe_managed(
-                        True,
-                        resolved_holder[0][0],
-                        yes=yes_flag,
-                        project=resolved_holder[0][1],
-                        dry_run=resolved_holder[0][2],
-                        runner=wipe_runner,
-                        environ=environment,
-                    ),
+                    lambda: _wipe_mutate(*resolved_holder[0][:5], resolved_state=resolved_holder[0][5]),
                 )
             else:
-                effective_confirm, project, dry_run = _wipe_preflight()
-                config_loader.wipe_managed(
-                    True,
-                    effective_confirm,
-                    yes=yes_flag,
-                    project=project,
-                    dry_run=dry_run,
-                    runner=wipe_runner,
-                    environ=environment,
-                )
+                wiped = _wipe_preflight()
+                _wipe_mutate(*wiped[:5], resolved_state=wiped[5])
             return 0
         elif action in ("--print-config", "config show"):
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
@@ -3932,25 +4102,84 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 
             def _run_regenerate_secrets(resolved_state, *, dry_run=False, saved_path=None):
                 from deploy_local.py import secrets_mgr
-                try:
+                project = resolved_state["values"]["deployment.project_name"]
+                deploy_dir = resolved_state["values"].get("deployment.deploy_dir")
+
+                def _regen():
                     return secrets_mgr.regenerate_from_state(
                         resolved_state,
                         dry_run=dry_run,
                         environ=environment,
                         saved_path=saved_path,
                     )
+
+                try:
+                    if dry_run or not _authority_session_required(authority_docker):
+                        return _regen()
+                    secrets_mgr.regenerate_from_state(
+                        resolved_state,
+                        dry_run=True,
+                        environ=environment,
+                        saved_path=saved_path,
+                    )
+                    locked_project = resolved_state["values"]["deployment.project_name"]
+                    deploy_dir = resolved_state["values"].get("deployment.deploy_dir")
+
+                    def _recheck_regenerate(_info):
+                        secrets_mgr.regenerate_from_state(
+                            resolved_state,
+                            dry_run=True,
+                            environ=environment,
+                            saved_path=saved_path,
+                        )
+                        if resolved_state["values"]["deployment.project_name"] != locked_project:
+                            raise _manifest_mod().AuthorityError(
+                                "AUTHORITY_CONFLICT",
+                                "project resolution changed while the write-authority lock was held",
+                            )
+
+                    return _run_with_write_authority(
+                        "deploy",
+                        locked_project,
+                        environment,
+                        _regen,
+                        docker=_session_docker(authority_docker, environment),
+                        deploy_dir=deploy_dir,
+                        deploy_images=_deploy_images_from_state(resolved_state),
+                        precommit=_recheck_regenerate,
+                        live_probe=_authority_live_probe(resolved_state),
+                    )
                 except secrets_mgr.Refusal as exc:
                     raise schema.ConfigError(exc.code, f"Secret regeneration refused: {exc.code}.") from exc
 
             def _run_external_install(resolved_state, *, saved_path=None, unset_keys=None):
                 from deploy_local.py import secrets_mgr
-                try:
+                project = resolved_state["values"]["deployment.project_name"]
+                deploy_dir = resolved_state["values"].get("deployment.deploy_dir")
+
+                def _install():
                     return secrets_mgr.install_external_from_state(
                         resolved_state,
                         saved_path=saved_path,
                         state_saver=state_saver,
                         environ=environment,
                         unset_keys=unset_keys,
+                    )
+
+                try:
+                    _run_secrets_dry_run_probe(resolved_state)
+                    if not _authority_session_required(authority_docker):
+                        return _install()
+                    return _run_with_write_authority(
+                        "deploy",
+                        project,
+                        environment,
+                        _install,
+                        docker=_session_docker(authority_docker, environment),
+                        deploy_dir=deploy_dir,
+                        deploy_images=_deploy_images_from_state(resolved_state),
+                        precommit=lambda _info: _run_secrets_dry_run_probe(resolved_state),
+                        live_probe=_authority_live_probe(resolved_state),
                     )
                 except secrets_mgr.Refusal as exc:
                     raise schema.ConfigError(exc.code, f"External PostgreSQL install refused: {exc.code}.") from exc

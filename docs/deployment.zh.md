@@ -1428,3 +1428,17 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 `quick` 或 `确认` 先保存编辑后的状态，然后启动一次真实部署。安装器是已构建的 `deploy-local.sh` 时，hub 在终端里驱动交互向导并接受默认菜单答案，从而执行 `apply_stack`。测试用的桩安装器仍接收 `--non-interactive --yes`。安装器非零退出会被打印并传播。安装器失败时 hub 不报告成功。
 
 `secret [key]` 在提示前检查键。支持的键是 `secrets_mgr.BINDINGS` 中的托管服务凭据、它们的 schema 别名，以及 `secrets.push_token`。其他秘密行，包括 `test.password` 和外部数据库 URL，会在任何隐藏提示之前被拒绝。完整的托管代际存在之前拒绝写入，因此首次设置密码不会生成残缺的 `postgres.env`。代际存在后，hub 在安装锁下更新每一份共享副本；修改 `database.password` 时重写数据库 DSN；若后续写入或 `saved_values` 检查失败，则回滚所有触及的文件。安装器必须接受更新后的凭据库。已经初始化进正在运行的 PostgreSQL 卷的密码，仍需安装器的 `--regenerate-secrets` 轮换；hub 只保持已存储代际一致，并不声称已经改动现场数据库密码。空输入保留原凭据。`HUB_SECRET_FILE` 仍作为测试专用的目标路径覆盖。
+
+## 24. 耐久权威清单 v1（DL-15）
+
+权威根是 `$DEPLOY_DIR/secrets/$PROJECT`。其中唯一可改写的决策记录是 schema 版本 1 的 `deployment-manifest.json`。每次改写都经过 `sync_manifest_durable`：写入私有临时文件，同步该文件，以 `0600` 把 `os.replace` 落到 `deployment-manifest.json`，再同步父目录。macOS 上文件和目录同步使用 `F_FULLFSYNC`，失败时回退到 `fsync`。若 `os.replace` 之后父目录同步失败，`.manifest-sync-pending` 会保留。之后不带新文档的 `sync_manifest_durable` 会重新同步已发布的文件和目录，并清除该标记。对账完成前，所有不可逆写入都以 `MANIFEST_DIR_SYNC_REQUIRED` 拒绝。目录同步再次失败时，同一阻断继续有效。`./deploy-local.sh manifest reconcile` 完成这次耐久写入。对账拒绝不存在的项目目录，既不创建该目录，也不创建 `.lock`。
+
+清单不保存明文口令。凭据键（包括 `REDIS_PASS`），或键名为凭据名的赋值，都以 `MANIFEST_PLAINTEXT_CREDENTIAL` 拒绝，原文件字节保持不变。`pinned_images` 只接受角色字符串，或字段仅为 `image`、`digest`、`id`、`platform`、`reference` 的对象。
+
+写入口用 `resolve_anchor_image` 选择锚镜像，并以 `--restart=always` 启动运行态锁容器 `mega2-lock-${project_name}`。只有该容器正在运行且重启策略为 `always` 时，锁才被接受。耐久双锚是运行中的 `--restart=always` 容器 `mega2-auth-${project_name}`，以及同名带标签卷，只读挂载到 `/var/run/mega2-authority-pin`。纳管完成后，`authority-compose.override.yml` 记录 `mega2-auth-${project}:/var/run/mega2-authority-pin:ro` 和 `external: true`。安装器把该文件附加到 `docker compose`，因此渲染后的 mega2 服务会声明这个只读钉挂载。
+
+`inspect_local_write_authority(manifest, op, read_only=True)` 是纯只读检查。它按 `op` 索引并核验双锚，不创建文件或 Docker 对象。只有调用方的全部只读预检通过后，才运行 `commit_local_write_authority_adoption`。首次认领先写 `.claim-intent.json`，再创建双锚。`Prefix 0a` 只有意图，`Prefix 0b` 是带标签卷，`Prefix 0c` 是已停止的权威容器，`Prefix 1` 是双锚已在但尚无清单。续认保留意图中的 `deployment_id`。清单提交后，同一 id 的残留意图会被删除。冲突的本机权威记录在检查阶段就被拒绝，不会先写出意图或 Docker 锚。续认只接受与进行中意图一致的本机记录。权威根按 `realpath` 比较，因此符号链接与其目标指向同一部署。
+
+标记为 `schema=0` 的 `DL-06` 部署，只有在 `.mega2-scope.json` 和 bind 归属标记仍与现场磁盘一致时才被纳管。已停止的旧部署依据磁盘证据纳管：列出的凭据或 Compose 文件，或在没有 Compose 文件时的任意 `*.env`。若 Compose 文件声明了不同的项目名，该磁盘证据被拒绝。正在运行的旧部署或 `schema=0` 部署还必须通过 DL-33 现场探测。探测会合并 `secrets_mgr.saved_values`，从而使用已安装的 `database.password`；选项 schema 里的该口令是空的。外置 PostgreSQL 栈没有本地 postgres 容器，因此探测改用只读外置校验，而不调用 `live_probe`。
+
+`wipe` 保留权威锚和范围标记，以便之后的部署仍能纳管留下的 `schema=0` 证据。清卷，包括交互向导里执行 `docker compose down -v` 的路径，都会进入写权威会话。待同步标记或冻结的 challenge 状态会在删除卷之前拒绝清卷。v1 清卷还会拒绝 `com.mega2.authority_root` 指向另一部署的业务卷，并且不会调用清卷 runner。`--regenerate-secrets` 在取锁之前解析项目，包括旧的默认项目；若持锁期间解析结果变化，再生成停止。外置安装在纳管前执行完整的只读存储与凭据预检，包括 `_inspect_external_dry_run_storage`，`--unset` 键仍会进入安装持久化步骤。`manifest reconcile` 和写会话把缺失的 `ps` 视为未知进程证据，而不是抛出异常。
