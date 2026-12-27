@@ -4589,3 +4589,55 @@ or empty-access case is not a clean pass); that probe is delivered by `DL-146`.
 `migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
 `--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
 is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+
+#### The unfreeze gate and the locked fstab restore (DL-51)
+
+`unfreeze_authority()` loads and validates the manifest before any allow.
+A missing, corrupt or invalid manifest, an unknown grant, and an
+`active_grant` that is not explicit JSON `null` refuse with
+`AUTHORITY_STATE_BLOCKED` or `MANIFEST_CORRUPT`. The independent write
+barriers are always checked first: a pending directory-sync marker with
+`MANIFEST_DIR_SYNC_REQUIRED` and any residual fence with
+`RESIDUAL_FENCE_STATE` refuse before any success, including the Class B path.
+The authority root is resolved once — the caller's, else the manifest's own,
+else the manifest directory — so an omitted root still inspects the record.
+A Class B `freezing_failed` record is admitted only when the grant is null,
+the authority root and project match, any `deployment_id` or `generation` on
+the record matches the manifest, the manifest challenge state is
+`freezing_failed` or `cutover-frozen`, and the transaction agrees everywhere
+it is recorded: the record's `tx_id` must match the manifest's `freeze_intent`
+`tx_id`, and the record's `freeze_seq`, the manifest's `freeze_seq` and
+`freeze_intent.freeze_seq` must all be the same. A conflicting transaction or
+sequence, a stale record, and `migrated-out` are `AUTHORITY_STATE_BLOCKED`.
+An unreadable `pre_freeze_state.json` is a coded `FREEZE_STATE_CORRUPT`.
+
+`unfreeze_lvm_group_rw()` reads `lvs --noheadings -o lv_uuid,lv_attr`
+without the debug `-d` flag, and `blockdev --getro` must return exactly
+one record with the expected token count. A split read/write answer or a
+multi-token ambiguous answer is refused. After checking `lv_uuid`, it runs
+`lvchange --permission rw` only while the volume is still read-only, then
+requires a writable `lv_attr` and `blockdev --getro == 0`.
+
+`restore_fstab_host()` rechecks `vifs` when a host probe is supplied,
+takes the `flock`, reads through the held descriptor, locks the staged
+inode before publication, revalidates the old identity immediately before
+`os.replace`, and holds both locks until the parent directory is synced.
+Foreign entries, comments and per-line endings are preserved. An owned
+entry is removed only when the line equals the complete row Stage 1 wrote:
+with a journaled original that is `original[0..2] + _swap_ro_token(original[3])
++ original[4:]`, so an edited dump/pass field is refused; without one it is
+the appended `source mount type swapped-options` row, accepting either the
+recorded options or their `ro`-swapped form and skipping the type compare for
+an omitted or `auto` `fs_type`. An `auto` `fs_type` on an existing row keeps
+the existing type. A line that already equals the recorded original is left
+in place, so the restore is idempotent. Every owned mount point is recorded
+before either branch, so a mixed original-plus-frozen duplicate is refused
+instead of published twice. A missing host `fstab` or a missing frozen owned
+row is `FSTAB_ENTRY_CONFLICT`, never a silently empty restore. Original lines
+are looked up by the literal mount point and by the mount point with a
+trailing slash removed. The Apple `vifs` warning header is kept, and the
+file is unlinked only when every remaining line belongs to that header.
+A foreign comment prevents the unlink. `migrate unfreeze` stays
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`; `migrate export --intent=cutover` stays
+`MIGRATE_CUTOVER_NOT_YET_ENABLED` and `--intent=drill` stays
+`MIGRATE_EXPORT_NOT_YET_ENABLED`, each with exit 78.

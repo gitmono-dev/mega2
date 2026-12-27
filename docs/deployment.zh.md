@@ -3687,3 +3687,40 @@ fstab 路径而不调用 `systemctl`。LVM 证据按持久化 Stage 2 明细中�
 `migrate export --intent=cutover` 为 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，
 `--intent=drill` 为 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。
+
+#### 解冻门控与加锁的 fstab 复原（DL-51）
+
+`unfreeze_authority()` 在任何放行之前加载并校验清单。缺失、损坏或无效的清单，未知的
+grant，以及不是显式 JSON `null` 的 `active_grant`，都以 `AUTHORITY_STATE_BLOCKED`
+或 `MANIFEST_CORRUPT` 拒行。独立的写屏障总是先检查：挂起的目录同步标记报
+`MANIFEST_DIR_SYNC_REQUIRED`，任何残留栅栏报 `RESIDUAL_FENCE_STATE`，两者都在任何
+成功之前拒行，Class B 路径也不例外。authority root 只解析一次——优先调用方传入，
+其次清单自身的 `authority_root`，最后是清单所在目录——因此省略该参数仍会检查记录。
+Class B `freezing_failed` 记录只在 grant 为 null、authority root 与 project 一致、
+记录中的 `deployment_id` 或 `generation` 一致、清单 challenge 状态为
+`freezing_failed` 或 `cutover-frozen`，且事务在各处记录一致时才允许恢复：记录的
+`tx_id` 必须等于清单 `freeze_intent` 的 `tx_id`，且记录的 `freeze_seq`、清单的
+`freeze_seq` 与 `freeze_intent.freeze_seq` 必须完全相同。事务或序号冲突、过期记录以及
+`migrated-out` 均为 `AUTHORITY_STATE_BLOCKED`。无法解析的 `pre_freeze_state.json` 报
+带错误码的 `FREEZE_STATE_CORRUPT`。
+
+`unfreeze_lvm_group_rw()` 读取 `lvs --noheadings -o lv_uuid,lv_attr`，不带调试用的
+`-d`，并且 `blockdev --getro` 必须恰好返回一条、记号数符合预期的记录。读写分裂或
+多记号的含糊答案被拒行。核对 `lv_uuid` 之后，只在逻辑卷仍为只读时执行
+`lvchange --permission rw`，然后要求 `lv_attr` 可写且 `blockdev --getro == 0`。
+
+`restore_fstab_host()` 在提供主机探针时复查 `vifs`，取得 `flock`，经持有的描述符读取，
+在发布前锁住暂存 inode，在 `os.replace` 前立即复核旧身份，并在父目录同步完成前同时
+持有两把锁。他项目条目、注释与逐行行尾都被保留。受管条目只在该行等于 Stage 1 实际
+写出的完整行时才移除：有日志原始行时为
+`original[0..2] + _swap_ro_token(original[3]) + original[4:]`，因此被改动的 dump/pass
+字段一律拒行；无原始行时为追加的 `source mount type swapped-options` 行，接受记录的
+选项或其 `ro` 替换形式，且 `fs_type` 省略或为 `auto` 时跳过类型比较。已有行上
+`fs_type` 为 `auto` 时保留现有类型。已经等于记录原始行的内容保持不动，因此复原可
+重复执行。每个受管挂载点在进入任一分支前即被登记，因此原始行与冻结行并存时会拒行而
+不是发布两行。主机 `fstab` 缺失或受管冻结行缺失都报 `FSTAB_ENTRY_CONFLICT`，不会静默
+返回空复原。原始行按字面挂载点和去掉尾斜杠后的挂载点查找。Apple `vifs` 警告头被保留，
+只有剩余各行都属于该警告头时才删除文件。外来注释会阻止删除。`migrate unfreeze` 保持
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`；`migrate export --intent=cutover` 为
+`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
+`MIGRATE_EXPORT_NOT_YET_ENABLED`，退出码均为 78。

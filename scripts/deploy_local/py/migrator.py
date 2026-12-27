@@ -4125,5 +4125,472 @@ def read_storage_fence_verified(authority_root, *, tx_id=None):
         )
     return proof
 
+
+
+FSTAB_ENTRY_CONFLICT = "FSTAB_ENTRY_CONFLICT"
+
+
+APPLE_HEADER_MARKER = "Warning - this file should only be modified with vifs(8)"
+
+
+APPLE_HEADER_LINES = frozenset(APPLE_VIFS_HEADER) | frozenset((
+    "#",
+    "# Warning - this file should only be modified with vifs(8)",
+    "#",
+))
+
+
+CLASS_B_CHALLENGE_STATES = frozenset(("freezing_failed", "cutover-frozen"))
+
+
+CLASS_B_BARRIER_CODES = frozenset(("MANIFEST_DIR_SYNC_REQUIRED", "RESIDUAL_FENCE_STATE"))
+
+
+def _blocked(message):
+    raise MigrateError("AUTHORITY_STATE_BLOCKED", message)
+
+
+def _load_unfreeze_manifest(manifest_path):
+    """A missing, corrupt or invalid manifest is a refusal, never an empty grant."""
+    try:
+        manifest = mf.load_manifest(manifest_path)
+    except Exception as exc:
+        code = getattr(exc, "code", None) or "MANIFEST_CORRUPT"
+        raise MigrateError(code, "manifest cannot be loaded: %s" % exc) from exc
+    if not isinstance(manifest, dict):
+        raise MigrateError("MANIFEST_CORRUPT", "manifest is missing or unreadable")
+    if "active_grant" not in manifest:
+        _blocked("manifest grant state is unknown")
+    return manifest
+
+
+def _grant_is_null(manifest):
+    return manifest.get("active_grant") is None
+
+
+def _authority_root_matches(manifest, authority_root):
+    if authority_root is None:
+        return True
+    recorded = manifest.get("authority_root")
+    if not recorded:
+        return False
+    return Path(str(recorded)).expanduser().resolve() == Path(str(authority_root)).expanduser().resolve()
+
+
+def _resolve_authority_root(manifest, authority_root, manifest_path):
+    """One consistent root: the caller's, else the manifest's, else its directory."""
+    if authority_root is not None:
+        return str(authority_root)
+    recorded = (manifest or {}).get("authority_root")
+    if recorded:
+        return str(recorded)
+    return str(Path(str(manifest_path)).parent)
+
+
+def _freeze_intent(manifest):
+    intent = (manifest or {}).get("freeze_intent")
+    return intent if isinstance(intent, dict) else {}
+
+
+def _record_matches_deployment(state, manifest, authority_root):
+    """The freeze record must belong to this deployment and this transaction."""
+    if state.get("project") != manifest.get("project"):
+        return False
+    if not _authority_root_matches(manifest, authority_root):
+        return False
+    for key in ("deployment_id", "generation"):
+        if key in state and manifest.get(key) not in (None, ""):
+            if state.get(key) != manifest.get(key):
+                return False
+    intent = _freeze_intent(manifest)
+    state_tx = str(state.get("tx_id") or "")
+    manifest_tx = str(manifest.get("tx_id") or "")
+    intent_tx = str(intent.get("tx_id") or "")
+    if manifest_tx and intent_tx and manifest_tx != intent_tx:
+        return False
+    recorded_tx = {value for value in (manifest_tx, intent_tx) if value}
+    if state_tx and recorded_tx and state_tx not in recorded_tx:
+        return False
+    sequences = []
+    for source in (state.get("freeze_seq"), manifest.get("freeze_seq"), intent.get("freeze_seq")):
+        if source is not None:
+            sequences.append(int(source))
+    if len(set(sequences)) > 1:
+        return False
+    if state.get("authority_root") and authority_root is not None:
+        if Path(str(state["authority_root"])).expanduser().resolve() != Path(str(authority_root)).expanduser().resolve():
+            return False
+    return True
+
+
+def _class_b_record(authority_root, manifest):
+    """The Class B `freezing_failed` record that may reopen this deployment, else `None`."""
+    if authority_root is None:
+        _blocked("an unknown authority root cannot admit a Class B recovery")
+    if not freeze_state_path(authority_root).is_file():
+        return None
+    state = read_pre_freeze_state(authority_root)
+    if state.get("stage") != "freezing_failed":
+        return None
+    if not _record_matches_deployment(state, manifest, authority_root):
+        _blocked("the failed freeze record belongs to another deployment")
+    if str(manifest.get("challenge_state") or "") not in CLASS_B_CHALLENGE_STATES:
+        _blocked("a stale freeze record cannot reopen this deployment")
+    return state
+
+
+def unfreeze_authority(manifest_path, authority_root=None, supplied_revoke_commit=None):
+    """The `migrate_unfreeze` gate: a granted or unknown freeze stays locked.
+
+    The independent write barriers (`MANIFEST_DIR_SYNC_REQUIRED` and
+    `RESIDUAL_FENCE_STATE`) run before any success. A Class B
+    `freezing_failed` record is admitted only as a narrow state exception to
+    the generic gate's challenge-state refusal.
+    """
+    manifest = _load_unfreeze_manifest(manifest_path)
+    root = _resolve_authority_root(manifest, authority_root, manifest_path)
+    if not _grant_is_null(manifest):
+        _blocked("an active or unknown grant keeps the freeze locked")
+    if not _authority_root_matches(manifest, root):
+        _blocked("manifest authority_root does not match this deployment")
+    info = mf.inspect_local_write_authority(
+        manifest_path,
+        MIGRATE_UNFREEZE_OP,
+        read_only=True,
+        authority_root=root,
+        supplied_revoke_commit=supplied_revoke_commit,
+    )
+    error = info.get("error") or {}
+    code = error.get("code") or "WRITE_AUTHORITY_REFUSED"
+    if not info.get("allowed") and code in CLASS_B_BARRIER_CODES:
+        raise MigrateError(code, error.get("message") or "write authority refused %s" % MIGRATE_UNFREEZE_OP)
+    # The Class B record, when present, must belong to this deployment and
+    # transaction before it may be used for anything.
+    record = _class_b_record(root, manifest)
+    if info.get("allowed"):
+        return info
+    if record is not None:
+        return {"allowed": True, "state": "freezing_failed", "manifest": manifest, "record": record}
+    if manifest.get("challenge_state") == "freezing_failed" and _grant_is_null(manifest):
+        return {"allowed": True, "state": "freezing_failed", "manifest": manifest}
+    raise MigrateError(
+        code, error.get("message") or "write authority refused %s" % MIGRATE_UNFREEZE_OP,
+    )
+
+
+def _exact_tokens(out, label, count):
+    lines = [line for line in str(out or "").splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "%s must return exactly one record, got %d" % (label, len(lines)),
+        )
+    fields = lines[0].split()
+    if len(fields) != count:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "%s must return exactly %d tokens, got %d" % (label, count, len(fields)),
+        )
+    return fields
+
+
+def lvm_state_read(lv, *, host):
+    """Read `lvs` and `blockdev` together and refuse a split or ambiguous state."""
+    rc, out, err = host.run(["lvs", "--noheadings", "-o", "lv_uuid,lv_attr", lv])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot read lvs state for %s: %s" % (lv, err.strip()))
+    uuid, attr = _exact_tokens(out, "lvs", 2)
+    rc, out, err = host.run(["blockdev", "--getro", lv])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "blockdev --getro failed for %s: %s" % (lv, err.strip()))
+    getro = _exact_tokens(out, "blockdev --getro", 1)[0]
+    if getro not in ("0", "1"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "blockdev --getro returned %r for %s" % (getro, lv))
+    if len(attr) < 2 or attr[1] not in ("r", "w"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvs reports an unknown attribute %r for %s" % (attr, lv))
+    lvs_writable = attr[1] == "w"
+    blockdev_readonly = getro == "1"
+    if lvs_writable == blockdev_readonly:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "lvs and blockdev disagree on the state of %s (attr=%s getro=%s)" % (lv, attr, getro),
+        )
+    return {"lv_uuid": uuid, "lv_attr": attr, "getro": int(getro), "writable": lvs_writable}
+
+
+def unfreeze_lvm_group_rw(lvm_state, *, host):
+    """AC2-AC5: verify `lv_uuid`, switch writable if needed, then prove it.
+
+    Re-running on a volume that is already writable is a no-op, not a failure.
+    """
+    lv = (lvm_state or {}).get("lv_path")
+    if not lv:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "no logical volume recorded in the freeze state")
+    before = lvm_state_read(lv, host=host)
+    if before["lv_uuid"] != str(lvm_state.get("lv_uuid")):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "lv_uuid of %s is %s, the freeze state recorded %s" % (lv, before["lv_uuid"], lvm_state.get("lv_uuid")),
+        )
+    if not before["writable"]:
+        rc, out, err = host.run(["lvchange", "--permission", "rw", lv])
+        if rc != 0:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvchange --permission rw failed: %s" % err.strip())
+    after = lvm_state_read(lv, host=host)
+    if after["lv_uuid"] != before["lv_uuid"]:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lv_uuid changed across the unfreeze")
+    if not after["writable"] or after["getro"] != 0 or len(after["lv_attr"]) < 2 or after["lv_attr"][1] != "w":
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "logical volume %s is not writable after the unfreeze" % lv,
+        )
+    return {"lv_path": lv, "lv_uuid": before["lv_uuid"], "lv_attr": after["lv_attr"], "getro": 0, "writable": True}
+
+
+def _normalized_mount(path):
+    text = str(path or "")
+    if len(text) > 1 and text.endswith("/"):
+        return text.rstrip("/") or "/"
+    return text
+
+
+def _lookup_original(originals, *mounts):
+    if not originals:
+        return None
+    found = []
+    wanted = {_normalized_mount(mount) for mount in mounts if mount is not None}
+    for key, value in originals.items():
+        if key in mounts or _normalized_mount(key) in wanted:
+            if value not in found:
+                found.append(value)
+    if len(found) > 1:
+        raise MigrateError(FSTAB_ENTRY_CONFLICT, "original fstab lines collide for %s" % ",".join(sorted(wanted)))
+    return found[0] if found else None
+
+
+def _expected_frozen_fields(entry, original, fstab_entry_source):
+    """The single row Stage 1 wrote for one owned entry, from the journal."""
+    if original:
+        fields = str(original).split()
+        if len(fields) < 4:
+            raise MigrateError(
+                FSTAB_ENTRY_CONFLICT,
+                "the recorded original line for %s is not an fstab row: %r"
+                % (entry.get("mount_point"), original),
+            )
+        return [fields[0], fields[1], fields[2], _swap_ro_token(fields[3])] + fields[4:]
+    fs_type = entry.get("fs_type")
+    if fs_type is None or str(fs_type) in ("", "auto"):
+        return None
+    options = entry.get("options")
+    options = "ro" if options is None else options
+    return [fstab_source(entry), str(entry["mount_point"]), str(fs_type), _swap_ro_token(options)]
+
+
+def _owned_line_matches(fields, entry, original):
+    """A candidate row must equal the complete row Stage 1 wrote; edits refuse."""
+    if len(fields) < 4 or len(fields) > 6:
+        return False
+    if original:
+        return fields == _expected_frozen_fields(entry, original, fields[0])
+    if fields[0] != fstab_source(entry):
+        return False
+    if _normalized_mount(fields[1]) != _normalized_mount(entry["mount_point"]):
+        return False
+    fs_type = entry.get("fs_type")
+    if fs_type is not None and str(fs_type) not in ("", "auto") and fields[2] != str(fs_type):
+        return False
+    options = entry.get("options")
+    options = "ro" if options is None else options
+    return fields[3] in {str(options), _swap_ro_token(options)}
+
+
+def fstab_lines_for_restore(current_lines, owned_entries, *, original_lines=None):
+    """Split the current fstab into kept lines and the entries I wrote.
+
+    A candidate must equal the complete row Stage 1 wrote. A line that already
+    equals the recorded original is treated as restored. Every owned mount is
+    recorded before either branch, so a mixed original-plus-frozen duplicate is
+    refused instead of published twice. Mount keys compare both the literal and
+    the trailing-slash-normalized form.
+    """
+    kept = []
+    removed = []
+    owned = {}
+    for entry in owned_entries:
+        key = (fstab_source(entry), _normalized_mount(entry["mount_point"]))
+        if key in owned:
+            raise MigrateError(FSTAB_ENTRY_CONFLICT, "duplicate owned restore entry for %s" % entry["mount_point"])
+        owned[key] = entry
+    owned_mounts = {_normalized_mount(entry["mount_point"]) for entry in owned_entries}
+    originals = original_lines or {}
+    seen = set()
+    seen_mounts = set()
+    restored_mounts = set()
+    for line in current_lines:
+        body, ending = _line_body_and_ending(line if isinstance(line, str) else str(line))
+        stripped = body.strip()
+        if not stripped or stripped.startswith("#"):
+            kept.append(body + ending)
+            continue
+        fields = stripped.split()
+        if len(fields) < 4 or len(fields) > 6:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab line is not 4-6 columns: %r" % stripped)
+        key = (fields[0], _normalized_mount(fields[1]))
+        mount_key = _normalized_mount(fields[1])
+        entry = owned.get(key)
+        if entry is not None:
+            if key in seen or mount_key in seen_mounts:
+                raise MigrateError(FSTAB_ENTRY_CONFLICT, "duplicate owned fstab entry: %r" % stripped)
+            seen.add(key)
+            seen_mounts.add(mount_key)
+        original = _lookup_original(originals, fields[1], entry["mount_point"] if entry else None)
+        if original is not None and stripped == str(original).strip():
+            if entry is not None:
+                restored_mounts.add(mount_key)
+            kept.append(body + ending)
+            continue
+        if entry is not None:
+            if not _owned_line_matches(fields, entry, original):
+                raise MigrateError(
+                    FSTAB_ENTRY_CONFLICT,
+                    "owned fstab entry was edited outside the freeze: %r" % stripped,
+                )
+            restored_mounts.add(mount_key)
+            removed.append(stripped)
+            if original is not None:
+                kept.append(str(original).rstrip("\r\n") + ending)
+            continue
+        if mount_key in owned_mounts:
+            raise MigrateError(
+                FSTAB_ENTRY_CONFLICT,
+                "an external fstab entry conflicts with mount point %s: %r" % (fields[1], stripped),
+            )
+        kept.append(body + ending)
+    unrestored = sorted(
+        str(entry["mount_point"]) for entry in owned_entries
+        if _normalized_mount(entry["mount_point"]) not in restored_mounts
+    )
+    return kept, removed, unrestored
+
+
+def _only_apple_header(lines):
+    for line in lines:
+        body, _ending = _line_body_and_ending(line)
+        if not body.strip():
+            continue
+        if body not in APPLE_HEADER_LINES:
+            return False
+    return True
+
+
+def restore_fstab_host(path, owned_entries, *, created_by_mega2=False, lstat=os.lstat, original_lines=None,
+                       host=None):
+    """AC6/AC7: restore the host fstab under the Darwin lock, keeping foreign bytes."""
+    if host is not None:
+        darwin_vifs_precheck(host)
+    path = Path(str(path))
+    recorded_originals = dict(original_lines or {})
+    try:
+        info = lstat(str(path))
+    except FileNotFoundError:
+        if recorded_originals or owned_entries:
+            raise MigrateError(
+                FSTAB_ENTRY_CONFLICT,
+                "the host fstab %s is missing while %d owned entries still owe a restore"
+                % (path, len(owned_entries or ())),
+            )
+        return {"path": str(path), "removed": False, "kept": 0, "vifs_header_kept": False,
+                "removed_entries": [], "unrestored_mounts": []}
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a regular fstab file" % path)
+    handle = acquire_darwin_fstab_lock(str(path), lstat=lstat)
+    staged_fd = None
+    staged = None
+    published = False
+    try:
+        if handle.get("fd") is not None:
+            os.lseek(handle["fd"], 0, os.SEEK_SET)
+            chunks = []
+            while True:
+                block = os.read(handle["fd"], 65536)
+                if not block:
+                    break
+                chunks.append(block)
+            raw = b"".join(chunks)
+        else:
+            raw = path.read_bytes()
+        text = raw.decode("utf-8", errors="surrogateescape")
+        current = _split_keepends(text)
+        kept, removed, unrestored = fstab_lines_for_restore(
+            current, owned_entries, original_lines=original_lines,
+        )
+        if unrestored:
+            raise MigrateError(
+                FSTAB_ENTRY_CONFLICT,
+                "the frozen fstab entry is missing for %s" % ",".join(unrestored),
+            )
+        header_kept = any(APPLE_HEADER_MARKER in line for line in kept)
+        if created_by_mega2 and removed and _only_apple_header(kept):
+            verify_darwin_fstab_lock(handle, path=str(path), lstat=lstat)
+            path.unlink()
+            parent = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                full_fsync(parent)
+            finally:
+                os.close(parent)
+            return {"path": str(path), "removed": True, "kept": 0, "vifs_header_kept": False,
+                    "removed_entries": removed, "unrestored_mounts": []}
+        new_text = "".join(kept)
+        if text.endswith("\n") and new_text and not new_text.endswith("\n"):
+            new_text += "\n"
+        if new_text == text:
+            return {"path": str(path), "removed": False, "kept": len(kept), "vifs_header_kept": header_kept,
+                    "removed_entries": removed, "unrestored_mounts": []}
+        if removed or original_lines:
+            verify_darwin_fstab_lock(handle, path=str(path), lstat=lstat)
+            mode = stat.S_IMODE(info.st_mode) or 0o644
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for _attempt in range(16):
+                candidate = path.parent / (".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
+                try:
+                    staged_fd = os.open(str(candidate), flags, 0o600)
+                except FileExistsError:
+                    continue
+                staged = candidate
+                break
+            if staged is None or staged_fd is None:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot stage a unique fstab temp for %s" % path)
+            payload = new_text.encode("utf-8", errors="surrogateescape")
+            view = memoryview(payload)
+            while view:
+                written = os.write(staged_fd, view)
+                view = view[written:]
+            full_fsync(staged_fd)
+            fcntl.flock(staged_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fchmod(staged_fd, mode)
+            verify_darwin_fstab_lock(handle, path=str(path), lstat=lstat)
+            os.replace(str(staged), str(path))
+            published = True
+            staged = None
+            parent = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                full_fsync(parent)
+            finally:
+                os.close(parent)
+        return {"path": str(path), "removed": False, "kept": len(kept), "vifs_header_kept": header_kept,
+                "removed_entries": removed, "unrestored_mounts": []}
+    except BaseException:
+        if staged is not None and not published:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
+        raise
+    finally:
+        if staged_fd is not None:
+            _close_quietly(staged_fd)
+        release_darwin_fstab_lock(handle)
+
 if __name__ == "__main__":
     sys.exit(main())
