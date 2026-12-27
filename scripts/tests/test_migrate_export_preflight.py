@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -60,6 +61,8 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "HostConfig": {"RestartPolicy": {"Name": policy}},
         "RestartCount": 0,
     }
+
+
 
 
 class FakePg:
@@ -228,6 +231,79 @@ def freeze_inputs(**overrides):
     return inputs
 
 
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
+
 class QuietDocker:
     """Docker reader that reports no orphan freeze tags."""
 
@@ -251,7 +327,7 @@ def preflight_kwargs(root, **overrides):
         "business_dsn_role": "mega2_app",
         "freeze_inputs": freeze_inputs(),
         "locks_held": True,
-        "docker": QuietDocker(),
+        "docker": AnchoredAuthorityDocker(root, "dep-0001", inner=QuietDocker()),
     }
     kwargs.update(overrides)
     return kwargs
@@ -263,9 +339,14 @@ class TempRootMixin:
     def make_root(self, **manifest_overrides):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
-        root = Path(holder.name)
-        os.chmod(root, 0o700)
+        os.chmod(holder.name, 0o700)
+        # Production layout `<deploy>/secrets/<project>` keeps the local
+        # authority record outside the root, one record per root.
+        root = Path(holder.name) / "secrets" / "mega2"
+        root.mkdir(mode=0o700, parents=True)
         write_manifest(root, **manifest_overrides)
+        deployment_id = manifest_overrides.get("deployment_id", "dep-0001")
+        provision_write_authority(self, root, deployment_id, inner=QuietDocker())
         return root
 
 
@@ -432,11 +513,27 @@ class MigrateExportPreflightTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(pg.executed, [])
         self.assertFalse(mg.freeze_state_path(root).exists())
 
-    def test_dl22_cli_gates_refuse_export_and_unfreeze(self):
+    def test_dl22_cli_gates_are_open_post_127(self):
         out, err = io.StringIO(), io.StringIO()
         code = mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err)
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_DRIVERS_REQUIRED")
+        err = io.StringIO()
+        missing_receipt = str(Path(tempfile.gettempdir()) / "dl22-absent-receipt.json")
+        self.assertFalse(Path(missing_receipt).exists())
+        self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", missing_receipt], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
+        self.assertNotIn("NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_CUTOVER_EXPORT_CLI_OPEN", False):
+            err = io.StringIO()
+            code = mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
             err = io.StringIO()
             code = mg.migrate_cli(["unfreeze"], out=out, err=err)
@@ -670,49 +767,68 @@ class MigrateUnrelatedDatabaseProofTests(TempRootMixin, unittest.TestCase):
         self.assertIn(UNRELATED_DB, exc.message)
 
 
+def isolated_cli_env(testcase):
+    """A private HOME/deploy dir so an open migrate entry can never touch the real host state."""
+    holder = tempfile.TemporaryDirectory()
+    testcase.addCleanup(holder.cleanup)
+    os.chmod(holder.name, 0o700)
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": holder.name,
+        "TMPDIR": holder.name,
+        "MEGA2_DEPLOY_DIR": holder.name,
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
 class MigrateCliEntryTests(unittest.TestCase):
     """GC-06: migrate helpers are reached from the real installer CLI."""
 
-    def test_dl22_deploy_local_migrate_export_is_wired_and_gated(self):
+    def test_dl22_deploy_local_migrate_export_is_wired_and_open_post_127(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=isolated_cli_env(self),
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
-    def test_dl22_deploy_local_migrate_unfreeze_is_wired_and_gated(self):
+    def test_dl22_deploy_local_migrate_unfreeze_is_wired_and_open_post_127(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), *["migrate", "unfreeze"]],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=isolated_cli_env(self),
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
-    def test_dl142_deploy_local_migrate_export_stays_gated(self):
+    def test_dl142_deploy_local_migrate_export_is_open_post_127(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        env = isolated_cli_env(self)
         proc = subprocess.run(
             [str(script), "--non-interactive", "migrate", "export", "--intent=cutover"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         drill = subprocess.run(
             [str(script), "--non-interactive", "migrate", "export", "--intent=drill"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=env,
         )
         self.assertEqual(drill.returncode, 2)
         self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(sorted(os.listdir(env["HOME"])), [])
 
-    def test_dl142_deploy_local_migrate_unfreeze_stays_gated(self):
+    def test_dl142_deploy_local_migrate_unfreeze_is_open_post_127(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), "--non-interactive", "migrate", "unfreeze"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=isolated_cli_env(self),
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)

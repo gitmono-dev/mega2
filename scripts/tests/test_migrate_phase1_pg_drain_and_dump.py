@@ -420,7 +420,7 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
 
         return FakePg([
             ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", still_connected),
-            ("pg_terminate_backend", [{"pg_terminate_backend": 301}]),
+            ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
             ("FROM pg_prepared_xacts", [{"pending": prepared}]),
             ("SELECT 1 AS live", [{"live": 1}]),
         ])
@@ -586,6 +586,7 @@ class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
             family = document["databases"][database]["qualified_metadata_family"]
             self.assertEqual(family["database"], database)
             self.assertEqual(family["database_oid"], 16391)
+            # The catalog names backup_restore.PHYSICAL_IDENTITY_SQL binds to.
             self.assertEqual(family["table"], "storage_route_metadata_family")
             self.assertEqual(family["trigger"], "mst2_metadata_family_identity_binding")
             self.assertTrue(family["bound"])
@@ -652,16 +653,47 @@ class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
         root = Path(holder.name)
         frozen = root / "mp" / ".mega2-frozen-tx-1-data"
         frozen.mkdir(parents=True)
-        (frozen / "payload.bin").write_bytes(b"payload")
+        payload = frozen / "payload.bin"
+        payload.write_bytes(b"payload")
+        original_dir = stat.S_IMODE(os.stat(frozen).st_mode)
+        original_payload = stat.S_IMODE(os.stat(payload).st_mode)
+        self.assertNotEqual(original_payload & 0o222, 0)
+        identity_path = root / br.PG_IDENTITY_FILE
+        authority = root / "authority"
+        authority.mkdir()
+        os.chmod(authority, 0o700)
+
+        # DL-111 AC3 (post-127 contract): with no freeze state to persist the
+        # sealed_modes into, the call refuses before the identity file or any chmod.
+        with self.assertRaises(mg.MigrateError) as bare:
+            mg.export_identity_and_seal(
+                pg=self.identity_pg(),
+                managed_dbs=list(MANAGED_DBS),
+                renamed=[{"frozen": str(frozen)}],
+                identity_path=identity_path,
+            )
+        self.assertEqual(bare.exception.code, "FREEZE_STATE_MODES")
+        self.assertFalse(identity_path.exists())
+        self.assertEqual(stat.S_IMODE(os.stat(payload).st_mode), original_payload)
+        self.assertEqual(stat.S_IMODE(os.stat(frozen).st_mode), original_dir)
+        self.assertFalse(mg.freeze_state_path(authority).exists())
+
         result = mg.export_identity_and_seal(
             pg=self.identity_pg(),
             managed_dbs=list(MANAGED_DBS),
             renamed=[{"frozen": str(frozen)}],
-            identity_path=root / br.PG_IDENTITY_FILE,
+            identity_path=identity_path,
+            freeze_document=freeze_document(),
+            authority_root=str(authority),
         )
-        self.assertEqual(result["identity"]["path"], str(root / br.PG_IDENTITY_FILE))
+        self.assertEqual(result["identity"]["path"], str(identity_path))
         self.assertEqual(result["seal"]["sealed"], [str(frozen)])
-        self.assertEqual(stat.S_IMODE(os.stat(frozen / "payload.bin").st_mode) & 0o222, 0)
+        self.assertEqual(stat.S_IMODE(os.stat(payload).st_mode) & 0o222, 0)
+        persisted = mg.read_pre_freeze_state(str(authority))
+        recorded = persisted["sealed_modes"][str(frozen)]
+        self.assertEqual(recorded["."], original_dir)
+        self.assertEqual(recorded["payload.bin"], original_payload)
+        self.assertEqual(result["seal"]["modes"][str(frozen)], recorded)
 
 
 class MigrateCliEntryTests(unittest.TestCase):
@@ -671,17 +703,38 @@ class MigrateCliEntryTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        # Post-127 the export gates are open: each intent reaches its handler and
+        # refuses for its missing input, never for the closed gate.
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
         drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
+            [str(script), *["--non-interactive", "migrate", "export", "--intent=drill"]],
+            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
         )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", drill.stderr)
+        for argv, flag, open_code, closed_code in (
+            (["export", "--intent=cutover"], "MIGRATE_CUTOVER_EXPORT_CLI_OPEN",
+             "CUTOVER_BUNDLE_REQUIRED", "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+            (["export", "--intent=drill"], "MIGRATE_DRILL_EXPORT_CLI_OPEN",
+             "DRILL_CONSISTENT_SOURCE_REQUIRED", "MIGRATE_EXPORT_NOT_YET_ENABLED"),
+        ):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(list(argv), err=err), 2)
+            self.assertIn(open_code, err.getvalue())
+            self.assertNotIn(closed_code, err.getvalue())
+            # The closed-gate mapping still holds when the gate is injected closed.
+            closed = io.StringIO()
+            with mock.patch.object(mg, flag, False):
+                self.assertEqual(mg.migrate_cli(list(argv), err=closed), 2)
+            self.assertIn(closed_code, closed.getvalue())
+            self.assertNotIn(open_code, closed.getvalue())
 
     def test_dl74_deploy_local_migrate_unfreeze_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
@@ -697,16 +750,38 @@ class MigrateCliEntryTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        # Post-127 the export gates are open: each intent reaches its handler and
+        # refuses for its missing input, never for the closed gate.
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
         drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
+            [str(script), *["--non-interactive", "migrate", "export", "--intent=drill"]],
+            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
         )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", drill.stderr)
+        for argv, flag, open_code, closed_code in (
+            (["export", "--intent=cutover"], "MIGRATE_CUTOVER_EXPORT_CLI_OPEN",
+             "CUTOVER_BUNDLE_REQUIRED", "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+            (["export", "--intent=drill"], "MIGRATE_DRILL_EXPORT_CLI_OPEN",
+             "DRILL_CONSISTENT_SOURCE_REQUIRED", "MIGRATE_EXPORT_NOT_YET_ENABLED"),
+        ):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(list(argv), err=err), 2)
+            self.assertIn(open_code, err.getvalue())
+            self.assertNotIn(closed_code, err.getvalue())
+            # The closed-gate mapping still holds when the gate is injected closed.
+            closed = io.StringIO()
+            with mock.patch.object(mg, flag, False):
+                self.assertEqual(mg.migrate_cli(list(argv), err=closed), 2)
+            self.assertIn(closed_code, closed.getvalue())
+            self.assertNotIn(open_code, closed.getvalue())
 
     def test_dl144_deploy_local_migrate_unfreeze_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"

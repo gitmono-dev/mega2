@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -53,10 +54,15 @@ def write_manifest(root):
     return path
 
 
-def ready_world(root):
+def ready_world(self, root):
     path = write_manifest(root)
     spec, docker, pg = updater.open_world()
     docker.seed_v1_anchors(spec["project"], "dep-fixture", str(Path(root)))
+    self.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(Path(root) / "local-authority")}))
+    updater._manifest().establish_local_authority_record(
+        json.loads(path.read_text(encoding="utf-8"))["deployment_id"], spec["project"], root, docker
+    )
+    docker.calls.clear()  # Measure only calls made after fixture setup.
     return path, spec, docker, pg
 
 
@@ -238,7 +244,7 @@ class Dl107Tests(unittest.TestCase):
         self.assertIn('LOCK TABLE "public"."items" IN ACCESS SHARE MODE NOWAIT', locks)
         self.assertIn('LOCK TABLE "public"."pages" IN ACCESS SHARE MODE NOWAIT', locks)
         lock_roles = {
-            role for role, _db, sql in pg.sessions if "ACCESS SHARE" in sql
+            role for role, _db, sql in pg.query_sessions if "ACCESS SHARE" in sql
         }
         self.assertEqual(lock_roles, {"reader"})
         self.assertTrue(any(sql == "ROLLBACK" for sql, _params in pg.queries))
@@ -350,7 +356,7 @@ class Dl107Tests(unittest.TestCase):
     def test_dl107_rls_reads_must_agree(self):
         spec, _docker, pg = updater.open_world()
         self.assertTrue(pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader"))
-        roles = {role for role, _db, sql in pg.sessions if "AS selectable" in sql}
+        roles = {role for role, _db, sql in pg.query_sessions if "AS selectable" in sql}
         self.assertEqual(roles, {"reader"})
         pg.rls_flip = True
         with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
@@ -397,7 +403,7 @@ class Dl107Tests(unittest.TestCase):
         self.assertLess(first_sequence, prepared_at)
         self.assertFalse(any("REVOKE CONNECT" in sql for sql in statements))
         read_roles = {
-            role for role, db, sql in pg.sessions
+            role for role, db, sql in pg.query_sessions
             if db in spec["managed_dbs"] and ("ACCESS SHARE" in sql or "has_sequence_privilege" in sql or "AS selectable" in sql)
         }
         self.assertEqual(read_roles, {"reader"})
@@ -409,7 +415,7 @@ class Dl107Tests(unittest.TestCase):
     def test_dl107_foundations_keep_dl21_and_dl137_and_refuse_runtime_faults_alone(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertTrue(result["dry_run"])
@@ -419,7 +425,7 @@ class Dl107Tests(unittest.TestCase):
             self.assertTrue(any("ACCESS SHARE" in sql for sql, _params in pg.queries))
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.prepared = 1
             with self.assertRaises(updater.UpdateError) as prepared:
@@ -430,7 +436,7 @@ class Dl107Tests(unittest.TestCase):
             self.assertEqual(updater.mutating_docker_calls(docker), [])
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             spec["business_dsn"] = "postgresql://web_app@db.internal:5432/mega"
             pg.schema_deny.add(("mega", "web_app"))
@@ -441,7 +447,7 @@ class Dl107Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolcreaterole = False
             with self.assertRaises(updater.UpdateError) as createrole:
@@ -450,7 +456,7 @@ class Dl107Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as skipped:
                 updater.precheck_foundations(spec, root, docker, pg, argv=["--skip-pre-backup=true"])
@@ -553,7 +559,7 @@ class Dl138Tests(unittest.TestCase):
         self.assertTrue(all(_readonly_statement(sql) for sql, _params in pg.queries))
         self.assertFalse(any("REVOKE" in sql or "GRANT" in sql for sql, _params in pg.queries))
         sessions = {
-            db for _role, db, sql in pg.sessions
+            db for _role, db, sql in pg.query_sessions
             if "nspacl" in sql or sql.strip() == "SELECT current_database() AS current_database"
         }
         self.assertTrue({"mega", "megaui"} <= sessions)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -134,6 +135,8 @@ FENCE_BY_OP = {
 PRE_FREEZE_FENCE = "pre_freeze_state.json"
 PRE_FREEZE_WRITER_OPS = frozenset({"migrate_export"})
 PRE_FREEZE_RECOVERY_OPS = frozenset({"migrate_unfreeze", "migrate_unfreeze_revoke"})
+# Authorization may hold the export fence but must never acquire recovery rights.
+PRE_FREEZE_HOLDER_OPS = frozenset({"migrate_authorize_cutover"})
 BARRIER_PHASES = frozenset(
     {
         "stop_barrier_started",
@@ -156,10 +159,10 @@ RESTART_POLICIES = frozenset({"no", "always", "unless-stopped", "on-failure"})
 OWNER_PID_MAX = 2**31 - 1
 
 CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)(password|passwd|pwd|pgpass|secret|token|passphrase|api[_-]?key|private[_-]?key|access[_-]?key)"
+    r"(?i)(password|passwd|(?:^|_)pass$|pwd|pgpass|secret|token|passphrase|api[_-]?key|private[_-]?key|access[_-]?key)"
 )
 DSN_CREDENTIAL_RE = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s/@]*:[^\s/@]+@|[^\s/?#]*\?[^\s]*password=)"
+    r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s/@]*:[^\s@]+@|[^\s/?#]*\?[^\s]*password=)"
 )
 LIBPQ_PASSWORD_RE = re.compile(r"(?i)(?:^|[\s])password\s*=\s*\S+")
 URL_QUERY_PASSWORD_RE = re.compile(r"(?i)(?:^|[?&])[A-Za-z0-9_.-]*password=")
@@ -353,7 +356,14 @@ def _durable_write(path, payload, mode=0o600, fsync_parent=fsync_dir, replace=No
             handle.write(payload)
             handle.flush()
             _full_fsync(handle.fileno())
-        (replace or os.replace)(str(tmp), str(path))
+        try:
+            (replace or os.replace)(str(tmp), str(path))
+        except OSError as exc:
+            # A replace hook can publish the inode and then report an error.
+            # The old destination alone is never evidence of publication.
+            if not os.path.lexists(tmp):
+                raise _DirSyncError("replacement outcome uncertain") from exc
+            raise
         replaced = True
         os.chmod(str(path), mode)
     except OSError:
@@ -444,7 +454,19 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, di
             remove_claim_intent(path.parent, fsync_parent=fsync_parent)
         return data
     candidate = copy.deepcopy(manifest)
-    candidate["schema_version"] = candidate.get("schema_version", SCHEMA_VERSION)
+    # The migration writer stages legacy manifest_version records without a
+    # schema_version. Do not silently turn them into incomplete v1 records.
+    legacy = candidate.get("schema_version") is None and candidate.get("manifest_version") == MANIFEST_VERSION
+    if legacy:
+        previous = load_manifest(path)
+        if (not previous or previous.get("schema_version") is not None
+                or previous.get("manifest_version") != MANIFEST_VERSION
+                or any(previous.get(key) != candidate.get(key) for key in ("project", "deployment_id"))
+                or any(not _same_root(doc.get("authority_root", path.parent), path.parent)
+                       for doc in (previous, candidate))):
+            raise AuthorityError("AUTHORITY_CONFLICT", "legacy manifest identity does not match the existing deployment")
+    else:
+        candidate["schema_version"] = candidate.get("schema_version", SCHEMA_VERSION)
     current_tx = candidate.get("authority_tx_id", 0)
     if not isinstance(current_tx, int) or isinstance(current_tx, bool) or current_tx < 0:
         raise AuthorityError("MANIFEST_CORRUPT", "authority_tx_id must be a non-negative integer")
@@ -459,11 +481,21 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, di
             "MANIFEST_STALE",
             f"refusing stale manifest write: caller tx {current_tx} is behind durable tx {durable_tx}",
         )
+    # The legacy migration writer can supply the next transaction itself.
+    # An unchanged forward-state replay must use the reconciliation branch,
+    # never republish or consume a transaction on behalf of the caller.
+    if legacy and candidate == previous:
+        raise AuthorityError("MANIFEST_STALE", "use manifest reconciliation for an unchanged legacy record")
+    if legacy and durable_tx is not None and current_tx > durable_tx + 1:
+        raise AuthorityError("MANIFEST_STALE", "legacy manifest transaction skips the next generation")
     candidate["authority_tx_id"] = (durable_tx if durable_tx is not None else current_tx) + 1
     candidate["updated_at"] = utc_now(now)
     validate_manifest(candidate)
     payload = (json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _write_pending_marker(path, fsync_parent=fsync_parent, intent=pending_intent)
+    # dir_sync is the publication barrier supplied by generation callers.
+    # Their durable intent must reach disk before the replace is attempted.
+    marker_sync = fsync_dir if dir_sync is not None else fsync_parent
+    _write_pending_marker(path, fsync_parent=marker_sync, intent=pending_intent)
     if ownership_guard is not None:
         try:
             ownership_guard()
@@ -477,14 +509,16 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, di
         _durable_write(path, payload, mode=0o600, fsync_parent=fsync_parent, replace=replace)
     except _DirSyncError as exc:
         raise AuthorityError("MANIFEST_DIR_SYNC_PENDING", f"parent directory sync failed after replace: {exc}")
-    except OSError:
-        if path.is_file() and manifest_sync_pending(path):
-            # Replace already published the new bytes; keep the marker.
-            raise AuthorityError("MANIFEST_DIR_SYNC_PENDING", "manifest replace completed before a later failure")
-        try:
-            pending_sync_path(path).unlink()
-        except FileNotFoundError:
-            pass
+    except OSError as exc:
+        if pending_intent is not None:
+            # Generation recovery compares this intent with the on-disk
+            # generation. Do not misreport the old generation as committed.
+            raise ManifestSyncError("MANIFEST_REPLACE_FAILED", str(exc)) from exc
+        _remove_pending_marker(path, fsync_parent)
+        # The updater has already persisted its writes-open fence. Signal a
+        # failed commit to its recovery handler, without claiming publication.
+        if candidate.get("writes_open_tx") and candidate.get("writes_open_unlocked") is False:
+            raise ManifestSyncError("MANIFEST_REPLACE_FAILED", str(exc)) from exc
         raise
     _remove_pending_marker(path, fsync_parent)
     return candidate
@@ -501,7 +535,12 @@ def find_plaintext_credentials(value, pointer="$"):
         for key, item in value.items():
             name = str(key)
             child = f"{pointer}.{name}"
-            if CREDENTIAL_KEY_RE.search(name):
+            # A post-deploy result has a numeric pass counter, not a password.
+            pass_count = (
+                name == "pass" and type(item) is int and item >= 0
+                and re.fullmatch(r"(?:\$|manifest)\.tests(?:\.history\[\d+\])?\.counts", pointer)
+            )
+            if not pass_count and CREDENTIAL_KEY_RE.search(name):
                 hits.append(child)
             hits.extend(find_plaintext_credentials(item, child))
     elif isinstance(value, (list, tuple)):
@@ -510,6 +549,8 @@ def find_plaintext_credentials(value, pointer="$"):
     elif isinstance(value, str):
         if (
             DSN_CREDENTIAL_RE.search(value)
+            or BEARER_RE.search(value)
+            or FLAG_PASSWORD_RE.search(value)
             or LIBPQ_PASSWORD_RE.search(value)
             or URL_QUERY_PASSWORD_RE.search(value)
         ):
@@ -609,6 +650,20 @@ def validate_manifest(manifest):
             raise AuthorityError("MANIFEST_CORRUPT", "cutover_binding_history must be a list")
         for index, entry in enumerate(history):
             validate_cutover_binding(entry, f"cutover_binding_history[{index}]", allow_null=False)
+    hits = find_plaintext_credentials(manifest)
+    if hits:
+        raise AuthorityError(
+            "MANIFEST_PLAINTEXT_CREDENTIAL",
+            "authority manifest must not contain plaintext credentials: " + ", ".join(sorted(hits)),
+        )
+    # Compact v1 restore and pin records omit explicit null grants.
+    # Only clean records without the full authority envelope use this form.
+    compact_clean = state == "clean" and not any(
+        key in manifest for key in ("maintenance_fence", "created_at", "cutover_binding", "target_prepare")
+    )
+    if not legacy and ("env" in manifest or "challenge_state" not in manifest
+                       or ("active_grant" not in manifest and not compact_clean)):
+        raise AuthorityError("MANIFEST_CORRUPT", "invalid manifest environment or missing authority decision fields")
     pinned = manifest.get("pinned_images", {})
     if not isinstance(pinned, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "pinned_images must be an object")
@@ -616,12 +671,6 @@ def validate_manifest(manifest):
     reference = manifest.get("compose_reference")
     if reference is not None and reference != compose_authority_reference(manifest["project"]):
         raise AuthorityError("MANIFEST_CORRUPT", "compose_reference does not match the project pin")
-    hits = find_plaintext_credentials(manifest)
-    if hits:
-        raise AuthorityError(
-            "MANIFEST_PLAINTEXT_CREDENTIAL",
-            "authority manifest must not contain plaintext credentials: " + ", ".join(sorted(hits)),
-        )
     return manifest
 
 
@@ -687,13 +736,16 @@ def load_manifest(manifest_file):
 class DockerClient:
     """Thin docker CLI adapter. Tests inject an object exposing ``run``."""
 
+    def __init__(self, environ=None):
+        self.environ = None if environ is None else dict(environ)
+
     def run(self, *args):
         try:
             proc = subprocess.run(
                 ["docker", *[str(a) for a in args]],
                 capture_output=True,
                 text=True,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, env=self.environ,
             )
         except OSError as exc:
             raise AuthorityError(
@@ -712,6 +764,8 @@ DAEMON_ERROR_MARKERS = (
     "error during connect",
     "dial unix",
     "connection refused",
+    "connection reset", "deadline exceeded", "i/o timeout", "timed out",
+    "failed to connect to the docker api", "tls: failed to verify", "broken pipe", "unexpected eof",
 )
 
 
@@ -728,8 +782,10 @@ def is_positive_absence(stderr):
 def _check_rc(rc, out, err, action):
     if rc == 0:
         return
-    if is_daemon_error(err) or not is_positive_absence(err):
+    if is_daemon_error(err):
         raise AuthorityError("DAEMON_UNREACHABLE", f"{action}: Docker daemon is unreachable: {(err or out).strip()}")
+    if action.startswith("image pull "):
+        raise AuthorityError("ANCHOR_IMAGE_UNSUPPORTED", f"{action} failed: {(err or out).strip()}")
     raise AuthorityError("DOCKER_COMMAND_FAILED", f"{action} failed: {(err or out).strip()}")
 
 
@@ -844,7 +900,14 @@ def expected_labels(project, deployment_id, authority_root):
 def labels_match(labels, expected):
     if not isinstance(labels, dict):
         return False
-    return all(str(labels.get(key)) == str(value) for key, value in expected.items())
+    for key, value in expected.items():
+        actual = labels.get(key)
+        if key == LABEL_AUTHORITY_ROOT:
+            if not _same_root(actual, value):
+                return False
+        elif str(actual) != str(value):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -913,7 +976,8 @@ def process_lost(labels, owner, probe=None):
     recorded_boot = labels.get(LABEL_OWNER_BOOT) or ""
     current_boot = str(owner.get("boot_id") or "")
     if recorded_boot and current_boot and recorded_boot != current_boot:
-        return True
+        machine = labels.get("com.mega2.owner_machine_id")
+        return bool(machine and machine == owner.get("machine_id"))
     try:
         pid = parse_owner_pid(labels.get(LABEL_OWNER_PID))
     except AuthorityError:
@@ -969,11 +1033,9 @@ def lock_owner_is_local(labels, owner):
     current_boot = str(owner.get("boot_id") or "")
     if recorded_boot and current_boot and recorded_boot == current_boot:
         return True
-    recorded_host = str(labels.get(LABEL_OWNER_HOST) or "")
-    current_host = str(owner.get("host_id") or "")
-    if recorded_host and current_host and recorded_host == current_host:
-        return True
-    return False
+    machine = labels.get("com.mega2.owner_machine_id")
+    return bool(machine and machine == owner.get("machine_id"))
+
 
 
 def supports_posix_shell(docker, image_ref):
@@ -1023,7 +1085,7 @@ def resolve_anchor_image(project, docker, *, explicit=None, deploy_images=None, 
         if supports_posix_shell(docker, ref):
             return ref
         unsupported.append(ref)
-    if allow_pull:
+    if allow_pull and not unsupported:
         target = images.get("mega2")
         if target:
             if inspect_image(docker, target) is None:
@@ -1161,7 +1223,7 @@ def release_lock(handle, docker):
     container = inspect_object(docker, handle.cid)
     if container is None:
         return False
-    if container.get("Id") != handle.cid:
+    if container.get("Id") != handle.cid or container_name(container) != handle.name:
         raise AuthorityError("LOCK_IDENTITY_MISMATCH", "lock container id mismatch during release")
     if container_labels(container).get(LABEL_LOCK_TOKEN) != handle.token:
         raise AuthorityError("LOCK_IDENTITY_MISMATCH", "lock token mismatch during release; container kept")
@@ -1251,14 +1313,12 @@ def verify_schema0_scope(authority_root, project, scope=None):
         raise AuthorityError("AUTHORITY_CONFLICT", "scope marker is not authority_schema 0")
     if scope.get("project") != project:
         raise AuthorityError("AUTHORITY_CONFLICT", "scope marker project mismatch")
-    if str(Path(str(scope.get("authority_root", ""))).expanduser().absolute()) != str(Path(authority_root).expanduser().absolute()):
+    if not _same_root(scope.get("authority_root"), Path(authority_root)):
         raise AuthorityError("AUTHORITY_CONFLICT", "scope marker authority_root mismatch")
-    binds = list(scope.get("binds") or [])
-    retained = scope.get("retained_binds") or []
-    if not isinstance(scope.get("binds") or [], list) or not isinstance(retained, list):
+    retained = scope.get("retained_binds", [])
+    if not isinstance(scope.get("binds"), list) or not isinstance(retained, list):
         raise AuthorityError("AUTHORITY_CONFLICT", "scope binds must be a list")
-    binds.extend(retained)
-    import hashlib
+    binds = scope["binds"] + retained
 
     for entry in binds:
         if not isinstance(entry, dict):
@@ -1276,7 +1336,10 @@ def verify_schema0_scope(authority_root, project, scope=None):
         digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:12]
         bind_parent = Path(real).parent
         marker = bind_parent / f".mega2-owner-{role}-{digest}.json"
-        if not marker.is_file():
+        if not _lexists(marker) and not _dir_writable(bind_parent):
+            # DL-06 stores the inode proof in scope alone for read-only parents.
+            continue
+        if not _is_regular_file(marker):
             raise AuthorityError("AUTHORITY_CONFLICT", f"missing bind owner marker {marker}")
         try:
             owner = json.loads(marker.read_text(encoding="utf-8"))
@@ -1289,7 +1352,7 @@ def verify_schema0_scope(authority_root, project, scope=None):
         if str(owner.get("realpath")) != real:
             raise AuthorityError("AUTHORITY_CONFLICT", f"bind owner marker realpath conflict at {marker}")
         owner_root = owner.get("authority_root")
-        if not owner_root or str(Path(str(owner_root)).expanduser().absolute()) != str(Path(authority_root).expanduser().absolute()):
+        if not _same_root(owner_root, authority_root):
             raise AuthorityError("AUTHORITY_CONFLICT", f"bind owner marker authority_root conflict at {marker}")
         owner_dev, owner_ino = _identity_pair(owner)
         if owner_dev is None or owner_dev != live_dev or owner_ino != live_ino:
@@ -1426,7 +1489,7 @@ def _auth_container_conforms(container, *, project, deployment_id, authority_roo
     return cid
 
 
-def _start_auth_container(docker, container, *, project, deployment_id, authority_root):
+def _start_auth_container(docker, container, *, project, deployment_id, authority_root, ownership_guard=None):
     cid = _auth_container_conforms(
         container, project=project, deployment_id=deployment_id, authority_root=authority_root
     )
@@ -1436,10 +1499,14 @@ def _start_auth_container(docker, container, *, project, deployment_id, authorit
     _auth_container_conforms(
         observed, project=project, deployment_id=deployment_id, authority_root=authority_root
     )
+    if ownership_guard:
+        ownership_guard()
     rc, out, err = docker.run("start", cid)
     _check_rc(rc, out, err, "start authority container")
     refreshed = inspect_object(docker, cid)
     if refreshed is None or refreshed.get("Id") != cid or not container_running(refreshed):
+        if ownership_guard:
+            ownership_guard()
         rc, out, err = docker.run("rm", "-f", cid)
         _check_rc(rc, out, err, "recreate stopped authority container")
         return None
@@ -1468,7 +1535,7 @@ def detect_claim_phase(intent, docker, project, deployment_id, authority_root):
         vlabels = volume_labels(auth_vol)
         if not vlabels.get(LABEL_SCHEMA):
             volume_name = f"{AUTH_NAME_PREFIX}{project}"
-            commands = [f"docker volume inspect {volume_name}"]
+            commands = [f"docker compose -p {project} ps -a", f"docker volume inspect {volume_name}"]
             if auth_ctr is not None:
                 cid = str(auth_ctr.get("Id") or AUTH_NAME_PREFIX + project)
                 commands.append(f"docker rm -f {cid}")
@@ -1676,7 +1743,7 @@ def _project_compose_records(docker, project):
         raise AuthorityError("DAEMON_UNREACHABLE", f"legacy volume probe failed: {exc}")
     if rc != 0:
         blob = f"{err or ''} {out or ''}"
-        if is_daemon_error(blob) or _transport_failure(blob):
+        if is_daemon_error(blob):
             raise AuthorityError("DAEMON_UNREACHABLE", f"legacy volume probe failed: {(err or out).strip()}")
         if not is_positive_absence(err):
             raise AuthorityError("DOCKER_COMMAND_FAILED", f"legacy volume probe failed: {(err or out).strip()}")
@@ -1694,7 +1761,7 @@ def _record_is_foreign(record, authority_root):
     anchored = labels.get(LABEL_AUTHORITY_ROOT) or labels.get("com.mega2.authority_root")
     if not anchored:
         return False
-    return not _same_path(anchored, authority_root)
+    return not _same_root(anchored, authority_root)
 
 
 def _dl33_live_probe(docker, project, authority_root, probe=None):
@@ -1781,7 +1848,7 @@ def classify_legacy_adoption(authority_root, project, docker, *, live_probe=None
             "AUTHORITY_CONFLICT",
             "legacy deployment artifacts exist without live ownership evidence",
         )
-    return bool(artifacts or live)
+    return "absent"
 
 
 def inspect_local_write_authority(
@@ -1796,6 +1863,7 @@ def inspect_local_write_authority(
     environ=None,
     deploy_dir=None,
     expected_tx=None,
+    live_probe=None,
 ):
     """Pure read-only, operation-indexed authority inspection.
 
@@ -1809,7 +1877,11 @@ def inspect_local_write_authority(
         )
     if op not in OP_MATRIX:
         raise AuthorityError("UNKNOWN_OPERATION", f"unknown operation {op!r}")
-    doc, root = _normalize_manifest_arg(manifest, authority_root)
+    try:
+        doc, root = _normalize_manifest_arg(manifest, authority_root)
+    except AuthorityError as exc:
+        return _deny({"op": op, "read_only": True, "state": None, "project": project,
+                      "authority_root": str(authority_root)}, exc.code, exc.message)
     project = project or (doc or {}).get("project") or ""
     info = {
         "op": op,
@@ -1831,6 +1903,19 @@ def inspect_local_write_authority(
         try:
             foreign = foreign_active_grant(project, root, docker=docker)
         except AuthorityError as exc:
+            if doc is None and docker is not None and exc.code == "AUTHORITY_STATE_BLOCKED":
+                # Give precise recovery guidance for ambiguous claim prefixes.
+                # Never turn a failed grant inspection into permission to write.
+                try:
+                    intent = read_claim_intent(root)
+                    if intent and intent.get("project") == project and _same_root(intent.get("authority_root"), root):
+                        detect_claim_phase(intent, docker, project, intent.get("deployment_id"), intent["authority_root"])
+                    elif not intent:
+                        ctr, vol = auth_names(project)
+                        if inspect_object(docker, ctr) is not None or inspect_volume(docker, vol) is not None:
+                            return _deny(info, "AUTHORITY_CONFLICT", "authority anchors exist without manifest or intent")
+                except AuthorityError as conflict:
+                    return _deny(info, conflict.code, conflict.message)
             return _deny(info, exc.code, exc.message)
         if foreign is not None:
             code = "AUTHORITY_CONFLICT" if op == "migrate_authorize_cutover" else "AUTHORITY_STATE_BLOCKED"
@@ -1847,6 +1932,10 @@ def inspect_local_write_authority(
         )
     if op not in READ_ONLY_OPS and docker is None:
         return _deny(info, "DAEMON_UNREACHABLE", "write operations require Docker evidence")
+    # A frozen source already completed export admission. Its freeze fence
+    # is expected, but a second export is forbidden by the manifest state.
+    if op == "migrate_export" and doc is not None and doc.get("challenge_state") == "cutover-frozen":
+        return _deny(info, "AUTHORITY_STATE_BLOCKED", "challenge_state=cutover-frozen forbids migrate_export")
     if op not in READ_ONLY_OPS and op != "authority_unlock":
         try:
             residual = residual_fence_state(root, op, docker=docker, project=project, expected_tx=expected_tx)
@@ -1858,7 +1947,7 @@ def inspect_local_write_authority(
         validate_manifest(doc)
         if doc.get("project") != project:
             return _deny(info, "AUTHORITY_CONFLICT", "manifest project mismatch")
-        if doc.get("authority_root") and str(Path(str(doc.get("authority_root", ""))).expanduser().absolute()) != str(root.expanduser().absolute()):
+        if doc.get("authority_root") and not _same_root(doc.get("authority_root"), root):
             return _deny(info, "AUTHORITY_CONFLICT", "manifest authority_root mismatch")
         info["deployment_id"] = doc.get("deployment_id")
         if op == "authority_repair":
@@ -1869,13 +1958,16 @@ def inspect_local_write_authority(
             return info
         if docker is not None and op not in READ_ONLY_OPS and op != "authority_unlock":
             try:
-                verify_anchors(docker, project, doc["deployment_id"], doc["authority_root"])
+                # Legacy migration records bind the root through the canonical
+                # manifest location. Both Docker and local evidence must agree.
+                recorded_root = doc.get("authority_root", str(root))
+                verify_anchors(docker, project, doc["deployment_id"], recorded_root)
                 _assert_business_ownership(docker, project, root)
                 if op != "authority_repair":
                     verify_local_authority_record(
                         doc["deployment_id"],
                         project,
-                        doc["authority_root"],
+                        recorded_root,
                         environ=environ,
                         deploy_dir=deploy_dir,
                     )
@@ -1920,7 +2012,7 @@ def inspect_local_write_authority(
         return info
     intent = read_claim_intent(root)
     if intent is not None:
-        if str(Path(str(intent.get("authority_root", ""))).expanduser().absolute()) != str(root.expanduser().absolute()):
+        if not _same_root(intent.get("authority_root"), root):
             return _deny(info, "AUTHORITY_CONFLICT", "claim intent authority_root mismatch")
         if intent.get("project") != project:
             return _deny(info, "AUTHORITY_CONFLICT", "claim intent project mismatch")
@@ -2024,7 +2116,7 @@ def inspect_local_write_authority(
             )
     except AuthorityError as exc:
         return _deny(info, exc.code, exc.message)
-    if legacy:
+    if legacy == "adopt":
         info["state"] = "adopt_legacy"
         info["deployment_id"] = new_deployment_id()
         info["allowed"] = True
@@ -2337,11 +2429,13 @@ def verify_local_authority_record(deployment_id, project, authority_root, *, env
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise AuthorityError("AUTHORITY_CONFLICT", f"unreadable local authority record: {exc}")
+    if not isinstance(data, dict):
+        raise AuthorityError("AUTHORITY_CONFLICT", "invalid local authority record")
     expected_volume = f"{AUTH_NAME_PREFIX}{project}"
     if (
         data.get("deployment_id") != str(deployment_id)
         or data.get("project") != str(project)
-        or str(data.get("authority_root")) != str(authority_root)
+        or not _same_root(data.get("authority_root"), authority_root)
         or data.get("pin_volume") != expected_volume
         or data.get("compose_reference") != compose_authority_reference(project)
     ):
@@ -2431,7 +2525,11 @@ class WriteAuthoritySession:
         deploy_images=None,
         db_restore=None,
         allow_pull=None,
+        live_probe=None,
+        precommit=None,
     ):
+        self.live_probe = live_probe
+        self.precommit = precommit
         self.op = op
         self.project = project
         self.docker = docker if docker is not None else DockerClient()
@@ -2475,11 +2573,14 @@ class WriteAuthoritySession:
             # Create a missing root so the project flock has a directory, but do
             # not chmod an existing root until residual and authority checks pass.
             if not self.root.exists():
+                rc, version, err = self.docker.run("version", "--format", "{{.Server.Version}}")
+                if rc or not version.strip():
+                    raise AuthorityError("DAEMON_UNREACHABLE", err or "Docker server version unavailable")
                 ensure_authority_root(self.root)
             elif not self.root.is_dir():
                 raise AuthorityError("AUTHORITY_CONFLICT", "authority root is not a directory")
             manifest_file = manifest_path(self.root)
-            allow_pull = not manifest_file.exists() if self.allow_pull is None else bool(self.allow_pull)
+            allow_pull = (self.op == "deploy" and not manifest_file.exists()) if self.allow_pull is None else bool(self.allow_pull)
             image = self.anchor_image or resolve_anchor_image(
                 self.project,
                 self.docker,
@@ -2507,11 +2608,15 @@ class WriteAuthoritySession:
                 project=self.project,
                 environ=self.environ,
                 deploy_dir=self.deploy_dir,
+                live_probe=self.live_probe,
             )
             if not self.info.get("allowed"):
                 err = self.info.get("error") or {}
                 raise AuthorityError(err.get("code") or "AUTHORITY_CONFLICT", err.get("message") or "write authority denied")
             self._ownership_guard()
+            if self.precommit is not None:
+                self.precommit(self.info)
+                self._ownership_guard()
             if own_fence_present(self.root, self.op, project=self.project):
                 resume_fence_reentry(
                     self.root,
@@ -2519,6 +2624,7 @@ class WriteAuthoritySession:
                     self.docker,
                     self.project,
                     db_restore=self.db_restore,
+                    ownership_guard=self._ownership_guard,
                 )
             ensure_authority_root(self.root)
             commit_local_write_authority_adoption(
@@ -2721,7 +2827,12 @@ def _nonempty_text(value):
 
 
 def _same_root(left, right):
-    return str(Path(str(left)).expanduser().absolute()) == str(Path(str(right)).expanduser().absolute())
+    if not left or not right:
+        return False
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _fence_identity_complete(record, authority_root, project):
@@ -2744,11 +2855,13 @@ def _fence_owned_by(record, op, authority_root, project):
 
 
 def _pre_freeze_owned_by(record, op, authority_root, project):
-    if op not in PRE_FREEZE_RECOVERY_OPS:
+    if op not in PRE_FREEZE_RECOVERY_OPS and op not in PRE_FREEZE_HOLDER_OPS:
         return False
     if not _fence_identity_complete(record, authority_root, project):
         return False
     recorded_op = record.get("op")
+    if op in PRE_FREEZE_HOLDER_OPS:
+        return recorded_op in PRE_FREEZE_WRITER_OPS
     return recorded_op in PRE_FREEZE_WRITER_OPS or recorded_op in PRE_FREEZE_RECOVERY_OPS
 
 
@@ -2896,12 +3009,26 @@ def residual_fence_state(authority_root, op, *, docker=None, project=None, expec
         ):
             continue
         residual.append({"kind": "fence", "path": str(fence)})
+    owned_tags, owned_compose, owned_candidates, owned_tx = _recorded_rollback_artifacts(owned, project)
     pre_freeze = root / PRE_FREEZE_FENCE
     if _lexists(pre_freeze):
         record = _read_fence_record(pre_freeze)
         if not (project and record is not None and _pre_freeze_owned_by(record, op, root, project)):
             residual.append({"kind": "fence", "path": str(pre_freeze)})
-    owned_tags, owned_compose, owned_candidates, owned_tx = _recorded_rollback_artifacts(owned, project)
+        elif op in PRE_FREEZE_HOLDER_OPS and _nonempty_text(record.get("tx_id")):
+            # Export leaves its rollback baseline in place during authorization.
+            # Only its recorded rollback artifacts qualify, never candidates.
+            tx_id = record["tx_id"]
+            compose = f"rollback-compose-{tx_id}.yml"
+            if record.get("rollback_compose") == compose:
+                owned_compose.add(compose)
+            # Freeze tags use project/transaction:service, unlike update tags.
+            services = record.get("services")
+            if isinstance(services, dict):
+                for service, snapshot in services.items():
+                    tag = f"mega2-rollback/{project}/{tx_id}:{service}"
+                    if isinstance(snapshot, dict) and snapshot.get("rollback_tag") == tag:
+                        owned_tags.add(tag)
     for path in _glob_residual(authority_root, "rollback-compose-*.yml"):
         if Path(path).name in owned_compose and _is_regular_file(path):
             continue
@@ -2961,12 +3088,23 @@ def snapshot_baseline(snapshot):
     service = snapshot["service"]
     if not isinstance(service, str) or not service:
         raise AuthorityError("MANIFEST_CORRUPT", "snapshot service must be a non-empty string")
+    existed = _require_bool(snapshot["existed"], "existed")
+    was_running = _require_bool(snapshot["was_running"], "was_running")
+    retry = _require_retry_count(snapshot["max_retry_count"])
     restart = snapshot["restart_policy"]
-    if not isinstance(restart, str) or restart not in RESTART_POLICIES:
-        raise AuthorityError("MANIFEST_CORRUPT", "snapshot restart_policy is not a supported policy")
+    # DL-19 uses empty strings for an absent service. Older fences retain
+    # policy/image metadata and still have no live container to restore.
     image_id = snapshot["image_id"]
-    if not isinstance(image_id, str) or not image_id:
-        raise AuthorityError("MANIFEST_CORRUPT", "snapshot image_id must be a non-empty string")
+    if not existed and (was_running or snapshot["cid"]):
+        raise AuthorityError("MANIFEST_CORRUPT", "absent service has live state")
+    if not existed and restart == "" and image_id == "":
+        if retry or snapshot["image_ref"] != "" or snapshot["rollback_tag"] != "":
+            raise AuthorityError("MANIFEST_CORRUPT", "absent service has restart or rollback metadata")
+    else:
+        if not isinstance(restart, str) or restart not in RESTART_POLICIES:
+            raise AuthorityError("MANIFEST_CORRUPT", "snapshot restart_policy is not a supported policy")
+        if not isinstance(image_id, str) or not image_id:
+            raise AuthorityError("MANIFEST_CORRUPT", "snapshot image_id must be a non-empty string")
     cid = snapshot["cid"]
     if cid is None:
         cid = ""
@@ -2975,10 +3113,10 @@ def snapshot_baseline(snapshot):
     return {
         "service": service,
         "restart_policy": restart,
-        "max_retry_count": _require_retry_count(snapshot["max_retry_count"]),
-        "was_running": _require_bool(snapshot["was_running"], "was_running"),
+        "max_retry_count": retry,
+        "was_running": was_running,
         "image_id": image_id,
-        "existed": _require_bool(snapshot["existed"], "existed"),
+        "existed": existed,
         "cid": cid,
         "rollback_tag": snapshot.get("rollback_tag"),
     }
@@ -3056,7 +3194,20 @@ def _reentry_mode(record):
             "RESIDUAL_FENCE_STATE",
             "acl_revert_intent is set; ACL pre-image recovery belongs to the owning later card",
         )
+    for field in ("stop_barrier_started", "db_restore_started", "db_restore_required", "db_restored"):
+        if field in record and type(record[field]) is not bool:
+            raise AuthorityError("MANIFEST_CORRUPT", f"{field} must be boolean")
+    if record.get("db_restored") and not record.get("db_restore_started"):
+        raise AuthorityError("MANIFEST_CORRUPT", "restore completion without durable intent")
+    if record.get("db_restore_started") and not record.get("db_restored"):
+        raise AuthorityError("DB_RESTORE_UNCERTAIN", "restore intent lacks a durable result")
     phase = record.get("phase")
+    if record.get("db_restore_required") or record.get("db_restored"):
+        if phase != "stage_b_mutating" or record.get("op") != "update" or not record.get("db_restore_required"):
+            raise AuthorityError("RESIDUAL_FENCE_STATE", "restore requires an explicit stage B update fence")
+        if not _services_snapshot_complete(record):
+            raise AuthorityError("MANIFEST_CORRUPT", "restore requires a complete services snapshot")
+        return "restore"
     stop = record.get("stop_barrier_started") is True
     if phase in (None, ""):
         if record.get("services"):
@@ -3067,11 +3218,6 @@ def _reentry_mode(record):
     if not isinstance(phase, str):
         raise AuthorityError("RESIDUAL_FENCE_STATE", "fence phase is not a string")
     if phase in PRE_BARRIER_PHASES:
-        if record.get("db_restore_required") is True and not stop:
-            raise AuthorityError(
-                "RESIDUAL_FENCE_STATE",
-                "pre-barrier fence cannot restore the database before the stop barrier",
-            )
         if stop:
             if not _services_snapshot_complete(record):
                 raise AuthorityError("MANIFEST_CORRUPT", "fence at or past the stop barrier requires a complete services snapshot")
@@ -3099,7 +3245,7 @@ def _remove_owned_image_tag(docker, ref):
     raise AuthorityError("RESIDUAL_FENCE_STATE", f"cannot retire owned tag {ref}: {(err or out).strip()}")
 
 
-def _retire_owned_artifacts(authority_root, record, docker, project):
+def _retire_owned_artifacts(authority_root, record, docker, project, guard):
     """Remove verified owned rollback and candidate artifacts before the fence."""
     root = Path(authority_root)
     tags, compose_names, candidate_names, tx_id = _recorded_rollback_artifacts(record, project)
@@ -3110,6 +3256,7 @@ def _retire_owned_artifacts(authority_root, record, docker, project):
         if not _is_regular_file(path):
             raise AuthorityError("RESIDUAL_FENCE_STATE", f"owned artifact {path} is not a regular file")
         try:
+            guard()
             path.unlink()
         except OSError as exc:
             raise AuthorityError("RESIDUAL_FENCE_STATE", f"cannot retire owned artifact {path}: {exc}")
@@ -3127,10 +3274,11 @@ def _retire_owned_artifacts(authority_root, record, docker, project):
                 owned_refs.add(ref)
     if docker is not None:
         for ref in sorted(owned_refs):
+            guard()
             _remove_owned_image_tag(docker, ref)
 
 
-def resume_fence_reentry(authority_root, op, docker, project, *, db_restore=None):
+def resume_fence_reentry(authority_root, op, docker, project, *, db_restore=None, ownership_guard=None):
     """Restore the recorded restart baseline and lift only this entry's fence.
 
     Database restore runs only when the fence record explicitly requires it and
@@ -3159,26 +3307,34 @@ def resume_fence_reentry(authority_root, op, docker, project, *, db_restore=None
     record = _read_fence_record(fence_path)
     if record is None or not _fence_owned_by(record, op, root, project):
         raise AuthorityError("RESIDUAL_FENCE_STATE", "fence transaction ownership does not match this entry")
+    guard = ownership_guard or (lambda: None)
     mode = _reentry_mode(record)
+    doc = load_manifest(manifest_path(root))
+    if record.get("db_restore_required") or (doc and ("generation" in record or "deployment_id" in record)):
+        if (not doc or doc["project"] != project or not _same_root(doc["authority_root"], root)
+                or record.get("deployment_id") != doc["deployment_id"]
+                or type(record.get("generation")) is not int or record["generation"] != doc["generation"]):
+            raise AuthorityError("AUTHORITY_CONFLICT", "restore fence does not match the current deployment generation")
     if _barrier_reached(record) and not _services_snapshot_complete(record):
         raise AuthorityError("MANIFEST_CORRUPT", "fence at or past the stop barrier requires a complete services snapshot")
     planned = _validate_reentry_services(record.get("services"), docker, project) if mode == "restore" else []
     db_restored = record.get("db_restored") is True
     if mode == "restore" and record.get("db_restore_required") is True and not db_restored:
-        if record.get("db_restore_started") is True:
-            raise AuthorityError(
-                "DB_RESTORE_UNCERTAIN",
-                "database restore started but completion is not durable; services remain fenced",
-            )
+        for service, baseline, observed, _ in planned:
+            if baseline["existed"] and (observed.get("State") or {}).get("Running") is not False:
+                raise AuthorityError("AUTHORITY_CONFLICT", f"{service} is not proven stopped")
         if db_restore is None:
             raise AuthorityError(
                 "DB_RESTORE_REQUIRED",
                 "database restore is required and no restore provider is configured; services remain fenced",
             )
         record = dict(record)
+        guard()
         record["db_restore_started"] = True
         _persist_fence_record(fence_path, record)
+        guard()
         db_restore(str(root))
+        guard()
         record["db_restored"] = True
         _persist_fence_record(fence_path, record)
         db_restored = True
@@ -3187,13 +3343,17 @@ def resume_fence_reentry(authority_root, op, docker, project, *, db_restore=None
         if not baseline["existed"]:
             continue
         cid = str(baseline["cid"])
+        guard()
         rc, out, err = docker.run(*update_args)
         _check_rc(rc, out, err, f"restore restart policy for {service}")
         if baseline["was_running"] and not container_running(observed):
+            guard()
             rc, out, err = docker.run("start", cid)
             _check_rc(rc, out, err, f"restart {service} after fence re-entry")
         restored.append(service)
-    _retire_owned_artifacts(root, record, docker, project)
+    guard()
+    _retire_owned_artifacts(root, record, docker, project, guard)
+    guard()
     try:
         fence_path.unlink()
     except OSError as exc:
@@ -3248,18 +3408,27 @@ def _validate_pinned_images(pinned):
     return pinned
 
 
-def load_config_refs(authority_root):
-    deploy_dir = Path(authority_root).expanduser().absolute().parent.parent
+def _saved_config_values(deploy_dir):
     state_path = deploy_dir / "deploy-state.json"
     if not state_path.is_file():
         return None
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise AuthorityError("AUTHORITY_CONFLICT", "unreadable deployment state") from exc
     if not isinstance(data, dict):
+        raise AuthorityError("AUTHORITY_CONFLICT", "invalid deployment state")
+    values = data.get("values", data)
+    if not isinstance(values, dict):
+        raise AuthorityError("AUTHORITY_CONFLICT", "invalid deployment values")
+    return values
+
+
+def load_config_refs(authority_root):
+    root = canonical_authority_root(authority_root)
+    values = _saved_config_values(root.parent.parent)
+    if not values or values.get("deployment.project_name", root.name) != root.name:
         return None
-    values = data.get("values") if isinstance(data.get("values"), dict) else data
     refs = {}
     for service, key in CONFIG_REF_KEYS.items():
         value = values.get(key)
@@ -3324,6 +3493,18 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
                 classification = "ambiguous_containers"
         elif not running and exited:
             classification = "container_exited"
+            state = live.get("State") or {}
+            restart = (live.get("HostConfig") or {}).get("RestartPolicy") or {}
+            if (service == "website-db-init" and len(exited) == 1 and state.get("Status") == "exited"
+                    and type(state.get("ExitCode")) is int and restart.get("Name") == "no"):
+                if state["ExitCode"] != 0:
+                    classification = "container_exit_failed"
+                elif not _image_ids_equal(container_image_id(live), pinned_id):
+                    classification = "image_id_drift"
+                elif config_refs and service in config_refs and config_refs[service] != pinned_ref:
+                    classification = "config_ref_drift"
+                else:
+                    classification = "in_sync"
         elif not running:
             classification = "container_missing"
         elif not _image_ids_equal(container_image_id(live), pinned_id):
@@ -3457,7 +3638,7 @@ def _artifact_conflicts(authority_root, project, manifest_doc, docker, *, enviro
                 continue
             if owner.get("project") != project:
                 conflicts.append(f"owner marker project conflict {marker.name}")
-            if owner.get("authority_root") not in (None, manifest_doc["authority_root"], str(root)):
+            if owner.get("authority_root") is not None and not _same_root(owner["authority_root"], root):
                 conflicts.append(f"owner marker authority_root conflict {marker.name}")
             if owner.get("deployment_id") not in (None, manifest_doc["deployment_id"]):
                 conflicts.append(f"owner marker deployment_id conflict {marker.name}")
@@ -3486,7 +3667,7 @@ def _artifact_conflicts(authority_root, project, manifest_doc, docker, *, enviro
             continue
         if data.get("project") != project:
             conflicts.append(f"owner marker project conflict {marker.name}")
-        if data.get("authority_root") not in (None, manifest_doc["authority_root"], str(root)):
+        if data.get("authority_root") is not None and not _same_root(data["authority_root"], root):
             conflicts.append(f"owner marker authority_root conflict {marker.name}")
         if data.get("deployment_id") not in (None, manifest_doc["deployment_id"]):
             conflicts.append(f"owner marker deployment_id conflict {marker.name}")
@@ -3533,7 +3714,15 @@ def _repair_preflight(authority_root, project, docker, *, environ=None, deploy_d
             "MANIFEST_DIR_SYNC_REQUIRED",
             "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
         )
-    check_residual_fence_state(root, "authority_repair", docker=docker, project=project)
+    fences = list(_fence_files(root))
+    audit_op = "authority_repair"
+    if len(fences) == 1:
+        record = _read_fence_record(fences[0])
+        if (record and _fence_identity_complete(record, root, project)
+                and FENCE_BY_OP.get(record["op"]) == fences[0].name
+                and _nonempty_text(record.get("deployment_id")) and type(record.get("generation")) is int):
+            audit_op = record["op"]
+    check_residual_fence_state(root, audit_op, docker=docker, project=project)
     manifest_doc = load_manifest(manifest_path(root))
     if manifest_doc is None:
         raise AuthorityError("AUTHORITY_CONFLICT", "no deployment manifest to repair")
@@ -3541,6 +3730,13 @@ def _repair_preflight(authority_root, project, docker, *, environ=None, deploy_d
         raise AuthorityError("AUTHORITY_CONFLICT", "manifest project mismatch")
     if not _same_root(manifest_doc.get("authority_root", ""), root):
         raise AuthorityError("AUTHORITY_CONFLICT", "manifest authority_root mismatch")
+    if audit_op != "authority_repair" and (record["deployment_id"] != manifest_doc["deployment_id"]
+                                          or record["generation"] != manifest_doc["generation"]):
+        raise AuthorityError("AUTHORITY_CONFLICT", "repair fence identity mismatch")
+    for item in _project_compose_records(docker, project):
+        labels = item["labels"]
+        if _record_is_foreign(item, root) or labels.get(LABEL_DEPLOYMENT_ID, manifest_doc["deployment_id"]) != manifest_doc["deployment_id"]:
+            raise AuthorityError("AUTHORITY_CONFLICT", "compose resource belongs to another deployment")
     conflicts = _artifact_conflicts(
         root, project, manifest_doc, docker, environ=environ, deploy_dir=deploy_dir
     )
@@ -3602,7 +3798,8 @@ def authority_repair(
             raise AuthorityError("AUTHORITY_CONFLICT", "authority container labels conflict")
         elif not container_running(container):
             started = _start_auth_container(
-                docker, container, project=project, deployment_id=deployment_id, authority_root=authority
+                docker, container, project=project, deployment_id=deployment_id, authority_root=authority,
+                ownership_guard=lambda: _verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name),
             )
             if started is None:
                 _verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name)
@@ -3657,6 +3854,8 @@ def authority_unlock(authority_root, lock_id, lock_token, docker, *, project=Non
     parse_owner_pid(labels.get(LABEL_OWNER_PID))
     if owner is None:
         owner = host_identity()
+    if not owner.get("boot_id") or not owner.get("host_id"):
+        raise AuthorityError("LOCK_IDENTITY_MISMATCH", "local host identity is incomplete")
     if lock_owner_is_local(labels, owner):
         if not process_lost(labels, owner, process_probe):
             raise AuthorityError("LOCK_HELD", "refusing to release a live or paused local lock process")
@@ -3667,7 +3866,14 @@ def authority_unlock(authority_root, lock_id, lock_token, docker, *, project=Non
 
 def default_project(environ=None):
     env = os.environ if environ is None else environ
-    return env.get("MEGA2_PROJECT") or env.get("COMPOSE_PROJECT_NAME") or "mega2"
+    explicit = env.get("MEGA2_PROJECT") or env.get("COMPOSE_PROJECT_NAME")
+    if explicit:
+        return explicit
+    values = _saved_config_values(resolved_deploy_dir(env)) or {}
+    project = values.get("deployment.project_name") or "mega2"
+    if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project):
+        raise AuthorityError("AUTHORITY_CONFLICT", "invalid saved deployment project")
+    return project
 
 
 def resolve_cli_context(authority_root=None, project=None, environ=None):
@@ -4358,17 +4564,15 @@ def update_guidance_enabled():
     return bool(entry.get("enabled")) or _update_cli_enabled()
 
 
-def drift_blocked_hint(project, service):
+def _drift_action():
     if update_guidance_enabled():
-        return (
-            f"Configured image reference for {service} in project {project} drifted from the pinned manifest. "
-            "Run `deploy-local.sh update` or re-run with --accept-image-drift."
-        )
-    return (
-        f"Configured image reference for {service} in project {project} drifted from the pinned manifest. "
-        "Re-run with --accept-image-drift to authorize the digest change, "
-        "or use `manifest image-check --accept-image-drift` to report the drift."
-    )
+        return "Run `deploy-local.sh update` or re-run with --accept-image-drift."
+    return ("Re-run with --accept-image-drift to authorize the digest change, "
+            "or use `manifest image-check --accept-image-drift` to report the drift.")
+
+
+def drift_blocked_hint(project, service):
+    return f"Configured image reference for {service} in project {project} drifted from the pinned manifest. {_drift_action()}"
 
 
 def _inspect_pinned_image(docker, pinned_id):
@@ -4554,7 +4758,7 @@ def check_image_drift(
                     raise AuthorityError(
                         "IMAGE_DRIFT_BLOCKED",
                         f"Project tag {tag} points to image id {tag_image.get('Id')} instead of the pinned {pinned_id}. "
-                        "Re-run with --accept-image-drift to authorize the digest change.",
+                        + _drift_action(),
                     )
                 # A redirected tag never masks a missing pinned image: verify the
                 # original pinned id before authorizing this redirect.
@@ -5071,7 +5275,7 @@ def preflight_existing_pin_refs(authority_root, project, image_refs, docker, *, 
                     "IMAGE_DRIFT_BLOCKED",
                     f"Project tag {pinned_tag(project, service)} points to image id {tag_image.get('Id')} "
                     f"instead of the pinned {meta['image_id']}. "
-                    "Re-run with --accept-image-drift to authorize the digest change.",
+                    + _drift_action(),
                 )
     return doc
 
@@ -5401,7 +5605,7 @@ def cli(argv):
         return 0 if info.get("allowed") else 3
     if args.command == "reconcile":
         root = args.authority_root
-        project = args.project or "mega2"
+        project = args.project or (Path(root).name if root else default_project())
         if not root:
             root = str(authority_root_for(project))
         root_path = Path(root)
@@ -5413,20 +5617,48 @@ def cli(argv):
                 }
             }, sort_keys=True))
             return 3
-        lock_fd = None
+        docker = DockerClient()
+        lock_fd = handle = None
+        result = {}
         try:
-            ensure_authority_root(root)
-            lock_fd = os.open(str(Path(root) / PROJECT_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+            check_residual_fence_state(root, "reconcile", project=project)
+            doc = load_manifest(manifest_path(root))
+            if doc and (doc["project"] != project or not _same_root(doc["authority_root"], root)):
+                raise AuthorityError("AUTHORITY_CONFLICT", "manifest identity mismatch")
+            try:
+                check_residual_fence_state(root, "reconcile", docker=docker, project=project)
+            except AuthorityError as exc:
+                if exc.code != "DAEMON_UNREACHABLE" or not is_daemon_error(exc.message):
+                    raise
+                # Offline reconcile is a local durability operation only.
+                docker = None
+            if docker and inspect_volume(docker, AUTH_NAME_PREFIX + project) is not None:
+                image = resolve_anchor_image(project, docker, deploy_images=load_config_refs(root), allow_pull=False)
+                handle = acquire_lock(project, root, docker, image, current_owner(root))
+            lock_fd = os.open(str(root_path / PROJECT_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            data = sync_manifest_durable(manifest_path(root))
+            check_residual_fence_state(root, "reconcile", docker=docker, project=project)
+            def guard():
+                if handle:
+                    _verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name)
+            guard()
+            doc = load_manifest(manifest_path(root))
+            if doc and (doc["project"] != project or not _same_root(doc["authority_root"], root)):
+                raise AuthorityError("AUTHORITY_CONFLICT", "manifest identity mismatch")
+            data = sync_manifest_durable(manifest_path(root), ownership_guard=guard)
+            result = {"reconciled": True, "manifest": data}
         except AuthorityError as exc:
-            print(json.dumps({"error": exc.as_dict()}, sort_keys=True))
-            return 3
+            result["error"] = exc.as_dict()
         finally:
             if lock_fd is not None:
                 _release_project_flock(lock_fd)
-        print(json.dumps({"reconciled": True, "manifest": data}, sort_keys=True, default=str))
-        return 0
+            if handle:
+                try:
+                    release_lock(handle, docker)
+                except AuthorityError as exc:
+                    result["error"] = exc.as_dict()
+        print(json.dumps(result, sort_keys=True, default=str))
+        return 3 if "error" in result else 0
     if args.command == "precheck-write":
         try:
             precheck_write_entry(args.authority_root, args.project, args.op)
@@ -5507,7 +5739,7 @@ def cli(argv):
         if args.action == "repair":
             root, project = resolve_cli_context(args.authority_root, args.project)
             try:
-                result = authority_repair(root, project, DockerClient())
+                result = authority_repair(root, project, DockerClient(), deploy_images=load_config_refs(root))
             except AuthorityError as exc:
                 print(json.dumps({"error": exc.as_dict()}, sort_keys=True))
                 return 3
@@ -6081,7 +6313,7 @@ def foreign_active_grant(project, authority_root, *, env=None, home=None, extra_
             roots.append(anchored)
     for root in roots:
         resolved = Path(str(root)).expanduser().absolute()
-        if resolved == current:
+        if _same_root(resolved, current):
             continue
         manifest_file = resolved / MANIFEST_NAME
         document = _read_candidate_manifest(manifest_file, resolved)

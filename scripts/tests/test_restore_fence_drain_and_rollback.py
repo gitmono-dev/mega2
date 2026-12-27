@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_backup_fence_and_isolation import FakeDocker as AuthorityDocker
 
 
 _LAST_ROOT = {"path": ""}
@@ -46,14 +47,17 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
             "ExitCode": 0,
             "StartedAt": "2026-12-17T00:00:00Z",
         },
-        "HostConfig": {"RestartPolicy": {"Name": policy}},
+        "HostConfig": {"RestartPolicy": {"Name": policy, "MaximumRetryCount": 0}},
         "RestartCount": 0,
     }
 
@@ -375,7 +379,7 @@ class RestoreFenceTests(unittest.TestCase):
             manifest = write_manifest(tmp)
             archive = clean_archive(Path(tmp) / "restore.tar.gz")
             admission = br.restore_admission(
-                manifest, authority_root=tmp, archive_path=archive,
+                manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                 existing_data=False, confirm_destroy=True,
             )
             document = old_generation_fence("tx-1")
@@ -431,7 +435,7 @@ class RestoreFenceTests(unittest.TestCase):
             manifest = write_manifest(source)
             archive = clean_archive(Path(source) / "restore.tar.gz")
             admission = br.restore_admission(
-                manifest, authority_root=source, archive_path=archive,
+                manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=source, archive_path=archive,
                 existing_data=False, confirm_destroy=True,
             )
             document = old_generation_fence("tx-bind")
@@ -1082,6 +1086,17 @@ class ScopePg(FakePg):
 
 
 class RestoreDrainTests(unittest.TestCase):
+    def test_replay_restores_only_recorded_role_grants(self):
+        pg = FakePg()
+        state = {"apply_order": ["project"], "preimage": {
+            "project": {"public_connect": False, "role_connect": {"mega2_app": True, "reader": False}},
+        }}
+        br.restore_external_pg_lock_state(pg, state)
+        self.assertEqual(pg.executed, [
+            "REVOKE CONNECT ON DATABASE project FROM PUBLIC",
+            'GRANT CONNECT ON DATABASE "project" TO "mega2_app"',
+        ])
+
     def test_dl134_restore_cli_entry_stays_closed(self):
         from deploy_local.py import app
 

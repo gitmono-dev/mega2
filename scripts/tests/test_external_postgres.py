@@ -13,7 +13,10 @@ from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 STAGE = Path(__file__).resolve().parents[2]
+# Sourced wizard fixtures use a pure run_py command to unpack the verified
+# bundle before the manifest precheck, including the timed FIFO probes.
 SCRIPT = STAGE / 'deploy-local.sh'
+WIZARD_BOOTSTRAP = f'source "{SCRIPT}"; run_py normalize-size 1G >/dev/null'
 SECRETS_MGR_PY = STAGE / 'scripts' / 'deploy_local' / 'py' / 'secrets_mgr.py'
 from deploy_local.py import app, compose_gen, config_loader, options_schema, secrets_mgr as sm
 
@@ -31,10 +34,49 @@ def config(extra=''):
 
 
 def real_website_db_init_node_wrapper():
-    lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
+    template = STAGE / 'linux-megaui-compose.yml'
+    if not template.is_file():
+        # Script-only archives still carry the stock command in the renderer.
+        # The dedicated template contract test reads both YAML files directly.
+        return '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
+    lines = template.read_text(encoding='utf-8').splitlines()
     start = next(i for i, ln in enumerate(lines) if ln.strip() == 'node -e "')
     end = next(i for i in range(start + 1, len(lines)) if 'drizzle-kit migrate' in lines[i])
     return '\n'.join(line[8:] for line in lines[start:end + 1])
+
+
+def _storage_cwd(tmp, model='storage.json'):
+    """Keep implicit source discovery in dry runs using the fixture's own model."""
+    name = 'linux-storage-only-compose.yml'
+    if (STAGE / name).is_file():
+        return STAGE
+    cwd = tmp / 'stock'
+    cwd.mkdir(exist_ok=True)
+    if model is None:
+        source = json.dumps({'services': {
+            name: {'image': image} for name, image in (
+                ('postgres', 'postgres:18'), ('redis', 'redis:8'),
+                ('rustfs', 'rustfs:1'), ('rustfs-init', 'rustfs:1'), ('mega2', 'mega2:1'),
+            )
+        }})
+    else:
+        source = (tmp / model).read_text(encoding='utf-8')
+    (cwd / name).write_text(source, encoding='utf-8')
+    return cwd
+
+
+def _credential_snapshot(root):
+    """Include nested OTP files and empty directories in rollback checks."""
+    entries = {}
+    for path in root.rglob('*'):
+        if path == root / 'install.lock':
+            continue
+        key = path.relative_to(root)
+        if path.is_symlink():
+            entries[key] = ('link', os.readlink(path))
+        else:
+            entries[key] = None if path.is_dir() else path.read_bytes()
+    return entries
 
 
 def write_secret(path, text):
@@ -918,7 +960,7 @@ class External(unittest.TestCase):
                         '--secret-file', f'database.external_admin_url={adm_f}',
                         flag,
                     ],
-                    cwd=str(STAGE),
+                    cwd=str(_storage_cwd(tmp, None)),
                     env=run_env,
                     capture_output=True,
                     text=True,
@@ -2085,7 +2127,7 @@ class External(unittest.TestCase):
             wiz_script = (
                 f'set -euo pipefail\n'
                 f'export PATH="{bindir}:/bin:/usr/bin" HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{deploy_dir}"\n'
-                f'source "{SCRIPT}"\n'
+                f'{WIZARD_BOOTSTRAP}\n'
                 f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                 f'DEPLOY_DIR="{deploy_dir}"; STATE_DIR="{deploy_dir}"; AUTHORITY_ROOT="{sec_root}"; GATEWAY_DIR="{sec_root}"\n'
                 'PROJECT="alpha"; PLATFORM="linux"; MODE="storage"; ACCESS="external"; VOLUME_ACTION="create"\n'
@@ -3211,7 +3253,7 @@ class External(unittest.TestCase):
             state_dir = tmp / 'wiz-state'
             state_dir.mkdir(mode=0o700)
             (state_dir / 'deploy-state.json').write_text(
-                json.dumps({'version': 1, 'values': {'database.mode': 'external'}}),
+                json.dumps({'schema_version': 1, 'values': {'database.mode': 'external'}}),
                 encoding='utf-8',
             )
             gw_dir = state_dir / 'secrets' / 'alpha'
@@ -3219,7 +3261,7 @@ class External(unittest.TestCase):
             wiz_script = (
                 'set -euo pipefail\n'
                 f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{state_dir}"\n'
-                f'source "{SCRIPT}"\n'
+                f'{WIZARD_BOOTSTRAP}\n'
                 f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                 f'STATE_DIR="{state_dir}"; DEPLOY_DIR="{state_dir}"\n'
                 f'GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"\n'
@@ -3247,7 +3289,7 @@ class External(unittest.TestCase):
                 ('values_list', json.dumps({'version': 1, 'values': ['external']}), ''),
                 (
                     'py_fail',
-                    json.dumps({'version': 1, 'values': {'database.mode': 'external'}}),
+                    json.dumps({'schema_version': 1, 'values': {'database.mode': 'external'}}),
                     'orig_rpc() { run_python_code "$@"; }\n'
                     'seen_rpc=0\n'
                     'run_python_code() { seen_rpc=$((seen_rpc + 1)); if [ "$seen_rpc" -eq 1 ]; then return 1; fi; orig_rpc "$@"; }\n',
@@ -3264,7 +3306,7 @@ class External(unittest.TestCase):
                     fail_script = (
                         'set -euo pipefail\n'
                         f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{trunc_dir}"\n'
-                        f'source "{SCRIPT}"\n'
+                        f'{WIZARD_BOOTSTRAP}\n'
                         f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                         f'STATE_DIR="{trunc_dir}"; DEPLOY_DIR="{trunc_dir}"\n'
                         f'GATEWAY_DIR="{trunc_gw}"; AUTHORITY_ROOT="{trunc_gw}"\n'
@@ -3522,7 +3564,7 @@ class External(unittest.TestCase):
             (rustfs_pop / 'mega2' / 'obj').write_text('data', encoding='utf-8')
             out_dry, err_dry = io.StringIO(), io.StringIO()
             prev_dry_cwd = os.getcwd()
-            os.chdir(STAGE)
+            os.chdir(_storage_cwd(tmp))
             try:
                 with patch.dict(os.environ, {'PATH': env['PATH']}, clear=False):
                     rc_dry = app.cli_main(
@@ -3556,7 +3598,7 @@ class External(unittest.TestCase):
                     '--secret-file', f'database.external_admin_url={adm_f}',
                 ], environ=env, stdout=out_s, stderr=err_s), 0, err_s.getvalue())
             sec_root = deploy_dir / 'secrets' / 'enospcproj'
-            before_bytes = {p.name: p.read_bytes() for p in sec_root.iterdir() if p.name != 'install.lock'}
+            before_bytes = _credential_snapshot(sec_root)
 
             real_atomic_write = sm.atomic_write
             hit_enospc = {'done': False}
@@ -3584,7 +3626,7 @@ class External(unittest.TestCase):
             self.assertEqual(rc_fail, 2)
             self.assertTrue(hit_enospc['done'])
             self.assertEqual(json.loads(err_fail.getvalue())['error']['code'], 'OPERATION_FAILED')
-            self.assertEqual({p.name: p.read_bytes() for p in sec_root.iterdir() if p.name != 'install.lock'}, before_bytes)
+            self.assertEqual(_credential_snapshot(sec_root), before_bytes)
             self.assertTrue(sm._read_generation(sec_root).get('complete'))
 
             out_u, err_u = io.StringIO(), io.StringIO()
@@ -3749,7 +3791,7 @@ class External(unittest.TestCase):
             (rustfs_pop / 'mega2' / 'blob').write_text('x', encoding='utf-8')
             out_pc, err_pc = io.StringIO(), io.StringIO()
             prev_pc_cwd = os.getcwd()
-            os.chdir(STAGE)
+            os.chdir(_storage_cwd(tmp))
             try:
                 with patch.dict(os.environ, {'PATH': env['PATH']}, clear=False):
                     rc_pc = app.cli_main(
@@ -3920,7 +3962,7 @@ class External(unittest.TestCase):
                     '--secret-file', f'database.external_admin_url={adm_f}',
                     '--print-config', '--dry-run',
                 ],
-                cwd=str(STAGE), env=env, capture_output=True, text=True, check=False,
+                cwd=str(_storage_cwd(tmp)), env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual((p_pc.returncode, p_pc.stdout), (2, ''), p_pc.stderr)
             self.assertEqual(json.loads(p_pc.stderr)['error']['code'], 'UNMANAGED_VOLUME')
@@ -4299,7 +4341,7 @@ class External(unittest.TestCase):
                 (bind_dir / 'sentinel.dat').write_text('occupied', encoding='utf-8')
                 out_bd, err_bd = io.StringIO(), io.StringIO()
                 prev_bd_cwd = os.getcwd()
-                os.chdir(STAGE)
+                os.chdir(_storage_cwd(tmp, 'lx-storage.json'))
                 try:
                     with patch.dict(os.environ, {'PATH': env['PATH']}, clear=False):
                         rc_bd = app.cli_main(
@@ -4660,7 +4702,7 @@ class External(unittest.TestCase):
                     '--secret-file', f'database.external_mega2_url={app_f}',
                     '--secret-file', f'database.external_admin_url={adm_f}',
                 ],
-                cwd=str(STAGE), env=env, capture_output=True, text=True, check=False,
+                cwd=str(_storage_cwd(tmp)), env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
             self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
@@ -5006,7 +5048,7 @@ class External(unittest.TestCase):
 
             with_psql_env = {'PATH': f'{bindir}:{sys_path}', 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(fresh_dep)}
             prev_fp_cwd = os.getcwd()
-            os.chdir(STAGE)
+            os.chdir(_storage_cwd(tmp))
             try:
                 with patch.dict(os.environ, with_psql_env, clear=False):
                     psql_log.write_text('', encoding='utf-8')
@@ -5040,7 +5082,7 @@ class External(unittest.TestCase):
                     out_li, err_li = io.StringIO(), io.StringIO()
                     self.assertEqual(app.cli_main(live_args, environ=with_psql_env, stdout=out_li, stderr=err_li), 0, err_li.getvalue())
                     ret_sec = fresh_dep / 'secrets' / 'freshp'
-                    before_ret = {p.name: p.read_bytes() for p in ret_sec.iterdir() if p.name != 'install.lock'}
+                    before_ret = _credential_snapshot(ret_sec)
 
                     for entry in ('app', 'sm'):
                         psql_log.write_text('', encoding='utf-8')
@@ -5057,7 +5099,7 @@ class External(unittest.TestCase):
                                     '--dry-run',
                                 ])
                         self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
-                        self.assertEqual({p.name: p.read_bytes() for p in ret_sec.iterdir() if p.name != 'install.lock'}, before_ret)
+                        self.assertEqual(_credential_snapshot(ret_sec), before_ret)
             finally:
                 os.chdir(prev_fp_cwd)
 
@@ -5641,7 +5683,7 @@ class External(unittest.TestCase):
                     '--secret-file', f'database.external_admin_url={adm_f}',
                 ], environ=env, stdout=out_i, stderr=err_i), 0, err_i.getvalue())
             sec_root = deploy_dir / 'secrets' / 'presnap'
-            before_bytes = {p.name: p.read_bytes() for p in sec_root.iterdir() if p.name != 'install.lock'}
+            before_bytes = _credential_snapshot(sec_root)
 
             upgrade_args = [
                 '--non-interactive', '--mode', 'megaui',
@@ -5669,7 +5711,7 @@ class External(unittest.TestCase):
             self.assertEqual(rc_f, 2)
             self.assertTrue(snap_hit['done'])
             self.assertEqual(json.loads(err_f.getvalue())['error']['code'], 'OPERATION_FAILED')
-            self.assertEqual({p.name: p.read_bytes() for p in sec_root.iterdir() if p.name != 'install.lock'}, before_bytes)
+            self.assertEqual(_credential_snapshot(sec_root), before_bytes)
             self.assertTrue(sm._read_generation(sec_root).get('complete'))
             self.assertFalse((sec_root / sm.PUBLISH_TX).exists())
 
@@ -5989,7 +6031,7 @@ class External(unittest.TestCase):
             wiz_probe = (
                 'set -euo pipefail\n'
                 f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{deploy_dir}"\n'
-                f'source "{SCRIPT}"\n'
+                f'{WIZARD_BOOTSTRAP}\n'
                 f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                 f'STATE_DIR="{deploy_dir}"; DEPLOY_DIR="{deploy_dir}"\n'
                 f'GATEWAY_DIR="{wiz_gw}"; AUTHORITY_ROOT="{wiz_gw}"\n'
@@ -7434,7 +7476,7 @@ class External(unittest.TestCase):
                     '--secret-file', f'database.external_mega2_url={app_f}',
                     '--secret-file', f'database.external_admin_url={adm_f}',
                 ])
-                before_8m = {p.name: p.read_bytes() for p in lim_sec.iterdir() if p.name != 'install.lock'}
+                before_8m = _credential_snapshot(lim_sec)
                 docker_cfg_json.write_text(json.dumps(bad_8m_model), encoding='utf-8')
                 with self.assertRaisesRegex(sm.Refusal, '^UNSAFE_CREDENTIAL_FILE$'):
                     sm.cli([
@@ -7445,7 +7487,7 @@ class External(unittest.TestCase):
                         '--secret-file', f'database.external_mega2_url={app_f}',
                         '--secret-file', f'database.external_admin_url={adm_f}',
                     ])
-                self.assertEqual({p.name: p.read_bytes() for p in lim_sec.iterdir() if p.name != 'install.lock'}, before_8m)
+                self.assertEqual(_credential_snapshot(lim_sec), before_8m)
 
             # 3. Claude R30 P2-1/P2-2/P2-3: single-branch implicit YAML fixtures trigger docker compose fallback cleanly.
             imp_dir = tmp / 'imp-single-branch'
@@ -8788,7 +8830,7 @@ class External(unittest.TestCase):
                     'bash', '-c',
                     f'set -euo pipefail\n'
                     f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{dep}"\n'
-                    f'source "{SCRIPT}"\n'
+                    f'{WIZARD_BOOTSTRAP}\n'
                     f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                     f'STATE_DIR="{dep}"; DEPLOY_DIR="{dep}"\n'
                     f'GATEWAY_DIR="{gw_alpha}"; AUTHORITY_ROOT="{gw_alpha}"\n'
@@ -9273,7 +9315,7 @@ class External(unittest.TestCase):
                 script = (
                     'set -euo pipefail\n'
                     f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{base_state}"\n'
-                    f'source "{SCRIPT}"\n'
+                    f'{WIZARD_BOOTSTRAP}\n'
                     f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                     f'STATE_DIR="{base_state}"; DEPLOY_DIR="{base_state}"\n'
                     f'GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"\n'
@@ -9678,7 +9720,7 @@ class External(unittest.TestCase):
                 script = (
                     'set -euo pipefail\n'
                     f'export HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{base_state}"\n'
-                    f'source "{SCRIPT}"\n'
+                    f'{WIZARD_BOOTSTRAP}\n'
                     f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                     f'STATE_DIR="{base_state}"; DEPLOY_DIR="{base_state}"\n'
                     f'GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"\n'
@@ -9757,8 +9799,8 @@ class External(unittest.TestCase):
 
             for allow_label, st_doc, gn_doc in (
                 ('absent_both', None, None),
-                ('absent_key_state', {'version': 1, 'values': {'deployment.project_name': 'alpha'}}, None),
-                ('local_both', {'version': 1, 'values': {'deployment.project_name': 'alpha', 'database.mode': 'local'}}, {'version': 1, 'complete': True, 'files': ['mega2.env'], 'database_mode': 'local'}),
+                ('absent_key_state', {'schema_version': 1, 'values': {'deployment.project_name': 'alpha'}}, None),
+                ('local_both', {'schema_version': 1, 'values': {'deployment.project_name': 'alpha', 'database.mode': 'local'}}, {'version': 1, 'complete': True, 'files': ['mega2.env'], 'database_mode': 'local'}),
             ):
                 with self.subTest(allow=allow_label):
                     proc = run_apply(st_doc, gn_doc)
@@ -11753,7 +11795,7 @@ class External(unittest.TestCase):
 set -euo pipefail
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
-source "{SCRIPT}"
+{WIZARD_BOOTSTRAP}
 TMP_DIR="{tmp_dir}"
 STATE_DIR="{state_dir}"
 GATEWAY_DIR="{gw_dir}"
@@ -11791,7 +11833,7 @@ die() {{ echo "$1" >&2; exit 2; }}
 set -euo pipefail
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
-source "{SCRIPT}"
+{WIZARD_BOOTSTRAP}
 TMP_DIR="{tmp_dir}"
 STATE_DIR="{state_dir}"
 GATEWAY_DIR="{gw_dir}"
@@ -11843,7 +11885,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
 set -euo pipefail
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
-source "{SCRIPT}"
+{WIZARD_BOOTSTRAP}
 TMP_DIR="{tmp_dir}"
 STATE_DIR="{state_dir}"
 GATEWAY_DIR="{gw_dir}"

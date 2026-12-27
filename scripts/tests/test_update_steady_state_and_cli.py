@@ -57,6 +57,10 @@ class Boom:
         self.calls = 0
 
     def __call__(self, directory):
+        # Fail after manifest replacement, not during the preceding intent sync.
+        doc = json.loads((Path(directory) / "deployment-manifest.json").read_text(encoding="utf-8"))
+        if not doc.get("writes_open_tx"):
+            return
         self.calls += 1
         if self.calls == 1:
             raise OSError("directory sync failed")
@@ -446,11 +450,13 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
         self.assertIn("--accept-image-drift", manifest.drift_blocked_hint("alpha", "mega2"))
         self.assertIn("deploy-local.sh update", manifest.drift_blocked_hint("alpha", "mega2"))
         self.assertTrue(manifest._update_cli_enabled())
+        authority = tempfile.TemporaryDirectory()
+        self.addCleanup(authority.cleanup)
         document = {
             "schema_version": 1,
             "deployment_id": "dep-fixture",
             "project": "alpha",
-            "authority_root": "/tmp/alpha",
+            "authority_root": authority.name,
             "generation": 3,
             "authority_tx_id": 0,
             "challenge_state": "clean",
@@ -458,7 +464,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
                 "mega2": {
                     "image_id": spec["candidate_image_id"],
                     "image_ref": "genedna/mega2:1.4.0",
-                    "repo_digests": [],
+                    "repo_digests": ["genedna/mega2@sha256:" + spec["candidate_digest"]],
                 }
             },
         }
@@ -476,12 +482,12 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
 
     def test_dl77_dry_run_prints_preflight_marker(self):
         self.assertTrue(updater.UPDATE_CLI_OPEN)
-        with tempfile.TemporaryDirectory() as empty:
+        with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as tmp_dir:
             os.chmod(empty, 0o700)
             empty_env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": empty,
-                "TMPDIR": empty,
+                "TMPDIR": tmp_dir,
                 "MEGA2_DEPLOY_DIR": empty,
                 "MEGA2_PROJECT": "mega2",
             }
@@ -495,14 +501,25 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             self.assertEqual(empty_run.returncode, 0, empty_run.stderr)
             self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", empty_run.stdout)
             self.assertEqual(list(Path(empty).iterdir()), [])
-        with tempfile.TemporaryDirectory() as iso:
+            contained = subprocess.run(
+                empty_run.args,
+                cwd=str(ROOT),
+                env=dict(empty_env, TMPDIR=empty),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(contained.returncode, 2, contained.stderr)
+            self.assertIn("INSECURE_PREVIEW", contained.stderr)
+            self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", contained.stdout)
+            self.assertEqual(list(Path(empty).iterdir()), [])
+        with tempfile.TemporaryDirectory() as iso, tempfile.TemporaryDirectory() as tmp_dir:
             os.chmod(iso, 0o700)
             authority_fixture(iso)
             env_keys = {
                 "MEGA2_DEPLOY_DIR": iso,
                 "MEGA2_PROJECT": "mega2",
                 "HOME": iso,
-                "TMPDIR": iso,
+                "TMPDIR": tmp_dir,
             }
             previous = {key: os.environ.get(key) for key in env_keys}
             os.environ.update(env_keys)
@@ -532,7 +549,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": iso,
-                "TMPDIR": iso,
+                "TMPDIR": tmp_dir,
                 "MEGA2_DEPLOY_DIR": iso,
                 "MEGA2_PROJECT": "mega2",
             }
@@ -604,6 +621,9 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             self.assertIn("UPDATE_PRECHECK_FAILED", blob)
 
     def test_dl77_public_update_completes_on_docker_and_postgres(self):
+        import shutil
+        from unittest.mock import patch
+        self.enterContext(patch.dict(os.environ, {}))
         if not os.environ.get("DOCKER_CONFIG") and Path("/Users/eli/.docker").is_dir():
             os.environ["DOCKER_CONFIG"] = "/Users/eli/.docker"
         if not os.environ.get("DOCKER_HOST") and Path("/Users/eli/.orbstack/run/docker.sock").exists():
@@ -646,7 +666,9 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
                 ready = False
                 for _ in range(60):
                     probe = docker_run(
-                        ["docker", "exec", pg_name, "psql", "-U", "postgres", "-At", "-c", "SELECT 1"],
+                        # The bootstrap server accepts Unix sockets before its final restart.
+                        ["docker", "exec", "-e", "PGPASSWORD=" + password, pg_name,
+                         "psql", "-h", "127.0.0.1", "-U", "postgres", "-At", "-c", "SELECT 1"],
                         check=False,
                     )
                     if probe.returncode == 0 and probe.stdout.strip() == "1":
@@ -655,15 +677,17 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
                     time.sleep(0.5)
                 self.assertTrue(ready)
                 setup = """
-CREATE ROLE mega_admin LOGIN NOSUPERUSER PASSWORD 'probe';
+CREATE ROLE mega_admin LOGIN NOSUPERUSER CREATEROLE PASSWORD 'probe';
 CREATE ROLE mega_app LOGIN NOSUPERUSER PASSWORD 'probe';
 CREATE DATABASE mega OWNER mega_admin;
 CREATE DATABASE megaui OWNER mega_admin;
 CREATE DATABASE "B" OWNER mega_admin;
+CREATE ROLE app LOGIN;
+GRANT CONNECT ON DATABASE "B" TO app;
 REVOKE CONNECT ON DATABASE "B" FROM PUBLIC;
 GRANT CONNECT ON DATABASE mega TO PUBLIC;
 GRANT CONNECT ON DATABASE megaui TO PUBLIC;
-GRANT pg_monitor TO mega_admin;
+GRANT pg_monitor, pg_signal_backend TO mega_admin;
 GRANT CREATE ON SCHEMA public TO mega_admin;
 """
                 docker_run(
@@ -673,6 +697,13 @@ GRANT CREATE ON SCHEMA public TO mega_admin;
                 docker_run(
                     ["docker", "exec", "-i", pg_name, "psql", "-U", "mega_admin", "-d", "mega", "-v", "ON_ERROR_STOP=1"],
                     stdin="""
+CREATE TABLE verify_clone (
+    side text PRIMARY KEY, seaql_migrations text, queue_control text,
+    qualified_metadata_family text, website_db_init text
+);
+INSERT INTO verify_clone VALUES
+    ('old', 'v1', 'queue-v1', 'namespace-v1', 'website-v1'),
+    ('candidate', 'v1', 'queue-v1', 'namespace-v1', 'website-v1');
 CREATE TABLE items (id int);
 CREATE TABLE mst2_metadata_namespace (id int);
 CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
@@ -709,8 +740,8 @@ INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
                 ]
                 docker_run(["docker", "volume", "create", *labels, auth_name])
                 docker_run([
-                    "docker", "run", "-d", "--name", auth_name, *labels,
-                    "-v", auth_name + ":/authority:ro",
+                    "docker", "run", "-d", "--name", auth_name, "--restart", "always", *labels,
+                    "-v", auth_name + ":" + updater._manifest().PIN_MOUNT_TARGET + ":ro",
                     "--entrypoint", "sleep", "postgres:16", "3600",
                 ])
                 docker_run([
@@ -720,8 +751,35 @@ INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
                     "--restart", "unless-stopped",
                     "--entrypoint", "sleep", "postgres:16", "3600",
                 ])
+                local = str(Path(iso) / "local-authority")
+                mf = updater._manifest()
+                mf.establish_local_authority_record(deployment_id, project, root, mf.DockerClient(),
+                                                    environ={"MEGA2_LOCAL_AUTHORITY_DIR": local})
+                # Both PostgreSQL fixture images lack the service binary. Mount
+                # a test executable only for the network-isolated help runs.
+                # Docker still resolves and runs the exact image selected by the CLI.
+                old_id = json.loads(docker_run(["docker", "inspect", svc_name]).stdout)[0]["Image"]
+                fixture = Path(iso) / "mega2"
+                fixture.write_text("""#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = service ] && [ "$2" = rebind-storage-identity ] && [ "$3" = --help ] || exit 64
+echo 'Usage: mega2 service rebind-storage-identity --database-url-fd --target-server-address --target-server-port --expected-identity-json --mode'
+""", encoding="utf-8")
+                fixture.chmod(0o755)
+                wrapper = Path(iso) / "docker"
+                wrapper.write_text("""#!/bin/sh
+if [ "$#" = 10 ] && [ "$1 $2 $3 $4 $5 $6" = "run --rm --network none --entrypoint mega2" ]; then
+    echo "$7" >> "$MEGA2_FIXTURE.probes"
+    shift
+    exec "$REAL_DOCKER" run --mount "type=bind,source=$MEGA2_FIXTURE,target=/usr/local/bin/mega2,readonly" "$@"
+fi
+exec "$REAL_DOCKER" "$@"
+""", encoding="utf-8")
+                wrapper.chmod(0o755)
                 env = {
-                    "PATH": os.environ.get("PATH", ""),
+                    "REAL_DOCKER": shutil.which("docker"),
+                    "MEGA2_FIXTURE": str(fixture),
+                    "MEGA2_LOCAL_AUTHORITY_DIR": local,
+                    "PATH": iso + os.pathsep + os.environ.get("PATH", ""),
                     "HOME": iso,
                     "TMPDIR": iso,
                     "MEGA2_DEPLOY_DIR": iso,
@@ -752,6 +810,8 @@ INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
                 )
                 blob = proc.stdout + proc.stderr
                 self.assertEqual(proc.returncode, 0, blob)
+                probes = fixture.with_suffix(".probes").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(probes, [old_id, candidate_id])
                 self.assertIn('"updated": true', proc.stdout)
                 self.assertNotIn("UPDATE_NOT_YET_ENABLED", blob)
                 self.assertNotIn("UPDATE_PLAN_REQUIRED", blob)
@@ -793,7 +853,7 @@ INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
                 self.assertEqual(inspected["Config"]["Entrypoint"], ["sleep"])
                 self.assertEqual(inspected["Config"]["Cmd"], ["3600"])
             finally:
-                docker_run(["docker", "rm", "-f", pg_name, svc_name, auth_name, client_name], check=False)
+                docker_run(["docker", "rm", "-fv", pg_name, svc_name, auth_name, client_name], check=False)
                 docker_run(["docker", "volume", "rm", "-f", auth_name], check=False)
                 listed = docker_run(
                     ["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],

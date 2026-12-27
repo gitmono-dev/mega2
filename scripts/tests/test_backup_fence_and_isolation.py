@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import app
 from deploy_local.py import backup_restore as br
 from deploy_local.py import manifest as mf
+from tests.test_authority_guards_and_repair import FakeDocker as AuthorityDocker
 
 
 CANONICAL_FIELDS = (
@@ -228,6 +229,20 @@ def external_lock_state(databases=("project",), roles=("mega2_app",)):
     }
 
 
+def backup_fixture(tx_id, containers, lock, **kwargs):
+    """Supply the full prepared preimage alongside the test driver's ACL evidence."""
+    if not lock.get("apply_order"):
+        state = br.internal_pg_lock_state()
+    else:
+        state = external_lock_state(lock["apply_order"], lock.get("roles", ("mega2_app",)))
+        for key in ("maintenance_db", "roles", "preimage", "revoked", "statements", "orig_managed_db_acl", "acl_only"):
+            if key in lock:
+                state[key] = lock[key]
+        state["orig_datacl"] = copy.deepcopy(state["orig_managed_db_acl"])
+        state.setdefault("preimage", state["orig_datacl"])
+    return br.fence_state_document(tx_id, containers, state, **kwargs)
+
+
 def prepared_document():
     return br.fence_state_document(
         "tx-1",
@@ -244,39 +259,51 @@ def prepared_document():
     )
 
 
-class FakeDocker:
-    """Catalog-backed read-only Docker driver used by the real authority gate."""
+class FakeDocker(AuthorityDocker):
+    """Create matching daemon anchors and a private local authority record."""
 
-    def __init__(self, authority_root):
-        self.calls = []
-        labels = {
-            "com.mega2.deployment_id": "dep-0001",
-            "com.mega2.authority_root": str(authority_root),
-            "com.mega2.project": "mega2",
-            "com.mega2.authority_schema": "1",
-        }
-        self.container = {
-            "Id": "a" * 64,
-            "Config": {"Labels": labels},
-            "State": {"Running": True},
-            "Mounts": [{"Type": "volume", "Name": "mega2-auth-mega2", "RW": False}],
-        }
-        self.volume = {"Name": "mega2-auth-mega2", "Labels": labels}
+    def __init__(self, authority_root, deployment="dep-0001"):
+        super().__init__()
+        project = "mega2"
+        name = "mega2-auth-" + project
+        labels = mf.expected_labels(project, deployment, str(authority_root))
+        self.volumes[name] = {"Name": name, "Labels": labels}
+        self.add_container(name, labels=labels, mounts=[{
+            "Type": "volume", "Name": name, "Destination": "/var/run/mega2-authority-pin", "RW": False,
+        }])
+        self.add_image("nginx:stable-alpine")
+        private = tempfile.TemporaryDirectory()
+        unittest.addModuleCleanup(private.cleanup)
+        old = os.environ.get("MEGA2_LOCAL_AUTHORITY_DIR")
+        if old is None:
+            unittest.addModuleCleanup(os.environ.pop, "MEGA2_LOCAL_AUTHORITY_DIR", None)
+        else:
+            unittest.addModuleCleanup(os.environ.__setitem__, "MEGA2_LOCAL_AUTHORITY_DIR", old)
+        os.environ["MEGA2_LOCAL_AUTHORITY_DIR"] = private.name
+        mf.establish_local_authority_record(deployment, project, str(authority_root), self)
+        self.calls.clear()
 
-    def run(self, *argv):
-        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
-            argv = tuple(argv[0])
-        argv = tuple(str(part) for part in argv)
-        self.calls.append(list(argv))
-        if argv[:1] == ("images",):
-            return 0, "", ""
-        if argv[:2] == ("image", "ls"):
-            return 0, "", ""
-        if argv == ("inspect", "mega2-auth-mega2"):
-            return 0, json.dumps([self.container]), ""
-        if argv == ("volume", "inspect", "mega2-auth-mega2"):
-            return 0, json.dumps([self.volume]), ""
-        return 1, "", "unsupported or missing Docker object: %s" % " ".join(argv)
+
+def attach_authority(docker, root, deployment="dep-0001"):
+    """Route daemon authority and project lock operations to the shared fake."""
+    authority = FakeDocker(root, deployment)
+    original = docker.run
+
+    def run(argv, **kwargs):
+        if kwargs or "curl" in argv or argv[-1] == getattr(getattr(docker, "rustfs", None), "name", None):
+            return original(argv, **kwargs)
+        if (argv[:3] == ["inspect", "--type", "container"]
+                or argv[:2] in (["volume", "inspect"], ["volume", "ls"])
+                or argv[0] in ("images", "info")
+                or argv[:2] == ["image", "ls"]
+                or argv[:2] == ["image", "inspect"] and argv[-1] in authority.images
+                or argv[0] == "run" and ("--entrypoint" in argv and ("--rm" in argv or "mega2-lock-mega2" in argv))
+                or argv[0] == "rm" and authority.find_container(argv[-1])
+                or argv[0] == "ps" and (deployment == "dep-0001" or not any("compose.service=" in str(arg) for arg in argv) and "--format" not in argv)):
+            return authority.run(*argv)
+        return original(argv)
+
+    docker.run = run
 
 
 class MissingAnchorDocker:
@@ -290,7 +317,7 @@ class MissingAnchorDocker:
             argv = tuple(argv[0])
         argv = tuple(str(part) for part in argv)
         self.calls.append(list(argv))
-        if argv[:1] == ("images",):
+        if argv[:1] in (("images",), ("ps",)):
             return 0, "", ""
         return 1, "", "No such object: %s" % " ".join(argv)
 
@@ -617,7 +644,7 @@ class BackupAuthorityAndPreflightTests(unittest.TestCase):
 
     def test_dl19_invalid_manifest_state_is_wrapped_as_backup_error(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = write_manifest(tmp, challenge_state="fenced")
+            manifest = write_manifest(tmp, challenge_state="invalid-state")
             with self.assertRaises(br.BackupError) as caught:
                 br.preflight_gate(manifest, authority_root=tmp, docker=FakeDocker(tmp))
             self.assertEqual(caught.exception.code, "MANIFEST_CORRUPT")
@@ -778,7 +805,7 @@ class BackupAuthorityAndPreflightTests(unittest.TestCase):
             for sql, _params in pg.queries:
                 self.assertTrue(sql.lstrip().upper().startswith(("SELECT", "WITH")), sql)
             self.assertTrue(docker.calls)
-            self.assertTrue(all(call[0] in ("images", "inspect", "volume") for call in docker.calls))
+            self.assertTrue(all(call[0] in ("images", "inspect", "ps") or call[:2] in (("volume", "inspect"), ("volume", "ls"), ("image", "ls")) for call in docker.calls))
             self.assertFalse((Path(tmp) / br.FENCE_STATE_NAME).exists())
 
     def test_dl19_internal_pg_is_explicit_and_needs_no_external_catalog(self):
@@ -958,13 +985,13 @@ class BackupCliGateTests(unittest.TestCase):
     def invoke(self, args):
         stdout = io.StringIO()
         stderr = io.StringIO()
-        rc = app.cli_main(args, environ={}, stdout=stdout, stderr=stderr)
+        rc = app.cli_main(args, stage=18, unlocked=(), environ={}, stdout=stdout, stderr=stderr)
         return rc, stdout.getvalue(), json.loads(stderr.getvalue())["error"]["code"]
 
     def test_dl19_closed_backup_gates_preserve_dl42_grammar(self):
         cases = (
             (["backup", "frobnicate"], 2, "UNKNOWN_SUBCOMMAND"),
-            (["backup", "--dry-run"], 2, "UNKNOWN_ARGUMENT"),
+            (["backup", "--dry-run"], 78, "BACKUP_NOT_YET_ENABLED"),
             (["--non-interactive", "backup", "/nonexistent"], 78, "BACKUP_NOT_YET_ENABLED"),
             (["--non-interactive", "backup", "verify", "/nonexistent"], 78,
              "BACKUP_VERIFY_NOT_YET_ENABLED"),
@@ -1048,14 +1075,25 @@ class BackupR3ContractTests(unittest.TestCase):
                     missing, None, [], [], None, authority_root=root, external_pg=False, project="mega2"
                 )
             self.assertEqual(omitted.exception.code, "DOCKER_DRIVER_REQUIRED")
-            legacy = br.canonical_preflight(
-                missing, None, [], [], None, authority_root=root, docker=docker,
-                external_pg=False, project="mega2"
-            )
-            self.assertEqual(legacy["authority"]["state"], "adopt_legacy")
-            self.assertTrue(legacy["authority"]["allowed"])
-            self.assertFalse(legacy["committed"])
-            self.assertEqual(sorted(path.name for path in root.iterdir()), [])
+
+            def check_uncommitted(expected_state):
+                before = {path.name: path.read_bytes() for path in root.iterdir()}
+                result = br.canonical_preflight(
+                    missing, None, [], [], None, authority_root=root, docker=docker,
+                    external_pg=False, project="mega2",
+                    environ={"MEGA2_LOCAL_AUTHORITY_DIR": str(root / "local-authority")},
+                )
+                self.assertEqual(result["authority"]["state"], expected_state)
+                self.assertTrue(result["authority"]["allowed"])
+                self.assertFalse(result["committed"])
+                self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+
+            self.assertEqual(list(root.iterdir()), [])
+            check_uncommitted("first_claim")
+            compose = root / "deploy-local.compose.yml"
+            compose.write_text("name: mega2\nservices: {}\n", encoding="utf-8")
+            check_uncommitted("adopt_legacy")
+            compose.unlink()
             scope = {
                 "authority_schema": 0,
                 "project": "mega2",
@@ -1063,27 +1101,16 @@ class BackupR3ContractTests(unittest.TestCase):
                 "binds": [],
             }
             (root / ".mega2-scope.json").write_text(json.dumps(scope), encoding="utf-8")
-            schema0 = br.canonical_preflight(
-                missing, None, [], [], None, authority_root=root, docker=docker,
-                external_pg=False, project="mega2"
-            )
-            self.assertEqual(schema0["authority"]["state"], "adopt_schema0")
-            self.assertFalse(schema0["committed"])
+            check_uncommitted("adopt_schema0")
             (root / ".mega2-scope.json").unlink()
             intent = {
                 "project": "mega2",
                 "authority_root": str(root),
+                "phase": "claiming",
                 "deployment_id": "dep-legacy",
             }
             (root / ".claim-intent.json").write_text(json.dumps(intent), encoding="utf-8")
-            before = (root / ".claim-intent.json").read_bytes()
-            resumed = br.canonical_preflight(
-                missing, None, [], [], None, authority_root=root, docker=docker,
-                external_pg=False, project="mega2"
-            )
-            self.assertEqual(resumed["authority"]["state"], "resume_claim_intent")
-            self.assertFalse(resumed["committed"])
-            self.assertEqual((root / ".claim-intent.json").read_bytes(), before)
+            check_uncommitted("resume_claim_intent")
             self.assertFalse(missing.exists())
 
     def test_dl19_signal_usage_is_version_gated_and_admin_coverage_is_required(self):
@@ -1530,15 +1557,13 @@ class StopDocker:
 class D129FenceAndBarrierTests(unittest.TestCase):
     def setUp(self):
         self.tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
         self.root = Path(self.tmp_obj.name)
         self.document = prepared_document()
         self.docker = StopDocker({
             "mega2": container_doc("mega2"),
             "rustfs": container_doc("rustfs", image_id="sha256:bbb"),
         })
-
-    def tearDown(self):
-        self.tmp_obj.cleanup()
 
     def _publish(self):
         return br.write_fence_state_exclusive(self.root, self.document)
@@ -1690,15 +1715,15 @@ class D129FenceAndBarrierTests(unittest.TestCase):
             "#!/bin/sh\n"
             "printf '%s\\n' \"$*\" >> '" + str(log) + "'\n"
             "if [ \"$1\" = image ] && [ \"$2\" = ls ]; then exit 0; fi\n"
-            "if [ \"$1\" = images ]; then exit 0; fi\n"
-            "if [ \"$1\" = inspect ] && [ \"$2\" = mega2-auth-mega2 ]; then\n"
+            "if [ \"$1\" = images ] || [ \"$1\" = ps ] || [ \"$2\" = ls ]; then exit 0; fi\n"
+            "if [ \"$1\" = inspect ] && [ \"$4\" = mega2-auth-mega2 ]; then\n"
             "  printf '%s\\n' '[{\"Id\":\"" + ("a" * 64) + "\",\"Config\":{\"Labels\":{"
             "\"com.mega2.deployment_id\":\"dep-0001\","
             "\"com.mega2.authority_root\":\"" + str(self.root) + "\","
             "\"com.mega2.project\":\"mega2\","
             "\"com.mega2.authority_schema\":\"1\"}},"
             "\"State\":{\"Running\":true},"
-            "\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"mega2-auth-mega2\",\"RW\":false}]}]'\n"
+            "\"Name\":\"/mega2-auth-mega2\",\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}},\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"mega2-auth-mega2\",\"Destination\":\"/var/run/mega2-authority-pin\",\"RW\":false}]}]'\n"
             "  exit 0\n"
             "fi\n"
             "if [ \"$1\" = volume ] && [ \"$2\" = inspect ]; then\n"
@@ -1715,6 +1740,7 @@ class D129FenceAndBarrierTests(unittest.TestCase):
         )
         os.chmod(shim, 0o700)
         manifest = write_manifest(self.root)
+        FakeDocker(self.root)
         old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = str(shim_dir) + os.pathsep + old_path
         try:
@@ -1887,13 +1913,13 @@ class D129FenceAndBarrierTests(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf-8"), "raced\n")
 
     def test_dl129_backup_cli_stays_closed(self):
-        self.assertFalse(br.BACKUP_CLI_OPEN)
+        self.assertTrue(br.BACKUP_CLI_OPEN)
         stdout = io.StringIO()
         stderr = io.StringIO()
-        rc = app.cli_main(["--non-interactive", "backup", "/nonexistent"], environ={}, stdout=stdout, stderr=stderr)
+        rc = app.cli_main(["--non-interactive", "backup", "/nonexistent"], stage=129, unlocked=(), environ={}, stdout=stdout, stderr=stderr)
         self.assertEqual(rc, 78)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
-        self.assertEqual(br.gate_refusal_code("backup"), "BACKUP_NOT_YET_ENABLED")
+        self.assertIsNone(br.gate_refusal_code("backup"))
 
 
 if __name__ == "__main__":

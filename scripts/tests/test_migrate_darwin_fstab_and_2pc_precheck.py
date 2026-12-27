@@ -15,11 +15,14 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import migrator as mg
 from deploy_local.py import platform_probe as pp
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_migrate_export_preflight as export_tests
 
 MANAGED_DBS = ("mega2", "views")
 UUID = "11111111-2222-3333-4444-555555555555"
 ROOT_UUID = "99999999-8888-7777-6666-555555555555"
+
+
 
 
 class FakeHost:
@@ -296,10 +299,16 @@ class DarwinFstabAnd2PCPrecheckTests(unittest.TestCase):
             mg.class_a_precheck(manifest, system="Darwin", host=self.host_for(etc), fstab_path=str(fifo))
         self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
 
-    def test_dl109_cli_keeps_export_and_unfreeze_closed(self):
+    def test_dl109_cli_export_and_unfreeze_are_open_post_127(self):
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRILL_CONSISTENT_SOURCE_REQUIRED")
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_DRIVERS_REQUIRED")
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
         with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
             err = io.StringIO()
             self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
@@ -307,30 +316,33 @@ class DarwinFstabAnd2PCPrecheckTests(unittest.TestCase):
 
 
 class MigrateCliEntryTests(unittest.TestCase):
-    """GC-06: the real installer keeps both intents and unfreeze closed."""
+    """GC-06: the real installer routes both intents and unfreeze to their open refusals."""
 
     def test_dl109_deploy_local_migrate_export_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        env = export_tests.isolated_cli_env(self)
         proc = subprocess.run(
             [str(script), "--non-interactive", "migrate", "export", "--intent=cutover"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
         drill = subprocess.run(
             [str(script), "--non-interactive", "migrate", "export", "--intent=drill"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=env,
         )
         self.assertEqual(drill.returncode, 2)
         self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
 
     def test_dl109_deploy_local_migrate_unfreeze_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         proc = subprocess.run(
             [str(script), "--non-interactive", "migrate", "unfreeze"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, env=export_tests.isolated_cli_env(self),
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)

@@ -680,7 +680,7 @@ class PinningTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(usage.returncode, 2)
-        self.assertIn("manifest deploy|start|rebuild", usage.stderr)
+        self.assertIn("usage: deploy-local.sh deploy|start|rebuild --authority-root", usage.stderr)
 
     def test_dl87_should_downgrade_rejects_unpinned_extra_service(self):
         pinned = {
@@ -1245,6 +1245,12 @@ if args and args[0] == "inspect":
         sys.exit(0)
     sys.stderr.write(("No such container: " if typed else "No such object: ") + ref + "\n")
     sys.exit(1)
+if args[:3] == ["volume", "ls", "--filter"] and args[4:] == ["--format", "{{.Name}}"]:
+    label, value = args[3].removeprefix("label=").split("=", 1)
+    for name, volume in state.get("volumes", {}).items():
+        if (volume.get("Labels") or {}).get(label) == value:
+            print(name)
+    sys.exit(0)
 if args[:2] == ["volume", "inspect"]:
     volume = state.get("volumes", {}).get(args[2])
     if volume is None:

@@ -332,7 +332,10 @@ class PostDeployHookTests(unittest.TestCase):
             path = manifest.manifest_path(root)
 
             def failing(directory):
-                raise OSError("parent directory sync failed")
+                # Let the pre-replace intent reach disk before failing the manifest sync.
+                if (manifest.load_manifest(path).get("tests") or {}).get("run_id") == "dltest-sync":
+                    raise OSError("parent directory sync failed")
+                manifest.fsync_dir(directory)
 
             with self.assertRaises(manifest.AuthorityError) as raised:
                 manifest.write_postdeploy_result(

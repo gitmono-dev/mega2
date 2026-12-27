@@ -769,11 +769,10 @@ class ProfileDriftTests(unittest.TestCase):
         self.registry.digests[("genedna/mega2", "v2")] = new_digest
         new_id = self.docker.add_image("genedna/mega2@sha256:" + new_digest)
         refs = dict(self.image_refs, mega2="genedna/mega2:v2")
-        calls = {"n": 0}
 
         def fail_manifest(path):
-            calls["n"] += 1
-            if calls["n"] >= 4:
+            published = manifest.load_manifest(manifest.manifest_path(self.root))
+            if published["pinned_images"]["mega2"]["image_ref"] == refs["mega2"]:
                 raise OSError("dir sync pending")
 
         with self.assertRaises(manifest.AuthorityError) as caught:
@@ -1413,6 +1412,12 @@ if args and args[0] == "inspect":
         sys.exit(0)
     sys.stderr.write(("No such container: " if typed else "No such object: ") + ref + "\n")
     sys.exit(1)
+if args[:3] == ["volume", "ls", "--filter"] and args[4:] == ["--format", "{{.Name}}"]:
+    label, value = args[3].removeprefix("label=").split("=", 1)
+    for name, volume in state.get("volumes", {}).items():
+        if (volume.get("Labels") or {}).get(label) == value:
+            print(name)
+    sys.exit(0)
 if args[:2] == ["volume", "inspect"]:
     volume = state.get("volumes", {}).get(args[2])
     if volume is None:

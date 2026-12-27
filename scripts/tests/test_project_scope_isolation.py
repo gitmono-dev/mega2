@@ -191,6 +191,20 @@ sys.exit(0)
     return log_path
 
 
+# These shell fixtures use a recording Docker CLI and no live deployment.
+# Check the post-deploy adapter's project and event destinations at its
+# process boundary, alongside the existing engine and resource doubles.
+_SCOPE_RUNTIME = (
+    'make_tmp; dl_ensure_modules; tui_init; '
+    'dl_test() { [[ "$#" == 5 && "$1" == --post-deploy && "$2" == --state-dir '
+    '&& "$3" == "$AUTHORITY_ROOT" && "$4" == --events '
+    '&& "$5" == "$AUTHORITY_ROOT/.post-deploy-events.ndjson" '
+    '&& -f "$AUTHORITY_ROOT/scope-labels.yml" '
+    '&& ( -z "$VOL_DIR_POSTGRES$VOL_DIR_REDIS$VOL_DIR_RUSTFS$VOL_DIR_MEGA2" '
+    '|| -f "$AUTHORITY_ROOT/.mega2-scope.json" ) ]]; }; '
+)
+
+
 class ScopeTests(unittest.TestCase):
     def test_dl06_opens_secrets_only_after_project_resolution(self):
         opened = []
@@ -3527,7 +3541,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=wipefail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3564,7 +3578,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=regfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3600,7 +3614,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=longleaffail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3644,7 +3658,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=overmarkerfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3682,7 +3696,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=dangfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3719,7 +3733,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=loopfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3763,7 +3777,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=chainfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3812,7 +3826,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$8"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3854,7 +3868,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=dlfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; FINAL_COMPOSE_FILE="$7"; DOWNLOADED_COMPOSE=1; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3900,7 +3914,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=urlover; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; FINAL_COMPOSE_FILE="$7"; DOWNLOADED_COMPOSE=1; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3937,7 +3951,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=casewipe; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -3979,7 +3993,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=forbfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4018,7 +4032,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'remove_our_gateway() { echo "UNEXPECTED_GW_REMOVAL" >&2; return 99; }; '
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=finfail; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
@@ -4056,7 +4070,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=orbwipe; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4097,7 +4111,7 @@ class ScopeTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=nested; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4158,7 +4172,7 @@ class ScopeTests(unittest.TestCase):
                         [
                             _bash(),
                             "-c",
-                            'set -euo pipefail; exec 4>&2; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                            'set -euo pipefail; exec 4>&2; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                             'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=teamok; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                             'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                             'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4200,7 +4214,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$8"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4250,7 +4264,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=dlok; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; FINAL_COMPOSE_FILE="$8"; DOWNLOADED_COMPOSE=1; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=storage; ACCESS=local; '
@@ -4435,6 +4449,10 @@ class ScopeTests(unittest.TestCase):
 
             nobin = root / "nobin"
             nobin.mkdir()
+            # Loading the bundled authority wrappers requires sed. Only Docker
+            # availability should differ between the two probe environments.
+            for directory in (nobin, ok_dir):
+                (directory / "sed").symlink_to("/usr/bin/sed")
             absent = subprocess.run(
                 [_bash(), "-c", 'source "$1"; dl06_orb_dns_probe', "bash", str(SCRIPT)],
                 env=_env(HOME=str(root), TMPDIR=str(tmp_work), PATH=str(nobin), PLATFORM="macos", PROJECT="team"),
@@ -4539,7 +4557,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$8"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=linux; HOST_OS=linux; MODE=storage; ACCESS=local; '
@@ -4773,7 +4791,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$8"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=linux; HOST_OS=linux; MODE=storage; ACCESS=local; '
@@ -5064,7 +5082,7 @@ class ScopeTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; ' + _SCOPE_RUNTIME +
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$8"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=linux; HOST_OS=linux; MODE=storage; ACCESS=local; '

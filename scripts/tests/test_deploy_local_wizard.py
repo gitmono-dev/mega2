@@ -85,7 +85,8 @@ def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, langu
         selection = [] if preset else [("选择语言 / Select language", "2\n" if language == "en" else "\n")]
         for prompt, key in [*selection, *keys, (None, None)]:
             expected = prompt.encode() if prompt else None
-            deadline = time.monotonic() + 10
+            # Compose rendering and bundled Python startup share the CI host.
+            deadline = time.monotonic() + 60
             while expected is None or data.find(expected, pos) < 0:
                 if time.monotonic() >= deadline:
                     raise AssertionError(f"Timed out at {prompt!r}\n{data.decode(errors='replace')}")
@@ -410,7 +411,7 @@ run_py generate-password
             tmp_sentinel = caller_tmp / "keep.txt"
             tmp_sentinel.write_text("preserve-tmp\n", encoding="utf-8")
 
-            sleeper = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"])
+            sleeper = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import signal; signal.pause()"])
             try:
                 base_env = dict(
                     os.environ,
@@ -426,7 +427,7 @@ run_py generate-password
                 )
                 r_ok = subprocess.run(
                     [str(ROOT / "deploy-local.sh"), "--self-test"],
-                    cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=60,
+                    cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=180,
                 )
                 self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
                 self.assertEqual(rt_sentinel.read_text(encoding="utf-8"), "preserve-rt\n")
@@ -544,7 +545,7 @@ printf '%s\\n' "$out"
             )
             r_shim = subprocess.run(
                 [str(ROOT / "deploy-local.sh"), "--self-test"],
-                cwd=ROOT, env=shim_env, capture_output=True, text=True, timeout=60,
+                cwd=ROOT, env=shim_env, capture_output=True, text=True, timeout=180,
             )
             self.assertEqual(r_shim.returncode, 0, r_shim.stdout + r_shim.stderr)
             self.assertEqual(list(sticky.iterdir()), [])

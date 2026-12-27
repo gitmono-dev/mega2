@@ -14,9 +14,23 @@ dl_manifest() {
   python3 -I -B "$script" "$@"
 }
 
+dl_default_project() {
+  local script
+  if declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return 1
+  fi
+  script=$(dl15_manifest_py) || return 1
+  python3 -I -B -c 'import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
+from deploy_local.py.manifest import default_project
+print(default_project())' "$script"
+}
+
 dl_authority_root() {
   local deploy_dir="${DEPLOY_DIR:-${MEGA2_DEPLOY_DIR:-$HOME/.mega2}}"
-  local project="${1:-$(dl_default_project)}"
+  local project="${1:-}"
+  if [[ -z "$project" ]]; then project=$(dl_default_project) || return 1; fi
   printf '%s/secrets/%s\n' "${deploy_dir%/}" "$project"
 }
 
@@ -69,6 +83,9 @@ dl15_precheck_write() {
   fi
   if _dl15_truthy "${MEGA2_TLS_DRY_RUN:-}" || _dl15_truthy "${DL45_DRY_RUN:-}"; then
     return 0
+  fi
+  if declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return 1
   fi
   root=$(dl_authority_root "$project")
   script=$(dl15_manifest_py) || {
@@ -478,8 +495,7 @@ fi
 
 # Operations adapters: post-deploy test matrices.
 # `deploy-local.sh test` re-enters this file sourced (DL_SH40_DISPATCH=1)
-# and dl_test_public runs the read-only runner. Other test modes stay on the
-# app.py gate, including reversible-write.
+# and dl_test_public runs the read-only runner. Reversible writes use the cleanup adapter.
 
 dl_ops_module() {
   local module="$1" py="" here
@@ -564,9 +580,8 @@ dl_test_arm_cleanup() {
   trap 'dl_ops_cleanup_pending "$DL_TEST_CLEANUP_ROOT" TERM || true; if declare -F cleanup_tmp >/dev/null 2>&1; then cleanup_tmp; fi; exit 143' TERM
 }
 
-# dl_test_reversible: opt-in reversible-write entry. The public CLI stays closed
-# with REVERSIBLE_WRITE_NOT_YET_ENABLED. The adapter sets DL_REVERSIBLE_ADAPTER
-# so the runner executes. The post-deploy hook never selects this mode.
+# Arm signal cleanup for explicit reversible writes. The bundled CLI
+# still checks the lifecycle gate before invoking the registered runner.
 dl_test_reversible() {
   local arg has_mode=0 dry=0 config=""
   local prev=""
@@ -600,7 +615,10 @@ print(targets.get("intent_root") or "")' "$config")
     fi
     dl_test_arm_cleanup "$DL_TEST_INTENT_ROOT"
   fi
-  if [[ "$has_mode" -eq 1 ]]; then
+  if declare -F run_py >/dev/null 2>&1; then
+    [[ "$has_mode" -eq 1 ]] || set -- --mode=reversible-write "$@"
+    run_py cli test "$@"
+  elif [[ "$has_mode" -eq 1 ]]; then
     DL_REVERSIBLE_ADAPTER=1 dl_ops_module test_runner "$@"
   else
     DL_REVERSIBLE_ADAPTER=1 dl_ops_module test_runner --mode=reversible-write "$@"
@@ -617,7 +635,7 @@ dl_test_reversible_keep_data() {
 dl_test_matrix() { dl_test --dry-run --json "$@"; }
 
 # Public `test` entry. Omitted mode and read-only run the in-set runner.
-# Every other mode, including reversible-write, stays on the app.py gate.
+# Reversible writes use the cleanup adapter. Other modes use the app.py gate.
 dl_test_public() {
   local mode="" seen=0 index=0 token
   local -a args=()
@@ -665,15 +683,13 @@ dl_test_public() {
     dl_test "${args[@]:1}"
     return $?
   fi
+  if [[ "$mode" == "reversible-write" ]]; then
+    dl_test_reversible "${args[@]:1}"
+    return $?
+  fi
   if declare -F run_py >/dev/null 2>&1; then
     run_py cli "${args[@]}"
     return $?
-  fi
-  # Standalone execution has no bundled app.py package path. Keep the same
-  # gates without importing deploy_local as a bare script.
-  if [[ "$mode" == "reversible-write" ]]; then
-    printf '%s\n' '{"error":{"code":"REVERSIBLE_WRITE_NOT_YET_ENABLED","message":"The route is locked pending its designated safety closure."}}' >&2
-    return 78
   fi
   if [[ "$mode" == "full-disposable" ]]; then
     printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The requested test mode is not yet registered."}}' >&2

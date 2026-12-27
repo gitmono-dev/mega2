@@ -131,10 +131,12 @@ class D95DrillLedgerTests(unittest.TestCase):
             pg.query.return_value = [(1, "pending", None, 0, None, 0)]
             base = {"archive": str(archive), "passphrase": PASSPHRASE, "work_root": str(root / "work"),
                     "runs_root": str(runs), "kdf_iters": KDF_ITERS, "expected_generation": 3,
-                    "pg": pg, "start_outbox_worker": lambda compose: {"worker": "outbox_worker", "started": True, "cycles": 1}}
+                    "pg": pg}
             retained = mg.run_drill_import_with_ledger({"archive": str(archive), "drill_policy": "retain"},
                                                        drivers=dict(base, run_id="drill-0006"))
             self.assertTrue(retained["ledger"]["retained"])
+            sentinel_reads = [c for c in pg.query.call_args_list if c.args and c.args[0] == mg.OUTBOX_SENTINEL_SQL]
+            self.assertGreaterEqual(len(sentinel_reads), 3)
             self.assertTrue(Path(retained["workspace"]).is_dir())
             self.assertTrue((runs / "drill-0006.json").is_file())
             destroyed = mg.run_drill_import_with_ledger({"archive": str(archive), "drill_policy": "destroy"},
@@ -178,8 +180,7 @@ class D95DrillLedgerTests(unittest.TestCase):
                 {"archive": str(archive), "drill_policy": "destroy"},
                 drivers={"passphrase": PASSPHRASE, "work_root": str(root / "work"),
                          "runs_root": str(runs), "run_id": "drill-0009", "expected_generation": 3,
-                         "pg": mock.Mock(**{"query.return_value": [(1, "pending", None, 0, None, 0)]}),
-                         "start_outbox_worker": lambda compose: {"worker": "outbox_worker", "started": True, "cycles": 1}},
+                         "pg": mock.Mock(**{"query.return_value": [(1, "pending", None, 0, None, 0)]})},
             )
             self.assertFalse(result["ledger"]["retained"])
             self.assertFalse(Path(result["workspace"]).exists())
@@ -247,8 +248,9 @@ class D95DrillLedgerTests(unittest.TestCase):
             ], out=out, err=err, drivers={
                 "work_root": str(root / "work"), "runs_root": str(root / "runs"), "run_id": "cli-drill",
                 "expected_generation": 3, "pg": pg,
-                "start_outbox_worker": lambda compose: {"worker": "outbox_worker", "started": True, "cycles": 1},
             })
             self.assertEqual(code, 0, err.getvalue())
             self.assertTrue(json.loads(out.getvalue())["ok"])
+            sentinel_reads = [c for c in pg.query.call_args_list if c.args and c.args[0] == mg.OUTBOX_SENTINEL_SQL]
+            self.assertGreaterEqual(len(sentinel_reads), 3)
             self.assertTrue((root / "runs" / "cli-drill.json").is_file())

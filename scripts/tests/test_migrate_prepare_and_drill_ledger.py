@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -18,6 +19,80 @@ PASSPHRASE = b"drill-passphrase"
 KDF_ITERS = 600000
 MASTER_SALT = b"m" * 16
 ENC_SALT = b"e" * 8
+
+
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
 
 
 def tar_bytes(files, *, raw_members=()):
@@ -61,6 +136,22 @@ def write_manifest(root, **overrides):
     path.write_text(json.dumps(document), encoding="utf-8")
     os.chmod(path, 0o600)
     return path
+
+
+
+
+SYSTEM_ID = "7300000000000000001"
+
+
+PINNED_IMAGE = "mega2@sha256:" + ("ab" * 32)
+
+
+def clean_drivers(root, **overrides):
+    """A driver set bound to one clean manifest inside `root`."""
+    manifest = write_manifest(root)
+    drivers = {"passphrase": PASSPHRASE, "manifest_path": str(manifest)}
+    drivers.update(overrides)
+    return drivers
 
 
 class D34DrillUnpackTests(unittest.TestCase):
@@ -117,11 +208,12 @@ class D34DrillUnpackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frozen = write_manifest(root, challenge_state="cutover-frozen")
+            docker = provision_write_authority(self, root, "dep-0001")
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.migrate_import_drill_authority(frozen)
+                mg.migrate_import_drill_authority(frozen, docker=docker)
             self.assertEqual(caught.exception.code, "AUTHORITY_STATE_BLOCKED")
             clean = write_manifest(root, challenge_state="clean")
-            info = mg.migrate_import_drill_authority(clean)
+            info = mg.migrate_import_drill_authority(clean, docker=docker)
             self.assertTrue(info["allowed"])
             self.assertEqual(info["op"], "migrate_import_drill")
 
@@ -155,8 +247,16 @@ class D34DrillUnpackTests(unittest.TestCase):
 
     def test_dl34_pinned_pull_never_rebind_is_refused(self):
         members = ["payload/pg-physical-identity.json"]
+
+        class RefusingDriver:
+            """The pinned image refuses the physical rebind with a documented refusal code."""
+
+            def run(self, *argv):
+                return mg.DRILL_REBIND_REFUSAL_CODES[0], "", "rebind refused"
+
         with self.assertRaises(mg.MigrateError) as caught:
-            mg.assert_target_rebind_refused(members=members, target_server_address="10.0.0.9", image="mega2:pinned")
+            mg.assert_target_rebind_refused(members=members, target_server_address="10.0.0.9", image=PINNED_IMAGE,
+                                            docker=RefusingDriver(), archive_identity="ab" * 32)
         self.assertEqual(caught.exception.code, "DRILL_TARGET_REBIND_REFUSED")
         with self.assertRaises(mg.MigrateError) as caught:
             mg.assert_target_rebind_refused(members=members, target_server_address="10.0.0.9",
@@ -175,17 +275,25 @@ class D34DrillUnpackTests(unittest.TestCase):
         exposed["services"]["mega2-verify-clone"]["ports"] = ["8080:8080"]
         self.assertFalse(mg.verify_clone_is_isolated(exposed))
 
-    def test_dl34_drill_import_cli_stays_closed(self):
+    def test_dl34_drill_import_cli_is_open_post_127(self):
+        self.assertIs(mg.MIGRATE_DRILL_CLI_OPEN, True)
         out, err = io.StringIO(), io.StringIO()
         code = mg.migrate_cli(["import", "--intent=drill", "/nonexistent"], out=out, err=err)
         self.assertEqual(code, 2)
         observed = json.loads(err.getvalue())["error"]["code"]
-        if mg.MIGRATE_DRILL_CLI_OPEN:
-            self.assertEqual(observed, "DRILL_ARCHIVE_REQUIRED")
-        else:
-            self.assertEqual(observed, "MIGRATE_DRILL_NOT_YET_ENABLED")
-        self.assertTrue(mg.migrate_gate_state()["migrate unfreeze"])
-        self.assertFalse(mg.migrate_gate_state()["migrate export"])
+        self.assertEqual(observed, "DRILL_ARCHIVE_REQUIRED")
+        self.assertNotIn("MIGRATE_DRILL_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_DRILL_CLI_OPEN", False):
+            closed_err = io.StringIO()
+            code = mg.migrate_cli(["import", "--intent=drill", "/nonexistent"], out=out, err=closed_err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], "MIGRATE_DRILL_NOT_YET_ENABLED")
+            self.assertFalse(mg.migrate_gate_state()["migrate import drill"])
+        state = mg.migrate_gate_state()
+        self.assertTrue(state["migrate unfreeze"])
+        self.assertTrue(state["migrate export"])
+        self.assertTrue(state["migrate import drill"])
         with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
             err = io.StringIO()
             code = mg.migrate_cli(["unfreeze"], out=out, err=err)
@@ -232,13 +340,14 @@ class D34DrillUnpackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frozen = write_manifest(root, challenge_state="cutover-frozen")
+            docker = provision_write_authority(self, root, "dep-0001")
             archive = root / "drill.tar"
             mg.write_bundle_archive(archive, seal_drill(tar_bytes({"payload/data.txt": "x"})))
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.run_drill_import(
                     {"archive": str(archive)},
                     drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-fence",
-                             "manifest_path": str(frozen)},
+                             "manifest_path": str(frozen), "docker": docker},
                 )
             self.assertEqual(caught.exception.code, "AUTHORITY_STATE_BLOCKED")
             self.assertEqual(list(root.glob("mega2-drill-workspace-*")), [])
@@ -282,11 +391,13 @@ class D34DrillUnpackTests(unittest.TestCase):
             frozen = root / "mega2" / "secrets" / "mega2"
             frozen.mkdir(parents=True)
             path = write_manifest(frozen, challenge_state="cutover-frozen")
+            docker = provision_write_authority(self, frozen, "dep-0001")
             archive = root / "drill.tar"
             mg.write_bundle_archive(archive, seal_drill(tar_bytes({"payload/data.txt": "x"})))
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root), "MEGA2_DEPLOY_DIR": "", "HOME": str(root / "empty")}, clear=False):
                 with self.assertRaises(mg.MigrateError) as caught:
-                    mg.run_drill_import({"archive": str(archive)}, drivers={"passphrase": PASSPHRASE, "work_root": root, "run_id": "run-xdg"})
+                    mg.run_drill_import({"archive": str(archive)}, drivers={"passphrase": PASSPHRASE, "work_root": root, "run_id": "run-xdg",
+                                                                            "docker": docker})
             self.assertEqual(caught.exception.code, "AUTHORITY_STATE_BLOCKED")
             self.assertTrue(path.exists())
 
@@ -298,13 +409,28 @@ class D34DrillUnpackTests(unittest.TestCase):
                 calls.append(tuple(str(item) for item in argv))
                 return 1, "", "rebind refused"
 
+        pinned = "mega2/mega2@sha256:" + "d" * 64
+        identity = "ab" * 32
         with self.assertRaises(mg.MigrateError):
             mg.assert_target_rebind_refused(
                 members=["payload/pg-physical-identity.json"],
-                target_server_address="10.0.0.9", image="mega2:pinned", docker=Driver(),
+                target_server_address="10.0.0.9", image=pinned, docker=Driver(),
+                archive_identity=identity,
             )
-        self.assertEqual(calls[0][:4], ("run", "--pull", "never", "--network"))
-        self.assertEqual(calls[0][-1], "10.0.0.9")
+        # The probe runs the pinned image offline and binds the archive identity.
+        self.assertEqual(calls[0][:6], ("run", "--rm", "--pull", "never", "--network", "none"))
+        self.assertIn(pinned, calls[0])
+        address = calls[0].index("--target-server-address")
+        self.assertEqual(calls[0][address + 1], "10.0.0.9")
+        self.assertEqual(calls[0][-2:], ("--expected-identity-json", identity))
+        with self.assertRaises(mg.MigrateError) as unpinned:
+            mg.assert_target_rebind_refused(
+                members=["payload/pg-physical-identity.json"],
+                target_server_address="10.0.0.9", image="mega2:pinned", docker=Driver(),
+                archive_identity=identity,
+            )
+        self.assertEqual(unpinned.exception.code, "DRILL_IMAGE_PIN_REQUIRED")
+        self.assertEqual(len(calls), 1)
         compose = mg.verify_clone_compose("mega2", image="mega2:verify-clone")
         missing_network = json.loads(json.dumps(compose))
         del missing_network["services"]["mega2-verify-clone"]["networks"]
@@ -465,31 +591,42 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "VERIFY_CLONE_OUTBOX_CYCLE_UNPROVEN")
             self.assertTrue(zero["stopped"])
 
-    def test_dl149_cutover_clis_stay_not_yet_enabled(self):
+    def test_dl149_cutover_clis_are_open_post_127(self):
         expectations = (
-            (["import", "--intent=drill", "/nonexistent"], "MIGRATE_DRILL_NOT_YET_ENABLED",
-             mg.MIGRATE_DRILL_CLI_OPEN, "DRILL_ARCHIVE_REQUIRED"),
-            (["import", "--intent=cutover", "/nonexistent"], "MIGRATE_CUTOVER_NOT_YET_ENABLED",
-             mg.MIGRATE_CUTOVER_CLI_OPEN, "CUTOVER_BUNDLE_REQUIRED"),
-            (["prepare-target"], "MIGRATE_TARGET_NOT_YET_ENABLED",
-             mg.MIGRATE_TARGET_CLI_OPEN, "SOURCE_GRANT_KEY_REQUIRED"),
-            (["revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED",
-             mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN, "REVOKE_TARGET_REQUIRED"),
-            (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED", mg.MIGRATE_CUTOVER_CLI_OPEN, None),
-            (["authorize-cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED",
-             mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN, "CUTOVER_GRANT_REQUIRED"),
+            (["import", "--intent=drill", "/nonexistent"], "MIGRATE_DRILL_CLI_OPEN",
+             "DRILL_ARCHIVE_REQUIRED", "MIGRATE_DRILL_NOT_YET_ENABLED"),
+            (["import", "--intent=cutover", "/nonexistent"], "MIGRATE_CUTOVER_CLI_OPEN",
+             "CUTOVER_BUNDLE_REQUIRED", "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+            (["prepare-target"], "MIGRATE_TARGET_CLI_OPEN",
+             "SOURCE_GRANT_KEY_REQUIRED", "MIGRATE_TARGET_NOT_YET_ENABLED"),
+            (["revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_CLI_OPEN",
+             "REVOKE_TARGET_REQUIRED", "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"),
+            (["authorize-cutover"], "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN",
+             "CUTOVER_GRANT_REQUIRED", "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
         )
-        for argv, closed, gate_open, opened in expectations:
-            out, err = io.StringIO(), io.StringIO()
-            self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
-            observed = json.loads(err.getvalue())["error"]["code"]
-            if gate_open:
-                if opened is None:
-                    self.assertNotEqual(observed, closed)
-                else:
-                    self.assertEqual(observed, opened)
-            else:
-                self.assertEqual(observed, closed)
+        with tempfile.TemporaryDirectory() as tmp:
+            private = {
+                "HOME": str(Path(tmp) / "home"),
+                "MEGA2_DEPLOY_DIR": str(Path(tmp) / "deploy"),
+                "XDG_CONFIG_HOME": str(Path(tmp) / "xdg"),
+            }
+            with mock.patch.dict(os.environ, private):
+                for argv, flag, opened, closed in expectations:
+                    self.assertIs(getattr(mg, flag), True, flag)
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2, argv)
+                    self.assertEqual(json.loads(err.getvalue())["error"]["code"], opened, argv)
+                    self.assertNotIn(closed, err.getvalue(), argv)
+                    self.assertEqual(out.getvalue(), "", argv)
+                    with mock.patch.object(mg, flag, False):
+                        closed_err = io.StringIO()
+                        self.assertEqual(mg.migrate_cli(argv, out=io.StringIO(), err=closed_err), 2, argv)
+                    self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], closed, argv)
+                unwired = io.StringIO()
+                self.assertEqual(mg.migrate_cli(["cutover"], out=io.StringIO(), err=unwired), 2)
+                self.assertEqual(json.loads(unwired.getvalue())["error"]["code"], "MIGRATE_ENTRY_UNWIRED")
+                self.assertFalse(mg.migrate_gate_state()["migrate cutover"])
+            self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), [])
 
     def test_dl149_cross_generation_archive_refuses_archive_generation_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -553,6 +690,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = write_manifest(root, generation=4, challenge_state="clean")
+            docker = provision_write_authority(self, root, "dep-0001")
             archive = root / "drill.tar"
             mg.write_bundle_archive(archive, seal_drill(
                 tar_bytes({"payload/var/lib/mega2/data.txt": "payload"}), generation=3))
@@ -561,7 +699,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
                 mg.run_drill_import(
                     {"archive": str(archive)},
                     drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-gen",
-                             "manifest_path": str(manifest), "target_root": str(target)},
+                             "manifest_path": str(manifest), "target_root": str(target), "docker": docker},
                 )
             self.assertEqual(caught.exception.code, "ARCHIVE_GENERATION_MISMATCH")
             self.assertEqual(list(root.glob("mega2-drill-workspace-*")), [])
@@ -575,7 +713,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
                     {"archive": str(archive)},
                     drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-conflict",
                              "manifest_path": str(manifest), "expected_generation": 3,
-                             "target_root": str(target)},
+                             "target_root": str(target), "docker": docker},
                 )
             self.assertEqual(conflict.exception.code, "ARCHIVE_GENERATION_MISMATCH")
             self.assertFalse(target.exists())
@@ -720,3 +858,43 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertTrue(sibling.is_file())
 
+
+
+class IdentityPg:
+    """Answers the identity catalogs and the managed prepared-transaction count."""
+
+    def __init__(self, managed_dbs=("mega2",)):
+        self.managed_dbs = list(managed_dbs)
+        self.queries = []
+
+    def query(self, sql, params=()):
+        self.queries.append((sql, tuple(params)))
+        if "pg_control_system" in sql:
+            return [{"system_identifier": SYSTEM_ID}]
+        if "storage_route_metadata_family" in sql:
+            return [{"datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1}]
+        if "pg_prepared_xacts" in sql:
+            return []
+        return []
+
+
+class Sentinel:
+    def __init__(self, value="W"):
+        self.value = value
+
+    def digest(self):
+        return self.value
+
+
+class Driver:
+    """Recording docker driver with a configurable exit code."""
+
+    def __init__(self, rc=22, out="", err="PG_IDENTITY_METADATA_MISMATCH"):
+        self.rc = rc
+        self.out = out
+        self.err = err
+        self.calls = []
+
+    def run(self, *argv):
+        self.calls.append(tuple(str(item) for item in argv))
+        return self.rc, self.out, self.err

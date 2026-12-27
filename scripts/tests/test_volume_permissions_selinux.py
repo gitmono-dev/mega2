@@ -10,7 +10,11 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _engine_snapshot import engine_snapshot_exports
+if __package__:
+    from ._engine_snapshot import engine_snapshot_exports
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _engine_snapshot import engine_snapshot_exports
 from deploy_local.py import compose_gen
 from deploy_local.py import options_schema as schema
 from deploy_local.py import platform_probe as p
@@ -551,6 +555,10 @@ dl_credentials() {{
 start_gateway() {{ :; }}
 check_health() {{ :; }}
 print_install_summary() {{ :; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
             env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",
@@ -1264,6 +1272,10 @@ dl_credentials() {{ return 0; }}
 start_gateway() {{ echo STARTED; }}
 check_health() {{ :; }}
 print_install_summary() {{ :; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
             env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",
@@ -1450,6 +1462,10 @@ dl_credentials() {{
 start_gateway() {{ :; }}
 check_health() {{ :; }}
 print_install_summary() {{ :; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
             env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",

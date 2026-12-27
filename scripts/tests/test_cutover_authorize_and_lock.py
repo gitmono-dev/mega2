@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +56,10 @@ def write_cold_proof(root, *, freeze_seq=2, tx_id="freeze-tx-1", project="mega2"
     )
     document["stage"] = "stage2"
     document["stage2"] = {"complete": True, "detail": {"redis": True, "rustfs": True}}
+    # Export stamps the fence identity; the settled residual-fence check only
+    # treats a pre-freeze record as owned when op/project/authority_root match.
+    document["op"] = "migrate_export"
+    document["authority_root"] = str(root)
     mg.write_pre_freeze_state(root, document)
     proof = {
         "schema": mg.STORAGE_FENCE_SCHEMA,
@@ -138,39 +144,134 @@ def disk_snapshot(root):
 
 
 class MissingAnchorDocker:
+    """A reachable daemon with clean listings but no mega2-auth anchors."""
+
     def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
         return 1, "", "No such object"
 
 
-class AnchorDocker:
-    def __init__(self, root, deployment_id="dep-0001", project="mega2"):
-        self.root = str(root)
-        self.deployment_id = deployment_id
-        self.project = project
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
 
-    def run(self, *args):
-        if args and args[0] == "inspect" and len(args) > 1 and args[1] == "mega2-auth-" + self.project:
-            labels = {
-                "com.mega2.deployment_id": self.deployment_id,
-                "com.mega2.authority_root": self.root,
-                "com.mega2.project": self.project,
-                "com.mega2.authority_schema": "1",
-            }
-            payload = [{
-                "Config": {"Labels": labels},
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
                 "State": {"Running": True},
-                "Mounts": [{"Type": "volume", "Name": "mega2-auth-" + self.project, "RW": False}],
-            }]
-            return 0, json.dumps(payload), ""
-        if len(args) >= 2 and args[0] == "volume" and args[1] == "inspect":
-            labels = {
-                "com.mega2.deployment_id": self.deployment_id,
-                "com.mega2.authority_root": self.root,
-                "com.mega2.project": self.project,
-                "com.mega2.authority_schema": "1",
-            }
-            return 0, json.dumps([{"Labels": labels}]), ""
-        return 1, "", "No such object"
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
+
+_FAKE_ANCHOR_DOCKER = r'''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+spec = json.loads(open(os.environ["MEGA2_FAKE_ANCHOR_SPEC"], encoding="utf-8").read())
+name = spec["name"]
+with open(spec["log"], "a", encoding="utf-8") as log:
+    log.write(" ".join(argv) + "\n")
+if argv[:1] == ["inspect"] and argv[-1:] == [name]:
+    print(json.dumps([{
+        "Id": "a" * 64,
+        "Config": {"Labels": spec["labels"]},
+        "State": {"Running": True},
+        "HostConfig": {"RestartPolicy": {"Name": "always"}},
+        "Mounts": [{"Type": "volume", "Name": name, "Destination": spec["pin"], "RW": False}],
+    }]))
+    raise SystemExit(0)
+if argv[:2] == ["volume", "inspect"] and argv[-1:] == [name]:
+    print(json.dumps([{"Name": name, "Labels": spec["labels"]}]))
+    raise SystemExit(0)
+if argv[:1] in (["images"], ["ps"]) or argv[:2] in (["image", "ls"], ["container", "ls"], ["volume", "ls"]):
+    raise SystemExit(0)
+sys.stderr.write("Error: No such object: %s\n" % (argv[-1] if argv else ""))
+raise SystemExit(1)
+'''
+
+
+def install_fake_anchor_docker(bindir, authority_root, deployment_id="dep-0001", project="mega2"):
+    """A `docker` executable for subprocess paths: label-anchored, never the host daemon."""
+    bindir = Path(bindir)
+    bindir.mkdir(parents=True, exist_ok=True)
+    spec = bindir / "anchor-spec.json"
+    spec.write_text(json.dumps({
+        "name": mf.AUTH_NAME_PREFIX + project,
+        "labels": mf.expected_labels(project, deployment_id, str(authority_root)),
+        "pin": mf.PIN_MOUNT_TARGET,
+        "log": str(bindir / "docker-calls.log"),
+    }), encoding="utf-8")
+    script = bindir / "docker"
+    script.write_text(_FAKE_ANCHOR_DOCKER, encoding="utf-8")
+    os.chmod(script, 0o755)
+    return {"bindir": str(bindir), "spec": str(spec), "log": bindir / "docker-calls.log"}
+
+
+def AnchorDocker(root, deployment_id="dep-0001", project="mega2", inner=None):
+    """Label-anchored evidence for `root` (the test's local record must exist)."""
+    return AnchoredAuthorityDocker(root, deployment_id, project=project, inner=inner)
 
 
 class D36AuthorizeTests(unittest.TestCase):
@@ -181,6 +282,7 @@ class D36AuthorizeTests(unittest.TestCase):
         self.authority = self.root / "authority"
         self.manifest = write_frozen_manifest(self.authority)
         write_cold_proof(self.authority)
+        self.docker = provision_write_authority(self, self.authority, "dep-0001")
         self.fields = payload_fields()
         self.lock_env = {
             "HOME": str(self.root / "home"),
@@ -211,24 +313,29 @@ class D36AuthorizeTests(unittest.TestCase):
         before = disk_snapshot(self.authority)
         info = mf.inspect_local_write_authority(
             self.manifest, "migrate_authorize_cutover", read_only=True, authority_root=self.authority,
+            docker=self.docker,
         )
         self.assertTrue(info["allowed"])
         self.assertTrue(info["read_only"])
         self.assertEqual(info["op"], "migrate_authorize_cutover")
         self.assertEqual(disk_snapshot(self.authority), before)
-        clean_root = self.root / "clean-root"
+        clean_root = self.root / "clean-root" / "secrets" / "mega2"
         clean = write_frozen_manifest(clean_root, challenge_state="clean")
+        clean_docker = provision_write_authority(self, clean_root, "dep-0001")
         refused = mf.inspect_local_write_authority(
             clean, "migrate_authorize_cutover", read_only=True, authority_root=clean_root,
+            docker=clean_docker,
         )
         self.assertFalse(refused["allowed"])
         self.assertEqual(refused["error"]["code"], "AUTHORITY_STATE_BLOCKED")
         with self.assertRaises(mf.AuthorityError) as caught:
             mf.inspect_local_write_authority(self.manifest, "migrate_authorize_cutover", read_only=False)
         self.assertEqual(caught.exception.code, "READ_ONLY_REQUIRED")
+        # R2F admits compact legacy `manifest_version: 1` records; a schema
+        # manifest that omits its authority_root is still corrupt.
         with self.assertRaises(mf.AuthorityError):
             mf.validate_manifest({
-                "manifest_version": 1,
+                "schema_version": mf.SCHEMA_VERSION,
                 "deployment_id": "d",
                 "project": "mega2",
                 "challenge_state": "clean",
@@ -236,12 +343,13 @@ class D36AuthorizeTests(unittest.TestCase):
 
     def test_dl36_authorize_refuses_non_frozen_and_missing_anchors(self):
         install_grant_key(self.authority)
-        clean_root = self.root / "clean-auth"
+        clean_root = self.root / "clean-auth" / "secrets" / "mega2"
         clean = write_frozen_manifest(clean_root, challenge_state="clean")
         write_cold_proof(clean_root)
         install_grant_key(clean_root)
+        clean_docker = provision_write_authority(self, clean_root, "dep-0001")
         with self.assertRaises(mg.MigrateError) as caught:
-            self.authorize(manifest_path=clean, authority_root=clean_root)
+            self.authorize(manifest_path=clean, authority_root=clean_root, docker=clean_docker)
         self.assertEqual(caught.exception.code, "AUTHORITY_STATE_BLOCKED")
         self.assertEqual(mf.load_manifest(clean)["challenge_state"], "clean")
         self.assertFalse(mg.grant_receipt_path(clean_root).exists())
@@ -364,6 +472,86 @@ class D36AuthorizeTests(unittest.TestCase):
             self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
             self.assertIsNone(mf.load_manifest(self.manifest).get("active_grant"))
             self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+
+    def test_dl36_cold_proof_is_mandatory_and_conflict_precedes_expiry(self):
+        install_grant_key(self.authority)
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.authorize(cold_proof=None)
+        self.assertEqual(caught.exception.code, "GRANT_COLD_PROOF_REQUIRED")
+        self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+        first = self.authorize()
+        self.assertTrue(first["ok"])
+        expiry = mg._parse_grant_timestamp(first["receipt"]["expires_at_utc"], "expires_at_utc")
+        changed = dict(self.fields, revoke_commit=hashlib.sha256(b"different").hexdigest())
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.authorize(payload_fields=changed, now=expiry)
+        self.assertEqual(caught.exception.code, "GRANT_CONFLICT")
+        advanced = dict(self.fields, expires_at_utc="2099-01-01T00:00:00Z")
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.authorize(payload_fields=advanced)
+        self.assertEqual(caught.exception.code, "GRANT_CONFLICT")
+
+    def test_dl36_receipt_pending_is_reconciled_before_reuse(self):
+        install_grant_key(self.authority)
+        receipt = mg.grant_receipt_path(self.authority)
+        original = mf.fsync_dir
+
+        def fail_after_publication(directory):
+            if receipt.exists():
+                raise OSError("receipt directory sync failed")
+            return original(directory)
+
+        with self.assertRaises(OSError):
+            self.authorize(dir_sync=fail_after_publication)
+        self.assertTrue(receipt.exists())
+        self.assertTrue(mg.grant_receipt_pending_path(self.authority).exists())
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.read_grant_receipt(self.authority)
+        self.assertEqual(caught.exception.code, "GRANT_RECEIPT_PENDING")
+        recovered = self.authorize()
+        self.assertTrue(recovered["ok"])
+        self.assertIsNotNone(mg.read_grant_receipt(self.authority))
+        self.assertFalse(mg.grant_receipt_pending_path(self.authority).exists())
+
+    def test_dl36_inconsistent_active_grant_state_is_refused(self):
+        install_grant_key(self.authority)
+        self.authorize()
+        document = mf.load_manifest(self.manifest)
+        document["challenge_state"] = "cutover-frozen"
+        mf.sync_manifest_durable(self.manifest, document)
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.authorize()
+        self.assertEqual(caught.exception.code, "GRANT_STATE_CONFLICT")
+
+    def test_dl36_direct_manifest_inspect_has_no_definition_order_error(self):
+        # The manifest CLI shells out to `docker`; give it the anchored fake, never the host daemon.
+        fake = install_fake_anchor_docker(self.root / "inspect-bin", self.authority)
+        env = {
+            "PATH": fake["bindir"] + os.pathsep + "/usr/bin:/bin",
+            "MEGA2_FAKE_ANCHOR_SPEC": fake["spec"],
+            "HOME": str(self.root / "inspect-home"),
+            "TMPDIR": str(self.root / "inspect-tmp"),
+            "MEGA2_DEPLOY_DIR": str(self.root / "inspect-deploy"),
+            "XDG_CONFIG_HOME": str(self.root / "inspect-xdg"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        Path(env["HOME"]).mkdir()
+        Path(env["TMPDIR"]).mkdir()
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(_ROOT / "scripts/deploy_local/py/manifest.py"),
+             "inspect", "--authority-root", str(self.authority), "--project", "mega2", "--op", "deploy"],
+            cwd=str(_ROOT), env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotIn("NameError", proc.stderr)
+        self.assertNotIn("AttributeError", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn(proc.returncode, (0, 3))
+        self.assertTrue(fake["log"].is_file(), "the manifest CLI must reach the fake docker on PATH")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["op"], "deploy")
+        self.assertTrue(payload["read_only"])
+        self.assertIn("allowed", payload)
+        self.assertEqual(payload["authority_root"], str(self.authority))
 
     def test_dl36_ten_field_canonical_receipt_is_idempotent(self):
         install_grant_key(self.authority)
@@ -500,10 +688,11 @@ class D36AuthorizeTests(unittest.TestCase):
         self.authority = grant_root
         write_cold_proof(grant_root)
         install_grant_key(grant_root)
+        self.docker = provision_write_authority(self, grant_root, "dep-0001")
         self.authorize(manifest_path=self.manifest, authority_root=grant_root)
         for op in ("deploy", "start", "rebuild", "backup", "restore", "update", "migrate_export"):
             info = mf.inspect_local_write_authority(
-                self.manifest, op, read_only=True, authority_root=grant_root,
+                self.manifest, op, read_only=True, authority_root=grant_root, docker=self.docker,
             )
             self.assertFalse(info["allowed"], op)
             self.assertIn(info["error"]["code"], ("AUTHORITY_STATE_BLOCKED", "RESIDUAL_FENCE_STATE", "WRITE_AUTHORITY_FENCED"))
@@ -513,7 +702,7 @@ class D36AuthorizeTests(unittest.TestCase):
         (grant_root / mg.STORAGE_FENCE_VERIFIED_NAME).unlink()
         try:
             locked = mf.inspect_local_write_authority(
-                self.manifest, "deploy", read_only=True, authority_root=grant_root,
+                self.manifest, "deploy", read_only=True, authority_root=grant_root, docker=self.docker,
             )
             self.assertFalse(locked["allowed"])
             self.assertEqual(locked["error"]["code"], "AUTHORITY_STATE_BLOCKED")
@@ -533,7 +722,7 @@ class D36AuthorizeTests(unittest.TestCase):
             self.assertFalse(foreign["allowed"])
             self.assertEqual(foreign["error"]["code"], "AUTHORITY_STATE_BLOCKED")
             with self.assertRaises(br.BackupError) as backup:
-                br.preflight_gate(other_manifest, other)
+                br.preflight_gate(other_manifest, other, docker=AnchorDocker(other, "dep-other"))
             self.assertEqual(backup.exception.code, "AUTHORITY_STATE_BLOCKED")
         finally:
             for key, value in previous.items():
@@ -575,13 +764,25 @@ class D36AuthorizeTests(unittest.TestCase):
         self.assertEqual(len(handle["locks"]), 2)
         self.assertEqual(upd.release_dual_lock(handle)["released"], ["mega2-auth-mega2.lock", "mega2-lock-mega2.lock"])
 
-    def test_dl36_authorize_cutover_cli_stays_gated(self):
+    def test_dl36_authorize_cutover_cli_is_open_post_127(self):
+        self.assertTrue(mg.migrate_gate_state()["migrate authorize-cutover"])
+        self.assertIsNone(mg.migrate_gate_refusal_code("migrate authorize-cutover"))
         out = io.StringIO()
         err = io.StringIO()
         code = mg.migrate_cli(["authorize-cutover"], out=out, err=err)
         self.assertEqual(code, 2)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_GRANT_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
         self.assertNotIn("show-grant-pubkey", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN", False):
+            closed_out = io.StringIO()
+            closed_err = io.StringIO()
+            closed = mg.migrate_cli(["authorize-cutover"], out=closed_out, err=closed_err)
+            self.assertFalse(mg.migrate_gate_state()["migrate authorize-cutover"])
+        self.assertEqual(closed, 2)
+        self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(closed_out.getvalue(), "")
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.root / "cli-home"),
@@ -593,11 +794,216 @@ class D36AuthorizeTests(unittest.TestCase):
         Path(env["TMPDIR"]).mkdir()
         ran = subprocess.run(
             [str(SCRIPT), "--non-interactive", "migrate", "authorize-cutover"],
-            env=env, capture_output=True, text=True,
+            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
-        self.assertNotEqual(ran.returncode, 0)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", ran.stdout + ran.stderr)
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertIn("CUTOVER_GRANT_REQUIRED", ran.stdout + ran.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", ran.stdout + ran.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", ran.stdout + ran.stderr)
+        self.assertEqual(sorted(path.name for path in Path(env["HOME"]).iterdir()), [])
         self.assertTrue(callable(mg.show_grant_pubkey))
+
+    def test_dl36_authorize_retry_recovers_crash_before_receipt_replace(self):
+        install_grant_key(self.authority)
+        pending = mg.grant_receipt_pending_path(self.authority)
+        pending.write_bytes(b"pending\n")
+        os.chmod(pending, 0o600)
+        leftover = self.authority / (".grant-receipt.%d.tmp" % os.getpid())
+        leftover.write_bytes(b"partial")
+        document = mf.load_manifest(self.manifest)
+        document["challenge_state"] = "migrated-out"
+        document["active_grant"] = dict(self.fields)
+        document["active_grant"]["receipt_sha256"] = mg.grant_receipt_sha256(self.fields)
+        document["active_grant"]["bundle_kind"] = "cutover"
+        mf.sync_manifest_durable(self.manifest, document)
+        self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+        recovered = self.authorize()
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(recovered["receipt"]["revoke_commit"], self.fields["revoke_commit"])
+        self.assertFalse(pending.exists())
+        self.assertFalse(leftover.exists())
+        self.assertIsNotNone(mg.read_grant_receipt(self.authority))
+
+    def test_dl36_last_receipt_dir_sync_failure_stays_unreadable(self):
+        install_grant_key(self.authority)
+        receipt = mg.grant_receipt_path(self.authority)
+        pending = mg.grant_receipt_pending_path(self.authority)
+        original = mf.fsync_dir
+
+        def fail_after_marker_unlink(directory):
+            if receipt.exists() and not pending.exists():
+                raise OSError("final receipt directory sync failed")
+            return original(directory)
+
+        with self.assertRaises(OSError):
+            self.authorize(dir_sync=fail_after_marker_unlink)
+        self.assertTrue(receipt.exists())
+        self.assertTrue(pending.exists())
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.read_grant_receipt(self.authority)
+        self.assertEqual(caught.exception.code, "GRANT_RECEIPT_PENDING")
+        recovered = self.authorize()
+        self.assertTrue(recovered["ok"])
+        self.assertIsNotNone(mg.read_grant_receipt(self.authority))
+
+    def test_dl36_custom_grant_root_outside_candidates_locks_writes(self):
+        install_grant_key(self.authority)
+        self.authorize()
+        other = Path(self.lock_env["MEGA2_DEPLOY_DIR"]) / "secrets" / "mega2"
+        other_manifest = write_frozen_manifest(other, challenge_state="clean", deployment_id="dep-other")
+        previous = {key: os.environ.get(key) for key in self.lock_env}
+        os.environ.update(self.lock_env)
+        try:
+            foreign = mf.inspect_local_write_authority(
+                other_manifest, "backup", read_only=True, authority_root=other,
+                docker=AnchorDocker(self.authority),
+            )
+            self.assertFalse(foreign["allowed"])
+            self.assertEqual(foreign["error"]["code"], "AUTHORITY_STATE_BLOCKED")
+            with self.assertRaises(br.BackupError) as backup:
+                br.preflight_gate(other_manifest, other, docker=AnchorDocker(self.authority))
+            self.assertEqual(backup.exception.code, "AUTHORITY_STATE_BLOCKED")
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_dl36_symlink_candidate_manifest_fails_closed(self):
+        home = Path(self.lock_env["HOME"])
+        grant_root = home / ".mega2" / "secrets" / "mega2"
+        self.manifest = write_frozen_manifest(grant_root)
+        self.authority = grant_root
+        write_cold_proof(grant_root)
+        install_grant_key(grant_root)
+        self.docker = provision_write_authority(self, grant_root, "dep-0001")
+        self.authorize(manifest_path=self.manifest, authority_root=grant_root)
+        other = Path(self.lock_env["MEGA2_DEPLOY_DIR"]) / "secrets" / "mega2"
+        other_manifest = write_frozen_manifest(other, challenge_state="clean", deployment_id="dep-other")
+        decoy_root = Path(self.lock_env["XDG_CONFIG_HOME"]) / "mega2" / "secrets" / "mega2"
+        decoy_manifest = write_frozen_manifest(decoy_root, challenge_state="clean", deployment_id="dep-decoy")
+        target = self.root / "symlink-target.json"
+        target.write_text(decoy_manifest.read_text(encoding="utf-8"), encoding="utf-8")
+        decoy_manifest.unlink()
+        decoy_manifest.symlink_to(target)
+        previous = {key: os.environ.get(key) for key in self.lock_env}
+        os.environ.update(self.lock_env)
+        try:
+            refused = mf.inspect_local_write_authority(
+                other_manifest, "deploy", read_only=True, authority_root=other,
+            )
+            self.assertFalse(refused["allowed"])
+            self.assertEqual(refused["error"]["code"], "AUTHORITY_STATE_BLOCKED")
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_dl36_cold_proof_fields_are_required(self):
+        install_grant_key(self.authority)
+        cases = (
+            {"proven": False, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": True, "mounts": True},
+            {"proven": True, "freeze_seq": 2, "pg": False, "redis": True, "rustfs": True, "mounts": True},
+            {"proven": True, "freeze_seq": 2, "pg": True, "redis": False, "rustfs": True, "mounts": True},
+            {"proven": True, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": False, "mounts": True},
+            {"proven": True, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": True, "mounts": False},
+            {"proven": True, "freeze_seq": 9, "pg": True, "redis": True, "rustfs": True, "mounts": True},
+        )
+        for proved in cases:
+            with self.assertRaises(mg.MigrateError) as caught:
+                self.authorize(cold_proof=lambda _state, _document, proved=proved: dict(proved))
+            self.assertEqual(caught.exception.code, "GRANT_COLD_PROOF_REQUIRED")
+            self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
+            self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+        fence = self.authority / mg.STORAGE_FENCE_VERIFIED_NAME
+        proof = json.loads(fence.read_text(encoding="utf-8"))
+        proof["frozen"] = False
+        fence.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(fence, 0o600)
+        with self.assertRaises(mg.MigrateError) as frozen:
+            self.authorize()
+        self.assertEqual(frozen.exception.code, "GRANT_COLD_PROOF_REQUIRED")
+        proof["frozen"] = True
+        proof["storage_fence_verified"] = False
+        fence.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(fence, 0o600)
+        with self.assertRaises(mg.MigrateError) as verified:
+            self.authorize()
+        self.assertEqual(verified.exception.code, "GRANT_COLD_PROOF_REQUIRED")
+        proof["storage_fence_verified"] = True
+        fence.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(fence, 0o600)
+        state_path = self.authority / mg.FREEZE_STATE_NAME
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["stage2"]["complete"] = False
+        state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(state_path, 0o600)
+        with self.assertRaises(mg.MigrateError) as stage2:
+            self.authorize()
+        self.assertEqual(stage2.exception.code, "GRANT_COLD_PROOF_REQUIRED")
+
+    def test_dl36_grant_conflict_precedes_cold_proof_and_expiry(self):
+        install_grant_key(self.authority)
+
+        def exploding(_seed, _message):
+            raise RuntimeError("signer crashed after commit")
+
+        with self.assertRaises(RuntimeError):
+            self.authorize(sign_fn=exploding)
+        recorded = mf.load_manifest(self.manifest)["active_grant"]
+        expiry = mg._parse_grant_timestamp(recorded["expires_at_utc"], "expires_at_utc")
+        changed = dict(self.fields, revoke_commit=hashlib.sha256(b"conflict-before-proof").hexdigest())
+        signed = []
+
+        def signer(seed, message):
+            signed.append(message)
+            return ed25519.sign(seed, message)
+
+        with self.assertRaises(mg.MigrateError) as crashed:
+            self.authorize(payload_fields=changed, cold_proof=None, now=expiry, sign_fn=signer)
+        self.assertEqual(crashed.exception.code, "GRANT_CONFLICT")
+        self.assertEqual(signed, [])
+        first = self.authorize()
+        self.assertTrue(first["ok"])
+        with self.assertRaises(mg.MigrateError) as published:
+            self.authorize(payload_fields=changed, cold_proof=None, sign_fn=signer)
+        self.assertEqual(published.exception.code, "GRANT_CONFLICT")
+        self.assertEqual(signed, [])
+
+    def test_dl36_unfreeze_shares_authorize_lock_and_rechecks_grant(self):
+        install_grant_key(self.authority)
+        held = upd.acquire_dual_lock("mega2", authority_root=self.authority, token="hold-unfreeze")
+        try:
+            with self.assertRaises(mg.MigrateError) as busy:
+                mg.run_unfreeze(
+                    manifest_path=self.manifest,
+                    authority_root=self.authority,
+                    docker=AnchorDocker(self.authority),
+                    pg=None,
+                    tx_id="unfreeze-tx",
+                    managed_roles=(),
+                    host=None,
+                )
+            self.assertEqual(busy.exception.code, "AUTHORITY_LOCK_BUSY")
+            self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
+        finally:
+            upd.release_dual_lock(held)
+        self.authorize()
+        with self.assertRaises(mg.MigrateError) as blocked:
+            mg.run_unfreeze(
+                manifest_path=self.manifest,
+                authority_root=self.authority,
+                docker=AnchorDocker(self.authority),
+                pg=None,
+                tx_id="unfreeze-tx",
+                managed_roles=(),
+                host=None,
+            )
+        self.assertEqual(blocked.exception.code, "AUTHORITY_STATE_BLOCKED")
+        self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "migrated-out")
 
 
 class D146GrantKeyAndProofTests(unittest.TestCase):
@@ -608,6 +1014,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
         self.authority = self.root / "authority"
         self.manifest = write_frozen_manifest(self.authority)
         write_cold_proof(self.authority)
+        self.docker = provision_write_authority(self, self.authority, "dep-0001")
         self.fields = payload_fields()
         self.lock_env = {
             "HOME": str(self.root / "home"),
@@ -827,11 +1234,17 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             os.replace(replacement, fstab)
             return mg.full_fsync(fd)
 
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.commit_fstab_once(
-                str(fstab), "UUID=OLD /data ext4 ro 0 0\n",
-                existed_before=True, created_by_mega2=False, fullfsync=editor,
-            )
+        # An existing-fstab commit runs under the held fstab lock.
+        held = mg.acquire_darwin_fstab_lock(str(fstab))
+        try:
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.commit_fstab_once(
+                    str(fstab), "UUID=OLD /data ext4 ro 0 0\n",
+                    existed_before=True, created_by_mega2=False, fullfsync=editor,
+                    lock_handle=held,
+                )
+        finally:
+            mg.release_darwin_fstab_lock(held)
         self.assertEqual(caught.exception.code, "FSTAB_ENTRY_CONFLICT")
         self.assertIn(b"/dev/vi /added", fstab.read_bytes())
         self.assertNotEqual(fstab.read_bytes(), original)
@@ -865,18 +1278,30 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
                 return 0, "", ""
 
         original_render = mg.render_fstab
+        original_rewrite = mg._rewrite_owned_fstab
+
+        def edit_live():
+            live.write_text("UUID=OLD /data ext4 rw 0 0\n/dev/vi /added ext4 rw 0 0\n", encoding="utf-8")
 
         def render_and_edit(entries, existing=(), **kwargs):
-            live.write_text("UUID=OLD /data ext4 rw 0 0\n/dev/vi /added ext4 rw 0 0\n", encoding="utf-8")
+            edit_live()
             return original_render(entries, existing, **kwargs)
 
+        def rewrite_and_edit(text, owned_entries):
+            # An existing fstab is rewritten in place of a fresh render; the
+            # external `vi` edit lands between the read and the commit either way.
+            edit_live()
+            return original_rewrite(text, owned_entries)
+
         mg.render_fstab = render_and_edit
+        mg._rewrite_owned_fstab = rewrite_and_edit
         try:
             with self.assertRaises(mg.MigrateError) as live_caught:
                 mg.stage1_linux_fstab(str(live), owned, host=Host())
             self.assertEqual(live_caught.exception.code, "FSTAB_ENTRY_CONFLICT")
         finally:
             mg.render_fstab = original_render
+            mg._rewrite_owned_fstab = original_rewrite
         self.assertIn("/dev/vi /added", live.read_text(encoding="utf-8"))
 
     def test_dl146_smaps_deleted_space_and_coverage_are_checked(self):
@@ -955,7 +1380,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
             write_cold_proof(self.authority)
 
-    def test_dl146_drill_import_and_revoke_receipt_cli_stay_gated(self):
+    def test_dl146_drill_import_and_revoke_receipt_cli_are_open_post_127(self):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.root / "cli-home"),
@@ -967,19 +1392,33 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
         Path(env["TMPDIR"]).mkdir()
         drill = subprocess.run(
             [str(SCRIPT), "--non-interactive", "migrate", "import", "--intent=drill"],
-            env=env, capture_output=True, text=True,
+            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
-        self.assertNotEqual(drill.returncode, 0)
-        self.assertIn("MIGRATE_DRILL_NOT_YET_ENABLED", drill.stdout + drill.stderr)
+        self.assertEqual(drill.returncode, 2, drill.stdout + drill.stderr)
+        self.assertIn("DRILL_ARCHIVE_REQUIRED", drill.stdout + drill.stderr)
+        self.assertNotIn("MIGRATE_DRILL_NOT_YET_ENABLED", drill.stdout + drill.stderr)
         revoke = subprocess.run(
             [str(SCRIPT), "--non-interactive", "migrate", "unfreeze", "--revoke-receipt", "/nonexistent"],
-            env=env, capture_output=True, text=True,
+            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
-        self.assertNotEqual(revoke.returncode, 0)
-        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", revoke.stdout + revoke.stderr)
+        self.assertEqual(revoke.returncode, 2, revoke.stdout + revoke.stderr)
+        self.assertIn("REVOKE_RECEIPT_REQUIRED", revoke.stdout + revoke.stderr)
+        self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", revoke.stdout + revoke.stderr)
+        self.assertEqual(sorted(path.name for path in Path(env["HOME"]).iterdir()), [])
+        for argv, flag, closed_code in (
+            (["import", "--intent=drill"], "MIGRATE_DRILL_CLI_OPEN", "MIGRATE_DRILL_NOT_YET_ENABLED"),
+            (["unfreeze", "--revoke-receipt", "/nonexistent"], "MIGRATE_REVOKE_RECEIPT_CLI_OPEN",
+             "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"),
+        ):
+            with mock.patch.object(mg, flag, False):
+                out = io.StringIO()
+                err = io.StringIO()
+                self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], closed_code)
+            self.assertEqual(out.getvalue(), "")
         public = subprocess.run(
             [str(SCRIPT), "--non-interactive", "migrate", "show-grant-pubkey"],
-            env=env, capture_output=True, text=True,
+            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
         self.assertNotEqual(public.returncode, 0)
         self.assertIn("UNKNOWN_SUBCOMMAND", public.stdout + public.stderr)

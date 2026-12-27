@@ -7,25 +7,118 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_SCRIPTS))
 from deploy_local.py import backup_restore as br
 from deploy_local.py import migrator as mg
+import hashlib
+
+
+
+
+def _split_acl_item(item):
+    """One `grantee=privs/grantor` item -> `(grantee, {priv: grant_option})`."""
+    grantee, _, rest = str(item).partition("=")
+    privileges, _, _grantor = rest.partition("/")
+    grants = {}
+    pending = None
+    for char in privileges:
+        if char == "*":
+            grants[pending] = True
+            pending = None
+            continue
+        pending = char
+        grants.setdefault(char, False)
+    return grantee, grants
+
+
+def _render_privileges(grants):
+    return "".join(letter + ("*" if grants[letter] else "") for letter in grants)
+
+
+def freeze_document(**overrides):
+    """A `pre_freeze_state.json` document that passes `validate_pre_freeze_state`."""
+    document = {
+        "schema": mg.FREEZE_STATE_SCHEMA,
+        "tx_id": "t1",
+        "project": "mega2",
+        "created_at": "2026-12-26T00:00:00Z",
+        "stage": "prepared",
+        "freeze_seq": 1,
+        "services": {
+            "mega2": {
+                "service": "mega2",
+                "existed": True,
+                "cid": "c1",
+                "image_ref": "mega2:latest",
+                "image_id": "sha256:aa",
+                "repo_digests": [],
+                "rollback_tag": "mega2-rollback-migrate:t1-mega2",
+                "rendered_compose_sha256": "0" * 64,
+                "was_running": True,
+                "restart_policy": "unless-stopped",
+                "max_retry_count": 0,
+            },
+        },
+        "absent_services": [],
+        "external_pg_lock_state": lock_state(),
+        "mount_groups": {},
+        "binds": [],
+        "ports": {},
+        "fstab": {},
+        "systemd": {},
+        "lvm": {},
+        "freeze_manifest_sha256": "0" * 64,
+    }
+    document.update(overrides)
+    return document
+
+
+def frozen_runtime(name):
+    """The freeze-time runtime configuration of one service container."""
+    return {
+        "env": ["MEGA2_SERVICE=%s" % name, "PATH=/usr/bin"],
+        "cmd": ["/bin/%s" % name, "--serve"],
+        "entrypoint": ["/entrypoint.sh"],
+        "mounts": [("/srv/mega2/%s" % name, "/data")],
+        "network_mode": "host",
+    }
+
+
+def stripped_runtime():
+    """What the image-only rollback file alone would produce."""
+    return {"env": [], "cmd": [], "entrypoint": [], "mounts": [], "network_mode": ""}
 
 
 class ManagedPg:
-    """Managed-database session: drain, ACL writes, and datacl readback."""
+    """Managed-database session: drain, ACL writes, and datacl readback.
 
-    def __init__(self, databases, *, terminate=True, fail_statement=None, remaining=()):
-        self.databases = {name: list(acl) if acl is not None else None for name, acl in databases.items()}
+    The model keeps the owner entry, every privilege letter and the
+    privilege-specific grant options that a real `pg_database.datacl` carries.
+    """
+
+    OWNER = "postgres"
+
+    def __init__(self, databases, *, terminate=True, fail_statement=None, remaining=(),
+                 remaining_sequence=None, fail_readback=None, instance="7001",
+                 autocommit=True, materialize_owner=False):
+        self.databases = {
+            name: (None if acl is None else list(acl)) for name, acl in databases.items()
+        }
         self.terminate = terminate
         self.fail_statement = fail_statement
         self.remaining = list(remaining)
-        self.autocommit = True
+        self.remaining_sequence = None if remaining_sequence is None else [list(item) for item in remaining_sequence]
+        self.fail_readback = fail_readback
+        self.instance = instance
+        self.autocommit = autocommit
+        self.materialize_owner = bool(materialize_owner)
         self.queries = []
         self.executed = []
         self.events = []
+        self.polls = 0
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
@@ -33,12 +126,20 @@ class ManagedPg:
         if "pg_terminate_backend" in sql:
             return [{"pg_terminate_backend": self.terminate}]
         if "FROM pg_stat_activity" in sql:
+            self.polls += 1
+            if self.remaining_sequence is not None:
+                index = min(self.polls, len(self.remaining_sequence)) - 1
+                return list(self.remaining_sequence[index])
             return list(self.remaining)
         if "SELECT datname, datacl FROM pg_database" in sql:
             name = params[0]
+            if self.fail_readback and self.fail_readback == name:
+                raise RuntimeError("datacl readback failed for %s" % name)
             if name not in self.databases:
                 return []
             return [{"datname": name, "datacl": self.databases[name]}]
+        if "pg_control_system" in sql:
+            return [{"system_identifier": self.instance}]
         if sql.startswith("SELECT 1 AS live"):
             return [{"live": 1}]
         return []
@@ -52,35 +153,69 @@ class ManagedPg:
         return 1
 
     def _apply(self, sql):
-        parts = sql.split()
-        if len(parts) < 7 or parts[3] != "DATABASE":
+        tokens = sql.split()
+        if len(tokens) < 7 or tokens[0] not in ("GRANT", "REVOKE") or tokens[3] != "DATABASE":
             return
-        db = parts[4]
-        grantee = parts[6]
-        acl = list(self.databases.get(db) or [])
-        token = "=c/postgres" if grantee == "PUBLIC" else "%s=c/postgres" % grantee
-        if parts[0] == "GRANT":
-            if token not in acl:
-                acl.append(token)
-        elif parts[0] == "REVOKE":
-            acl = [item for item in acl if item != token and not item.startswith(token.split("=")[0] + "=")]
-        self.databases[db] = acl
+        verb, database, grantee = tokens[0], tokens[4], tokens[6]
+        grant_option = sql.endswith("WITH GRANT OPTION")
+        acl = self.databases.get(database)
+        if acl is None:
+            # PostgreSQL's default database ACL: owner with grant options, PUBLIC CONNECT+TEMP.
+            acl = ["%s=C*T*c*/%s" % (self.OWNER, self.OWNER), "=Tc/%s" % self.OWNER]
+        entries = {}
+        order = []
+        for item in acl:
+            name, grants = _split_acl_item(item)
+            entries[name] = dict(grants)
+            if name not in order:
+                order.append(name)
+        if self.materialize_owner and self.OWNER not in entries:
+            entries[self.OWNER] = dict(mg.OWNER_DEFAULT_GRANTS)
+            order.insert(0, self.OWNER)
+        name = "" if grantee == "PUBLIC" else grantee
+        current = dict(entries.get(name) or {})
+        if verb == "GRANT":
+            current["c"] = bool(grant_option)
+        else:
+            current.pop("c", None)
+        if current:
+            entries[name] = current
+            if name not in order:
+                order.append(name)
+        else:
+            entries.pop(name, None)
+            order = [item for item in order if item != name]
+        self.databases[database] = [
+            "%s=%s/%s" % (item, _render_privileges(entries[item]), self.OWNER) for item in order
+        ]
 
 
 class UnrelatedPg:
     """Session connected to unrelated database B. A second plain CREATE fails."""
 
-    def __init__(self, database="unrelated"):
+    def __init__(self, database="unrelated", *, instance="7001", stale_after=0):
         self.database = database
+        self.instance = instance
         self.created = False
         self.temp_rows = []
         self.queries = []
         self.executed = []
+        self.writes = 0
+        self.stale_after = int(stale_after)
+
+    @staticmethod
+    def _unqualified(sql):
+        # A temp table always lives in pg_temp, so the schema-qualified and the
+        # bare spelling name the same session-local relation.
+        return sql.replace("pg_temp.mega2_freeze_live", "mega2_freeze_live")
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
+        sql = self._unqualified(sql)
         if "current_database()" in sql:
             return [{"db": self.database}]
+        if "pg_control_system" in sql:
+            return [{"system_identifier": self.instance}]
         if "pg_database WHERE datname = %s" in sql:
             return [{"datname": params[0]}] if params and params[0] == self.database else []
         if sql.startswith("SELECT 1 AS live"):
@@ -91,12 +226,16 @@ class UnrelatedPg:
 
     def execute(self, sql, params=()):
         self.executed.append((sql, tuple(params)))
+        sql = self._unqualified(sql)
         if "CREATE TEMP TABLE" in sql and "mega2_freeze_live" in sql:
             if self.created and "IF NOT EXISTS" not in sql:
                 raise RuntimeError('relation "mega2_freeze_live" already exists')
             self.created = True
             return 1
         if "INSERT INTO mega2_freeze_live" in sql:
+            self.writes += 1
+            if self.stale_after and self.writes > self.stale_after:
+                return 0
             self.temp_rows.append(params[0])
             return 1
         return 1
@@ -112,11 +251,13 @@ def lock_state(**overrides):
                 "public_connect": False,
                 "role_connect": {"mega2_app": True},
                 "orig_managed_db_acl": ["mega2_app=c/postgres"],
+                "orig_managed_db_settings": {},
             },
             "views": {
                 "public_connect": True,
                 "role_connect": {"mega2_app": True},
                 "orig_managed_db_acl": ["=c/postgres"],
+                "orig_managed_db_settings": {},
             },
         },
     }
@@ -178,6 +319,51 @@ class D111RevokeStorageTests(unittest.TestCase):
         self.assertEqual(stubborn.exception.code, "STORAGE_FENCE_UNPROVABLE")
         self.assertEqual(mg.measure_st_rdonly("/mnt/two", statvfs=statvfs), 1)
 
+    def test_dl111_mount_group_evidence_must_cover_every_renamed_group(self):
+        flags = {"/mnt/one": 0}
+
+        def statvfs(path):
+            return type("StatVfs", (), {"f_flag": flags[str(path)]})()
+
+        class Host:
+            def run(self, argv):
+                flags[str(argv[-1])] = 0
+                return 0, "", ""
+
+        for missing in ({}, None):
+            with self.assertRaises(mg.MigrateError) as empty:
+                mg.remount_groups_after_revoke(
+                    {"mount_groups": missing, "renamed": [{"src": "/mnt/one/data", "frozen": "/mnt/one/f"}]},
+                    host=Host(), statvfs=statvfs,
+                )
+            self.assertEqual(empty.exception.code, "STORAGE_FENCE_UNPROVABLE")
+
+        with self.assertRaises(mg.MigrateError) as uncovered:
+            mg.remount_groups_after_revoke(
+                {
+                    "mount_groups": {"/mnt/one": {}},
+                    "renamed": [{"src": "/srv/other/data", "frozen": "/srv/other/f"}],
+                },
+                host=Host(), statvfs=statvfs,
+            )
+        self.assertEqual(uncovered.exception.code, "STORAGE_FENCE_UNPROVABLE")
+
+        with self.assertRaises(mg.MigrateError) as nameless:
+            mg.remount_groups_after_revoke(
+                {"mount_groups": {"/mnt/one": {}}, "renamed": [{"frozen": "/mnt/one/f"}]},
+                host=Host(), statvfs=statvfs,
+            )
+        self.assertEqual(nameless.exception.code, "STORAGE_FENCE_UNPROVABLE")
+
+        covered = mg.remount_groups_after_revoke(
+            {
+                "mount_groups": {"/mnt/one": {}},
+                "renamed": [{"src": "/mnt/one/data", "frozen": "/mnt/one/f"}],
+            },
+            host=Host(), statvfs=statvfs,
+        )
+        self.assertEqual(covered["count"], 1)
+
     def test_dl111_posix_bits_and_reverse_rename_keep_owner_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
             first, first_src = write_group(tmp, "one", [".mega2-owner-mega2"])
@@ -208,6 +394,75 @@ class D111RevokeStorageTests(unittest.TestCase):
                 [".mega2-owner-mega2", ".mega2-owner-views"],
             )
             self.assertEqual(result["owner_marker_count"], 3)
+
+    def test_dl111_symlinks_are_never_captured_sealed_or_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen, src = write_group(tmp, "one", [".mega2-owner-mega2"])
+            secret = frozen / "a-secret"
+            secret.write_text("secret", encoding="utf-8")
+            os.chmod(secret, 0o600)
+            outside = Path(tmp) / "outside"
+            outside.write_text("outside", encoding="utf-8")
+            os.chmod(outside, 0o600)
+            (frozen / "z-link").symlink_to(secret)
+            (frozen / "ext").symlink_to(outside)
+            renamed = [{"src": str(src), "frozen": str(frozen), "owner_markers": [".mega2-owner-mega2"]}]
+            seal = mg.seal_frozen_groups(renamed)
+            self.assertNotIn("z-link", seal["modes"][str(frozen)])
+            self.assertNotIn("ext", seal["modes"][str(frozen)])
+            self.assertEqual(stat.S_IMODE(os.lstat(secret).st_mode), 0o400)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o600)
+            document = {"renamed": renamed}
+            mg.bind_sealed_modes(document, seal)
+            mg.restore_posix_and_renames_after_revoke(document)
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "a-secret").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o600)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "frozen"
+            root.mkdir()
+            target = root / "a-secret"
+            target.write_text("secret", encoding="utf-8")
+            os.chmod(target, 0o600)
+            (root / "z-link").symlink_to(target)
+            applied = mg.restore_posix_modes(
+                str(root), {".": 0o755, "a-secret": 0o600, "z-link": 0o777},
+            )
+            self.assertEqual(applied["applied"], 2)
+            self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o600)
+
+    def test_dl111_mode_readback_and_post_rename_markers_are_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen, src = write_group(tmp, "one", [".mega2-owner-mega2", ".mega2-owner-views"])
+            renamed = [{"src": str(src), "frozen": str(frozen),
+                        "owner_markers": [".mega2-owner-mega2", ".mega2-owner-views"]}]
+            document = {"renamed": renamed}
+            mg.bind_sealed_modes(document, mg.seal_frozen_groups(renamed))
+
+            def noop_chmod(path, mode):
+                return None
+
+            with self.assertRaises(mg.MigrateError) as readback:
+                mg.restore_posix_and_renames_after_revoke(document, chmod=noop_chmod)
+            self.assertEqual(readback.exception.code, "STORAGE_FENCE_UNPROVABLE")
+            self.assertTrue(frozen.exists())
+            self.assertFalse(src.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen, src = write_group(tmp, "one", [".mega2-owner-mega2", ".mega2-owner-views"])
+            renamed = [{"src": str(src), "frozen": str(frozen),
+                        "owner_markers": [".mega2-owner-mega2", ".mega2-owner-views"]}]
+            document = {"renamed": renamed}
+            mg.bind_sealed_modes(document, mg.seal_frozen_groups(renamed))
+
+            def marker_dropping_rename(source, target):
+                os.rename(source, target)
+                os.unlink(str(Path(target) / ".mega2-owner-views"))
+
+            with self.assertRaises(mg.MigrateError) as lost:
+                mg.restore_posix_and_renames_after_revoke(document, rename=marker_dropping_rename)
+            self.assertEqual(lost.exception.code, "UNFREEZE_OWNER_MARKER_MISSING")
+            self.assertIn("after the reverse rename", lost.exception.message)
 
     def test_dl111_missing_modes_markers_and_collisions_refuse_before_rename(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,6 +510,111 @@ class D111RevokeStorageTests(unittest.TestCase):
             self.assertTrue(other.exists())
             self.assertFalse(src.exists())
 
+    def test_dl111_partial_mode_maps_refuse_before_any_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frozen, src = write_group(tmp, "one", [".mega2-owner-mega2"])
+            renamed = [{"src": str(src), "frozen": str(frozen), "owner_markers": [".mega2-owner-mega2"]}]
+            seal = mg.seal_frozen_groups(renamed)
+            complete = dict(seal["modes"][str(frozen)])
+
+            for broken in ({}, {".mega2-owner-mega2": complete[".mega2-owner-mega2"]},
+                           dict(complete, **{"ghost.txt": 0o644})):
+                document = {"renamed": renamed, "sealed_modes": {str(frozen): broken}}
+                with self.assertRaises(mg.MigrateError) as partial:
+                    mg.restore_posix_and_renames_after_revoke(document)
+                self.assertEqual(partial.exception.code, "FREEZE_STATE_MODES")
+                self.assertTrue(frozen.exists())
+                self.assertFalse(src.exists())
+
+            without_root = dict(complete)
+            without_root.pop(".")
+            document = {"renamed": renamed, "sealed_modes": {str(frozen): without_root}}
+            with self.assertRaises(mg.MigrateError) as rootless:
+                mg.restore_posix_and_renames_after_revoke(document)
+            self.assertEqual(rootless.exception.code, "FREEZE_STATE_MODES")
+
+            with self.assertRaises(mg.MigrateError) as unbound:
+                mg.bind_sealed_modes({"renamed": renamed}, {"modes": {str(frozen): {}}})
+            self.assertEqual(unbound.exception.code, "FREEZE_STATE_MODES")
+
+    def test_dl111_sealed_modes_persist_before_the_first_chmod_and_survive_a_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            authority = Path(tmp) / "authority"
+            authority.mkdir(mode=0o700)  # authority roots are private (mf.ensure_authority_root)
+            frozen, src = write_group(tmp, "one", [".mega2-owner-mega2"])
+            payload = frozen / "data.txt"
+            os.chmod(payload, 0o644)
+            original = stat.S_IMODE(os.lstat(payload).st_mode)
+            renamed = [{"src": str(src), "frozen": str(frozen), "owner_markers": [".mega2-owner-mega2"]}]
+            identity = str(Path(tmp) / "pg-physical-identity.json")
+
+            with self.assertRaises(mg.MigrateError) as required:
+                mg.export_identity_and_seal(
+                    pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                )
+            self.assertEqual(required.exception.code, "FREEZE_STATE_MODES")
+
+            def refusing_chmod(path, mode):
+                raise OSError("chmod refused")
+
+            with self.assertRaises(OSError):
+                mg.export_identity_and_seal(
+                    pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                    chmod=refusing_chmod, freeze_document=freeze_document(),
+                    authority_root=str(authority),
+                )
+            persisted = mg.read_pre_freeze_state(str(authority))
+            self.assertEqual(persisted["sealed_modes"][str(frozen)]["data.txt"], original)
+            self.assertEqual(stat.S_IMODE(os.lstat(payload).st_mode), original)
+
+            os.chmod(payload, 0o444)
+            result = mg.export_identity_and_seal(
+                pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                freeze_document=freeze_document(), authority_root=str(authority),
+            )
+            self.assertEqual(result["seal"]["modes"][str(frozen)]["data.txt"], original)
+            reread = mg.read_pre_freeze_state(str(authority))
+            self.assertEqual(reread["sealed_modes"][str(frozen)]["data.txt"], original)
+            mg.restore_posix_and_renames_after_revoke(
+                {"renamed": renamed, "sealed_modes": reread["sealed_modes"]}
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "data.txt").st_mode), original)
+
+    def test_dl111_scoped_pg_terminate_polls_to_a_bounded_deadline(self):
+        initial = {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}
+        document = {"external_pg_lock_state": lock_state()}
+
+        late = ManagedPg(initial, remaining_sequence=[[{"pid": 42}], []])
+        result = mg.return_external_pg_after_revoke(
+            late, document, maintenance_db="postgres",
+            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            poll_attempts=4, poll_delay=0, sleep=lambda _seconds: None,
+        )
+        self.assertEqual(result["terminated"]["polls"], 2)
+        self.assertGreaterEqual(len(result["unrelated_samples"]), mg.MIN_UNRELATED_PROBES)
+        self.assertEqual(len(set(result["unrelated_tokens"])), len(result["unrelated_samples"]))
+
+        never = ManagedPg(initial, remaining=[[{"pid": 42}]])
+        with self.assertRaises(mg.MigrateError) as stuck:
+            mg.return_external_pg_after_revoke(
+                never, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+                poll_attempts=3, poll_delay=0, sleep=lambda _seconds: None,
+            )
+        self.assertEqual(stuck.exception.code, "EXTERNAL_PG_DRAIN_INCOMPLETE")
+        self.assertEqual(never.executed, [])
+        self.assertGreaterEqual(len(never.queries), 3)
+
+        blocked = ManagedPg(initial, terminate=False)
+        with self.assertRaises(mg.MigrateError) as drained:
+            mg.return_external_pg_after_revoke(
+                blocked, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+                poll_attempts=3, poll_delay=0, sleep=lambda _seconds: None,
+            )
+        self.assertEqual(drained.exception.code, "EXTERNAL_PG_DRAIN_INCOMPLETE")
+        self.assertEqual(blocked.executed, [])
+
     def test_dl111_scoped_pg_terminate_then_reverse_apply_order_keeps_db_b_writable(self):
         initial = {
             "mega2": ["mega2_app=c/postgres"],
@@ -282,21 +642,19 @@ class D111RevokeStorageTests(unittest.TestCase):
         ])
         self.assertEqual(pg.databases["views"], ["=c/postgres"])
         self.assertEqual(pg.databases["mega2"], ["mega2_app=c/postgres"])
+        self.assertIsNone(mg.datacl_restore_mismatch(
+            ["mega2_app=c/postgres"], pg.databases["mega2"], ["mega2_app"],
+        ))
         self.assertGreaterEqual(len(result["unrelated_samples"]), 4)
         self.assertTrue(all(sample["write"] for sample in result["unrelated_samples"]))
-        self.assertTrue(any("INSERT INTO mega2_freeze_live" in sql for sql, _params in unrelated.executed))
+        self.assertEqual(len(set(result["unrelated_tokens"])), len(result["unrelated_samples"]))
+        self.assertTrue(any(
+            "INSERT INTO mega2_freeze_live" in UnrelatedPg._unqualified(sql) for sql, _params in unrelated.executed
+        ))
         self.assertTrue(any("IF NOT EXISTS" in sql for sql, _params in unrelated.executed))
         self.assertFalse(any("mega2_freeze_live" in sql for sql, _params in pg.executed))
         event_kinds = [kind for kind, _sql in pg.events]
         self.assertLess(event_kinds.index("query"), event_kinds.index("execute"))
-
-        blocked = ManagedPg(initial, terminate=False)
-        with self.assertRaises(mg.MigrateError) as drained:
-            mg.return_external_pg_after_revoke(
-                blocked, document, unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
-            )
-        self.assertEqual(drained.exception.code, "EXTERNAL_PG_DRAIN_INCOMPLETE")
-        self.assertEqual(blocked.executed, [])
 
         partial = lock_state(apply_order=["views"])
         skipped = ManagedPg(initial)
@@ -323,131 +681,438 @@ class D111RevokeStorageTests(unittest.TestCase):
             )
         self.assertEqual(target.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
 
-    def test_dl111_revoke_receipt_cli_stays_closed(self):
-        opened = bool(getattr(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False))
+    def test_dl111_unrelated_database_b_is_required_distinct_and_on_the_same_instance(self):
+        initial = {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}
+        document = {"external_pg_lock_state": lock_state()}
+
+        omitted = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as missing:
+            mg.return_external_pg_after_revoke(omitted, document, maintenance_db="postgres")
+        self.assertEqual(missing.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+        self.assertEqual(omitted.queries, [])
+        self.assertEqual(omitted.executed, [])
+
+        with self.assertRaises(mg.MigrateError) as no_connection:
+            mg.return_external_pg_after_revoke(
+                ManagedPg(initial), document, maintenance_db="postgres", unrelated_db="unrelated",
+            )
+        self.assertEqual(no_connection.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+
+        managed = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as overlap:
+            mg.return_external_pg_after_revoke(
+                managed, document, maintenance_db="postgres",
+                unrelated_db="views", unrelated_pg=UnrelatedPg("views"),
+            )
+        self.assertEqual(overlap.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+        self.assertEqual(managed.queries, [])
+        self.assertEqual(managed.executed, [])
+
+        maintenance = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as shared:
+            mg.return_external_pg_after_revoke(
+                maintenance, document, maintenance_db="postgres",
+                unrelated_db="postgres", unrelated_pg=UnrelatedPg("postgres"),
+            )
+        self.assertEqual(shared.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+        self.assertEqual(maintenance.queries, [])
+
+        other_cluster = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as cluster:
+            mg.return_external_pg_after_revoke(
+                other_cluster, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(instance="9999"),
+            )
+        self.assertEqual(cluster.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+        self.assertEqual(other_cluster.executed, [])
+
+        stale = UnrelatedPg(stale_after=1)
+        with self.assertRaises(mg.MigrateError) as not_fresh:
+            mg.return_external_pg_after_revoke(
+                ManagedPg(initial), document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=stale,
+            )
+        self.assertEqual(not_fresh.exception.code, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED")
+        self.assertGreaterEqual(stale.writes, 2)
+
+    def test_dl111_acl_grant_options_are_privilege_specific_and_defaults_compare(self):
+        self.assertEqual(mg._direct_connect_grant(["mega2_app=C*c/postgres"], "mega2_app"), (True, False))
+        self.assertEqual(mg._direct_connect_grant(["mega2_app=C*c*/postgres"], "mega2_app"), (True, True))
+        self.assertEqual(mg._direct_connect_grant(["mega2_app=T*c/postgres"], "mega2_app"), (True, False))
+        self.assertEqual(mg._direct_connect_grant(["mega2_app=C*T*c*/postgres"], "mega2_app"), (True, True))
+        self.assertEqual(mg._direct_connect_grant("{mega2_app=c/postgres}", "mega2_app"), (True, False))
+        self.assertEqual(mg._direct_connect_grant(["=c*/postgres"], ""), (True, True))
+        self.assertEqual(mg._direct_connect_grant(None, ""), (True, False))
+        self.assertEqual(mg._direct_connect_grant(None, "mega2_app"), (False, False))
+        self.assertEqual(mg.acl_role_privileges(["mega2_app=T/a", "mega2_app=c/b"], "mega2_app"), "Tc")
+        self.assertIn("c", mg.acl_role_privileges('{"mega2-app"=c/b}', "mega2-app"))
+        with self.assertRaises(mg.MigrateError) as unparsable:
+            mg.parse_datacl(["not-an-acl-item"])
+        self.assertEqual(unparsable.exception.code, "EXTERNAL_PG_ACL_UNSUPPORTED")
+
+        optioned = lock_state()
+        optioned["databases"]["mega2"]["orig_managed_db_acl"] = ["mega2_app=c*/postgres"]
+        optioned["databases"]["views"]["orig_managed_db_acl"] = ["=c*/postgres"]
+        optioned_pg = ManagedPg({"mega2": [], "views": []})
+        mg.return_external_pg_after_revoke(
+            optioned_pg, {"external_pg_lock_state": optioned}, maintenance_db="postgres",
+            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+        )
+        emitted = [sql for sql, _params in optioned_pg.executed]
+        self.assertIn("GRANT CONNECT ON DATABASE views TO PUBLIC WITH GRANT OPTION", emitted)
+        self.assertIn("GRANT CONNECT ON DATABASE mega2 TO mega2_app WITH GRANT OPTION", emitted)
+        self.assertEqual(optioned_pg.databases["views"], ["=c*/postgres"])
+        self.assertEqual(optioned_pg.databases["mega2"], ["mega2_app=c*/postgres"])
+
+        state = lock_state()
+        state["databases"]["mega2"]["orig_managed_db_acl"] = None
+        document = {"external_pg_lock_state": state}
+        # A NULL (default) preimage frozen by `REVOKE CONNECT ... FROM PUBLIC`
+        # reads back as PUBLIC TEMP plus the materialized owner entry.
+        null_preimage = ManagedPg({"mega2": ["=T/postgres", "postgres=C*T*c*/postgres"], "views": ["=c/postgres"]})
+        result = mg.return_external_pg_after_revoke(
+            null_preimage, document, maintenance_db="postgres",
+            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+        )
+        self.assertEqual(result["restored"]["order"], ["views", "mega2"])
+        # The default ACL is returned in full: PUBLIC holds CONNECT and TEMP again.
+        self.assertEqual(mg.effective_datacl_grants(null_preimage.databases["mega2"], ""), {"T": False, "c": False})
+        self.assertIsNone(mg.datacl_restore_mismatch(None, null_preimage.databases["mega2"], ()))
+
+        materialized = ManagedPg({"mega2": None, "views": ["=c/postgres"]}, materialize_owner=True)
+        mg.return_external_pg_after_revoke(
+            materialized, document, maintenance_db="postgres",
+            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+        )
+        self.assertIn("postgres=C*T*c*/postgres", materialized.databases["mega2"])
+
+        explicit_public = lock_state()
+        explicit_public["databases"]["views"]["orig_managed_db_acl"] = ["=c/postgres"]
+        owner_materialized = ManagedPg(
+            {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}, materialize_owner=True,
+        )
+        mg.return_external_pg_after_revoke(
+            owner_materialized, {"external_pg_lock_state": explicit_public},
+            maintenance_db="postgres", unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+        )
+        self.assertIn("postgres=C*T*c*/postgres", owner_materialized.databases["views"])
+
+        drifted = ManagedPg({"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres", "rogue=c/postgres"]})
+        with self.assertRaises(mg.MigrateError) as rogue:
+            mg.return_external_pg_after_revoke(
+                drifted, {"external_pg_lock_state": lock_state()},
+                maintenance_db="postgres", unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+        self.assertEqual(rogue.exception.code, "EXTERNAL_PG_RESTORE_INCOMPLETE")
+        self.assertIn("rogue", rogue.exception.message)
+
+    def test_dl111_readback_and_probe_failures_still_verify_later_databases(self):
+        initial = {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}
+        document = {"external_pg_lock_state": lock_state()}
+
+        readback = ManagedPg(initial, fail_readback="views")
+        with self.assertRaises(mg.MigrateError) as broken:
+            mg.return_external_pg_after_revoke(
+                readback, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+        self.assertEqual(broken.exception.code, "EXTERNAL_PG_RESTORE_INCOMPLETE")
+        self.assertIn("datacl readback failed", broken.exception.message)
+        self.assertTrue(any("DATABASE mega2 TO mega2_app" in sql for sql, _params in readback.executed))
+
+        both = ManagedPg(initial, fail_statement="DATABASE views FROM mega2_app", fail_readback="views")
+        with self.assertRaises(mg.MigrateError) as double:
+            mg.return_external_pg_after_revoke(
+                both, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+        self.assertEqual(double.exception.code, "EXTERNAL_PG_RESTORE_INCOMPLETE")
+        self.assertIn("datacl readback failed", double.exception.message)
+        self.assertTrue(any("DATABASE mega2 TO mega2_app" in sql for sql, _params in both.executed))
+
+        probe_error = UnrelatedPg(database="unrelated", stale_after=1)
+        with self.assertRaises(mg.MigrateError) as probed:
+            mg.return_external_pg_after_revoke(
+                ManagedPg(initial), document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=probe_error,
+            )
+        self.assertEqual(probed.exception.code, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED")
+
+        mid_loop = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as partial:
+            mg.return_external_pg_after_revoke(
+                mid_loop, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(stale_after=2),
+            )
+        self.assertEqual(partial.exception.code, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED")
+        self.assertEqual([sql for sql, _params in mid_loop.executed], [
+            "GRANT CONNECT ON DATABASE views TO PUBLIC",
+            "REVOKE CONNECT ON DATABASE views FROM mega2_app",
+            "REVOKE CONNECT ON DATABASE mega2 FROM PUBLIC",
+            "GRANT CONNECT ON DATABASE mega2 TO mega2_app",
+        ])
+
+        starved = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as thin:
+            mg.return_external_pg_after_revoke(
+                starved, document, maintenance_db="postgres",
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+                unrelated_probe_limit=2,
+            )
+        self.assertEqual(thin.exception.code, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED")
+        self.assertIn("are required", thin.exception.message)
+
+    def test_dl111_lock_state_roles_and_autocommit_guards_refuse(self):
+        initial = {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}
+        document = {"external_pg_lock_state": lock_state()}
+
+        with self.assertRaises(mg.MigrateError) as mismatch:
+            mg.return_external_pg_after_revoke(
+                ManagedPg(initial), document, managed_roles=["other_role"],
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+        self.assertEqual(mismatch.exception.code, "EXTERNAL_PG_ROLES_MISSING")
+
+        without_acl = lock_state()
+        without_acl["databases"]["views"].pop("orig_managed_db_acl")
+        no_acl = ManagedPg(initial)
+        with self.assertRaises(mg.MigrateError) as missing:
+            mg.return_external_pg_after_revoke(
+                no_acl, {"external_pg_lock_state": without_acl},
+                unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+        self.assertEqual(missing.exception.code, "EXTERNAL_PG_LOCK_STATE")
+        self.assertEqual(no_acl.queries, [])
+
+        manual = ManagedPg(initial, autocommit=False)
+        with self.assertRaises(mg.MigrateError) as autocommit:
+            mg.restore_external_pg_preimages_continuing(
+                manual, lock_state(), managed_roles=["mega2_app"], maintenance_db="postgres",
+            )
+        self.assertEqual(autocommit.exception.code, "EXTERNAL_PG_RESTORE_INCOMPLETE")
+        self.assertEqual(manual.executed, [])
+
+    def test_dl111_revoke_receipt_cli_is_open_post_127(self):
+        self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, True)
+        self.assertTrue(mg.migrate_gate_state()["migrate unfreeze revoke-receipt"])
         out = io.StringIO()
         err = io.StringIO()
         code = mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=out, err=err)
         self.assertEqual(code, 2)
-        if opened:
-            self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, True)
-            self.assertIn("REVOKE_RECEIPT_REQUIRED", err.getvalue())
-            self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
-            return
-        self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, False)
-        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
-        self.assertNotIn("REVOKE_RECEIPT_REQUIRED", err.getvalue())
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
+        self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
+        # The closed-gate mapping still holds when the gate is injected closed.
+        closed = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False):
+            self.assertEqual(
+                mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=io.StringIO(), err=closed), 2,
+            )
+        self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED")
+        self.assertNotIn("REVOKE_RECEIPT_REQUIRED", closed.getvalue())
 
 
-def rollback_services_fixture(tx_id):
+def rollback_services_fixture(tx_id, *, rendered_digest="", retry=0, policy_overrides=None):
     services = {}
     for name, image_id, running, policy in (
         ("mega2", "sha256:mega2-rollback", True, "unless-stopped"),
         ("megaui", "sha256:megaui-rollback", False, "no"),
     ):
         services[name] = {
+            "service": name,
             "existed": True,
+            "cid": "frozen-" + name,
             "image_ref": "mega2-" + name,
             "image_id": image_id,
             "repo_digests": ["registry/%s@sha256:aaa" % name],
             "rollback_tag": mg.freeze_rollback_tag(tx_id, name),
+            "rendered_compose_sha256": rendered_digest,
             "was_running": running,
-            "restart_policy": policy,
-            "max_retry_count": 0,
+            "restart_policy": (policy_overrides or {}).get(name, policy),
+            "max_retry_count": retry if name in (policy_overrides or {}) else 0,
         }
     return services
 
 
 class RollbackDocker:
-    """Compose creates project-scoped ids; a bare service name is a different stale container."""
+    """Compose creates project-scoped ids; a bare service name is a different stale container.
 
-    def __init__(self, services, *, project="mega2", missing_images=(), image_overrides=None):
+    The fake honours `--no-start`: a rebuild without it leaves the created
+    container running, which is exactly what AC4 forbids.
+    """
+
+    def __init__(self, services, *, project="mega2", missing_images=(), image_overrides=None,
+                 rendered_compose=None, drop_runtime=(), fail_tag=(), fail_start=(),
+                 fail_compose=(), ps_extra=(), swap_staged_after=None, on_call=None,
+                 ignore_update=False, rogue_latest_on=None):
         self.services = services
         self.project = project
         self.missing_images = set(missing_images)
         self.image_overrides = dict(image_overrides or {})
+        self.rendered_compose = None if rendered_compose is None else str(rendered_compose)
+        self.drop_runtime = set(drop_runtime)
+        self.fail_tag = set(fail_tag)
+        self.fail_start = set(fail_start)
+        self.fail_compose = set(fail_compose)
+        self.ps_extra = set(ps_extra)
+        self.swap_staged_after = swap_staged_after
+        self.on_call = on_call
+        self.ignore_update = bool(ignore_update)
+        self.rogue_latest_on = rogue_latest_on
         self.calls = []
         self.tags = {}
         self.started = []
+        self.compose_argvs = []
+        self.consumed = []
         self.containers = {}
+        self.created = {}
         for name, snapshot in services.items():
             stale = "stale-" + name
-            self.containers[stale] = {
-                "Id": stale, "Image": "sha256:stale-image",
-                "HostConfig": {"RestartPolicy": {"Name": "no"}},
-                "State": {"Running": False},
-            }
+            self.containers[stale] = self._container(
+                stale, snapshot["image_id"], frozen_runtime(name), policy=snapshot["restart_policy"],
+            )
             self.containers[name] = self.containers[stale]
+            self.containers[snapshot["cid"]] = self._container(
+                snapshot["cid"], snapshot["image_id"], frozen_runtime(name),
+                policy=snapshot["restart_policy"],
+            )
+
+    @staticmethod
+    def _container(cid, image, runtime, *, running=False, policy="no", retries=0):
+        return {
+            "Id": cid,
+            "Image": image,
+            "Config": {
+                "Env": list(runtime["env"]),
+                "Cmd": list(runtime["cmd"]),
+                "Entrypoint": list(runtime["entrypoint"]),
+            },
+            "HostConfig": {
+                "NetworkMode": runtime["network_mode"],
+                "Binds": ["%s:%s" % (source, target) for source, target in runtime["mounts"]],
+                "RestartPolicy": {"Name": policy, "MaximumRetryCount": retries},
+            },
+            "Mounts": [{"Source": source, "Destination": target} for source, target in runtime["mounts"]],
+            "State": {"Running": running},
+        }
 
     def run(self, argv):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
+        if self.on_call is not None:
+            self.on_call(argv)
         if argv[:2] == ["image", "inspect"]:
             image = argv[2]
             if image in self.missing_images:
                 return 1, "", "Error: No such image: %s" % image
             return 0, json.dumps([{"Id": image}]), ""
         if argv and argv[0] == "tag":
+            if argv[2] in self.fail_tag:
+                return 1, "", "tag failed for %s" % argv[2]
             self.tags[argv[2]] = argv[1]
             return 0, "", ""
-        if argv and argv[0] == "compose" and "up" in argv:
-            name = argv[-1]
-            path = Path(argv[argv.index("-f") + 1])
-            pinned = br.parse_rollback_compose(path.read_text(encoding="utf-8"))
-            tag = pinned.get(name)
-            image = self.image_overrides.get(name)
-            if image is None:
-                image = self.services[name]["image_id"] if tag == self.services[name]["rollback_tag"] else tag
-            cid = "%s-%s-1" % (self.project, name)
-            self.containers[cid] = {
-                "Id": cid,
-                "Image": image,
-                "HostConfig": {"RestartPolicy": {"Name": "no"}},
-                "State": {"Running": False},
-            }
-            self.containers[name + "-compose"] = cid
+        if argv and argv[0] == "rmi":
+            self.tags.pop(argv[1], None)
             return 0, "", ""
+        if argv and argv[0] == "inspect" and "--format" in argv:
+            tag = argv[-1]
+            if tag in self.tags:
+                return 0, self.tags[tag] + "\n", ""
+            return 1, "", "no such image"
+        if argv and argv[0] == "compose" and "up" in argv:
+            return self._compose_up(argv)
         if argv and argv[0] == "compose" and "ps" in argv:
             name = argv[-1]
-            cid = self.containers.get(name + "-compose")
-            return (0, cid + "\n", "") if cid else (0, "", "")
+            cid = self.created.get(name)
+            if cid is None:
+                return 0, "", ""
+            ids = [cid] + (["%s-extra" % cid] if name in self.ps_extra else [])
+            return 0, "\n".join(ids) + "\n", ""
         if argv and argv[0] == "inspect":
             target = argv[1]
-            if target in self.containers and isinstance(self.containers[target], dict) and "Image" in self.containers[target]:
-                return 0, json.dumps([self.containers[target]]), ""
+            payload = self.containers.get(target)
+            if isinstance(payload, dict):
+                return 0, json.dumps([payload]), ""
             return 1, "", "no such container"
         if argv and argv[0] == "update":
             target = argv[-1]
-            policy = argv[1].split("=", 1)[1]
-            self.containers[target]["HostConfig"]["RestartPolicy"]["Name"] = policy
+            value = argv[1].split("=", 1)[1]
+            if self.ignore_update:
+                return 0, "", ""
+            name, _, count = value.partition(":")
+            self.containers[target]["HostConfig"]["RestartPolicy"] = {
+                "Name": name, "MaximumRetryCount": int(count or 0),
+            }
             return 0, "", ""
         if argv and argv[0] == "start":
             target = argv[1]
+            if target in self.fail_start:
+                return 1, "", "start failed for %s" % target
             self.started.append(target)
             self.containers[target]["State"]["Running"] = True
             return 0, "", ""
+        return 0, "", ""
+
+    def _compose_up(self, argv):
+        self.compose_argvs.append(list(argv))
+        name = argv[-1]
+        if name in self.fail_compose:
+            return 1, "", "compose up failed for %s" % name
+        files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+        image = None
+        for path in files:
+            parsed = mg.parse_rollback_compose_services(Path(path).read_text(encoding="utf-8"))
+            if name in parsed and parsed[name].get("image"):
+                image = parsed[name]["image"]
+        self.consumed.append((name, files[-1], Path(files[-1]).read_bytes()))
+        if name in self.image_overrides:
+            image = self.image_overrides[name]
+        elif image == self.services[name]["rollback_tag"]:
+            image = self.services[name]["image_id"]
+        has_rendered = self.rendered_compose is not None and self.rendered_compose in files
+        runtime = frozen_runtime(name) if has_rendered else stripped_runtime()
+        if name in self.drop_runtime:
+            runtime = stripped_runtime()
+        cid = "%s-%s-1" % (self.project, name)
+        running = "--no-start" not in argv
+        self.containers[cid] = self._container(cid, image, runtime, running=running)
+        self.created[name] = cid
+        if self.rogue_latest_on == name:
+            self.calls.append(["tag", str(image), "mega2-%s:latest" % name])
+        if self.swap_staged_after == name:
+            Path(files[-1]).write_text("services:\n  %s:\n    image: %s\n" % (name, image or "x"), encoding="utf-8")
         return 0, "", ""
 
 
 class D148RevokeRebuildTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.authority = self.root / "authority"
         self.authority.mkdir(mode=0o700)
         self.tx_id = "tx-148"
-        self.services = rollback_services_fixture(self.tx_id)
+        self.rendered = self.root / "rendered-compose.yml"
+        self.rendered.write_text(
+            "name: mega2\nservices:\n  mega2:\n    image: mega2:latest\n"
+            "    volumes:\n      - /srv/mega2/mega2:/data\n"
+            "  megaui:\n    image: megaui:latest\n    volumes:\n      - /srv/mega2/megaui:/data\n",
+            encoding="utf-8",
+        )
+        self.rendered_digest = hashlib.sha256(self.rendered.read_bytes()).hexdigest()
+        self.services = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
         self.compose_path = mg.write_freeze_rollback_compose(self.authority, self.services, self.tx_id)
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_dl148_rebuild_verifies_image_starts_only_was_running_and_refreshes_pins(self):
-        docker = RollbackDocker(self.services)
-        document = {"services": self.services, "rollback_tags": {}}
-        result = mg.rebuild_services_after_revoke(
-            docker, self.authority, document, self.tx_id, project="mega2",
+    def rebuild(self, docker, services=None, **kwargs):
+        document = {"services": services or self.services}
+        return mg.rebuild_services_after_revoke(
+            docker, self.authority, document, self.tx_id, project=kwargs.pop("project", "mega2"),
+            rendered_compose=kwargs.pop("rendered_compose", self.rendered),
+            **kwargs
         )
+
+    def test_dl148_rebuild_verifies_image_runtime_starts_only_was_running_and_refreshes_pins(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered)
+        result = self.rebuild(docker)
         self.assertEqual(sorted(result["rebuilt"]), ["mega2", "megaui"])
         self.assertEqual(result["started"], ["mega2"])
         self.assertEqual(result["left_stopped"], ["megaui"])
@@ -455,26 +1120,84 @@ class D148RevokeRebuildTests(unittest.TestCase):
         self.assertEqual(docker.containers["mega2-mega2-1"]["Image"], "sha256:mega2-rollback")
         self.assertEqual(docker.containers["mega2-megaui-1"]["Image"], "sha256:megaui-rollback")
         self.assertFalse(docker.containers["stale-mega2"]["State"]["Running"])
+        self.assertFalse(docker.containers["mega2-megaui-1"]["State"]["Running"])
+        self.assertTrue(docker.containers["mega2-mega2-1"]["State"]["Running"])
         self.assertEqual(
             docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped",
         )
-        self.assertEqual(docker.containers["mega2-megaui-1"]["HostConfig"]["RestartPolicy"]["Name"], "no")
+        self.assertEqual(
+            docker.containers["mega2-megaui-1"]["HostConfig"]["RestartPolicy"]["Name"], "no",
+        )
+        self.assertEqual(sorted(docker.tags), [
+            "mega2-active/mega2/mega2:current", "mega2-active/mega2/megaui:current",
+        ])
         self.assertEqual(docker.tags["mega2-active/mega2/mega2:current"], "sha256:mega2-rollback")
         self.assertEqual(docker.tags["mega2-active/mega2/megaui:current"], "sha256:megaui-rollback")
         self.assertEqual(result["verified"]["mega2"]["container_id"], "mega2-mega2-1")
+        self.assertEqual(result["restart_policies"]["mega2"], "unless-stopped")
         override = Path(result["override"]["path"])
         self.assertEqual(stat.S_IMODE(os.stat(override).st_mode), 0o600)
         text = override.read_text(encoding="utf-8")
-        self.assertIn("sha256:mega2-rollback", text)
+        # The override pins mega2 either by the recorded image id or by the
+        # dedicated active tag that was just pointed at that id; both resolve
+        # to exactly the rollback image and never to a floating tag.
+        pinned = mg.parse_rollback_compose_services(text)["mega2"]["image"]
+        self.assertEqual(docker.tags.get(pinned, pinned), "sha256:mega2-rollback")
         self.assertIn("pull_policy: never", text)
         self.assertNotIn(":latest", text)
         self.assertGreater(result["latest"]["calls"], 0)
+        self.assertFalse(any(":latest" in part for call in docker.calls for part in call))
+        self.assertEqual(result["compose_files"][0], str(self.rendered))
+        self.assertEqual(result["compose_files"][-1], str(self.authority / result["staged_compose"]))
+        for argv in docker.compose_argvs:
+            self.assertIn("up", argv)
+            self.assertIn("--no-start", argv)
+            self.assertIn("--no-deps", argv)
+            files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+            self.assertEqual(files[0], str(self.rendered))
+            self.assertEqual(files[-1], str(self.authority / result["staged_compose"]))
+        staged_bytes = (self.authority / result["staged_compose"]).read_bytes()
+        for name, path, consumed in docker.consumed:
+            self.assertEqual(path, str(self.authority / result["staged_compose"]))
+            self.assertEqual(consumed, staged_bytes)
+
+    def test_dl148_rebuild_requires_the_rendered_compose_and_its_freeze_digest(self):
+        missing = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as absent:
+            self.rebuild(missing, rendered_compose=None)
+        self.assertEqual(absent.exception.code, "ROLLBACK_RENDERED_COMPOSE_MISSING")
+        self.assertIn("is required", absent.exception.message)
+        self.assertEqual(missing.calls, [])
+
+        drifted = RollbackDocker(self.services, rendered_compose=self.rendered)
+        bad = rollback_services_fixture(self.tx_id, rendered_digest="0" * 64)
+        with self.assertRaises(mg.MigrateError) as digest:
+            self.rebuild(drifted, services=bad)
+        self.assertEqual(digest.exception.code, "ROLLBACK_RENDERED_COMPOSE_DRIFT")
+        self.assertEqual(drifted.calls, [])
+
+        self.rendered.write_text("name: mega2\nservices:\n  mega2:\n    image: mega2:other\n", encoding="utf-8")
+        swapped = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as changed:
+            self.rebuild(swapped)
+        self.assertEqual(changed.exception.code, "ROLLBACK_RENDERED_COMPOSE_DRIFT")
+        self.assertEqual(swapped.calls, [])
+
+    def test_dl148_rebuild_refuses_a_runtime_that_lost_its_data_mount(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered, drop_runtime={"mega2"})
+        with self.assertRaises(mg.MigrateError) as drift:
+            self.rebuild(docker)
+        self.assertEqual(drift.exception.code, "ROLLBACK_RUNTIME_DRIFT")
+        self.assertIn("after the rebuild", drift.exception.message)
+        self.assertEqual(docker.started, [])
+        self.assertFalse(docker.containers["mega2-mega2-1"]["State"]["Running"])
 
     def test_dl148_missing_image_and_service_set_refuse_before_rebuild(self):
-        docker = RollbackDocker(self.services, missing_images={"sha256:megaui-rollback"})
-        document = {"services": self.services}
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered, missing_images={"sha256:megaui-rollback"},
+        )
         with self.assertRaises(mg.MigrateError) as missing:
-            mg.rebuild_services_after_revoke(docker, self.authority, document, self.tx_id)
+            self.rebuild(docker)
         self.assertEqual(missing.exception.code, "ROLLBACK_IMAGE_MISSING")
         self.assertFalse(any(call and call[0] == "compose" for call in docker.calls))
         self.assertEqual(docker.started, [])
@@ -484,35 +1207,68 @@ class D148RevokeRebuildTests(unittest.TestCase):
             % self.services["megaui"]["rollback_tag"],
             encoding="utf-8",
         )
-        omitted = RollbackDocker(self.services)
+        omitted = RollbackDocker(self.services, rendered_compose=self.rendered)
         with self.assertRaises(mg.MigrateError) as partial:
-            mg.rebuild_services_after_revoke(omitted, self.authority, document, self.tx_id)
+            self.rebuild(omitted)
         self.assertEqual(partial.exception.code, "ROLLBACK_SERVICE_SET")
         self.assertEqual(omitted.calls, [])
 
         self.compose_path.write_text("services:\n", encoding="utf-8")
-        empty = RollbackDocker(self.services)
+        empty = RollbackDocker(self.services, rendered_compose=self.rendered)
         with self.assertRaises(mg.MigrateError) as blank:
-            mg.rebuild_services_after_revoke(empty, self.authority, document, self.tx_id)
+            self.rebuild(empty)
         self.assertEqual(blank.exception.code, "ROLLBACK_SERVICE_SET")
         self.assertEqual(empty.started, [])
 
+    def test_dl148_pull_policy_drift_and_symlinked_rollback_compose_are_refused(self):
+        self.compose_path.write_text(
+            self.compose_path.read_text(encoding="utf-8").replace("pull_policy: never", "pull_policy: always"),
+            encoding="utf-8",
+        )
+        drifted = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as policy:
+            self.rebuild(drifted)
+        self.assertEqual(policy.exception.code, "ROLLBACK_PULL_POLICY")
+        self.assertEqual(drifted.calls, [])
+
+        real = self.root / "real-rollback.yml"
+        mg.write_freeze_rollback_compose(self.root, self.services, self.tx_id)
+        real.write_text((self.root / ("rollback-compose-%s.yml" % self.tx_id)).read_text(encoding="utf-8"), encoding="utf-8")
+        self.compose_path.unlink()
+        self.compose_path.symlink_to(real)
+        linked = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as symlink:
+            self.rebuild(linked)
+        self.assertEqual(symlink.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(linked.calls, [])
+
+    def test_dl148_staged_rollback_compose_swap_is_detected_before_compose_consumes_it(self):
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered, swap_staged_after="mega2",
+        )
+        with self.assertRaises(mg.MigrateError) as swapped:
+            self.rebuild(docker)
+        self.assertEqual(swapped.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(docker.started, [])
+        self.assertEqual([name for name, _path, _bytes in docker.consumed], ["mega2"])
+
     def test_dl148_image_drift_unqualified_tag_and_non_boolean_restart_are_refused(self):
-        document = {"services": self.services}
-        drifted = RollbackDocker(self.services, image_overrides={"mega2": "sha256:other"})
+        drifted = RollbackDocker(
+            self.services, rendered_compose=self.rendered, image_overrides={"mega2": "sha256:other"},
+        )
         with self.assertRaises(mg.MigrateError) as drift:
-            mg.rebuild_services_after_revoke(drifted, self.authority, document, self.tx_id)
+            self.rebuild(drifted)
         self.assertEqual(drift.exception.code, "ROLLBACK_IMAGE_DRIFT")
         self.assertEqual(drifted.started, [])
 
         self.compose_path.write_text(
-            "services:\n  mega2:\n    image: registry/team/mega2\n  megaui:\n    image: %s\n"
-            % self.services["megaui"]["rollback_tag"],
+            "services:\n  mega2:\n    image: registry/team/mega2\n    pull_policy: never\n"
+            "  megaui:\n    image: %s\n    pull_policy: never\n" % self.services["megaui"]["rollback_tag"],
             encoding="utf-8",
         )
-        unqualified = RollbackDocker(self.services)
+        unqualified = RollbackDocker(self.services, rendered_compose=self.rendered)
         with self.assertRaises(mg.MigrateError) as floating:
-            mg.rebuild_services_after_revoke(unqualified, self.authority, document, self.tx_id)
+            self.rebuild(unqualified)
         self.assertEqual(floating.exception.code, "SHARED_LATEST_MUTATION")
         self.assertFalse(any(call[:1] == ["tag"] for call in unqualified.calls))
 
@@ -528,32 +1284,231 @@ class D148RevokeRebuildTests(unittest.TestCase):
         self.assertEqual(bare.exception.code, "SHARED_LATEST_MUTATION")
 
         mg.write_freeze_rollback_compose(self.authority, self.services, self.tx_id)
-        bad = rollback_services_fixture(self.tx_id)
+        bad = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
         bad["megaui"]["was_running"] = "false"
-        flagged = RollbackDocker(bad)
+        flagged = RollbackDocker(bad, rendered_compose=self.rendered)
         with self.assertRaises(mg.MigrateError) as flag:
-            mg.rebuild_services_after_revoke(flagged, self.authority, {"services": bad}, self.tx_id)
+            self.rebuild(flagged, services=bad)
         self.assertEqual(flag.exception.code, "ROLLBACK_SERVICE_SET")
         self.assertEqual(flagged.calls, [])
 
-    def test_dl148_missing_rollback_compose_is_refused(self):
-        docker = RollbackDocker(self.services)
+    def test_dl148_missing_rollback_compose_and_unsafe_tx_id_are_refused(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered)
         with self.assertRaises(mg.MigrateError) as caught:
-            mg.rebuild_services_after_revoke(docker, self.authority, {"services": self.services}, "missing-tx")
+            mg.rebuild_services_after_revoke(
+                docker, self.authority, {"services": self.services}, "missing-tx",
+                rendered_compose=self.rendered,
+            )
         self.assertEqual(caught.exception.code, "ROLLBACK_COMPOSE_MISSING")
         self.assertEqual(docker.calls, [])
 
-    def test_dl148_revoke_receipt_cli_stays_closed(self):
-        opened = bool(getattr(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False))
+        unsafe = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as traversal:
+            mg.rebuild_services_after_revoke(
+                unsafe, self.authority, {"services": self.services}, "../evil",
+                rendered_compose=self.rendered,
+            )
+        self.assertEqual(traversal.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(unsafe.calls, [])
+
+        (self.authority / "rollback-compose-x").mkdir()
+        (self.authority / "tx-148.yml").write_text(
+            self.compose_path.read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        sneaky = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as unsafe_name:
+            mg.rebuild_services_after_revoke(
+                sneaky, self.authority, {"services": self.services}, "x/../tx-148",
+                rendered_compose=self.rendered,
+            )
+        self.assertEqual(unsafe_name.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertIn("not a safe name", unsafe_name.exception.message)
+        self.assertEqual(sneaky.calls, [])
+
+    def test_dl148_restart_readback_override_mode_and_shared_latest_guard(self):
+        silent = RollbackDocker(self.services, rendered_compose=self.rendered, ignore_update=True)
+        with self.assertRaises(mg.MigrateError) as readback:
+            self.rebuild(silent)
+        self.assertEqual(readback.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertIn("read back as", readback.exception.message)
+        self.assertEqual(silent.started, [])
+
+        loose = RollbackDocker(self.services, rendered_compose=self.rendered)
+        original = mg.br.write_pinned_images_override
+        try:
+            def world_readable(authority_root, image_ids, *, project="mega2"):
+                path = Path(authority_root) / "pinned-images-override.yml"
+                lines = ["services:"]
+                for service, image_id in sorted(image_ids.items()):
+                    lines.append("  %s:" % service)
+                    lines.append("    image: %s" % image_id)
+                    lines.append("    pull_policy: never")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.chmod(path, 0o644)
+                return {"path": str(path), "pull_policy": "never", "services": sorted(image_ids)}
+
+            mg.br.write_pinned_images_override = world_readable
+            with self.assertRaises(mg.MigrateError) as mode:
+                self.rebuild(loose)
+        finally:
+            mg.br.write_pinned_images_override = original
+        self.assertEqual(mode.exception.code, "ROLLBACK_OVERRIDE_MODE")
+        self.assertEqual(loose.started, [])
+
+        rogue = RollbackDocker(self.services, rendered_compose=self.rendered, rogue_latest_on="mega2")
+        with self.assertRaises(mg.MigrateError) as latest:
+            self.rebuild(rogue)
+        self.assertEqual(latest.exception.code, "SHARED_LATEST_MUTATION")
+
+    def test_dl148_bounded_restart_policy_is_validated_restored_and_read_back(self):
+        bounded = rollback_services_fixture(
+            self.tx_id, rendered_digest=self.rendered_digest, retry=3,
+            policy_overrides={"mega2": "on-failure"},
+        )
+        docker = RollbackDocker(bounded, rendered_compose=self.rendered)
+        result = self.rebuild(docker, services=bounded)
+        self.assertEqual(result["restart_policies"]["mega2"], "on-failure:3")
+        self.assertEqual(
+            docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"],
+            {"Name": "on-failure", "MaximumRetryCount": 3},
+        )
+
+        invalid = rollback_services_fixture(
+            self.tx_id, rendered_digest=self.rendered_digest, retry=3,
+            policy_overrides={"mega2": "unless-stopped"},
+        )
+        refused = RollbackDocker(invalid, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as unbounded:
+            self.rebuild(refused, services=invalid)
+        self.assertEqual(unbounded.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(refused.calls, [])
+
+        blank = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        blank["megaui"]["restart_policy"] = ""
+        empty = RollbackDocker(blank, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as policy:
+            self.rebuild(empty, services=blank)
+        self.assertEqual(policy.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(empty.calls, [])
+
+        counted = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        counted["megaui"]["max_retry_count"] = -1
+        negative = RollbackDocker(counted, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as bad_count:
+            self.rebuild(negative, services=counted)
+        self.assertEqual(bad_count.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(negative.calls, [])
+
+    def test_dl148_compose_container_count_start_failure_and_tag_recreation(self):
+        duplicated = RollbackDocker(self.services, rendered_compose=self.rendered, ps_extra={"mega2"})
+        with self.assertRaises(mg.MigrateError) as count:
+            self.rebuild(duplicated)
+        self.assertEqual(count.exception.code, "ROLLBACK_IMAGE_INSPECT_FAILED")
+        self.assertEqual(duplicated.started, [])
+
+        failed_compose = RollbackDocker(
+            self.services, rendered_compose=self.rendered, fail_compose={"megaui"},
+        )
+        with self.assertRaises(mg.MigrateError) as compose:
+            self.rebuild(failed_compose)
+        self.assertEqual(compose.exception.code, "ROLLBACK_REBUILD_FAILED")
+        self.assertEqual(failed_compose.started, [])
+
+        failed_start = RollbackDocker(
+            self.services, rendered_compose=self.rendered, fail_start={"mega2-mega2-1"},
+        )
+        with self.assertRaises(mg.MigrateError) as start:
+            self.rebuild(failed_start)
+        self.assertEqual(start.exception.code, "UNFREEZE_RESTART_FAILED")
+
+        missing_tag = RollbackDocker(
+            self.services, rendered_compose=self.rendered,
+            missing_images={self.services["mega2"]["rollback_tag"]},
+        )
+        result = self.rebuild(missing_tag)
+        self.assertEqual(result["rebuilt"], ["mega2", "megaui"])
+        self.assertTrue(any(
+            call[:1] == ["tag"] and call[2] == self.services["mega2"]["rollback_tag"]
+            for call in missing_tag.calls
+        ))
+
+    def test_dl148_project_name_reaches_compose_and_the_current_tag(self):
+        docker = RollbackDocker(self.services, project="custom", rendered_compose=self.rendered)
+        result = self.rebuild(docker, project="custom")
+        self.assertEqual(sorted(docker.tags), [
+            "mega2-active/custom/mega2:current", "mega2-active/custom/megaui:current",
+        ])
+        self.assertEqual(result["container_ids"]["mega2"], "custom-mega2-1")
+        for argv in docker.compose_argvs:
+            self.assertEqual(argv[argv.index("-p") + 1], "custom")
+
+    def test_dl148_pin_publication_completes_before_start_and_rolls_back_on_failure(self):
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered,
+            fail_tag={"mega2-active/mega2/megaui:current"},
+        )
+        docker.tags["mega2-active/mega2/mega2:current"] = "sha256:previous-mega2"
+        with self.assertRaises(mg.MigrateError) as second:
+            self.rebuild(docker)
+        self.assertEqual(second.exception.code, "ACTIVE_TAG_FAILED")
+        self.assertEqual(docker.started, [])
+        self.assertEqual(docker.tags["mega2-active/mega2/mega2:current"], "sha256:previous-mega2")
+        self.assertFalse((self.authority / "pinned-images-override.yml").exists())
+
+        broken = RollbackDocker(self.services, rendered_compose=self.rendered)
+        original = mg.br.write_pinned_images_override
+        previous_override = self.authority / "pinned-images-override.yml"
+        previous_override.write_text("services: {}\n", encoding="utf-8")
+        previous_bytes = previous_override.read_bytes()
+        try:
+            def failing(*args, **kwargs):
+                raise OSError("override write refused")
+
+            mg.br.write_pinned_images_override = failing
+            with self.assertRaises(OSError):
+                self.rebuild(broken)
+        finally:
+            mg.br.write_pinned_images_override = original
+        self.assertEqual(broken.started, [])
+        self.assertEqual(previous_override.read_bytes(), previous_bytes)
+        self.assertEqual(broken.tags, {})
+
+    def test_dl148_revoke_receipt_cli_is_open_post_127(self):
+        self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, True)
+        self.assertTrue(mg.migrate_gate_state()["migrate unfreeze revoke-receipt"])
         out = io.StringIO()
         err = io.StringIO()
         code = mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=out, err=err)
         self.assertEqual(code, 2)
-        if opened:
-            self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, True)
-            self.assertIn("REVOKE_RECEIPT_REQUIRED", err.getvalue())
-            self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
-            return
-        self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, False)
-        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
-        self.assertNotIn("REVOKE_RECEIPT_REQUIRED", err.getvalue())
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
+        self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
+        # The closed-gate mapping still holds when the gate is injected closed.
+        closed = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False):
+            self.assertEqual(
+                mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=io.StringIO(), err=closed), 2,
+            )
+        self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED")
+        self.assertNotIn("REVOKE_RECEIPT_REQUIRED", closed.getvalue())
+
+
+class IdentityPg:
+    """Read-only session answering the physical identity catalog queries."""
+
+    def __init__(self, system_identifier="7001"):
+        self.system_identifier = system_identifier
+        self.queries = []
+
+    def query(self, sql, params=()):
+        self.queries.append((sql, tuple(params)))
+        if "binding_triggers" in sql:
+            return [{
+                "datname": params[0],
+                "oid": 16384,
+                "system_identifier": self.system_identifier,
+                "binding_triggers": 1,
+                "metadata_namespaces": 1,
+            }]
+        if "pg_control_system" in sql:
+            return [{"system_identifier": self.system_identifier}]
+        return []

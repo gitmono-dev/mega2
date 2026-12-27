@@ -54,7 +54,7 @@ def write_manifest(root, **overrides):
     return path
 
 
-def ready_world(root, **manifest_overrides):
+def ready_world(self, root, **manifest_overrides):
     path = write_manifest(root, **manifest_overrides)
     spec, docker, pg = updater.open_world()
     docker.seed_v1_anchors(
@@ -62,6 +62,11 @@ def ready_world(root, **manifest_overrides):
         manifest_overrides.get("deployment_id", "dep-fixture"),
         str(Path(root)),
     )
+    self.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(Path(root) / "local-authority")}))
+    updater._manifest().establish_local_authority_record(
+        json.loads(path.read_text(encoding="utf-8"))["deployment_id"], spec["project"], root, docker
+    )
+    docker.calls.clear()  # Measure only calls made after fixture setup.
     return path, spec, docker, pg
 
 
@@ -94,7 +99,7 @@ class Dl21Tests(unittest.TestCase):
     def test_dl21_fenced_manifest_blocks_before_write(self):
         for state in ("fenced", "locked", "revoked", "disabled"):
             with tempfile.TemporaryDirectory() as root:
-                path, spec, docker, pg = ready_world(root, challenge_state=state)
+                path, spec, docker, pg = ready_world(self, root, challenge_state=state)
                 before = path.read_bytes()
                 with self.assertRaises(updater.UpdateError) as caught:
                     updater.precheck_foundations(spec, root, docker, pg)
@@ -106,7 +111,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_residual_fence_reports_without_writes(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             (Path(root) / "backup-fence-state.json").write_text("{}\n", encoding="utf-8")
             before = updater.file_snapshot(root)
             with self.assertRaises(updater.UpdateError) as caught:
@@ -119,7 +124,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_migrator_url_is_syntax_only(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = (
                 "postgresql://migrator_ext@db.internal:5432/mega_migrate"
             )
@@ -144,7 +149,7 @@ class Dl21Tests(unittest.TestCase):
                 updater.validate_migrator_url(bad)
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "https://migrator.internal/job"
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
@@ -155,7 +160,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_pre_backup_flag_rejected_before_disk(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             with mock.patch.object(updater, "file_snapshot", side_effect=AssertionError("disk touched")):
                 for flag in ("--skip-pre-backup", "--skip-pre-backup=true"):
@@ -169,7 +174,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_control_role_must_not_be_superuser(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolsuper = True
             with self.assertRaises(updater.UpdateError) as caught:
@@ -182,7 +187,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_managed_roles_must_not_land_on_database_b(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.foreign_roles = True
             pg.b_connect = True
@@ -197,7 +202,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_adoption_commits_only_after_precheck(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolsuper = True
             with self.assertRaises(updater.UpdateError):
@@ -216,7 +221,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_dry_run_takes_no_write_lock_and_writes_no_compose(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertEqual(result["write_locks"], 0)
@@ -235,7 +240,7 @@ class Dl21Tests(unittest.TestCase):
         )
         for _name, flag in cases:
             with tempfile.TemporaryDirectory() as root:
-                path, spec, docker, pg = ready_world(root)
+                path, spec, docker, pg = ready_world(self, root)
                 before = path.read_bytes()
                 adapter = None if flag is None else pg
                 if flag:
@@ -248,7 +253,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_dict_rows_and_direct_connect_are_required(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.dict_rows = True
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
@@ -256,7 +261,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
         for flag in ("public_connect", "inherited_connect"):
             with tempfile.TemporaryDirectory() as root:
-                path, spec, docker, pg = ready_world(root)
+                path, spec, docker, pg = ready_world(self, root)
                 before = path.read_bytes()
                 setattr(pg, flag, True)
                 if flag == "public_connect":
@@ -268,7 +273,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_database_b_membership_and_sessions_are_independent(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.foreign_sessions = True
             with self.assertRaises(updater.UpdateError) as caught:
@@ -277,7 +282,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertTrue(any("pg_stat_activity" in sql for sql, _ in pg.queries))
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.b_connect = True
             with self.assertRaises(updater.UpdateError) as caught:
@@ -293,7 +298,7 @@ class Dl21Tests(unittest.TestCase):
         )
         for url in cases:
             with tempfile.TemporaryDirectory() as root:
-                path, spec, docker, pg = ready_world(root)
+                path, spec, docker, pg = ready_world(self, root)
                 spec["external_mega2_migrator_url"] = url
                 before = path.read_bytes()
                 with self.assertRaises(updater.UpdateError) as caught:
@@ -301,7 +306,7 @@ class Dl21Tests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
                 self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "postgresql://migrator_ext@db.internal:5432/mega_migrate"
             pg.role_oids["migrator_ext"] = 21
             pg.unreachable = True
@@ -315,7 +320,7 @@ class Dl21Tests(unittest.TestCase):
         client = mf.DockerClient()
         self.assertFalse(hasattr(client, "tags"))
         with tempfile.TemporaryDirectory() as root:
-            path, spec, inner, pg = ready_world(root)
+            path, spec, inner, pg = ready_world(self, root)
             docker = RunOnlyDocker(inner)
             inner.tags["mega2-rollback/other/mega2:1"] = spec["old_image_id"]
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
@@ -341,6 +346,12 @@ class Dl21Tests(unittest.TestCase):
     def test_dl21_legacy_adoption_creates_anchors_after_precheck(self):
         with tempfile.TemporaryDirectory() as root:
             spec, docker, pg = updater.open_world()
+            self.enterContext(mock.patch.dict(os.environ, {
+                "MEGA2_LOCAL_AUTHORITY_DIR": str(Path(root) / "local-authority"),
+            }))
+            (Path(root) / "deploy-local.compose.yml").write_text(
+                "name: mega2\nservices:\n  mega2:\n    image: mega2:legacy\n", encoding="utf-8"
+            )
             self.assertFalse((Path(root) / "deployment-manifest.json").exists())
             result = updater.precheck_foundations(spec, root, docker, pg)
             self.assertTrue(result["committed"])
@@ -348,13 +359,17 @@ class Dl21Tests(unittest.TestCase):
             self.assertTrue((Path(root) / "deployment-manifest.json").is_file())
             self.assertIn("mega2-auth-mega2", docker.authority)
             self.assertIn("mega2-auth-mega2", docker.volumes)
+            self.assertIn(
+                {"Type": "volume", "Name": "mega2-auth-mega2", "Destination": mf.PIN_MOUNT_TARGET, "RW": False},
+                docker.authority["mega2-auth-mega2"]["Mounts"],
+            )
             self.assertGreater(result["adoption_docker_calls"], 0)
             self.assertGreaterEqual(result["write_locks"], 1)
             self.assertFalse((Path(root) / ".claim-intent.json").exists())
 
     def test_dl21_stale_fence_under_lock_keeps_second_writer_bytes(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             original = pg.query
             fenced = {"bytes": None}
 
@@ -374,7 +389,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_signal_connect_schema_and_role_overlap_refuse(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.signal_backend = False
             with self.assertRaises(updater.UpdateError) as caught:
@@ -382,7 +397,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.direct_connect = False
             with self.assertRaises(updater.UpdateError) as caught:
@@ -390,7 +405,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.schema_create = False
             with self.assertRaises(updater.UpdateError) as caught:
@@ -398,7 +413,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["managed_roles"] = ["mega_app", "mega_admin"]
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
@@ -408,7 +423,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_query_exception_is_unprovable(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.raise_query = PermissionError("permission denied for table pg_roles")
             with self.assertRaises(updater.UpdateError) as caught:
@@ -419,7 +434,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_migrator_probe_uses_full_dsn_and_distinct_endpoints(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "postgresql://migrator_ext@db.internal:5432/mega_migrate"
             pg.role_oids["migrator_ext"] = 21
             pg.unreachable_hosts.add("unreachable.invalid")
@@ -429,7 +444,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(pg.migrator_probes[-1], spec["external_mega2_migrator_url"])
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "postgresql://migrator_ext@unreachable.invalid:6543/mega_migrate"
             spec["external_admin_urls"] = {}
             pg.role_oids["migrator_ext"] = 21
@@ -441,7 +456,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "postgresql://migrator_ext@db.internal:5432/mega_migrate"
             pg.role_oids["migrator_ext"] = 21
             before = path.read_bytes()
@@ -476,7 +491,7 @@ class Dl21Tests(unittest.TestCase):
                 updater.parse_pg_dsn(url)
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_mega2_migrator_url"] = "postgresql://migrator@db.internal:5432/me%67a"
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
@@ -486,13 +501,13 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_admin_edge_json_acl_and_inherited_membership(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             pg.members = [{"parent": "mega_app", "member": "mega_admin", "inherit": False, "admin": True}]
             result = updater.precheck_foundations(spec, root, docker, pg)
             self.assertTrue(result["committed"])
             self.assertIn("update", result["adopted_ops"])
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.datacl["B"] = ["mega_app=c/postgres"]
             with self.assertRaises(updater.UpdateError) as caught:
@@ -500,7 +515,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["managed_roles"] = ["mega-app"]
             pg.role_oids["mega-app"] = 42
             pg.datacl["B"] = '{"mega-app"=c/postgres}'
@@ -510,7 +525,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.role_oids["reporting"] = 77
             pg.datacl["analytics"] = "{reporting=c/postgres}"
@@ -520,7 +535,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.datacl["B"] = "not-an-acl"
             with self.assertRaises(updater.UpdateError) as caught:
@@ -530,7 +545,7 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_active_admin_and_business_schema_create(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["external_admin_urls"]["megaui"] = "postgresql://postgres@db.internal:5432/postgres"
             pg.superuser_roles.add("postgres")
             before = path.read_bytes()
@@ -539,7 +554,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["managed_dbs"] = []
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
@@ -547,7 +562,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.schema_deny.add(("mega", "mega_app"))
             with self.assertRaises(updater.UpdateError) as caught:
@@ -559,7 +574,7 @@ class Dl21Tests(unittest.TestCase):
     def test_dl21_dual_lock_recheck_fence_and_tx_drift(self):
         import fcntl
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             held = open(Path(root) / ".lock", "a+")
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -573,7 +588,7 @@ class Dl21Tests(unittest.TestCase):
                 fcntl.flock(held, fcntl.LOCK_UN)
                 held.close()
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             original = mf.acquire_lock
 
             def flip_after_lock(*args, **kwargs):
@@ -588,7 +603,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
             self.assertNotIn("mega2-lock-mega2", docker.authority)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             original = mf.acquire_lock
             drifted = {"bytes": None}
 
@@ -605,7 +620,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), drifted["bytes"])
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             (Path(root) / "update-fence-state.json").write_text("{}", encoding="utf-8")
             docker.tags["mega2-rollback/mega2/mega2:1"] = spec["old_image_id"]
             before = path.read_bytes()
@@ -614,7 +629,7 @@ class Dl21Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertTrue(result["dry_run"])
@@ -624,14 +639,14 @@ class Dl21Tests(unittest.TestCase):
 
     def test_dl21_mixed_public_direct_connect_and_release_failure(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             pg.public_connect = True
             pg.direct_connect = True
             result = updater.precheck_foundations(spec, root, docker, pg)
             self.assertTrue(result["committed"])
             self.assertIn("update", result["adopted_ops"])
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             original = docker.run
 
             def fail_release(*args):
@@ -651,7 +666,7 @@ class Dl21Tests(unittest.TestCase):
 class Dl21RegressionTests(unittest.TestCase):
     def test_dl21_contradictory_update_fence_is_residual(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             fence = Path(root) / "update-fence-state.json"
             fence.write_text(json.dumps({
                 "schema": "mega2.update-fence-state.v1",
@@ -669,7 +684,7 @@ class Dl21RegressionTests(unittest.TestCase):
 
     def test_dl21_database_b_reads_quoted_acl_settings_dependencies_and_inheritance(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             spec["managed_roles"] = ["mega-app"]
             pg.role_oids["mega-app"] = 42
             pg.datacl["B"] = r'{"\"mega-app\"=c/postgres"}'
@@ -678,19 +693,19 @@ class Dl21RegressionTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
             self.assertEqual(path.read_bytes(), path.read_bytes())
         with tempfile.TemporaryDirectory() as root:
-            _path, spec, docker, pg = ready_world(root)
+            _path, spec, docker, pg = ready_world(self, root)
             pg.db_settings["B"] = [{"role": 12, "config": ["work_mem=4MB"]}]
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
         with tempfile.TemporaryDirectory() as root:
-            _path, spec, docker, pg = ready_world(root)
+            _path, spec, docker, pg = ready_world(self, root)
             pg.db_dependencies["B"] = ["mega_app"]
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
         with tempfile.TemporaryDirectory() as root:
-            _path, spec, docker, pg = ready_world(root)
+            _path, spec, docker, pg = ready_world(self, root)
             pg.role_oids["shared"] = 77
             pg.members = [
                 {"parent": "shared", "member": "mega_app", "inherit": True, "admin": False},
@@ -704,7 +719,7 @@ class Dl21RegressionTests(unittest.TestCase):
 
     def test_dl21_dry_run_requires_docker_and_interrupt_releases_locks(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.precheck_foundations(spec, root, None, pg, dry_run=True)
@@ -712,7 +727,7 @@ class Dl21RegressionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(lock_runs(docker), [])
         with tempfile.TemporaryDirectory() as root:
-            _path, spec, docker, pg = ready_world(root)
+            _path, spec, docker, pg = ready_world(self, root)
             original = updater._run_external_proofs
             calls = {"n": 0}
 
@@ -744,7 +759,7 @@ class Dl21RegressionTests(unittest.TestCase):
 class Dl137Tests(unittest.TestCase):
     def test_dl137_missing_createrole_refuses_dry_run(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolcreaterole = False
             with self.assertRaises(updater.UpdateError) as caught:
@@ -762,7 +777,7 @@ class Dl137Tests(unittest.TestCase):
 
     def test_dl137_missing_createrole_refuses_commit(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolcreaterole = False
             with self.assertRaises(updater.UpdateError) as caught:
@@ -780,7 +795,7 @@ class Dl137Tests(unittest.TestCase):
 
     def test_dl137_createrole_requires_affirmative_catalog_evidence(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.rolcreaterole = "f"
             with self.assertRaises(updater.UpdateError) as caught:
@@ -788,7 +803,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             original = pg.query
 
@@ -805,7 +820,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             pg.raise_query = PermissionError("permission denied for table pg_roles")
             with self.assertRaises(updater.UpdateError) as caught:
@@ -813,7 +828,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
             self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.precheck_foundations(spec, root, docker, None)
@@ -833,7 +848,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertTrue(any(params == ["nobody"] for sql, params in pg.queries if "rolcreaterole" in sql))
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             original = pg.query
 
@@ -854,7 +869,7 @@ class Dl137Tests(unittest.TestCase):
 
     def test_dl137_present_createrole_allows_dry_run_without_writes(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertTrue(result["dry_run"])
@@ -863,7 +878,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertTrue(any("rolcreaterole" in sql and params == [spec["control_role"]] for sql, params in pg.queries))
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             result = updater.precheck_foundations(spec, root, docker, pg)
             self.assertTrue(result["committed"])
             queries = [params for sql, params in pg.queries if "rolcreaterole" in sql]
@@ -873,7 +888,7 @@ class Dl137Tests(unittest.TestCase):
 
     def test_dl137_empty_admin_map_and_lock_revocation_refuse(self):
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             spec["external_admin_urls"] = {}
             pg.rolcreaterole = False
@@ -884,7 +899,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
             self.assertEqual(lock_runs(docker), [])
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             original = mf.acquire_lock
 
@@ -901,7 +916,7 @@ class Dl137Tests(unittest.TestCase):
             self.assertNotIn("adopted_ops", path.read_text(encoding="utf-8"))
             self.assertNotIn("mega2-lock-mega2", docker.authority)
         with tempfile.TemporaryDirectory() as root:
-            path, spec, docker, pg = ready_world(root)
+            path, spec, docker, pg = ready_world(self, root)
             before = path.read_bytes()
             spec["external_admin_urls"]["megaui"] = "postgresql://postgres@db.internal:5432/postgres"
             pg.rolcreaterole = False

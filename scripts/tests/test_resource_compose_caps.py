@@ -366,6 +366,10 @@ dl_credentials() {{
 start_gateway() {{ :; }}
 check_health() {{ :; }}
 print_install_summary() {{ :; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
             env1 = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",
@@ -549,6 +553,10 @@ dl29_run_tls_gateway() {{
   _orig_dl29_run_tls_gateway "$@"
 }}
 dl06_validate_scope_evidence() {{ return 0; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
         env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en", **extra_env)
@@ -875,6 +883,10 @@ dl29_run_tls_gateway() {{
   _orig_dl29_run_tls_gateway "$@"
 }}
 dl06_validate_scope_evidence() {{ return 0; }}
+# Simulated engine without a manifest or authority container.
+dl15_precheck_write() {{ return 0; }}
+dl15_run_guarded() {{ shift; "$@"; }}
+dl15_authority_override_path() {{ return 1; }}
 apply_stack
 """
             env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",

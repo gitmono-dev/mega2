@@ -4961,12 +4961,6 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
     fi
   fi
-  dl_assert_engine_pin
-  if ! dl28_run_stderr_to_log remove_our_gateway; then
-    dl07_restore_publication || true
-    dl_assert_engine_pin
-    die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
-  fi
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
       if ! python3 -I -B -c '
@@ -5037,6 +5031,14 @@ finally:
         die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
       fi
     fi
+  fi
+  dl_assert_engine_pin
+  if ! dl28_run_stderr_to_log remove_our_gateway; then
+    dl07_restore_publication || true
+    dl_assert_engine_pin
+    die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  fi
+  if [[ "$VOLUME_ACTION" == wipe ]]; then
     if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
         DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
         dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \

@@ -19,6 +19,20 @@ KDF_ITERS = 600000
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class DrillPg:
+    """Expose a pending row to the clone worker and its before/after checks."""
+
+    def query(self, sql, params=()):
+        if sql != mg.OUTBOX_SENTINEL_SQL or params:
+            raise AssertionError("unexpected drill query")
+        return [(1, "pending", None, 0, None, 0, None, None, None, "{}")]
+
+
+def drill_drivers(work_root, **kwargs):
+    return dict(work_root=str(work_root), kdf_iters=KDF_ITERS,
+                expected_generation=3, pg=DrillPg(), **kwargs)
+
+
 def compose_doc(platform="linux-docker", project="mega2"):
     orb = platform == "macos-orbstack"
     internal = "http://rustfs:9000" if orb else "http://127.0.0.1:29000"
@@ -32,13 +46,17 @@ def compose_doc(platform="linux-docker", project="mega2"):
         "services": {
             "rustfs": rustfs,
             "mega2": {
+                "command": ["mega2", "--host", "0.0.0.0" if orb else "127.0.0.1", "-p", "8000" if orb else "9000"],
+                **({"ports": ["127.0.0.1:9000:8000"]} if orb else {"network_mode": "host"}),
                 "environment": {
                     "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": internal,
                     "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL": public,
                 }
             },
             "megaui-next": {
+                **({"ports": ["127.0.0.1:7001:7001"]} if orb else {"network_mode": "host"}),
                 "environment": {
+                    "PORT": "7001",
                     "S3_ENDPOINT": internal,
                     "S3_PUBLIC_URL": public + "/mega2",
                 }
@@ -195,8 +213,8 @@ class D53RemapAndIntranetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             archive = archive_for(tmp, {"payload/var/lib/mega2/data.txt": "payload"})
             single = index_document(("amd64",))
-            drivers = dict(index_inputs(single), target_arch="arm64", passphrase=PASSPHRASE,
-                           work_root=str(Path(tmp) / "work"), kdf_iters=KDF_ITERS)
+            drivers = drill_drivers(Path(tmp) / "work", target_arch="arm64", passphrase=PASSPHRASE,
+                                    **index_inputs(single))
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["import", "--intent=drill", str(archive), "--map-image", mapped],
                                 out=out, err=err, drivers=drivers)
@@ -225,7 +243,7 @@ class D53RemapAndIntranetTests(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(
                 ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
-                out=out, err=err, drivers={"work_root": str(root / "work"), "kdf_iters": KDF_ITERS},
+                out=out, err=err, drivers=drill_drivers(root / "work"),
             )
             self.assertEqual(rc, 0, err.getvalue())
             result = json.loads(out.getvalue())
@@ -256,13 +274,31 @@ class D53RemapAndIntranetTests(unittest.TestCase):
             root = Path(tmp)
             archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
             inputs = index_inputs(index_document())
-            drivers = dict(inputs, target_arch="arm64", archive=str(archive), passphrase=PASSPHRASE,
-                           work_root=str(root / "work"), kdf_iters=KDF_ITERS,
-                           compose=compose_doc("linux-docker"), source_platform="linux-docker",
-                           target_platform="macos-orbstack",
-                           network_probe=lambda: {"public": False, "internal": True})
+            target = root / "work" / "restore"
+            payload = target / "var/lib/mega2"
+            approved = []
+
+            def probe(compose):
+                # Bind the planned mount before approving the offline configuration.
+                service = compose["services"]["mega2-verify-clone"]
+                mount = f"{payload}:/var/lib/mega2:rw"
+                service.setdefault("volumes", [mount])
+                self.assertEqual(service["volumes"], [mount])
+                self.assertTrue(mg.verify_clone_is_isolated(compose))
+                approved.append(json.loads(json.dumps(compose)))
+                return {"public": False, "internal": True}
+
+            drivers = drill_drivers(
+                root / "work", target_arch="arm64", archive=str(archive), passphrase=PASSPHRASE,
+                compose=compose_doc("linux-docker"), source_platform="linux-docker",
+                target_platform="macos-orbstack",
+                target_root=str(target), intranet_probe=probe, **inputs,
+            )
             result = mg.run_intranet_drill({"archive": str(archive)}, drivers=drivers)
             self.assertTrue(result["ok"])
+            self.assertEqual(approved, [result["verify_clone"]])
+            self.assertEqual(result["outbox"]["worker"]["payload_root"], str(payload))
+            self.assertEqual(result["outbox"]["before"], result["outbox"]["after"])
             self.assertEqual(result["verify_clone"], result["intranet"]["compose"])
             service = result["verify_clone"]["services"]["mega2-verify-clone"]
             self.assertEqual(service["environment"]["MEGA2_OFFLINE"], "1")
@@ -382,14 +418,14 @@ class D53TargetCaTests(unittest.TestCase):
 
 
 class D53GateTests(unittest.TestCase):
-    def test_dl53_prepare_target_and_cutover_clis_stay_closed(self):
+    def test_dl53_prepare_target_and_cutover_clis_validate_inputs(self):
         self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
         self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
         for argv, code in (
             (["prepare-target"], "SOURCE_GRANT_KEY_REQUIRED"),
             (["revoke-cutover"], "REVOKE_TARGET_REQUIRED"),
-            (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+            (["cutover"], "MIGRATE_ENTRY_UNWIRED"),
         ):
             out, err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
@@ -607,10 +643,10 @@ class D150TargetCaRenewalTests(unittest.TestCase):
             private = tg.target_external_tls_mode(ca_dir=ca, bind="127.0.0.1")
             self.assertEqual(private["trust"], "private-ca")
 
-    def test_dl150_prepare_target_cli_stays_gated(self):
+    def test_dl150_prepare_target_cli_validates_inputs(self):
         self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
         self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "SOURCE_GRANT_KEY_REQUIRED")
@@ -625,7 +661,7 @@ class D150TargetCaRenewalTests(unittest.TestCase):
         self.assertNotEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
         for argv, code in (
             (["revoke-cutover"], "REVOKE_TARGET_REQUIRED"),
-            (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+            (["cutover"], "MIGRATE_ENTRY_UNWIRED"),
         ):
             closed_out, closed_err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(argv, out=closed_out, err=closed_err), 2)

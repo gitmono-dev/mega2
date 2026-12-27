@@ -116,7 +116,7 @@ class CliSubcommandGateTests(unittest.TestCase):
             "UPDATE_CHECK_NOT_YET_ENABLED": ["update", "--check"],
             "UPDATE_NOT_YET_ENABLED": ["update"],
             "MIGRATE_UNFREEZE_NOT_YET_ENABLED": ["migrate", "unfreeze"],
-            "MIGRATE_EXPORT_NOT_YET_ENABLED": ["migrate", "export", "--intent=drill"],
+            "MIGRATE_EXPORT_NOT_YET_ENABLED": ["migrate", "export", "--intent=drill", "--quiesce-briefly"],
             "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED": ["migrate", "unfreeze", "--revoke-receipt"],
             "MIGRATE_DRILL_NOT_YET_ENABLED": ["migrate", "import", "--intent=drill"],
             "MIGRATE_TARGET_NOT_YET_ENABLED": ["migrate", "prepare-target"],
@@ -139,7 +139,7 @@ class CliSubcommandGateTests(unittest.TestCase):
             ("UPDATE_CHECK_NOT_YET_ENABLED", 32, ["update", "--check"]),
             ("UPDATE_NOT_YET_ENABLED", 77, ["update"]),
             ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", 93, ["migrate", "unfreeze"]),
-            ("MIGRATE_EXPORT_NOT_YET_ENABLED", 114, ["migrate", "export", "--intent=drill"]),
+            ("MIGRATE_EXPORT_NOT_YET_ENABLED", 114, ["migrate", "export", "--intent=drill", "--quiesce-briefly"]),
             ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", 94, ["migrate", "unfreeze", "--revoke-receipt"]),
             ("MIGRATE_DRILL_NOT_YET_ENABLED", 95, ["migrate", "import", "--intent=drill"]),
             ("MIGRATE_TARGET_NOT_YET_ENABLED", 112, ["migrate", "prepare-target"]),
@@ -148,7 +148,7 @@ class CliSubcommandGateTests(unittest.TestCase):
         )
         order = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
         self.assertEqual(app.GATE_DELIVERY_ORDER, order)
-        safe_handlers = {code: (lambda _args, _err: 0) for code in app.GATES}
+        safe_handlers = {code: (lambda _args, _err, *_stdout: 0) for code in app.GATES}
         # Non-unlock intermediate stages (such as stage 42) must keep all 13 gates locked.
         for code, _, route in route_table:
             self.assertEqual(app.evaluate_gate(route, stage=42), code)
@@ -184,13 +184,13 @@ class CliSubcommandGateTests(unittest.TestCase):
         rc_h, out_h, err_h = self.invoke(
             ["backup", "verify"],
             unlocked=(115,),
-            handlers={"BACKUP_VERIFY_NOT_YET_ENABLED": (lambda _args, _err: 0)},
+            handlers={"BACKUP_VERIFY_NOT_YET_ENABLED": (lambda _args, _err, *_stdout: 0)},
         )
         self.assertEqual((rc_h, out_h, err_h), (0, "", ""))
         rc_nz, out_nz, err_nz = self.invoke(
             ["backup"],
             unlocked=(131,),
-            handlers={"BACKUP_NOT_YET_ENABLED": (lambda _args, err_stream: (err_stream.write("HANDLER_ERR\n"), 42)[1])},
+            handlers={"BACKUP_NOT_YET_ENABLED": (lambda _args, err_stream, *_stdout: (err_stream.write("HANDLER_ERR\n"), 42)[1])},
         )
         self.assertEqual((rc_nz, out_nz, err_nz), (42, "", "HANDLER_ERR\n"))
         self.assertEqual(app.evaluate_gate(["backup"], unlocked=(115,)), "BACKUP_NOT_YET_ENABLED")
@@ -392,7 +392,7 @@ class CliBundledDispatchTests(unittest.TestCase):
             "HOME": str(tmp),
             "MEGA2_DEPLOY_LANG": "en",
             "NO_COLOR": "1",
-            "MEGA2_DEPLOY_DIR": str(tmp),
+            "MEGA2_DEPLOY_DIR": str(Path(tmp) / "deploy"),
         })
         return env
 
@@ -493,7 +493,7 @@ class CliBundledDispatchTests(unittest.TestCase):
                 "def _test_h_rw(args, _err):\n"
                 '    sys.stdout.write("HANDLED:" + ":".join(args) + "\\n")\n'
                 "    return 0\n"
-                "def _test_h_bk(_args, err):\n"
+                "def _test_h_bk(_args, err, *_stdout):\n"
                 '    err.write("HANDLED_NZ:backup\\n")\n'
                 "    return 23\n"
                 'LIFECYCLE_HANDLERS = {"REVERSIBLE_WRITE_NOT_YET_ENABLED": _test_h_rw, "BACKUP_NOT_YET_ENABLED": _test_h_bk}\n\n'
@@ -528,7 +528,7 @@ class CliBundledDispatchTests(unittest.TestCase):
                 ("UPDATE_CHECK_NOT_YET_ENABLED", ["update", "--check"]),
                 ("UPDATE_NOT_YET_ENABLED", ["update"]),
                 ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", ["migrate", "unfreeze"]),
-                ("MIGRATE_EXPORT_NOT_YET_ENABLED", ["migrate", "export", "--intent=drill"]),
+                ("MIGRATE_EXPORT_NOT_YET_ENABLED", ["migrate", "export", "--intent=drill", "--quiesce-briefly"]),
                 ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", ["migrate", "unfreeze", "--revoke-receipt"]),
                 ("MIGRATE_DRILL_NOT_YET_ENABLED", ["migrate", "import", "--intent=drill"]),
                 ("MIGRATE_TARGET_NOT_YET_ENABLED", ["migrate", "prepare-target"]),
@@ -595,7 +595,7 @@ class CliBundledDispatchTests(unittest.TestCase):
             ("UPDATE_CHECK_NOT_YET_ENABLED", ["update", "--check"]),
             ("UPDATE_NOT_YET_ENABLED", ["update"]),
             ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", ["migrate", "unfreeze"]),
-            ("MIGRATE_EXPORT_NOT_YET_ENABLED", ["migrate", "export", "--intent=drill"]),
+            ("MIGRATE_EXPORT_NOT_YET_ENABLED", ["migrate", "export", "--intent=drill", "--quiesce-briefly"]),
             ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", ["migrate", "unfreeze", "--revoke-receipt"]),
             ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", ["migrate", "unfreeze", "--revoke-receipt", "abc"]),
             ("MIGRATE_DRILL_NOT_YET_ENABLED", ["migrate", "import", "--intent=drill"]),
@@ -604,9 +604,15 @@ class CliBundledDispatchTests(unittest.TestCase):
             ("MIGRATE_CUTOVER_NOT_YET_ENABLED", ["migrate", "export", "--intent=cutover"]),
         ):
             self._check_bundle_lifecycle_route(route, gate_code)
-        test_ro, _ = self.run_bundle(["test", "--mode=read-only"])
-        self.assertEqual(test_ro.returncode, 2)
-        self.assertEqual(json.loads(test_ro.stderr)["error"]["code"], "UNKNOWN_SUBCOMMAND")
+        # Post-127 the public read-only test route is open: sh_00 hands it to
+        # the sh_40 matrix before app.py, whose own parser keeps refusing it
+        # in-process. --dry-run prints the plan without probing anything.
+        test_ro, residue_ro = self.run_bundle(["test", "--mode=read-only", "--dry-run"])
+        self.assertEqual((test_ro.returncode, test_ro.stderr), (0, ""))
+        self.assertTrue(test_ro.stdout.startswith("mode=read-only\n"), test_ro.stdout)
+        self.assertIn("run http.health\n", test_ro.stdout)
+        self.assertEqual(residue_ro, [])
+        self.assertIsNone(app.evaluate_gate(["test", "--mode=read-only"], stage=5))
         for strict_bad, exp_code in (
             (["-h", "--bogus"], "UNKNOWN_ARGUMENT"),
             (["--self-test", "--bogus"], "UNKNOWN_ARGUMENT"),

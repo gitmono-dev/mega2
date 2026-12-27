@@ -116,6 +116,32 @@ def _write_dl_volumes_stub(bin_dir):
     stub.chmod(0o700)
 
 
+def _prior_storage_compose(authority, env):
+    """Build an installed model that passes the real credential preflight."""
+    from deploy_local.py import secrets_mgr
+    secrets_mgr.ensure_project_secrets(
+        authority,
+        mode="storage-only",
+        address=f"127.0.0.1:{env['DL_PORT_POSTGRES']}",
+    )
+    return json.dumps(
+        {
+            "services": {
+                svc: {
+                    "env_file": [
+                        {
+                            "path": str(authority / f"{svc}.env"),
+                            "format": "raw",
+                            "required": True,
+                        }
+                    ]
+                }
+                for svc in ("postgres", "rustfs", "mega2")
+            }
+        }
+    ).encode("utf-8")
+
+
 def _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, project):
     bin_dir = Path(bin_dir)
     tmp_path = Path(tmp_path)
@@ -171,6 +197,9 @@ def _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, project):
         "  exit $?\n"
         "fi\n"
         'if [[ "${1:-}" == "volume" && "${2:-}" == "ls" ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == "ps" && "$*" == *label=com.docker.compose.service=nginx* ]]; then\n'
+        '  echo "${DL_TEST_OLD_GATEWAY:-}"\n'
+        'fi\n'
         'if [[ "${1:-}" == "ps" ]]; then exit 0; fi\n'
         "exit 0\n",
         encoding="utf-8",
@@ -179,7 +208,71 @@ def _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, project):
     _write_dl_volumes_stub(bin_dir)
 
 
+# Direct apply fixtures use a simulated engine with no authority container
+# or deployment manifest. Keep these adapters local to that shell.
+_FAKE_AUTHORITY = """
+dl15_precheck_write() { return 0; }
+dl15_run_guarded() { shift; "$@"; }
+dl15_authority_override_path() { return 1; }
+dl_post_deploy_test() { return 0; }
+"""
+
+# These image fixtures enter the wizard after host discovery.
+_IMAGE_APPLY = _FAKE_AUTHORITY + r"""
+export ENGINE_SNAPSHOT='{"DaemonID":"test-daemon","ServerAPIVersion":"1.47","endpoint":"unix:///var/run/docker.sock","mode":"rootful"}'
+export ENGINE_ENDPOINT=""
+dl_engine_check() { cat >/dev/null; }
+dl_compose_caps() { echo '{"version":"2.24.4","override":true,"pull_policy":"never","up":{"pull":true},"run":{"pull":true}}'; }
+dl_resources() { cat >/dev/null; echo '{"warnings":[],"compose":{"up":{"pull":true},"run":{"pull":true}},"digests":{}}'; }
+dl_volumes() { dl-volumes-stub; }
+"""
+
+
+_PUBLISH_FAULT = (
+    'if [[ -f "$2/bin/fail-dlwb-publish" ]]; then '
+    'DL59_FAIL_DLWB_MARKER="$2/bin/fail-dlwb-publish"; '
+    'declare -f dl06_run_compose_gen >/dev/null || exit 97; '
+    'eval "$(declare -f dl06_run_compose_gen | sed "1s/^dl06_run_compose_gen/dl06_run_compose_gen_unwrapped/")"; '
+    'dl06_run_compose_gen() { '
+    'if [[ "${1:-}" == "dl08-publish-override" ]]; then '
+    'meta=$(cat "$DL59_FAIL_DLWB_MARKER"); '
+    'if [[ -n "$meta" && -n "${TMP_DIR:-}" ]]; then /bin/rm -f "$TMP_DIR/dl26-override-snap/$meta"; fi; '
+    'printf "%s\\n" "simulated dlwb publish failure" >&2; '
+    'return 1; '
+    'fi; '
+    'dl06_run_compose_gen_unwrapped "$@"; '
+    '}; '
+    'fi; '
+)
+
+
 class ImageTests(unittest.TestCase):
+    def _wait_for_apply_marker(self, marker, child, message):
+        # Full staged rendering precedes these hooks. Only bound setup here.
+        deadline = time.monotonic() + 120
+        while not marker.exists() and time.monotonic() < deadline:
+            if child.poll() is not None:
+                if marker.exists():
+                    break
+                out, err = child.communicate()
+                self.fail(f"{message}\n{out}{err}")
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), message)
+
+    def _start_child(self, *args, **kwargs):
+        child = subprocess.Popen(*args, **kwargs)
+
+        def close_child():
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.addCleanup(close_child)
+        return child
+
     def test_dl26_schema_images_match_templates(self):
         fresh = options_schema.load_root_images()
         self.assertEqual(options_schema.ROOT_IMAGES, fresh)
@@ -671,7 +764,8 @@ class ImageTests(unittest.TestCase):
                                 'DL26_WIZARD_IMAGE_DBINIT_EDITED=0; DL26_WIZARD_IMAGE_COLLAB_EDITED=0; '
                                 'DL26_WIZARD_PULL_EDITED=0; '
                                 'cp "$TMP_DIR/../base.json" "$TMP_DIR/config.json" 2>/dev/null || cp "$2/base.json" "$TMP_DIR/config.json"; '
-                                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
+                                + _FAKE_AUTHORITY
+                                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
                                 "bash",
                                 str(SCRIPT),
                                 tmp,
@@ -1792,22 +1886,9 @@ class ImageTests(unittest.TestCase):
                 'DL26_WIZARD_PULL_EDITED=0; '
                 'cp "$2/base.json" "$TMP_DIR/config.json"; '
                 'export TMP_DIR; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; '
-                'if [[ -f "$2/bin/fail-dlwb-publish" ]]; then '
-                'DL59_FAIL_DLWB_MARKER="$2/bin/fail-dlwb-publish"; '
-                'declare -f dl06_run_compose_gen >/dev/null || exit 97; '
-                'eval "$(declare -f dl06_run_compose_gen | sed "1s/^dl06_run_compose_gen/dl06_run_compose_gen_unwrapped/")"; '
-                'dl06_run_compose_gen() { '
-                'if [[ "${1:-}" == "dl08-publish-override" ]]; then '
-                'meta=$(cat "$DL59_FAIL_DLWB_MARKER"); '
-                'if [[ -n "$meta" && -n "${TMP_DIR:-}" ]]; then /bin/rm -f "$TMP_DIR/dl26-override-snap/$meta"; fi; '
-                'printf "%s\\n" "simulated dlwb publish failure" >&2; '
-                'return 1; '
-                'fi; '
-                'dl06_run_compose_gen_unwrapped "$@"; '
-                '}; '
-                'fi; '
-                'apply_stack',
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; '
+                + _PUBLISH_FAULT + 'apply_stack',
                 "bash",
                 str(SCRIPT),
                 str(tmp_path),
@@ -2382,7 +2463,8 @@ class ImageTests(unittest.TestCase):
                     'DL26_WIZARD_PULL_EDITED=0; '
                     'cp "$2/base.json" "$TMP_DIR/config.json"; '
                     'export TMP_DIR; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack && cp "$TMP_DIR/final.json" "$3"',
+                    + _FAKE_AUTHORITY
+                    + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack && cp "$TMP_DIR/final.json" "$3"',
                     "bash",
                     str(SCRIPT),
                     str(tmp_path),
@@ -2486,7 +2568,8 @@ class ImageTests(unittest.TestCase):
                             'DL26_WIZARD_PULL_EDITED=0; '
                             'cp "$2/base.json" "$TMP_DIR/config.json"; '
                             'export TMP_DIR; '
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
+                            + _FAKE_AUTHORITY
+                            + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
                             "bash",
                             str(SCRIPT),
                             str(tmp_path),
@@ -3379,6 +3462,7 @@ class ImageTests(unittest.TestCase):
                     rustfs_dir.mkdir(mode=0o700)
                     bin_dir = tmp_path / "bin"
                     bin_dir.mkdir(mode=0o700)
+                    _write_dl_volumes_stub(bin_dir)
                     fake_docker = bin_dir / "docker"
                     fake_docker.write_text(
                         "#!/usr/bin/env bash\n"
@@ -3458,7 +3542,7 @@ class ImageTests(unittest.TestCase):
                             'ADMIN_LIST=mega2; ADMIN_EMAILS=""; TEST_ACCOUNT_ENABLED=false; FEISHU_ENABLED=0; '
                             'VOLUME_ACTION=create; VOL_DIR_RUSTFS="$2/rustfs-data"; VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'export TMP_DIR; '
-                            'apply_stack && cp "$TMP_DIR/final.json" "$3"',
+                            + _IMAGE_APPLY + 'apply_stack && cp "$TMP_DIR/final.json" "$3"',
                             "bash",
                             str(SCRIPT),
                             str(tmp_path),
@@ -3501,30 +3585,8 @@ class ImageTests(unittest.TestCase):
                         extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
                         fail_dlwb_mv=(fail_stage == "dlwb_mv"),
                     )
-                    from deploy_local.py import secrets_mgr
-                    secrets_mgr.ensure_project_secrets(
-                        authority,
-                        mode="storage-only",
-                        address=f"127.0.0.1:{env['DL_PORT_POSTGRES']}",
-                    )
-                    prior_compose = json.dumps(
-                        {
-                            "services": {
-                                svc: {
-                                    "env_file": [
-                                        {
-                                            "path": str(authority / f"{svc}.env"),
-                                            "format": "raw",
-                                            "required": True,
-                                        }
-                                    ]
-                                }
-                                for svc in ("postgres", "rustfs", "mega2")
-                            }
-                        }
-                    ).encode("utf-8")
                     previous = {
-                        authority / "deploy-local.compose.yml": prior_compose,
+                        authority / "deploy-local.compose.yml": _prior_storage_compose(authority, env),
                         authority / "scope-labels.yml": b"PREVIOUS_SCOPE_BYTES\n",
                         authority / "dlwb-override.yml": b"PREVIOUS_DLWB_BYTES\n",
                         authority / "override.yml": b"PREVIOUS_OVERRIDE_ALIAS_BYTES\n",
@@ -3541,38 +3603,7 @@ class ImageTests(unittest.TestCase):
 
                     bin_dir = tmp_path / "bin"
                     docker_log = tmp_path / "docker.log"
-                    base_json_path = tmp_path / "base.json"
-                    fake_docker = bin_dir / "docker"
-                    fake_docker.write_text(
-                        "#!/usr/bin/env bash\n"
-                        f'printf "%s\\n" "$*" >> "{docker_log}"\n'
-                        'has_fmt=0; has_labels=0\n'
-                        'for a in "$@"; do\n'
-                        '  [[ "$a" == "--format" ]] && has_fmt=1\n'
-                        '  [[ "$a" == *scope-labels.yml || "$a" == *dl06-labels.yml ]] && has_labels=1\n'
-                        'done\n'
-                        'if [[ "$has_fmt" == 1 ]]; then\n'
-                        '  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c \'\n'
-                        'import json, sys\n'
-                        f'doc = json.load(open("{base_json_path}", encoding="utf-8"))\n'
-                        'if sys.argv[1] == "1":\n'
-                        f'    lbl = {{"com.mega2.project": "pcheck", "com.mega2.authority_root": "{authority}"}}\n'
-                        '    for sec in ("services", "networks", "volumes"):\n'
-                        '        for k, v in doc.get(sec, {}).items():\n'
-                        '            v.setdefault("labels", {}).update(lbl)\n'
-                        'print(json.dumps(doc))\n'
-                        '\' "$has_labels"\n'
-                        '  exit 0\n'
-                        'fi\n'
-                        'if [[ "${1:-}" == "ps" ]]; then\n'
-                        '  printf "%s\\n" "old-gw-container"\n'
-                        '  exit 0\n'
-                        'fi\n'
-                        'exit 0\n',
-                        encoding="utf-8",
-                    )
-                    fake_docker.chmod(0o700)
-
+                    env["DL_TEST_OLD_GATEWAY"] = "old-gw-container"
                     lock_probe = tmp_path / "lock-held-during-rollback"
                     fake_cp = bin_dir / "cp"
                     if fail_stage == "snapshot":
@@ -3634,7 +3665,7 @@ class ImageTests(unittest.TestCase):
                             'DL26_WIZARD_PULL_EDITED=0; '
                             'cp "$2/base.json" "$TMP_DIR/config.json"; '
                             'export TMP_DIR; '
-                            'apply_stack',
+                            + _IMAGE_APPLY + _PUBLISH_FAULT + 'apply_stack',
                             "bash",
                             str(SCRIPT),
                             str(tmp_path),
@@ -3646,7 +3677,9 @@ class ImageTests(unittest.TestCase):
                     )
                     docker_calls = docker_log.read_text(encoding="utf-8") if docker_log.exists() else ""
                     if fail_stage == "none":
-                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + "".join(
+                            path.read_text()[-1800:] for path in (state_dir / "logs").glob("*.log")
+                        ))
                         self.assertIn("rm -f old-gw-container", docker_calls)
                         self.assertEqual(final_compose.read_bytes(), new_base_bytes)
                     else:
@@ -3805,10 +3838,10 @@ class ImageTests(unittest.TestCase):
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                             f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; '
-                            'apply_stack' + extra_post
+                            + _IMAGE_APPLY + 'apply_stack' + extra_post
                         )
 
-                    proc_a = subprocess.Popen(
+                    proc_a = self._start_child(
                         ["bash", "-c", _apply_cmd("proj-a", True, src_compose), "bash", str(SCRIPT)],
                         env=env,
                         text=True,
@@ -3816,12 +3849,7 @@ class ImageTests(unittest.TestCase):
                         stderr=subprocess.PIPE,
                     )
                     try:
-                        deadline = time.monotonic() + 20.0
-                        while not ready_up.exists() and time.monotonic() < deadline:
-                            if proc_a.poll() is not None:
-                                break
-                            time.sleep(0.05)
-                        self.assertTrue(ready_up.exists(), "proj-a did not reach docker compose up -d")
+                        self._wait_for_apply_marker(ready_up, proc_a, "proj-a did not reach docker compose up -d")
 
                         # Concurrent writer B (DOWNLOADED_COMPOSE=1) must be rejected while A holds lock during subsequent Compose reads.
                         proc_b_writer = subprocess.run(
@@ -3899,7 +3927,7 @@ class ImageTests(unittest.TestCase):
                             f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{iso_rustfs}"; '
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                            'export TMP_DIR; apply_stack',
+                            'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                             "bash",
                             str(SCRIPT),
                         ],
@@ -3926,7 +3954,7 @@ class ImageTests(unittest.TestCase):
                     snap_ready = tmp_path / "snap-ready"
                     do_restore = tmp_path / "do-restore"
                     env_h = dict(os.environ, TMPDIR=str(tmp_path), HOME=str(tmp_path), NO_COLOR="1")
-                    proc_snap = subprocess.Popen(
+                    proc_snap = self._start_child(
                         [
                             "bash",
                             "-c",
@@ -4093,11 +4121,11 @@ class ImageTests(unittest.TestCase):
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                             f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; '
-                            'apply_stack'
+                            + _IMAGE_APPLY + _PUBLISH_FAULT + 'apply_stack'
                         )
 
                     proc_b_seq = subprocess.run(
-                        ["bash", "-c", _seq_cmd("proj-b", b_src), "bash", str(SCRIPT)],
+                        ["bash", "-c", _seq_cmd("proj-b", b_src), "bash", str(SCRIPT), str(tmp_path)],
                         env=env_b,
                         text=True,
                         capture_output=True,
@@ -4106,21 +4134,10 @@ class ImageTests(unittest.TestCase):
                     self.assertEqual(proc_b_seq.returncode, 0, proc_b_seq.stdout + proc_b_seq.stderr)
                     self.assertEqual(final_compose.read_bytes(), b_bytes)
 
-                    # Now fail A mid-publish on dlwb-override.yml mv; A must restore B_BYTES intact.
-                    fake_mv = tmp_path / "bin" / "mv"
-                    fake_mv.write_text(
-                        "#!/usr/bin/env bash\n"
-                        'dest="${@: -1}"\n'
-                        'if [[ "$dest" == */dlwb-override.yml ]]; then\n'
-                        '  printf "%s\\n" "simulated dlwb failure" >&2\n'
-                        "  exit 1\n"
-                        "fi\n"
-                        'exec /bin/mv "$@"\n',
-                        encoding="utf-8",
-                    )
-                    fake_mv.chmod(0o700)
+                    # Fail the guarded publish after B commits its base.
+                    (tmp_path / "bin" / "fail-dlwb-publish").touch()
                     proc_a_fail = subprocess.run(
-                        ["bash", "-c", _seq_cmd("proj-a", a_src), "bash", str(SCRIPT)],
+                        ["bash", "-c", _seq_cmd("proj-a", a_src), "bash", str(SCRIPT), str(tmp_path)],
                         env=env_b,
                         text=True,
                         capture_output=True,
@@ -4313,20 +4330,21 @@ class ImageTests(unittest.TestCase):
                         state_dir = tmp_path / "state"
                         authority = state_dir / "secrets" / "pcheck"
                         authority.mkdir(mode=0o700, parents=True)
+                        env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                         previous = {
-                            authority / "deploy-local.compose.yml": b"PREV_OVERRIDE\n",
+                            authority / "deploy-local.compose.yml": _prior_storage_compose(authority, env),
                             authority / "scope-labels.yml": b"PREV_LABELS\n",
                             authority / "dlwb-override.yml": b"PREV_DLWB\n",
                             authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
                         }
                         for path, payload in previous.items():
                             path.write_bytes(payload)
+                            path.chmod(0o600)
                         old_base_bytes = b"name: pcheck\n# PRIOR_BASE\n"
                         final_compose = state_dir / "linux-storage-only-compose.yml"
                         if has_prior_base:
                             final_compose.write_bytes(old_base_bytes)
 
-                        env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                         bin_dir = tmp_path / "bin"
                         stage_created = tmp_path / "stage-created"
                         (bin_dir / "cp").write_text(
@@ -4343,7 +4361,7 @@ class ImageTests(unittest.TestCase):
                         )
                         (bin_dir / "cp").chmod(0o700)
 
-                        proc = subprocess.Popen(
+                        proc = self._start_child(
                             [
                                 "bash",
                                 "-c",
@@ -4367,7 +4385,7 @@ class ImageTests(unittest.TestCase):
                                 'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                                 'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=missing; '
                                 f'cp "{tmp_path}/base.json" "$TMP_DIR/config.json"; export TMP_DIR; '
-                                'apply_stack',
+                                + _IMAGE_APPLY + 'apply_stack',
                                 "bash",
                                 str(SCRIPT),
                             ],
@@ -4378,12 +4396,7 @@ class ImageTests(unittest.TestCase):
                             start_new_session=True,
                         )
                         try:
-                            deadline = time.monotonic() + 20.0
-                            while not stage_created.exists() and time.monotonic() < deadline:
-                                if proc.poll() is not None:
-                                    break
-                                time.sleep(0.05)
-                            self.assertTrue(stage_created.exists(), "installer never reached downloaded-Compose copy window")
+                            self._wait_for_apply_marker(stage_created, proc, "installer never reached downloaded-Compose copy window")
                             self.assertNotEqual(list(state_dir.glob(".m2w.*")), [])
                             os.killpg(proc.pid, sig)
                             out, err = proc.communicate(timeout=15)
@@ -4412,22 +4425,21 @@ class ImageTests(unittest.TestCase):
                             state_dir = tmp_path / "state"
                             authority = state_dir / "secrets" / "pcheck"
                             authority.mkdir(mode=0o700, parents=True)
+                            env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                             previous = {
-                                authority / "deploy-local.compose.yml": b"PREV_OVERRIDE\n",
+                                authority / "deploy-local.compose.yml": _prior_storage_compose(authority, env),
                                 authority / "scope-labels.yml": b"PREV_LABELS\n",
                                 authority / "dlwb-override.yml": b"PREV_DLWB\n",
                                 authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
                             }
                             for path, payload in previous.items():
                                 path.write_bytes(payload)
-                                if path.name == "gateway.json":
-                                    path.chmod(0o600)
+                                path.chmod(0o600)
                             old_base_bytes = b"name: pcheck\n# PRIOR_BASE\n"
                             final_compose = state_dir / "linux-storage-only-compose.yml"
                             if has_prior_base:
                                 final_compose.write_bytes(old_base_bytes)
 
-                            env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                             src_compose = tmp_path / "linux-storage-only-compose.yml"
                             new_base_bytes = src_compose.read_bytes() + b"\n# NEW_PUBLISHED_BASE\n"
                             src_compose.write_bytes(new_base_bytes)
@@ -4463,7 +4475,7 @@ class ImageTests(unittest.TestCase):
                                 )
                             (bin_dir / "mv").chmod(0o700)
 
-                            proc = subprocess.Popen(
+                            proc = self._start_child(
                                 [
                                     "bash",
                                     "-c",
@@ -4487,7 +4499,7 @@ class ImageTests(unittest.TestCase):
                                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=missing; '
                                     f'cp "{tmp_path}/base.json" "$TMP_DIR/config.json"; export TMP_DIR; '
-                                    'apply_stack',
+                                    + _IMAGE_APPLY + 'apply_stack',
                                     "bash",
                                     str(SCRIPT),
                                 ],
@@ -4498,12 +4510,7 @@ class ImageTests(unittest.TestCase):
                                 start_new_session=True,
                             )
                             try:
-                                deadline = time.monotonic() + 45.0
-                                while not mv_reached.exists() and time.monotonic() < deadline:
-                                    if proc.poll() is not None:
-                                        break
-                                    time.sleep(0.05)
-                                self.assertTrue(mv_reached.exists(), "installer never reached mv window")
+                                self._wait_for_apply_marker(mv_reached, proc, "installer never reached mv window")
                                 if phase == "after_mv":
                                     self.assertTrue(final_compose.exists())
                                     self.assertEqual(final_compose.read_bytes(), new_base_bytes)
@@ -4535,20 +4542,21 @@ class ImageTests(unittest.TestCase):
                     state_dir = tmp_path / "state"
                     authority = state_dir / "secrets" / "pcheck"
                     authority.mkdir(mode=0o700, parents=True)
+                    env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                     previous = {
-                        authority / "deploy-local.compose.yml": b"PREV_OVERRIDE\n",
+                        authority / "deploy-local.compose.yml": _prior_storage_compose(authority, env),
                         authority / "scope-labels.yml": b"PREV_LABELS\n",
                         authority / "dlwb-override.yml": b"PREV_DLWB\n",
                         authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
                     }
                     for path, payload in previous.items():
                         path.write_bytes(payload)
+                        path.chmod(0o600)
                     old_base_bytes = b"name: pcheck\n# PRIOR_BASE\n"
                     final_compose = state_dir / "linux-storage-only-compose.yml"
                     if has_prior_base:
                         final_compose.write_bytes(old_base_bytes)
 
-                    env = self._apply_stack_storage_fixture(tmp_path, extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"})
                     src_compose = tmp_path / "linux-storage-only-compose.yml"
                     src_compose.write_bytes(src_compose.read_bytes() + b"\n# SHOULD_NOT_PUBLISH\n")
                     mv_probe = tmp_path / "mv-called"
@@ -4586,7 +4594,7 @@ class ImageTests(unittest.TestCase):
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=missing; '
                             f'cp "{tmp_path}/base.json" "$TMP_DIR/config.json"; export TMP_DIR; '
-                            'apply_stack',
+                            + _IMAGE_APPLY + 'apply_stack',
                             "bash",
                             str(SCRIPT),
                         ],
@@ -4612,7 +4620,6 @@ class ImageTests(unittest.TestCase):
             state_dir = tmp_path / "state"
             authority = state_dir / "secrets" / "pcheck"
             authority.mkdir(mode=0o700, parents=True)
-            (authority / "deploy-local.compose.yml").write_bytes(b"PREV_OV\n")
             final_compose = state_dir / "linux-storage-only-compose.yml"
             final_compose.write_bytes(b"name: pcheck\n# PRIOR_BASE\n")
             env = self._apply_stack_storage_fixture(
@@ -4621,6 +4628,9 @@ class ImageTests(unittest.TestCase):
                 fail_dlwb_mv=True,
                 remove_meta_before_dlwb_fail="final-compose.published",
             )
+            prior = authority / "deploy-local.compose.yml"
+            prior.write_bytes(_prior_storage_compose(authority, env))
+            prior.chmod(0o600)
             src_compose = tmp_path / "linux-storage-only-compose.yml"
             published_bytes = src_compose.read_bytes() + b"\n# PUBLISHED_BEFORE_FAIL\n"
             src_compose.write_bytes(published_bytes)
@@ -4648,9 +4658,10 @@ class ImageTests(unittest.TestCase):
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=missing; '
                     f'cp "{tmp_path}/base.json" "$TMP_DIR/config.json"; export TMP_DIR; '
-                    'apply_stack',
+                    + _IMAGE_APPLY + _PUBLISH_FAULT + 'apply_stack',
                     "bash",
                     str(SCRIPT),
+                    str(tmp_path),
                 ],
                 env=env,
                 text=True,
@@ -4802,7 +4813,7 @@ class ImageTests(unittest.TestCase):
                     reader_rustfs.mkdir(mode=0o700)
                     writer_rustfs.mkdir(mode=0o700)
 
-                    reader_proc = subprocess.Popen(
+                    reader_proc = self._start_child(
                         [
                             "bash",
                             "-c",
@@ -4825,7 +4836,7 @@ class ImageTests(unittest.TestCase):
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                             f': > "{reader_ready}"; '
                             f'while [[ ! -f "{reader_go}" ]]; do sleep 0.05; done; '
-                            'export TMP_DIR; apply_stack',
+                            'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                             "bash",
                             str(SCRIPT),
                         ],
@@ -4869,7 +4880,7 @@ class ImageTests(unittest.TestCase):
                                 f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{writer_rustfs}"; '
                                 'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                                 'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                                f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; apply_stack',
+                                f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                                 "bash",
                                 str(SCRIPT),
                             ],
@@ -5053,10 +5064,10 @@ class ImageTests(unittest.TestCase):
                     f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                    'export TMP_DIR; apply_stack'
+                    'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                 )
 
-            proc_r1 = subprocess.Popen(
+            proc_r1 = self._start_child(
                 ["bash", "-c", _reader_cmd("proj-r1"), "bash", str(SCRIPT)],
                 env=env,
                 text=True,
@@ -5064,7 +5075,7 @@ class ImageTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             )
             try:
-                deadline = time.monotonic() + 20.0
+                deadline = time.monotonic() + 120.0
                 while not ready_up.exists() and time.monotonic() < deadline:
                     if proc_r1.poll() is not None:
                         break
@@ -5109,7 +5120,7 @@ class ImageTests(unittest.TestCase):
                         f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{w_rdir}"; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                         'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                        f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; apply_stack',
+                        f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                         "bash",
                         str(SCRIPT),
                     ],
@@ -5148,7 +5159,7 @@ class ImageTests(unittest.TestCase):
             p2_ready = tmp_path / "p2-ready"
             p2_release = tmp_path / "p2-release"
 
-            p1 = subprocess.Popen(
+            p1 = self._start_child(
                 [
                     "bash",
                     "-c",
@@ -5181,7 +5192,7 @@ class ImageTests(unittest.TestCase):
 
                 # Out-of-band deletion & replacement creates a brand-new inode.
                 lock_path.unlink()
-                p2 = subprocess.Popen(
+                p2 = self._start_child(
                     [
                         "bash",
                         "-c",
@@ -5223,7 +5234,7 @@ class ImageTests(unittest.TestCase):
             p3_reacquired = tmp_path / "p3-reacquired"
             p3_go = tmp_path / "p3-go"
             p3_done = tmp_path / "p3-done"
-            p3 = subprocess.Popen(
+            p3 = self._start_child(
                 [
                     "bash",
                     "-c",
@@ -5381,10 +5392,10 @@ class ImageTests(unittest.TestCase):
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                             + pause_hook
-                            + 'export TMP_DIR; apply_stack'
+                            + 'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                         )
                         if pause_ready is not None:
-                            return subprocess.Popen(
+                            return self._start_child(
                                 ["bash", "-c", cmd, "bash", str(SCRIPT)],
                                 env=env,
                                 text=True,
@@ -5520,7 +5531,7 @@ class ImageTests(unittest.TestCase):
                     f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rustfs_dir}"; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                    'export TMP_DIR; apply_stack',
+                    'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                     "bash",
                     str(SCRIPT),
                 ],
@@ -5576,9 +5587,9 @@ class ImageTests(unittest.TestCase):
                     "-c",
                     'set -euo pipefail; source "$1"; reset_runtime_state; make_tmp; make_py_runtime; '
                     'exec 4>&2; tui_init; '
-                    '_orig_cedar=$(declare -f cedar_is_off); '
-                    'eval "_real_${_orig_cedar}"; '
-                    f'cedar_is_off() {{ _real_cedar_is_off "$@" && cp -f "{swap_src}" "$1"; }}; '
+                    '_orig_platform=$(declare -f platform_of_file); '
+                    'eval "_real_${_orig_platform}"; '
+                    f'platform_of_file() {{ _real_platform_of_file "$@" && cp -f "{swap_src}" "$1"; }}; '
                     'export DL_PROJECT="proj-b"; '
                     f'PLATFORM=linux; HOST_OS=linux; RECREATE=0; STATE_DIR="{state_dir}"; DEPLOY_DIR="{state_dir}"; '
                     f'prepare_deployment "{ext_base}"; '
@@ -5593,7 +5604,7 @@ class ImageTests(unittest.TestCase):
                     f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rustfs_dir}"; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                    'export TMP_DIR; apply_stack',
+                    'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                     "bash",
                     str(SCRIPT),
                 ],
@@ -5692,7 +5703,7 @@ class ImageTests(unittest.TestCase):
             # Live preview fails closed when writer holds exclusive lock.
             w_ready = tmp_path / "w-ready"
             w_go = tmp_path / "w-go"
-            p_writer = subprocess.Popen(
+            p_writer = self._start_child(
                 [
                     "bash",
                     "-c",
@@ -5963,7 +5974,7 @@ class ImageTests(unittest.TestCase):
                             f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                            f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; apply_stack'
+                            f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                         )
 
                     def _reader_cmd(proj_name, with_preview=True, run_apply=True):
@@ -5997,12 +6008,12 @@ class ImageTests(unittest.TestCase):
                             'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; export TMP_DIR; ',
                         ])
                         if run_apply:
-                            parts.append('apply_stack')
+                            parts.append(_IMAGE_APPLY + 'apply_stack')
                         return "".join(parts)
 
                     # 1) Writer-first: exclusive lock held on regular target blocks BOTH alias preview and alias apply.
                     pause_file.write_text("proj-writer", encoding="utf-8")
-                    p_writer = subprocess.Popen(
+                    p_writer = self._start_child(
                         ["bash", "-c", _writer_cmd("proj-writer", writer_src), "bash", str(SCRIPT)],
                         env=env,
                         text=True,
@@ -6010,12 +6021,7 @@ class ImageTests(unittest.TestCase):
                         stderr=subprocess.PIPE,
                     )
                     try:
-                        deadline = time.monotonic() + 20.0
-                        while not pause_ready.exists() and time.monotonic() < deadline:
-                            if p_writer.poll() is not None:
-                                break
-                            time.sleep(0.05)
-                        self.assertTrue(pause_ready.exists(), "writer did not reach up -d")
+                        self._wait_for_apply_marker(pause_ready, p_writer, "writer did not reach up -d")
 
                         docker_log.write_text("", encoding="utf-8")
                         p_prev_blocked = subprocess.run(
@@ -6083,7 +6089,7 @@ class ImageTests(unittest.TestCase):
                     pause_ready.unlink()
                     pause_go.unlink()
                     pause_file.write_text("proj-reader", encoding="utf-8")
-                    p_reader_hold = subprocess.Popen(
+                    p_reader_hold = self._start_child(
                         ["bash", "-c", _reader_cmd("proj-reader", with_preview=True, run_apply=True), "bash", str(SCRIPT)],
                         env=env,
                         text=True,
@@ -6091,12 +6097,7 @@ class ImageTests(unittest.TestCase):
                         stderr=subprocess.PIPE,
                     )
                     try:
-                        deadline = time.monotonic() + 20.0
-                        while not pause_ready.exists() and time.monotonic() < deadline:
-                            if p_reader_hold.poll() is not None:
-                                break
-                            time.sleep(0.05)
-                        self.assertTrue(pause_ready.exists(), "reader did not reach up -d")
+                        self._wait_for_apply_marker(pause_ready, p_reader_hold, "reader did not reach up -d")
 
                         writer_src_a = tmp_path / "writer-a.yml"
                         writer_src_a.write_text(base_a_text, encoding="utf-8")
@@ -6285,7 +6286,7 @@ class ImageTests(unittest.TestCase):
                                 'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                                 'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                                 + post_preview
-                                + 'export TMP_DIR; apply_stack',
+                                + 'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack',
                                 "bash",
                                 str(SCRIPT),
                             ],
@@ -6394,7 +6395,7 @@ class ImageTests(unittest.TestCase):
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
                     + post_preview_cmd
-                    + 'export TMP_DIR; apply_stack'
+                    + 'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                 )
                 return subprocess.run(
                     ["bash", "-c", cmd, "bash", str(SCRIPT)],
@@ -6709,7 +6710,7 @@ class ImageTests(unittest.TestCase):
                     f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                     'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; '
-                    f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; apply_stack'
+                    f'cp "{base_json_path}" "$TMP_DIR/config.json"; export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                 )
 
             def _reader_cmd(proj_name, state_spelling, input_spelling):
@@ -6731,13 +6732,13 @@ class ImageTests(unittest.TestCase):
                     'ADMIN_LIST=mega2; ADMIN_EMAILS=""; TEST_ACCOUNT_ENABLED=false; FEISHU_ENABLED=0; '
                     f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
-                    'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; export TMP_DIR; apply_stack'
+                    'IMAGE_MEGA2=genedna/mega2:latest; DEPLOY_PULL_POLICY=never; export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                 )
 
             # 1) Writer-first when destination is initially ABSENT:
             #    Writer A (lowercase target) blocks BOTH case-variant Writer B AND case-variant Reader.
             pause_file.write_text("proj-w1", encoding="utf-8")
-            p_w1 = subprocess.Popen(
+            p_w1 = self._start_child(
                 ["bash", "-c", _writer_cmd("proj-w1", writer_src_a, state_canon, target_canon), "bash", str(SCRIPT)],
                 env=env,
                 text=True,
@@ -6745,12 +6746,7 @@ class ImageTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             )
             try:
-                deadline = time.monotonic() + 20.0
-                while not pause_ready.exists() and time.monotonic() < deadline:
-                    if p_w1.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                self.assertTrue(pause_ready.exists(), "writer-1 did not reach up -d")
+                self._wait_for_apply_marker(pause_ready, p_w1, "writer-1 did not reach up -d")
 
                 docker_log.write_text("", encoding="utf-8")
                 p_w2_blocked = subprocess.run(
@@ -6821,7 +6817,7 @@ class ImageTests(unittest.TestCase):
                 pause_ready.unlink()
                 pause_go.unlink()
                 pause_file.write_text("proj-r2", encoding="utf-8")
-                p_r_hold = subprocess.Popen(
+                p_r_hold = self._start_child(
                     ["bash", "-c", "".join(_reader_cmd("proj-r2", state_upper, reader_in)), "bash", str(SCRIPT)],
                     env=env,
                     text=True,
@@ -6829,12 +6825,7 @@ class ImageTests(unittest.TestCase):
                     stderr=subprocess.PIPE,
                 )
                 try:
-                    deadline = time.monotonic() + 20.0
-                    while not pause_ready.exists() and time.monotonic() < deadline:
-                        if p_r_hold.poll() is not None:
-                            break
-                        time.sleep(0.05)
-                    self.assertTrue(pause_ready.exists(), f"round {round_idx}: reader did not reach up -d")
+                    self._wait_for_apply_marker(pause_ready, p_r_hold, f"round {round_idx}: reader did not reach up -d")
 
                     p_w_blocked = subprocess.run(
                         ["bash", "-c", _writer_cmd("proj-w3", new_src, state_canon, writer_out), "bash", str(SCRIPT)],
@@ -7081,7 +7072,7 @@ class ImageTests(unittest.TestCase):
                         f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                         'IMAGE_MEGA2=reg.example/team/mega2:r9-custom; DEPLOY_PULL_POLICY=never; '
-                        'export TMP_DIR; apply_stack; '
+                        'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack; '
                         f'cp "$TMP_DIR/final.json" "{captured_final}"; '
                         'python3 -I -B -c \'import json, sys; print(json.dumps({"pre_compose_file": sys.argv[1], "pre_compose_dir": sys.argv[2], "pre_tmp_dir": sys.argv[3], "post_compose_file": sys.argv[4], "post_compose_dir": sys.argv[5], "extra": sys.argv[6], "dlwb": sys.argv[7], "labels": sys.argv[8], "override_file": sys.argv[9]}))\' '
                         '"$PRE_COMPOSE_FILE" "$PRE_COMPOSE_DIR" "$PRE_TMP_DIR" "$COMPOSE_FILE" "$COMPOSE_DIR" '
@@ -7291,7 +7282,7 @@ class ImageTests(unittest.TestCase):
                             'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'IMAGE_MEGA2=reg.example/team/mega2:r9-custom; DEPLOY_PULL_POLICY=never; '
                             + hook_cmd
-                            + 'export TMP_DIR; apply_stack'
+                            + 'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack'
                         )
                         proc_bad = subprocess.run(
                             ["bash", "-c", cmd, "bash", str(SCRIPT)],

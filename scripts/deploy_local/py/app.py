@@ -2694,12 +2694,41 @@ def _authority_session_required(docker=None):
     return bool(_INSTALLER_ENTRY.get())
 
 
+class _EnvironDockerClient:
+    """`manifest.DockerClient` semantics, run with the CLI's own environment.
+
+    `manifest.DockerClient()` takes no arguments and always inherits the
+    process environment. An injected `environ` (and its PATH) must reach the
+    authority probes too, so the CLI wraps the same `docker` invocation here.
+    """
+
+    def __init__(self, manifest_mod, environ):
+        self._manifest = manifest_mod
+        self._env = None if environ is None or environ is os.environ else dict(environ)
+
+    def run(self, *args):
+        try:
+            proc = subprocess.run(
+                ["docker", *[str(a) for a in args]],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=self._env,
+            )
+        except OSError as exc:
+            raise self._manifest.AuthorityError(
+                "DAEMON_UNREACHABLE",
+                f"Docker daemon is unreachable: {exc}",
+            )
+        return proc.returncode, proc.stdout, proc.stderr
+
+
 def _session_docker(docker, environ):
     manifest_mod = _manifest_mod()
     if docker is not None:
         return docker
     if manifest_mod.DockerClient is manifest_mod.REAL_DOCKER_CLIENT:
-        return manifest_mod.DockerClient(environ=environ)
+        return _EnvironDockerClient(manifest_mod, environ)
     return manifest_mod.DockerClient()
 
 
@@ -2982,6 +3011,7 @@ MIGRATE_FLAGS = {
         "--passphrase-file": "value",
         "--passphrase-fd": "value",
         "--from-backup": "value",
+        "--output-dir": "value",
         "--quiesce-briefly": "flag",
     },
     "import": {"--intent": "value"},
@@ -3219,7 +3249,7 @@ def _backup_gate_invocation(args):
     return rest
 
 
-def _parse_lifecycle(args):
+def _parse_lifecycle(args, *, migrate_options=None):
     """Parse and validate one lifecycle route, returning `(gate_code, refusal)`."""
     if not args:
         return (None, None)
@@ -3230,6 +3260,19 @@ def _parse_lifecycle(args):
         index = 0
         while index < len(rest):
             token = rest[index]
+            if token in ("--dry-run", "--json", "--keep-test-data"):
+                index += 1
+                continue
+            if token.partition("=")[0] in ("--config", "--run-id", "--events", "--state-dir"):
+                if "=" in token:
+                    if not token.partition("=")[2]:
+                        return (None, ("UNKNOWN_ARGUMENT", "The option requires a value."))
+                    index += 1
+                elif index + 1 < len(rest) and rest[index + 1] and not rest[index + 1].startswith("-"):
+                    index += 2
+                else:
+                    return (None, ("UNKNOWN_ARGUMENT", "The option requires a value."))
+                continue
             if token == "--mode" or token.startswith("--mode="):
                 if mode is not None:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
@@ -3350,6 +3393,10 @@ def _parse_lifecycle(args):
             if token == "--unencrypted" or token.startswith("--unencrypted="):
                 return (None, ("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted."))
             if not token.startswith("-"):
+                if subcommand == "import" and token and "archive" not in seen:
+                    seen["archive"] = token
+                    index += 1
+                    continue
                 return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
             name, has_equals, inline = token.partition("=")
             if name not in allowed:
@@ -3383,8 +3430,13 @@ def _parse_lifecycle(args):
                     index += 1
         if subcommand in ("export", "import") and seen.get("--intent") not in ("drill", "cutover"):
             return (None, ("UNKNOWN_ARGUMENT", "The --intent value is not registered."))
+        if migrate_options is not None:
+            migrate_options["command"] = subcommand
+            migrate_options.update({k.lstrip("-").replace("-", "_"): v for k, v in seen.items()})
         if subcommand == "unfreeze" and "--revoke-receipt" in seen:
-            return (None, None)
+            # DL-94 owns this route. It goes through its registered gate and
+            # handler like every other lifecycle command.
+            return ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", None)
         if subcommand == "unfreeze":
             return ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", None)
         if subcommand == "export" and seen.get("--intent") == "cutover":
@@ -3413,7 +3465,16 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
     code, refusal = _parse_lifecycle(args)
     if refusal is not None:
         return _write_error(err, refusal[0], refusal[1])
-    if args and args[0] == "migrate" and len(args) > 1 and args[1] == "export":
+    # The live drill handler resolves the source once. Admission consumes
+    # descriptors, so reserve it for closed routes and other handlers.
+    handler_map = LIFECYCLE_HANDLERS if handlers is None else handlers
+    unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
+    live_drill = (
+        code == "MIGRATE_EXPORT_NOT_YET_ENABLED"
+        and GATES[code].unlock in unlocked_cards
+        and handler_map.get(code) is _migrate_drill_export_handler
+    )
+    if tuple(args[:2]) == ("migrate", "export") and not live_drill:
         if __package__:
             from . import migrator
         else:
@@ -3425,10 +3486,8 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
             return _write_error(err, exc.code, exc.message)
     if code is not None:
         gate = GATES[code]
-        unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
         if gate.unlock not in unlocked_cards:
             return _write_error(err, code, "The route is locked pending its designated safety closure.", 78)
-        handler_map = LIFECYCLE_HANDLERS if handlers is None else handlers
         handler = handler_map.get(code)
         if handler is None:
             return _write_error(
@@ -3437,6 +3496,8 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
+        if live_drill or handler is _reversible_write_handler:
+            return handler(args, err, stdout, environment)
         if code in (
             "BACKUP_NOT_YET_ENABLED",
             "BACKUP_VERIFY_NOT_YET_ENABLED",
@@ -3453,13 +3514,6 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
         return _write_error(err, "CONFIRM_DESTROY_REQUIRED", "Restore requires explicit destruction confirmation.")
-    if (
-        args[0] == "migrate"
-        and len(args) > 1
-        and args[1] == "unfreeze"
-        and any(tok == "--revoke-receipt" or tok.startswith("--revoke-receipt=") for tok in args[2:])
-    ):
-        return int(_migrate_lifecycle_handler(args, err, stdout) or 0)
     return _write_error(err, "ROUTE_HANDLER_NOT_REGISTERED", "The lifecycle route handler is not registered in this build.", 78)
 
 
@@ -3769,17 +3823,19 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
             code, refusal = _parse_lifecycle(life)
             if refusal is not None:
                 return _write_error(err, refusal[0], refusal[1])
-            if code == "BACKUP_NOT_YET_ENABLED":
+            if code is not None:
                 gate = GATES[code]
                 unlocked_cards = _resolved_unlocked_closures()
                 if gate.unlock not in unlocked_cards:
                     return _write_error(err, code, "The route is locked pending its designated safety closure.", 78)
-                # Dry-run precheck unpacks only schema/config/app. The open
-                # backup handler runs later through cli_main with the full module set.
-                return 13
-            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout, environment=environment)
-            if lrc != 0:
-                return lrc
+                # Dry-run precheck unpacks only schema/config/app, so it never
+                # runs a lifecycle handler. An open route runs later through
+                # cli_main with the full module set, but a preview parent inside
+                # the real deployment directory is refused here first.
+            else:
+                lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout, environment=environment)
+                if lrc != 0:
+                    return lrc
             if not resolved_parent:
                 raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The preview parent must exist.")
             rp_path = Path(resolved_parent)
@@ -3993,6 +4049,18 @@ def _run_secrets_dry_run_probe(resolved_state):
         ) from exc
 
 
+def _reversible_write_handler(args, err, stdout=None, environ=None):
+    if __package__:
+        from . import test_runner
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_runner
+    return test_runner.main(args[1:], stdout=stdout, environ=environ)
+
+
+LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"] = _reversible_write_handler
+
+
 def _backup_lifecycle_handler(args, err, stdout=None):
     """Lifecycle handler for the opened public backup gate."""
     if __package__:
@@ -4028,27 +4096,53 @@ def _update_lifecycle_handler(args, err):
 LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 LIFECYCLE_HANDLERS["UPDATE_CHECK_NOT_YET_ENABLED"] = _update_lifecycle_handler
 def _migrate_lifecycle_handler(args, err, stdout=None):
-    """Lifecycle handler for the opened public `migrate unfreeze` gate (DL-93)."""
+    """Dispatch imports and unfreeze routes already admitted by the lifecycle gates."""
     if __package__:
         from . import migrator
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import migrator
+    if args[1] in ("import", "unfreeze"):
+        options = {}
+        _, refusal = _parse_lifecycle(args, migrate_options=options)
+        if refusal:
+            return _write_error(err, *refusal)
+        if args[1] == "unfreeze":
+            command = migrator.revoke_unfreeze_command if "revoke_receipt" in options else migrator.unfreeze_command
+        else:
+            command = migrator.drill_import_command if options["intent"] == "drill" else migrator.cutover_import_command
+        return int(command(options, out=stdout, err=err) or 0)
     return int(migrator.migrate_cli(args[1:], out=(sys.stdout if stdout is None else stdout), err=err) or 0)
 
 
-def _migrate_drill_export_handler(args, err, stdout=None):
+def _migrate_drill_export_handler(args, err, stdout=None, environment=None):
     if __package__:
         from . import migrator
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import migrator
-    try:
-        options = migrator.parse_migrate_args(list(args[1:]))
-    except migrator.MigrateError as exc:
-        return _write_error(err, exc.code, exc.message)
+    options = {}
+    _, refusal = _parse_lifecycle(args, migrate_options=options)
+    if refusal:
+        return _write_error(err, *refusal)
+    env = os.environ if environment is None else environment
+    drivers = {}
+    for key, source in (("passphrase_file", migrator.PASSPHRASE_FILE_ENV),
+                        ("passphrase_fd", migrator.PASSPHRASE_FD_ENV)):
+        value = env.pop(source, None)
+        if value:
+            if key in options:
+                return _write_error(err, "PASSPHRASE_SOURCE_CONFLICT", "Use one passphrase source.")
+            options[key] = value
+    if "passphrase_file" in options or "passphrase_fd" in options:
+        try:
+            drivers["passphrase"] = migrator.resolve_export_passphrase(options)["passphrase"]
+        except migrator.MigrateError as exc:
+            return _write_error(err, exc.code, exc.message)
+        options.pop("passphrase_file", None)
+        options.pop("passphrase_fd", None)
     out = sys.stdout if stdout is None else stdout
-    return int(migrator.export_command(options, out=out, err=err) or 0)
+    return int(migrator.export_command(options, drivers=drivers, out=out, err=err) or 0)
 
 
 LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
@@ -4468,10 +4562,30 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         unset_keys=unset_keys,
                     )
 
-                try:
+                def _check_install_target(_info):
+                    # Keep pre-adoption checks for ordinary writes. A validated
+                    # unresolved journal must instead be reconciled by the
+                    # installer under install.lock before inspecting live files.
+                    values = resolved_state["values"]
+                    root = secrets_mgr.require_derived_secrets_dir(values)
+                    if os.path.lexists(root / secrets_mgr.PUBLISH_TX):
+                        secrets_mgr.private_root(root, create=False)
+                        record = secrets_mgr._parse_and_validate_publish_tx(root, root / "deploy-local.compose.yml")
+                        if record is not None and record[0] == "unresolved":
+                            secrets_mgr._validate_external_mode_scope(values)
+                            if (root / "postgres.env").exists() or secrets_mgr._has_pending_wal(root):
+                                raise secrets_mgr.Refusal("EXTERNAL_PG_STATE_CONFLICT")
+                            return
                     _run_secrets_dry_run_probe(resolved_state)
+
+                try:
                     if not _authority_session_required(authority_docker):
+                        # The installer verifies each enabled identity before
+                        # opening the install lock, including during recovery.
                         return _install()
+                    # Refuse invalid credentials before allocating authority
+                    # state. Recheck the target under both authority locks.
+                    _check_install_target(None)
                     return _run_with_write_authority(
                         "deploy",
                         project,
@@ -4480,7 +4594,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         docker=_session_docker(authority_docker, environment),
                         deploy_dir=deploy_dir,
                         deploy_images=_deploy_images_from_state(resolved_state),
-                        precommit=lambda _info: _run_secrets_dry_run_probe(resolved_state),
+                        precommit=_check_install_target,
                         live_probe=_authority_live_probe(resolved_state),
                     )
                 except secrets_mgr.Refusal as exc:

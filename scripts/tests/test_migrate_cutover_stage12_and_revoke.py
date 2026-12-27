@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -38,23 +39,77 @@ def fingerprint(seed=SEED):
     return ed25519.public_key_fingerprint(ed25519.public_key_from_seed(seed))
 
 
-class AnchorDocker:
-    def __init__(self, authority_root):
-        self.root = str(authority_root)
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
 
-    def run(self, *argv):
-        argv = tuple(str(item) for item in argv)
-        labels = mf.expected_labels("mega2", "dep-tgt", self.root)
-        if argv[:2] == ("inspect", "mega2-auth-mega2"):
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
             return 0, json.dumps([{
                 "Id": "a" * 64,
-                "Config": {"Labels": labels},
+                "Config": {"Labels": self._labels()},
                 "State": {"Running": True},
-                "Mounts": [{"Type": "volume", "Name": "mega2-auth-mega2", "RW": False}],
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
             }]), ""
-        if argv[:3] == ("volume", "inspect", "mega2-auth-mega2"):
-            return 0, json.dumps([{"Name": "mega2-auth-mega2", "Labels": labels}]), ""
-        return 1, "", "No such object"
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
 
 
 def header_fields(*, seed=SEED, source_deployment_id=SOURCE_DEPLOYMENT, source_generation=SOURCE_GENERATION,
@@ -88,23 +143,17 @@ def cutover_bundle(root, plaintext=b"cutover-payload", **kwargs):
     return path, envelope
 
 
-def write_source_authority(root):
-    authority = Path(root) / "source-authority"
-    authority.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(authority, 0o700)
-    document = mf.new_manifest(
-        SOURCE_DEPLOYMENT, "mega2", str(authority), generation=SOURCE_GENERATION,
-        challenge_state="cutover-frozen",
-    )
-    document["freeze_seq"] = 2
-    path = mf.manifest_path(authority)
-    mf.sync_manifest_durable(path, document)
-    mg.write_grant_key_file(mg.grant_key_path(authority), SEED)
-    return {"manifest_path": str(path), "authority_root": str(authority)}
-
-
 def authorize_receipt(root, snapshot, *, target_challenge, revoke_commit, **overrides):
-    source = write_source_authority(root)
+    """The source's signed 10-field grant receipt, in the DL-36 production shape.
+
+    `mg.sign_cutover_grant` emits exactly the receipt `authorize_cutover()` writes
+    (`signature_hex`, `source_grant_pubkey_pem`, `source_grant_key_sha256`,
+    `receipt_sha256`, `bundle_kind`). Issuing it through the source-side
+    `authorize_cutover` would additionally need the DL-36 cold-freeze proofs and
+    would refuse the cross-end mismatches these target-side tests inject, so the
+    receipt is signed directly with the source grant key. `root` is kept for the
+    call sites' per-receipt scratch layout.
+    """
     fields = {
         "source_deployment_id": SOURCE_DEPLOYMENT,
         "source_generation": SOURCE_GENERATION,
@@ -118,18 +167,11 @@ def authorize_receipt(root, snapshot, *, target_challenge, revoke_commit, **over
         "expires_at_utc": stamp(EXPIRES),
     }
     fields.update(overrides)
-    issued = mg.authorize_cutover(
-        manifest_path=source["manifest_path"],
-        authority_root=source["authority_root"],
-        tx_id="grant-0001",
-        payload_fields=fields,
-        bundle={"bundle_kind": "cutover", "final_snapshot_sha256": snapshot},
-    )
-    return issued["receipt"]
+    return mg.sign_cutover_grant(SEED, fields)
 
 
-def prepared_target(root, *, seed=SEED):
-    authority = Path(root) / "authority"
+def prepared_target(testcase, root, *, seed=SEED):
+    authority = Path(root) / "secrets" / "mega2"
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = {
         "manifest_version": 1, "project": "mega2", "deployment_id": "dep-tgt", "generation": 2,
@@ -138,13 +180,14 @@ def prepared_target(root, *, seed=SEED):
     path = authority / mf.MANIFEST_NAME
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
+    docker = provision_write_authority(testcase, authority, document["deployment_id"])
     prepared = mg.prepare_target(
         {"source_grant_key_sha256": fingerprint(seed)},
         drivers={
             "manifest_path": str(path),
             "authority_root": str(authority),
             "target_id": TARGET_ID,
-            "docker": AnchorDocker(authority),
+            "docker": docker,
         },
     )
     return {
@@ -154,6 +197,7 @@ def prepared_target(root, *, seed=SEED):
         "challenge": prepared["challenge"],
         "revoke_commit": prepared["revoke_commit"],
         "target_id": TARGET_ID,
+        "docker": docker,
     }
 
 
@@ -164,13 +208,14 @@ def drivers_for(workspace, receipt, **extra):
         "passphrase": PASSPHRASE,
         "grant_receipt": receipt,
         "now": ISSUED + timedelta(minutes=1),
+        "docker": workspace["docker"],
     }
     drivers.update(extra)
     return drivers
 
 
-def ready_case(tmp, *, plaintext=b"cutover-payload", receipt_overrides=None, header_extra=None):
-    workspace = prepared_target(tmp)
+def ready_case(testcase, tmp, *, plaintext=b"cutover-payload", receipt_overrides=None, header_extra=None):
+    workspace = prepared_target(testcase, tmp)
     bundle, envelope = cutover_bundle(tmp, plaintext=plaintext, header_extra=header_extra)
     receipt = authorize_receipt(
         tmp, envelope["header"]["final_snapshot_sha256"],
@@ -186,7 +231,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_cutover_import_blocks_revoked_with_target_revoked(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_target(tmp)
+            workspace = prepared_target(self, tmp)
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             document["challenge_state"] = "REVOKED"
             Path(workspace["manifest_path"]).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
@@ -194,7 +239,8 @@ class D23CutoverImportTests(unittest.TestCase):
             before = Path(workspace["manifest_path"]).read_bytes()
             listing = sorted(path.name for path in Path(workspace["authority_root"]).iterdir())
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.cutover_import_authority(workspace["manifest_path"], workspace["authority_root"])
+                mg.cutover_import_authority(workspace["manifest_path"], workspace["authority_root"],
+                                             docker=workspace["docker"])
             self.assertEqual(caught.exception.code, "TARGET_REVOKED")
             bundle, envelope = cutover_bundle(tmp)
             receipt = authorize_receipt(
@@ -206,15 +252,16 @@ class D23CutoverImportTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "TARGET_REVOKED")
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
             self.assertEqual(sorted(path.name for path in Path(workspace["authority_root"]).iterdir()), listing)
-            pending = prepared_target(Path(tmp) / "pending")
-            info = mg.cutover_import_authority(pending["manifest_path"], pending["authority_root"])
+            pending = prepared_target(self, Path(tmp) / "pending")
+            info = mg.cutover_import_authority(pending["manifest_path"], pending["authority_root"],
+                                              docker=pending["docker"])
             self.assertTrue(info["allowed"])
             self.assertEqual(info["op"], "migrate_import_cutover")
             self.assertTrue(info["read_only"])
 
     def test_dl23_three_way_pubkey_anchor_must_agree(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             self.assertEqual(mg.grant_public_fingerprint(receipt), workspace["fingerprint"])
             self.assertEqual(
                 mg.assert_three_way_pubkey_anchor(
@@ -240,7 +287,7 @@ class D23CutoverImportTests(unittest.TestCase):
                     manifest_pinned=workspace["fingerprint"], archive_header=foreign["header"],
                 )
             self.assertEqual(caught.exception.code, "PUBKEY_ANCHOR_MISMATCH")
-            bare = prepared_target(Path(tmp) / "bare")
+            bare = prepared_target(self, Path(tmp) / "bare")
             document = mf.load_manifest(Path(bare["manifest_path"]))
             self.assertEqual(document["source_grant_key_sha256"], bare["fingerprint"])
             self.assertEqual(document["pinned_source_grant_key_sha256"], bare["fingerprint"])
@@ -254,7 +301,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_pubkey_anchor_runs_before_the_signature_check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             document["pinned_source_grant_key_sha256"] = "00" * 32
             Path(workspace["manifest_path"]).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
@@ -330,7 +377,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_ed25519_rejects_a_broken_ten_field_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_target(tmp)
+            workspace = prepared_target(self, tmp)
             bundle, envelope = cutover_bundle(tmp)
             receipt = authorize_receipt(
                 tmp, envelope["header"]["final_snapshot_sha256"],
@@ -371,7 +418,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_expired_grant_in_pending_answers_grant_expired(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.verify_cutover_grant(receipt, now=EXPIRES + timedelta(seconds=1))
             self.assertEqual(caught.exception.code, "GRANT_EXPIRED")
@@ -389,7 +436,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_preflight_digest_mismatch_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             document["cutover_binding"] = {
                 "grant_tx_id": "grant-0001",
@@ -414,7 +461,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_cross_end_fields_must_match_the_receipt_record(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             payload = mg.verify_cutover_grant(receipt, now=ISSUED + timedelta(minutes=1))
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             record = mg.local_cross_end_record(document, envelope["header"], workspace["authority_root"], payload)
@@ -475,19 +522,32 @@ class D23CutoverImportTests(unittest.TestCase):
                 )
             self.assertEqual(caught.exception.code, "GRANT_CROSS_FIELD_MISMATCH")
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
-            self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
-            self.assertFalse(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
+            # Post-127 the cutover import/authorize CLIs are open: a missing bundle or
+            # grant is refused for that reason, never with the closed-gate code.
+            self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
+            self.assertTrue(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
             out, err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(["import", "--intent=cutover", "/nonexistent"], out=out, err=err), 2)
-            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+            self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", out.getvalue() + err.getvalue())
             out, err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
-            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_GRANT_REQUIRED")
+            self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", out.getvalue() + err.getvalue())
+            # The closed-gate refusal still holds when the gates are explicitly closed.
+            with mock.patch.object(mg, "MIGRATE_CUTOVER_CLI_OPEN", False), \
+                    mock.patch.object(mg, "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN", False):
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(mg.migrate_cli(["import", "--intent=cutover", "/nonexistent"], out=out, err=err), 2)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
             self.assertEqual(mg.DEFAULT_DISPATCH["migrate import cutover"], mg.cutover_import_command)
 
     def test_dl23_manifest_flip_during_archive_read_answers_target_revoked(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             before = Path(workspace["manifest_path"]).read_bytes()
             real_read = mg.read_cutover_archive
 
@@ -507,7 +567,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_archive_header_key_is_anchored_through_the_import(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             foreign_path = Path(tmp) / "foreign.bundle"
             mg.write_bundle_archive(foreign_path, cutover_envelope(b"cutover-payload", seed=OTHER_SEED))
             before = Path(workspace["manifest_path"]).read_bytes()
@@ -518,7 +578,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_foreign_key_receipt_with_a_broken_signature_is_anchored_first(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             forged = dict(receipt)
             forged["source_grant_pubkey_pem"] = public_pem(OTHER_SEED)
             forged["source_grant_key_sha256"] = fingerprint(OTHER_SEED)
@@ -534,7 +594,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_missing_named_pin_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             document.pop("pinned_source_grant_key_sha256")
             self.assertIn("source_grant_key_sha256", document)
@@ -556,7 +616,7 @@ class D23CutoverImportTests(unittest.TestCase):
             for index, (key, value) in enumerate(cases):
                 case_root = Path(tmp) / ("flip-%d" % index)
                 case_root.mkdir()
-                workspace, bundle, envelope, receipt = ready_case(case_root)
+                workspace, bundle, envelope, receipt = ready_case(self, case_root)
                 real_read = mg.read_cutover_archive
 
                 def flip(archive_path, key=key, value=value, workspace=workspace):
@@ -575,7 +635,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_single_revoke_commit_derivation_spans_import_and_source_revoke(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             secret = mg.read_revoke_secret(workspace["authority_root"])
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             prepare = document["target_prepare"]
@@ -596,7 +656,7 @@ class D23CutoverImportTests(unittest.TestCase):
                 "manifest_path": workspace["manifest_path"],
                 "authority_root": workspace["authority_root"],
                 "target_id": TARGET_ID,
-                "docker": AnchorDocker(workspace["authority_root"]),
+                "docker": workspace["docker"],
             })
             target_receipt = mg.load_revoke_receipt(revoked["receipt_path"])
             self.assertEqual(target_receipt["revoke_commit"], derived)
@@ -611,7 +671,7 @@ class D23CutoverImportTests(unittest.TestCase):
 
     def test_dl23_promotable_binding_is_persisted_and_reentrant(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace, bundle, envelope, receipt = ready_case(tmp)
+            workspace, bundle, envelope, receipt = ready_case(self, tmp)
             drivers = drivers_for(workspace, receipt, promotable_id="promotable-1")
             result = mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers)
             self.assertTrue(result["ok"])

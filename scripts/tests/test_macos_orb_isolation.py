@@ -292,7 +292,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=mega2-megaui-macos; DL06_PROJECT_SOURCE=legacy-default; '
                         'AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; OVERRIDE_FILE="$3/deploy-local.compose.yml"; '
                         'COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
@@ -906,7 +906,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT="$7"; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
@@ -955,7 +955,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
@@ -1552,7 +1552,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 [
                     _bash(),
                     "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                     'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                     'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                     'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
@@ -1802,7 +1802,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
@@ -1869,7 +1869,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     [
                         _bash(),
                         "-c",
-                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
                         'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
                         'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
                         'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '

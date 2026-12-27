@@ -32,7 +32,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 UPDATE_CHECK_OPEN = True
-UPDATE_CLI_OPEN = False
+UPDATE_CLI_OPEN = True
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -114,9 +114,8 @@ def cli(argv):
         if not UPDATE_CLI_OPEN:
             return refuse("UPDATE_NOT_YET_ENABLED")
         if "--dry-run" in seen:
-            print("UPDATE_DRY_RUN_PREFLIGHT")
-            return 0
-        return refuse("UPDATE_PLAN_REQUIRED")
+            return cli_dry_run(argv)
+        return cli_update(argv)
     if not UPDATE_CHECK_OPEN:
         return refuse("UPDATE_CHECK_NOT_YET_ENABLED")
     try:
@@ -1684,7 +1683,8 @@ def prove_control_catalog(pg, spec):
         rows = pg_query_in(pg, db, SCHEMA_CREATE_SQL, [role])
         row = require_one_row(rows, "schema CREATE")
         if not require_bool(_cell(row, "create_priv", 0), "schema CREATE"):
-            raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "%s lacks schema CREATE on %s" % (role, db))
+            code = "BACKUP_CONSISTENCY_UNPROVABLE" if role in business_roles else "CREATE_PRIVILEGE_MISSING"
+            raise UpdateError(code, "%s lacks schema CREATE on %s" % (role, db))
     prove_database_b(pg, spec, admin=control)
     return admin_parsed
 
@@ -2108,11 +2108,13 @@ def _run_external_proofs(spec, pg, migrator_connect):
         if parsed_url["user"] in managed_roles:
             raise UpdateError("UPDATE_PRECHECK_FAILED", "external_mega2_migrator_url overlaps managed roles")
         prove_migrator_connectivity(pg, parsed_url, url, _migrator_factory(pg, migrator_connect))
-    resolve_admin_role(spec)
+    admin, _ = resolve_admin_role(spec)
+    prove_createrole(pg, admin)
     prove_control_catalog(pg, spec)
 
 
-def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *, migrator_connect=None):
+def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *,
+                         migrator_connect=None, held_lock=None, authority_client=None):
     """DL-21 read-only prechecks. Adoption is the last step and is not dry-run."""
     argv = list(argv or [])
     if illegal_skip_pre_backup(argv):
@@ -2126,8 +2128,10 @@ def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *, mi
     if docker is None:
         raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "docker client is required for update precheck")
     docker_before = len(getattr(docker, "calls", []) or [])
-    info = inspect_update_authority(mf, spec, root, docker)
+    authority = authority_client if authority_client is not None else docker
+    info = inspect_update_authority(mf, spec, root, authority)
     _run_external_proofs(spec, pg, migrator_connect)
+    precheck_runtime(spec, docker, pg)
     if dry_run:
         return {
             "dry_run": True,
@@ -2143,9 +2147,14 @@ def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *, mi
     interrupted = None
     try:
         root_fd = acquire_root_lock(root)
-        image = mf.resolve_anchor_image(spec["project"], docker)
-        handle = mf.acquire_lock(spec["project"], root, docker, image, lock_owner(mf, root))
-        locked = inspect_update_authority(mf, spec, root, docker)
+        if held_lock is None:
+            image = mf.resolve_anchor_image(spec["project"], authority)
+            handle = mf.acquire_lock(spec["project"], root, authority, image, lock_owner(mf, root))
+        else:
+            if held_lock.project != spec["project"] or Path(held_lock.authority_root) != root:
+                raise UpdateError("LOCK_IDENTITY_MISMATCH", "project lock scope disagrees")
+            mf._verify_lock_container(authority, held_lock.cid, held_lock.token, mf.lock_name(spec["project"]))
+        locked = inspect_update_authority(mf, spec, root, authority)
         if locked.get("state") != info.get("state"):
             raise UpdateError("AUTHORITY_CONFLICT", "authority state drifted under the write lock")
         if info.get("state") in ("adopt_legacy", "adopt_schema0"):
@@ -2165,10 +2174,13 @@ def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *, mi
         if leftover:
             raise UpdateError("RESIDUAL_FENCE_STATE", leftover[0])
         _run_external_proofs(spec, pg, migrator_connect)
-        mf.commit_local_write_authority_adoption(locked, docker)
+        precheck_runtime(spec, docker, pg)
+        if held_lock is not None:
+            mf._verify_lock_container(authority, held_lock.cid, held_lock.token, mf.lock_name(spec["project"]))
+        mf.commit_local_write_authority_adoption(locked, authority)
         locked["expected_tx"] = resume_tx
         locked["resume_tx_id"] = resume_tx
-        document = mf.record_update_adoption(locked, docker)
+        document = mf.record_update_adoption(locked, authority)
     except UpdateError as exc:
         primary = exc
     except Exception as exc:
@@ -2182,7 +2194,7 @@ def precheck_foundations(spec, root, docker, pg, argv=None, dry_run=False, *, mi
         try:
             if handle is not None:
                 try:
-                    mf.release_lock(handle, docker)
+                    mf.release_lock(handle, authority)
                 except BaseException as exc:
                     release_error = exc
         finally:
@@ -2334,6 +2346,7 @@ def open_world(**overrides):
     for db in spec["managed_dbs"]:
         pg.datacl.setdefault(db, "{mega_app=c/mega_admin}")
     pg.datacl.setdefault(spec["unrelated_db"], "{public=c/postgres}")
+    pg.saved_acl = dict(pg.datacl)
     return spec, docker, pg
 
 
@@ -2358,7 +2371,12 @@ class InMemoryDocker:
         self.images = set()
         self.tags = {}
         self.latest_mutations = []
-        self.help_text = "--target-server-address\n--pull never\n"
+        self.help_text = " ".join(HELP_FLAGS) + "\n--pull never\n"
+        self.local_ids = {}
+        self.help_by_image = {}
+        self.compose_version = "2.29.0"
+        self.compose_override = True
+        self.tag_fail = False
         self.pull_fail = False
         self.volumes = {}
         self.authority = {}
@@ -2384,6 +2402,7 @@ class InMemoryDocker:
         return image_id
 
     def seed(self, spec):
+        self.project = spec["project"]
         for svc in spec["services"]:
             self.containers[svc["name"]] = json.loads(json.dumps(svc))
             for key in ("image_id", "old_image_id"):
@@ -2410,7 +2429,7 @@ class InMemoryDocker:
             "Config": {"Image": "nginx:stable-alpine", "Labels": dict(labels)},
             "State": {"Running": True},
             "HostConfig": {"RestartPolicy": {"Name": "always"}},
-            "Mounts": [{"Type": "volume", "Name": vol, "RW": False}],
+            "Mounts": [{"Type": "volume", "Name": vol, "Destination": _manifest().PIN_MOUNT_TARGET, "RW": False}],
         }
         self.authority[vol] = container
         self.authority_by_id[cid] = container
@@ -2453,18 +2472,58 @@ class InMemoryDocker:
             return 1, "", "empty"
         cmd = parts[0]
         if cmd in ("--help", "help") or "--help" in parts:
-            return 0, self.help_text, ""
+            return getattr(self, "help_rc", 0), next((self.help_by_image[x] for x in parts if x in self.help_by_image), self.help_text), ""
+        if parts[:2] == ["compose", "version"]:
+            return 0, self.compose_version, ""
+        if cmd == "compose" and "config" in parts:
+            if not self.compose_override:
+                return 1, "", "override unsupported"
+            return 0, json.dumps({"services": {"probe": {"pull_policy": "never"}}}), ""
+        if cmd == "compose" and "up" in parts and "--pull" in parts and parts[parts.index("--pull") + 1] == "never":
+            for name in parts[parts.index("--pull") + 2:]:
+                tag = next((key for key in self.tags if key.startswith("mega2-rollback/%s/%s:" % (self.project, name))), None)
+                if not tag:
+                    return 1, "", "missing rollback tag"
+                self.containers[name] = make_container(name, running=False, image_id=self.tags[tag])
+            return 0, "", ""
+        if cmd == "exec" and parts[2:3] == ["pg_isready"]:
+            return (0 if self.containers.get(parts[1], {}).get("running") else 1), "", ""
+        if parts[:2] == ["image", "ls"]:
+            refs = {**self.image_refs, **self.tags}
+            if "--format" not in parts:
+                return 0, "\n".join(refs), ""
+            if "\t" in parts[-1]:
+                return 0, "\n".join("%s\t%s\t%s" % (*ref.rsplit(":", 1), iid)
+                                    for ref, iid in refs.items() if ":" in ref), ""
+            return 0, "\n".join("%s %s" % item for item in refs.items()), ""
+        if cmd == "ps":
+            if "--filter" in parts:
+                label = parts[parts.index("--filter") + 1]
+                if label != "label=com.docker.compose.project=" + self.project:
+                    return 0, "", ""
+                return 0, "\n".join(name for name, svc in self.containers.items() if svc.get("existed", True)), ""
+            return 0, "\n".join(name + "\t" + self.project for name, svc in self.containers.items()
+                                if svc.get("existed", True)), ""
+        if parts[:2] == ["volume", "ls"]:
+            names = self.volumes
+            if "--filter" in parts:
+                label = parts[parts.index("--filter") + 1].removeprefix("label=")
+                key, _, value = label.partition("=")
+                names = [name for name, vol in self.volumes.items() if vol["Labels"].get(key) == value]
+            return 0, "\n".join(names), ""
         if cmd == "pull":
             ref = parts[-1]
             if ref.endswith(":latest") or "@sha256:" not in ref:
                 self.latest_mutations.append(list(parts))
             if self.pull_fail or "@sha256:" not in ref:
                 return 1, "", "pull failed"
-            image_id = "sha256:" + ref.split("@sha256:")[-1]
+            image_id = self.local_ids.setdefault(ref, "sha256:" + ref.split("@sha256:")[-1])
             self.images.add(image_id)
             return 0, image_id, ""
         if cmd == "tag":
             src, dst = parts[1], parts[2]
+            if self.tag_fail:
+                return 1, "", "tag failed"
             if dst.endswith(":latest") or src.endswith(":latest"):
                 self.latest_mutations.append(list(parts))
             image_id = "sha256:" + src.split("@sha256:")[-1] if "@sha256:" in src else src
@@ -2510,7 +2569,8 @@ class InMemoryDocker:
             if container is None:
                 return 1, "", "no such container"
             payload = {
-                "running": container["running"],
+                "image_id": container.get("image_id"),
+                "running": container["running"] or getattr(self, "inspect_lie", False),
                 "restart_policy": container["restart_policy"],
                 "status": container["status"],
             }
@@ -2529,7 +2589,10 @@ class InMemoryDocker:
             refs = list(self.tags) + list(self.image_refs)
             return 0, "\n".join(refs) + ("\n" if refs else ""), ""
         if cmd == "image" and len(parts) >= 3 and parts[1] == "inspect":
-            image_id = parts[2]
+            ref = parts[2]
+            image_id = self.tags.get(ref, self.local_ids.get(ref, ref))
+            if "--format" in parts and image_id in self.images:
+                return 0, image_id, ""
             if image_id in self.image_refs:
                 resolved = self.image_refs[image_id]
                 return 0, json.dumps([{"Id": resolved, "RepoTags": [image_id]}]), ""
@@ -2564,7 +2627,12 @@ class InMemoryDocker:
                         spec = parts[parts.index("--mount") + 1]
                         fields = dict(item.partition("=")[0:3:2] for item in spec.split(","))
                         if fields.get("type") == "volume":
-                            mounts.append({"Type": "volume", "Name": fields.get("source", ""), "RW": False})
+                            mounts.append({
+                                "Type": "volume",
+                                "Name": fields.get("source", ""),
+                                "Destination": fields.get("target", ""),
+                                "RW": fields.get("readonly") not in ("", "true"),
+                            })
                     container = {
                         "Id": cid,
                         "Name": "/" + name,
@@ -2639,6 +2707,50 @@ class InMemoryPg:
         self.production_open = False
         self.production_opens = 0
         self.production_restores = 0
+        self.saved_acl = {}
+        self.sessions = [
+            {"usename": role, "datname": db}
+            for db in ("mega", "megaui") for role in ("mega_admin", "mega_app")
+        ]
+        self.query_sessions = []
+        self.b_mutations = 0
+        self.misroute_databases = set()
+        self.db_connlimits = {}
+        self.role_settings = {}
+        self.schema_acl_by_db = {}
+        self.default_acl_by_db = {}
+        self.system_identifier = "1"
+        self.database_oid = 16384
+        self.schema_oid = 2200
+        self.server_address = "10.0.0.8"
+        self.functiondef = "CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean"
+        self.catalog_empty = False
+        self.b_writes = []
+        self.b_reads = []
+        self.b_value = "t0"
+        self.catalog_by_db = {"mega": [self._table_row("mega", "items", 101)],
+                              "megaui": [self._table_row("megaui", "pages", 102)]}
+        self.clone_evidence = {side: dict(seaql_migrations="seaql-v1", queue_control="queue-v1",
+                                          qualified_metadata_family="family-v1", website_db_init="website-v1")
+                               for side in ("old", "candidate")}
+
+    def _table_row(self, db, name, oid, schema="public", kind="r"):
+        return dict(schema=schema, name=name, oid=oid, kind=kind, selectable=True)
+
+    def writer_count(self, databases, roles):
+        return sum(role in roles for role in self.writers)
+
+    def close_write_barriers(self, docker=None):
+        if getattr(self, "fail_close", False):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "write barriers remain open")
+        self.host_15433 = False
+        self.rustfs_writable = False
+
+    def _acl_roles(self, db):
+        return set(_acl_connect_holders(self.datacl.get(db)))
+
+    def connect_privilege(self, role, db):
+        return self.can_connect(role, db)
 
     def execute(self, sql, params=None):
         self._apply(sql, params)
@@ -2691,22 +2803,122 @@ class InMemoryPg:
     def _apply(self, sql, params):
         params = list(params or [])
         self.queries.append((sql, params))
+        database = self.query_database or self.current_db
+        self.query_sessions.append((self.current_role, database, sql))
         if self.raise_query is not None:
             raise self.raise_query
+        if self.catalog_empty and sql.startswith("SELECT"):
+            return []
+        if sql == "SELECT current_user, current_database()":
+            return [[self.current_role, database]]
+        if sql.startswith("SELECT current_database(), count(*) FROM pg_catalog.pg_class"):
+            return [[database, len(self.catalog_by_db.get(database, []))]]
+        if sql == _pgmod().CURRENT_DATABASE_SQL:
+            return [["postgres" if database in self.misroute_databases else database]]
+        if sql == _pgmod().MAINTENANCE_ACL_SQL:
+            if getattr(self, "catalog_row_override", None):
+                return self.catalog_row_override(sql, params)
+            name = params[0]
+            if name == "postgres":
+                acl = self.postgres_acl
+                if self.postgres_acl_flip:
+                    self.postgres_acl += ",flipped"
+                return [[name, acl]]
+            if getattr(self, "managed_acl_flip", False) and name in self.datacl:
+                self.datacl[name] += ",flipped"
+            return [[name, self.datacl[name]]] if name in self.datacl else []
+        if sql == _pgmod().PREIMAGE_ROLE_SQL:
+            return [[oid, role, role in self.superuser_roles, True, True,
+                     role == "mega_admin" and self.rolcreaterole, False, False,
+                     self.role_connlimits.get(role, -1), role == "mega_admin" and self.signal_backend]
+                    for role, oid in self.role_oids.items()]
+        if sql == _pgmod().sm.DB_SQL:
+            return [[name, i, "postgres", acl, True, self.db_connlimits.get(name, -1),
+                     self.role_settings.get(name, [])]
+                    for i, (name, acl) in enumerate({"postgres": self.postgres_acl, **self.datacl}.items(), 1)]
+        if sql == _pgmod().sm.ACL_SQL:
+            return self.schema_acl_by_db.get(database, [])
+        if sql == _pgmod().sm.DEFAULT_ACL_SQL:
+            return self.default_acl_by_db.get(database, [])
+        if sql == _pgmod().sm.MEMBER_SQL:
+            return [dict({"grantor_oid": self.role_oids["postgres"],
+                          "direct_inherit": item.get("inherit", True), "direct_set": True,
+                          "set_option": True, "admin": False, "inherit": True}, **item)
+                    for item in self.members]
+        if sql.startswith("SELECT to_regclass"):
+            return [[params[0]]]
+        if sql.startswith("SELECT oid FROM pg_database"):
+            return [[self.database_oid]]
+        if sql.startswith("SELECT n.oid AS oid FROM pg_namespace"):
+            return [[self.schema_oid]]
+        if sql.startswith("SELECT pg_get_functiondef"):
+            return [[self.functiondef]]
+        if sql.startswith("SELECT inet_server_addr"):
+            return [[self.server_address]]
+        if "pg_control_system()" in sql:
+            return [[self.system_identifier]]
+        if sql == "RESTORE ACL":
+            if getattr(self, "restore_noop", False):
+                return []
+            self.datacl[params[0]] = params[1]
+            self.revoked.discard(params[0])
+            return []
+        if "has_database_privilege" in sql and "CONNECT" in sql and len(params) == 2 and isinstance(params[1], list):
+            return [[role, self.connect_privilege(role, params[0])] for role in params[1]]
+        if "dl_b_probe" in sql:
+            if sql.startswith("UPDATE"):
+                if not self.db_b_writable or getattr(self, "b_readonly", False):
+                    raise RuntimeError("database is read-only")
+                self.b_value = params[0]
+                self.b_mutations += 1
+                self.b_writes.append(self.b_value)
+                return []
+            self.b_reads.append(self.b_value)
+            return [[self.b_value]]
+        if sql.startswith("ALTER DATABASE") and params:
+            self.db_settings[params[0]] = list(params[1])
+            return []
+        if sql.startswith("ALTER ROLE") and params:
+            self.role_connlimits[params[0]] = params[1]
+            return []
+        if sql.startswith("SELECT rolname, rolconnlimit"):
+            return [[name, self.role_connlimits.get(name, -1)] for name in params[0]]
+        if sql.startswith("SELECT datname, setconfig"):
+            return [[params[0], self.db_settings.get(params[0], [])]]
+        if "FROM verify_clone" in sql:
+            return [[self.clone_evidence[params[0]].get(sql.split()[1])]]
+        if "relkind = 'S'" in sql and "AS selectable" in sql:
+            sequence = {"mega": "items_id_seq", "megaui": "pages_id_seq"}.get(database)
+            return [dict(schema="public", name=sequence, usage=True, selectable=True)] if sequence else []
+        if "AS selectable" in sql and "pg_class" in sql:
+            self.rls_reads += 1
+            rows = self.catalog_by_db.get(database, [])
+            if self.rls_flip and self.rls_reads % 2 == 0:
+                return [dict(row, oid=row["oid"] + 1) for row in rows]
+            return rows
         if "REVOKE CONNECT" in sql:
-            db = params[0] if params else ""
+            db = _revoke_database(sql, params)
             if db != self.unrelated_db:
                 self.revoked.add(db)
+            self.datacl[db] = _acl_revoke(self.datacl.get(db), _revoke_roles(sql))
             self.revokes.append(db)
             return []
         if "GRANT CONNECT" in sql:
             db = params[0] if params else ""
             self.revoked.discard(db)
+            for role in _grant_roles(sql):
+                self.datacl[db] = _acl_add(self.datacl.get(db), "" if role == "PUBLIC" else role)
             self.grants.append(db)
             return []
         if "pg_terminate_backend" in sql:
-            self.terminated.extend(self.writers)
-            self.writers = []
+            targets = params[1] if len(params) > 1 else self.writers
+            databases = params[0] if params and isinstance(params[0], list) else params[:1]
+            self.sessions = [
+                row for row in self.sessions
+                if row["datname"] not in databases or row["usename"] not in targets
+            ]
+            self.terminated.extend(role for role in self.writers if role in targets)
+            self.writers = [role for role in self.writers if role not in targets]
             return []
         if "ACCESS SHARE" in sql or sql.startswith("LOCK TABLE"):
             self.access_share.append(params)
@@ -2776,10 +2988,14 @@ class InMemoryPg:
             denied = (self.query_database, role) in self.schema_deny
             return self._shape([[bool(self.schema_create) and not denied]], ["create_priv"])
         if "has_database_privilege" in sql and "CONNECT" in sql:
+            if len(params) == 2:
+                return [[self.connect_privilege(*params)]]
             return [[self.direct_connect]]
         if "pg_prepared_xacts" in sql:
             return [[self.prepared]]
         if "has_sequence_privilege" in sql:
+            if isinstance(self.sequence_priv, dict):
+                return [[self.sequence_priv.get((database, params[-1]), False)]]
             return [[self.sequence_priv]]
         if "has_database_privilege" in sql:
             return [[self.create_priv]]
@@ -2952,7 +3168,8 @@ def precheck_runtime(spec, docker, pg):
     _assert_reads_before_revoke(pg)
     if getattr(pg, "revokes", None):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "read-only precheck issued REVOKE CONNECT")
-    return {"images": images, "table_reads": reads, "compose_version": version}
+    preimage = capture_preimage(pg, databases, identities["admin"])
+    return {"images": images, "table_reads": reads, "compose_version": version, "preimage": preimage}
 
 
 def _assert_reads_before_revoke(pg):
@@ -3110,7 +3327,7 @@ def fence_path(root):
 def load_fence(root):
     path = fence_path(root)
     if not path.is_file():
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "update fence is missing")
+        return None
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -3163,6 +3380,7 @@ def write_fence(root, doc):
     return path
 
 
+@contextmanager
 def deployment_lock(root):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -3180,6 +3398,9 @@ def deployment_lock(root):
 def _json_preimage(preimage):
     settings = {}
     for db, rows in (preimage.get("orig_managed_db_settings") or {}).items():
+        if isinstance(rows, list):
+            settings[db] = rows
+            continue
         packed = []
         for key, value in rows.items():
             if isinstance(key, tuple):
@@ -3190,6 +3411,9 @@ def _json_preimage(preimage):
         settings[db] = packed
     relations = {}
     for db, rows in (preimage.get("orig_schema_table_acl") or {}).items():
+        if isinstance(rows, list):
+            relations[db] = rows
+            continue
         packed = []
         for key, value in rows.items():
             if isinstance(key, tuple):
@@ -3331,6 +3555,7 @@ def phase_prepared(spec, root, docker, pg=None):
             services.append(_service_snapshot(docker, service))
         doc = {
             "schema": "mega2.update-fence-state.v1",
+            "op": "update",
             "subphase": "prepared",
             "tx_id": spec["tx_id"],
             "generation": spec["generation"],
@@ -3340,6 +3565,7 @@ def phase_prepared(spec, root, docker, pg=None):
             "control_role": spec.get("control_role"),
             "apply_order": list(spec.get("apply_order") or spec.get("managed_dbs") or []),
             "services": services,
+            "pre_stop_services": services,
             "acl_revert_intent": False,
             "stop_barrier_started": False,
         }
@@ -3364,6 +3590,11 @@ def phase_updating_intent(spec, root, docker, pg):
             raise UpdateError("PHASE_REGRESSION", "updating_intent requires prepared")
         before_queries = len(pg.queries)
         preimage = capture_preimage(pg, spec["managed_dbs"])
+        # Bind every sampled catalog to the intended database before recording intent.
+        for database in spec["managed_dbs"]:
+            rows = pg_query_in(pg, database, "SELECT current_database(), count(*) FROM pg_catalog.pg_class", [])
+            if len(rows) != 1 or not rows[0] or _cell(rows[0], "current_database", 0) != database:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "catalog database changed before intent")
         packed = _json_preimage(preimage)
         fence.update(packed)
         fence["acl_revert_intent"] = True
@@ -3527,10 +3758,18 @@ def phase_fencing(spec, root, docker, pg):
             [list(spec["managed_dbs"]), list(spec["managed_roles"])],
         )
         events.append("terminate")
+        try:
+            recheck_prepared(pg, spec["managed_dbs"])
+        except UpdateError:
+            recover_acl(root, pg, spec)
+            if _restore_services(docker, fence):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "failed to restore services after drain")
+            raise
+        events.append("recheck")
         writers = pg.writer_count(spec["managed_dbs"], spec["managed_roles"])
         if writers:
             raise UpdateError("UPDATE_PRECHECK_FAILED", "managed writers remain")
-        pg.close_write_barriers()
+        pg.close_write_barriers(docker)
         events.append("close")
         if pg.host_15433 or pg.rustfs_writable:
             raise UpdateError("UPDATE_PRECHECK_FAILED", "write barriers are still open")
@@ -3584,8 +3823,12 @@ def _clone_value(pg, side, name):
     return rows[0][0]
 
 
-def verify_clone(pg, spec):
-    """Measure init evidence on the isolated clone. Caller strings are ignored."""
+def verify_clone(pg, spec=None):
+    """Measure clone init evidence or compare the outbox before committing."""
+    if spec is None:
+        after = _outbox_rows(pg)
+        before = list(pg.saved_outbox)
+        return {"before": before, "after": after, "delta": int(before != after)}
     old = {}
     candidate = {}
     for name in EVIDENCE_CLASSES:
@@ -3614,7 +3857,7 @@ def classify_row(spec):
     needs_mega2 = bool(spec.get("needs_mega2_migration"))
     needs_website = bool(spec.get("needs_website_db_init_change")) if has_website else False
     if not needs_mega2 and not needs_website:
-        return {"row": 2 if has_website else 1, "bypass_stage_b": True}
+        return {"row": 2 if has_website else 1, "bypass_stage_b": True, "restore_entries": data_restore_entries(spec)}
     row = 4 if has_website else 3
     if needs_mega2:
         url = spec.get("external_mega2_migrator_url")
@@ -3690,6 +3933,8 @@ def _record_probe_on_fence(root, spec, probe, pulled):
 
 
 def run_stage_a(spec, root, docker, pg):
+    if spec.get("physical_binding") and not spec.get("dep_dl_07"):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
     root = Path(root)
     with deployment_lock(root):
         if fence_path(root).exists():
@@ -3714,6 +3959,8 @@ def run_stage_a(spec, root, docker, pg):
     prepared = phase_prepared(spec, root, docker, pg)
     with deployment_lock(root):
         _record_probe_on_fence(root, spec, probe, pulled)
+    rebind = rebind_precheck(spec, docker, root, pg)
+    rollback = arm_rollback(spec, root, docker)
     intent = phase_updating_intent(spec, root, docker, pg)
     fencing = phase_fencing(spec, root, docker, pg)
     measured = verify_clone(pg, spec)
@@ -3728,6 +3975,8 @@ def run_stage_a(spec, root, docker, pg):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe was not frozen on the fence")
     return {
         "prepared": prepared,
+        "rollback": rollback,
+        "rebind": rebind,
         "intent": intent,
         "fencing": fencing,
         "pull": pulled,
@@ -3848,7 +4097,7 @@ def atomic_write(path, text, mode=0o600):
 
 
 def snapshot_service(container):
-    return tuple(container.get(field) for field in SERVICE_FIELDS)
+    return {field: container.get(field) for field in SERVICE_FIELDS}
 
 
 def new_fence(spec, docker=None):
@@ -3864,12 +4113,13 @@ def new_fence(spec, docker=None):
         services.append(snapshot_service(live))
     return {
         "schema": "mega2.update-fence-state.v1",
+        "op": "update",
         "subphase": "prepared",
         "tx_id": spec.get("tx_id"),
         "project": spec.get("project"),
         "generation": spec.get("generation"),
         "managed_dbs": list(spec.get("managed_dbs") or []),
-        "services": [list(SERVICE_FIELDS), *services],
+        "services": services,
         "pre_stop_services": [snapshot_service(svc) for svc in (spec.get("services") or [])],
         "acl_revert_intent": False,
         "stop_barrier_started": False,
@@ -3915,6 +4165,8 @@ def preimage_inconsistencies(root, docker):
     snapshot = doc.get("pre_stop_services") or []
     bad = 0
     for row in snapshot:
+        if isinstance(row, dict):
+            row = [row.get(key) for key in SERVICE_FIELDS]
         if not isinstance(row, (list, tuple)) or not row:
             continue
         name = row[0]
@@ -4035,18 +4287,17 @@ def gc06_stub(probe, requested, expected):
     return True
 
 
-def sql_catalog_oracle(expected, pg=None, databases=None):
-    if pg is None:
-        return True
-    if getattr(pg, "catalog_empty", False):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "catalog oracle returned no rows")
-    pg.query("SELECT system_identifier FROM pg_catalog.pg_control_system()", [])
-    pg.query("SELECT to_regclass('mst2_metadata_namespace')", [])
-    pg.query("SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()", [])
-    pg.query("SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'public'", [])
-    pg.query("SELECT pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)", [])
-    if str(getattr(pg, "system_identifier", "")) != str(expected):
-        raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "catalog oracle drifted")
+def sql_catalog_oracle(recorded, live=None, *, pg=None, expected=None):
+    if pg is not None:
+        observed = read_system_identifier(pg)
+        if live is not None and str(observed) != str(live):
+            raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system identifier changed")
+        live = observed
+        catalog = read_sql_catalog(pg)
+        if any(catalog.get(k) != value for k, value in (expected or {}).items()):
+            raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "catalog oracle drifted")
+    if recorded is None or live is None or str(recorded) != str(live):
+        raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system identifier mismatch")
     return True
 
 
@@ -4057,6 +4308,8 @@ def _capabilities_from_fence(probe):
 
 
 def rebind_precheck(spec, docker, root, pg):
+    if spec.get("physical_binding") and not spec.get("dep_dl_07"):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
     before = len(docker.calls)
     if not fence_path(root).is_file():
         raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe fence is missing")
@@ -4098,21 +4351,72 @@ def recovery_snapshot(fence):
 
 
 def _read_datacl(pg, db):
-    return pg.datacl.get(db)
+    rows = pg.query("SELECT datname, datacl FROM pg_catalog.pg_database WHERE datname = %s", [db])
+    if len(rows) != 1 or len(rows[0]) != 2 or rows[0][0] != db:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "missing ACL catalog evidence")
+    if isinstance(pg, InMemoryPg) and db in pg.revoked:
+        return "revoked"
+    return rows[0][1]
 
 
 def rollback_stage_b(spec, root, docker, pg):
     doc = load_fence(root)
-    for tag in list(docker.tags):
-        if str(tag).endswith(":latest"):
+    if not doc or doc.get("subphase") != "stage_b_mutating":
+        return {"ran": False, "steps": []}
+    if not _fence_owned(spec, doc) or doc.get("generation") != spec["generation"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "stale rollback identity")
+    if set(doc.get("orig_managed_db_acl") or {}) != set(spec["managed_dbs"]):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+    # An interrupted stop barrier restores the same generation without
+    # attempting the deferred positive rebind. Physical recovery still needs proof.
+    recovery = spec
+    if doc.get("stop_barrier_started") and not spec.get("physical_binding"):
+        recovery = dict(spec, needs_rebind=False)
+    gate = _rollback_rebind_gate(recovery, docker, root, pg)
+    recheck_prepared(pg, spec["managed_dbs"])
+    helpers = doc.get("stage_b_helpers") or []
+    if any(not _owned_helper_name(spec, name) for name in helpers):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign rollback helper")
+    images = {}
+    for svc in spec["services"]:
+        if not svc.get("existed", True):
             continue
-    for service in spec.get("services") or []:
-        name = service["name"]
-        if name in docker.containers and service.get("image_id"):
-            docker.containers[name]["image_id"] = service.get("old_image_id") or service.get("image_id")
-    doc["subphase"] = "updating_intent"
+        old = _service_old_image(spec, svc, doc)
+        if not old or not docker.has_image(old):
+            raise UpdateError("ROLLBACK_IMAGE_MISSING", _repo_digest_guidance(spec, svc))
+        images[svc["name"]] = old
+    if not images:
+        raise UpdateError("ROLLBACK_IMAGE_MISSING", "no rollback inventory")
+    before = len(docker.calls)
+    apply_external_stage_b_lock(pg, spec)
+    recheck_prepared(pg, spec["managed_dbs"])
+    _remove_stage_b_helpers(docker, helpers)
+    if gate["recover"]:
+        _publish_cold_pgdata(spec, docker, root, pg)
+    for name, old in images.items():
+        tag = "mega2-rollback/%s/%s:%s" % (spec["project"], name, spec["tx_id"])
+        rc, _, err = docker.run(["tag", old, tag])
+        if rc:
+            raise UpdateError("ROLLBACK_IMAGE_MISSING", err or "rollback tag failed")
+    _refuse_own_latest(docker, before)
+    compose = _ensure_rollback_compose(spec, root, docker, doc)
+    rc, _, err = docker.run(["compose", "-p", spec["project"], "-f", str(compose),
+                             "up", "--no-start", "--pull", "never", *images])
+    if rc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", err or "rollback compose failed")
+    for name, old in images.items():
+        rc, out, _ = docker.run(["inspect", name])
+        payload = json.loads(out) if not rc else {}
+        if isinstance(payload, list):
+            payload = payload[0] if payload else {}
+        if (payload.get("image_id") or payload.get("Image")) != old:
+            raise UpdateError("ROLLBACK_IMAGE_MISSING", "rollback readback disagrees")
+    restore_same_generation_backup(pg, spec, doc)
+    restore_external_preimage(pg, spec, doc)
+    doc["subphase"] = "cleared"
     write_fence(root, doc)
-    return {"ran": True}
+    return {"ran": True, "images": images, "generation": spec["generation"],
+            "steps": ["block_connections", "remove_helpers", "restore_images", "restore_acl", "clear_phase"]}
 
 
 def rollback_refusal(spec, root, docker, pg):
@@ -4123,9 +4427,7 @@ def rollback_refusal(spec, root, docker, pg):
         if fence_path(root).is_file():
             write_fence(root, doc)
     if doc.get("acl_revert_intent") or preimage:
-        recover_acl(root, pg)
-        for db in preimage:
-            pg.query("GRANT CONNECT ON DATABASE %s TO mega_app" % db, [db])
+        restore_acl_preimage(pg, spec, preimage)
     for service in spec.get("services") or []:
         if service.get("existed", True) is False:
             continue
@@ -4210,25 +4512,36 @@ def _quiet(docker, pg, root, before_services, before_revokes, before_fence, befo
 
 
 def restore_acl_preimage(pg, spec, preimage):
-    if not preimage:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is missing")
+    if set(preimage) != set(spec["managed_dbs"]):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
     restored = {}
-    for db in reversed(list(spec["apply_order"])):
-        if db not in preimage:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
-        pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
+    for db in reversed(spec["apply_order"]):
         live = _read_datacl(pg, db)
-        if live != preimage[db]:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage was not restored for %s" % db)
-        restored[db] = live
+        if isinstance(preimage[db], list):
+            live = _normalize_datacl(live)
+        target = set(_acl_connect_holders(preimage[db]))
+        current = set(_acl_connect_holders(live))
+        for role in sorted(current - target):
+            ident = "PUBLIC" if role == "PUBLIC" else quote_ident(role)
+            pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (quote_ident(db), ident), [db])
+        for role in sorted(target - current):
+            ident = "PUBLIC" if role == "PUBLIC" else quote_ident(role)
+            pg.execute("GRANT CONNECT ON DATABASE %s TO %s" % (quote_ident(db), ident), [db])
+        restored[db] = _read_datacl(pg, db)
+        if isinstance(preimage[db], list):
+            restored[db] = _normalize_datacl(restored[db])
+        if restored[db] != preimage[db]:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL readback failed for %s" % db)
     return restored
 
 
 def dsn_with_options(dsn, options):
     parts = urlsplit(dsn)
     query = parse_qsl(parts.query, keep_blank_values=True)
-    query.append(("options", options))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    prior = [value for key, value in query if key == "options"]
+    query = [(key, value) for key, value in query if key != "options"]
+    query.append(("options", " ".join(prior + [options])))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, quote_via=quote), parts.fragment))
 
 
 def rewrite_dsn_host(dsn, hostport):
@@ -4249,13 +4562,27 @@ def helper_env(spec):
     if topology == "builtin":
         admin = rewrite_dsn_host(admin, "127.0.0.1:5432")
         migrator = rewrite_dsn_host(migrator, "127.0.0.1:5432")
+    engine = migrator
+    if topology == "external":
+        if admin_dsn_sets_role(admin):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "admin DSN cannot set role")
+        writable = "-c default_transaction_read_only=off"
+        admin = dsn_with_options(admin, writable)
+        migrator = dsn_with_options(migrator, writable)
+        if spec.get("needs_mega2_migration"):
+            engine = spec.get("external_mega2_migrator_url")
+            owner = spec.get("mega2_schema_owner")
+            if not engine or (owner and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", owner)):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "engine migrator URL and schema owner are required")
+            validate_migrator_url(engine)
+            engine = dsn_with_options(engine, writable + (" -c role=" + owner if owner else ""))
     env = {}
     if spec.get("needs_website_db_init_change"):
         env["DATABASE_URL"] = migrator
     if spec.get("needs_mega2_migration") or spec.get("needs_website_db_init_change"):
         env["DATABASE_ADMIN_URL"] = admin
     if spec.get("needs_mega2_migration"):
-        env["MEGA_DATABASE__DB_URL"] = migrator
+        env["MEGA_DATABASE__DB_URL"] = engine
     if "PGOPTIONS" in env:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "global PGOPTIONS is not permitted")
     return env
@@ -4339,6 +4666,11 @@ def enter_stage_b(spec, root, docker, pg):
             "host_ports": 0,
             "lock_held": external_lock_held(pg, spec),
         }
+    external = spec.get("pg_topology") == "external"
+    if external and not external_lock_held(pg, spec):
+        doc["orig_managed_db_acl"] = _writes_open_preimage(spec, root, pg)
+        apply_external_stage_b_lock(pg, spec)
+        events.append("lock")
     if not external_lock_held(pg, spec):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "external write lock is missing before Stage B")
     root = Path(root)
@@ -4365,9 +4697,11 @@ def enter_stage_b(spec, root, docker, pg):
         topology=spec.get("pg_topology") or "builtin",
         helper_commands=commands,
     )
-    if plan.get("connect") != "127.0.0.1:5432":
+    if plan.get("connect") != ("external" if external else "127.0.0.1:5432"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "builtin helper connect target is not loopback")
     for key, value in env.items():
+        if external:
+            continue
         if "127.0.0.1:5432" not in str(value):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "%s does not target 127.0.0.1:5432" % key)
         if "db.internal" in str(value):
@@ -4392,10 +4726,11 @@ def enter_stage_b(spec, root, docker, pg):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "stage_b_helpers were not persisted before launch")
     grants_before = list(getattr(pg, "grants", []))
     try:
-        rc, out, err = docker.run(plan["pg_argv"])
-        if rc != 0:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B postgres helper failed")
-        _wait_stage_b_pg(docker, plan["pg_name"])
+        if not external:
+            rc, out, err = docker.run(plan["pg_argv"])
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B postgres helper failed")
+            _wait_stage_b_pg(docker, plan["pg_name"])
         for argv in plan["helper_argvs"]:
             rc, out, err = docker.run(argv)
             if rc != 0:
@@ -4413,7 +4748,7 @@ def enter_stage_b(spec, root, docker, pg):
     doc = load_fence(root) or doc
     doc["website_db_init_completed"] = True
     write_fence(root, doc)
-    argv_lists = [plan["pg_argv"]] + list(plan["helper_argvs"])
+    argv_lists = ([] if external else [plan["pg_argv"]]) + list(plan["helper_argvs"])
     return {
         "persisted": True,
         "violation": 0,
@@ -4466,13 +4801,15 @@ def tree_hash(root):
 
 def cold_pgdata_rollback(src, dst, *, bridge_recorded, bridge_live, probe=None, requested=None,
                          expected=None, identity_recorded=None, identity_live=None,
-                         needs_rebind=False, dep_dl_07=False):
+                         needs_rebind=False, dep_dl_07=False, physical_binding=False,
+                         pg=None, expected_catalog=None):
+    needs_rebind = needs_rebind or physical_binding
     if needs_rebind and not dep_dl_07:
         raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
     if bridge_recorded != bridge_live:
         raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bridge IP drift")
-    if identity_recorded is not None and identity_live is not None:
-        sql_catalog_oracle(identity_recorded, identity_live)
+    if identity_recorded is not None or identity_live is not None:
+        sql_catalog_oracle(identity_recorded, identity_live, pg=pg, expected=expected_catalog)
     if probe is not None:
         gc06_stub(probe, requested, expected)
     if needs_rebind and dep_dl_07:
@@ -4511,7 +4848,7 @@ def rollback_rebind(spec, docker, root, pg, src=None, dst=None):
     return {"code": "OK", "latest_mutations": list(docker.latest_mutations)}
 
 
-def transition_residue(root, docker):
+def transition_residue(root, docker, spec=None):
     names = []
     if fence_path(root).exists():
         names.append(FENCE_NAME)
@@ -4522,78 +4859,76 @@ def transition_residue(root, docker):
         names.append(path.name)
     if docker is not None:
         names.extend(sorted(tag_residue(docker)))
+    if spec is not None:
+        owned = set(_owned_compose_names(spec)) | {FENCE_NAME}
+        names = [name for name in names if name in owned or _owned_tag(spec, name)]
     return names
 
 
 def cleanup_transition(spec, root, docker, keep_pin=True):
-    path = fence_path(root)
-    if path.exists():
-        path.unlink()
     root = Path(root)
-    for pattern in ("rollback-compose-*.yml", "candidate-compose-*.yml"):
-        for item in root.glob(pattern):
-            item.unlink()
+    fence = load_fence(root)
+    if fence and not _fence_owned(spec, fence):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign update fence")
     if docker is not None:
         for tag in list(tag_residue(docker)):
+            if not _owned_tag(spec, tag):
+                continue
             rc, out, err = docker.run(["rmi", tag])
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "transition tag cleanup failed")
+    for name in _owned_compose_names(spec):
+        (root / name).unlink(missing_ok=True)
     if not keep_pin:
-        pin = root / "pinned-images-override.yml"
-        if pin.exists():
-            pin.unlink()
-    return transition_residue(root, docker)
+        (root / "pinned-images-override.yml").unlink(missing_ok=True)
+    _clear_fence(root)
+    return transition_residue(root, docker, spec)
 
 
 def finalize_rollback(spec, root, docker, pg):
-    cg = _compose()
     mf = _manifest()
-    old = spec["old_image_id"]
-    pinned = {}
+    path = mf.manifest_path(root)
+    document = mf.load_manifest(path)
+    fence = load_fence(root)
+    if not document or not _fence_owned(spec, fence) or document.get("project") != spec["project"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rollback ownership is unproven")
+    pinned = dict(document.get("pinned_images") or {})
+    current = {}
     for svc in spec["services"]:
         if not svc.get("existed", True):
             continue
-        pinned[svc["name"]] = old
-        current = "mega2-active/%s/%s:current" % (spec["project"], svc["name"])
-        docker.run(["tag", old, current])
-        if svc["name"] in docker.containers:
-            docker.run(["update", "--restart=%s" % svc.get("restart_policy", "unless-stopped"), svc["name"]])
-            if svc.get("was_running"):
-                docker.run(["start", svc["name"]])
-    text = cg.render_update_pinned_override(pinned)
+        name = svc["name"]
+        policy, running, old = _service_restart_record(spec, fence, svc)
+        if not old or old != _service_pin_id(spec, svc, False):
+            raise UpdateError("ROLLBACK_IMAGE_MISSING", "rollback image identity disagrees")
+        pinned[name] = _pin_object(spec, svc, old, pinned.get(name))
+        current[name] = old
+        commands = [["tag", old, "mega2-active/%s/%s:current" % (spec["project"], name)],
+                    ["update", "--restart=" + policy, name]]
+        if running:
+            commands.append(["start", name])
+        for command in commands:
+            rc, _, err = docker.run(command)
+            if rc:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or "rollback command failed")
+    _require_current_tags(spec, docker, current)
+    text = render_rollback_pin(pinned)
     atomic_write(Path(root) / "pinned-images-override.yml", text)
-    path = mf.manifest_path(root)
-    document = mf.load_manifest(path) or {
-        "schema_version": 1,
-        "deployment_id": "dep-fixture",
-        "project": spec["project"],
-        "authority_root": str(root),
-        "manifest_version": 1,
-        "generation": spec["generation"],
-        "authority_tx_id": 0,
-        "challenge_state": "clean",
-        "pinned_images": {},
-    }
     document["pinned_images"] = pinned
-    document["generation"] = int(document.get("generation") or spec["generation"])
-    document.setdefault("manifest_version", 1)
-    document.setdefault("project", spec["project"])
     _sync_update_manifest(mf, path, document)
-    pg.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE managed")
+    roles = _scoped_terminate(pg, spec)
+    writers = sum(role in roles for role in pg.writers)
+    if writers:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed writers remain")
     residue = cleanup_transition(spec, root, docker, keep_pin=True)
-    return {
-        "pinned": pinned,
-        "writers": len(pg.writers),
-        "residue": residue,
-        "text": text,
-        "generation": document["generation"],
-        "current": {name: docker.tags.get("mega2-active/%s/%s:current" % (spec["project"], name)) for name in pinned},
-    }
+    return {"pinned": pinned, "writers": writers, "residue": residue, "text": text,
+            "generation": document["generation"], "current": current}
 
 
-def assert_digest_locked(spec, observations):
+def assert_digest_locked(spec, observations, *, recorded=None):
+    expected = recorded or spec["candidate_image_id"]
     for stage in ("stage_a", "before_start", "start"):
-        if observations[stage] != spec["candidate_image_id"]:
+        if observations[stage] != expected:
             raise UpdateError(
                 "IMAGE_DRIFT_BLOCKED",
                 "deploy-local.sh update refused because the candidate digest drifted at %s" % stage,
@@ -4601,11 +4936,15 @@ def assert_digest_locked(spec, observations):
     return True
 
 
-def prepare_switch(docker, names):
+def prepare_switch(docker, names, *, spec=None):
     for name in list(names):
+        if spec is not None and not _owned_helper_name(spec, name):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign stage B helper")
         if name in docker.containers:
-            docker.run(["stop", name])
-            docker.run(["rm", name])
+            for op in ("stop", "rm"):
+                rc, _, err = docker.run([op, name])
+                if rc:
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", err or "helper cleanup failed")
     return [name for name in names if name in docker.containers]
 
 
@@ -4614,43 +4953,39 @@ def website_command():
 
 
 def render_steady_pin(spec, candidate=True):
-    image = spec["candidate_image_id"] if candidate else spec["old_image_id"]
-    pinned = {svc["name"]: image for svc in spec["services"] if svc.get("existed", True)}
-    return _compose().render_update_pinned_override(pinned, website_bypass=True)
+    pinned = {svc["name"]: _service_pin_id(spec, svc, candidate)
+              for svc in spec["services"] if svc.get("existed", True)}
+    return _compose().render_update_pinned_override(
+        pinned, website_bypass=True, include_website=spec.get("mode") == "megaui",
+        website_image=pinned.get("website-db-init") or spec.get("helper_image"),
+    )
 
 
 def commit_writes_open(spec, root, docker, pg, dir_sync=None):
     mf = _manifest()
-    cand = spec["candidate_image_id"]
-    pinned = {}
-    for svc in spec["services"]:
-        if not svc.get("existed", True):
-            continue
-        pinned[svc["name"]] = cand
-        docker.run(["tag", cand, "mega2-active/%s/%s:current" % (spec["project"], svc["name"])])
-    text = render_steady_pin(spec, candidate=True)
-    atomic_write(Path(root) / "pinned-images-override.yml", text)
-    doc = load_fence(root) or new_fence(spec)
-    doc["subphase"] = "writes-open"
-    doc["pinned_images"] = pinned
-    doc["writes_open_unlocked"] = False
-    write_fence(root, doc)
     path = mf.manifest_path(root)
-    document = mf.load_manifest(path) or {
-        "schema_version": 1,
-        "deployment_id": "dep-fixture",
-        "project": spec["project"],
-        "authority_root": str(root),
-        "manifest_version": 1,
-        "generation": spec["generation"],
-        "authority_tx_id": 0,
-        "challenge_state": "clean",
-        "pinned_images": {},
-    }
-    document["manifest_version"] = 1
-    document["project"] = spec["project"]
-    document["pinned_images"] = pinned
-    document["generation"] = int(document.get("generation") or spec["generation"]) + 1
+    document = mf.load_manifest(path)
+    doc = load_fence(root) or new_fence(spec)
+    if (not document or document.get("project") != spec["project"]
+            or document.get("generation") != spec["generation"] or not _fence_owned(spec, doc)):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "stale writes-open identity")
+    doc["orig_managed_db_acl"] = _writes_open_preimage(spec, root, pg)
+    pinned, ids = _candidate_pins(spec, document.get("pinned_images"))
+    start = len(docker.calls)
+    for name, image in ids.items():
+        rc, _, err = docker.run(["tag", image, "mega2-active/%s/%s:current" % (spec["project"], name)])
+        if rc:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or "candidate tag failed")
+    _refuse_own_latest(docker, start)
+    _require_current_tags(spec, docker, ids)
+    text = render_steady_pin(spec)
+    atomic_write(Path(root) / "pinned-images-override.yml", text)
+    document.update(pinned_images=pinned, generation=spec["generation"] + 1,
+                    writes_open_tx=spec["tx_id"], writes_open_unlocked=False)
+    doc.update(subphase="writes-open", pinned_images=pinned, writes_open_unlocked=False,
+               writes_open_commit={"tx_id": spec["tx_id"], "project": spec["project"],
+                                   "generation": document["generation"], "pinned_ids": ids})
+    write_fence(root, doc)
     _sync_update_manifest(mf, path, document, dir_sync=dir_sync)
     unlocked = unlock_after_writes_open(spec, root, docker, pg)
     unlocked["text"] = text
@@ -4673,23 +5008,29 @@ def unlock_after_writes_open(spec, root, docker, pg):
     if mf.pending_sync(path):
         return {"unlocked": False, "pending": True, "grants": []}
     document = mf.load_manifest(path) or {}
-    if document.get("writes_open_unlocked"):
+    if document.get("writes_open_unlocked") and document.get("writes_open_tx") == spec["tx_id"]:
         return {
             "unlocked": True,
             "duplicate": True,
-            "grants": [],
+            "grants": list(pg.grants),
             "production_opens": pg.production_opens,
             "outbox": list(pg.outbox),
         }
     doc = load_fence(root) or {}
     if doc.get("subphase") != "writes-open":
         raise UpdateError("PHASE_REGRESSION", "external PG unlock requires a committed writes-open phase")
-    for db in reversed(list(spec["apply_order"])):
-        pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
-    pg.outbox = list(pg.saved_outbox)
-    if not pg.production_open:
-        pg.production_opens += 1
-        pg.production_open = True
+    if not _commit_evidence(spec, document, doc):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "writes-open manifest and fence disagree")
+    _require_current_tags(spec, docker, doc["writes_open_commit"]["pinned_ids"])
+    preimage = doc.get("orig_managed_db_acl") or {}
+    for db in spec["managed_dbs"]:
+        if not preimage.get(db):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+        _read_datacl(pg, db)
+    reopen_production_services(spec, root, docker)
+    restored = restore_acl_preimage(pg, spec, preimage)
+    _restore_saved_outbox(pg)
+    _open_production_entry(pg)
     document["writes_open_unlocked"] = True
     document.setdefault("manifest_version", 1)
     document.setdefault("project", spec["project"])
@@ -4698,10 +5039,11 @@ def unlock_after_writes_open(spec, root, docker, pg):
     return {
         "unlocked": True,
         "duplicate": False,
+        "restored": restored,
         "grants": list(pg.grants),
         "production_opens": pg.production_opens,
         "outbox": list(pg.outbox),
-        "residue": transition_residue(root, docker),
+        "residue": transition_residue(root, docker, spec),
         "pin": (Path(root) / "pinned-images-override.yml").is_file(),
     }
 
@@ -5213,13 +5555,14 @@ def _catalog_lock_held(pg, spec):
     roles = list(spec.get("managed_roles") or [])
     for db in spec["apply_order"]:
         rows = pg.query(
-            "SELECT rolname, has_database_privilege FROM has_database_privilege(%s, 'CONNECT')",
+            "SELECT rolname, has_database_privilege(rolname, %s, 'CONNECT') "
+            "FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
             [db, roles],
         )
-        if not rows:
+        if not rows or {row[0] for row in rows if row} != set(roles):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "CONNECT privilege catalog row is missing")
         for row in rows:
-            if len(row) < 2 or row[1]:
+            if len(row) < 2 or row[1] is not False:
                 return False
     return spec.get("unrelated_db") not in getattr(pg, "revoked", set())
 
@@ -5302,6 +5645,12 @@ def _acl_holders(raw):
 
 
 def _acl_connect_holders(raw):
+    if isinstance(raw, list):
+        holders = []
+        for entry in _normalize_datacl(raw):
+            if "c" in entry.rsplit("=", 1)[1].split("/", 1)[0]:
+                holders.extend(_acl_roles([entry]) or {"PUBLIC"})
+        return holders
     if raw in (None, "", "revoked"):
         return []
     text = str(raw).strip()
@@ -5950,10 +6299,8 @@ class _CliPg:
         self.query_database = None
         self.current_role = None
         self._client_name = None
-        self._session = None
-        self._session_db = None
-        self._session_headers = None
-        self._session_err = []
+        self._sessions = {}
+        self._begin_sql = None
         self._ensure_psql_client()
         self._wait_ready()
         self.refresh_state()
@@ -5976,12 +6323,34 @@ class _CliPg:
         parts = urlsplit(self.dsn)
         return urlunsplit((parts.scheme, parts.netloc, "/" + database, parts.query, parts.fragment))
 
+    def writer_count(self, databases, roles):
+        rows = self.query(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname = ANY(%s) "
+            "AND usename = ANY(%s) AND pid <> pg_backend_pid()", [list(databases), list(roles)]
+        )
+        if len(rows) != 1 or len(rows[0]) != 1 or type(rows[0][0]) is not int:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "writer count is unavailable")
+        return rows[0][0]
+
+    def close_write_barriers(self, docker):
+        # Service shutdown closes published ports and the RustFS endpoint.
+        # Verify the complete project inventory after draining SQL sessions.
+        inventory = docker.refresh_containers()
+        expected = {svc["name"] for svc in self.spec["services"] if svc.get("existed", True)}
+        if not expected or set(inventory) != expected or any(
+            row.get("running") is not False or row.get("status") != "exited"
+            or row.get("restart_policy") != "no" for row in inventory.values()
+        ):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "project services are not fenced")
+        self.host_15433 = False
+        self.rustfs_writable = False
+
     def _business_db(self):
         name = (urlsplit(self.dsn).path or "").lstrip("/")
         return name or None
 
     def _database_for(self, sql, params):
-        if "cl_webhook_outbox" in sql:
+        if "cl_webhook_outbox" in sql or "FROM verify_clone" in sql:
             return self._business_db()
         if self.query_database:
             return self.query_database
@@ -6037,24 +6406,23 @@ class _CliPg:
         return text.split(None, 1)[0].upper() if text else ""
 
     def _close_session(self):
-        proc = self._session
-        self._session = None
-        self._session_db = None
-        self._session_headers = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
+        self._begin_sql = None
+        while self._sessions:
+            _, (proc, _, reader) = self._sessions.popitem()
+            try:
                 proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            reader.join()
+            proc.stdout.close()
+            proc.stderr.close()
 
     def _open_session(self, database, headers):
-        self._close_session()
         dsn = self._dsn_for(database)
         command, env = self._client_command(dsn, headers=headers, interactive=True)
         proc = subprocess.Popen(
@@ -6065,34 +6433,26 @@ class _CliPg:
             text=True,
             env=env,
         )
-        self._session = proc
-        self._session_db = database
-        self._session_headers = headers
-        self._session_err = []
+        errors = []
+        reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
+        reader.start()
+        self._sessions[database] = (proc, errors, reader)
 
-        def _drain():
-            try:
-                self._session_err.append(proc.stderr.read() or "")
-            except Exception:
-                self._session_err.append("")
-
-        threading.Thread(target=_drain, daemon=True).start()
-
-    def _session_blob(self, rendered):
-        proc = self._session
-        marker = "DL77_SQL_DONE"
+    def _session_blob(self, database, rendered):
+        proc, errors, reader = self._sessions[database]
+        marker = "DL77_SQL_DONE_" + secrets.token_hex(12)
         try:
-            proc.stdin.write(rendered.rstrip() + "\n\\echo " + marker + "\n")
+            proc.stdin.write(rendered.rstrip().rstrip(";") + ";\n\\echo " + marker + "\n")
             proc.stdin.flush()
         except Exception as exc:
-            err = "".join(self._session_err).strip()
+            err = "".join(errors).strip()
             self._close_session()
             raise UpdateError("UPDATE_PRECHECK_FAILED", err or str(exc)) from exc
         lines = []
         while True:
             line = proc.stdout.readline()
             if line == "":
-                err = "".join(self._session_err).strip()
+                err = "".join(errors).strip()
                 self._close_session()
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or "psql session ended")
             if line.rstrip("\r\n") == marker:
@@ -6110,7 +6470,10 @@ class _CliPg:
             for record in text.split("\x1e"):
                 if record == "":
                     continue
-                records.append([_coerce_sql_cell(cell.strip()) for cell in record.split("\x1f")])
+                if headers and records and records[0] == ["evidence"]:
+                    records.append([record.strip()])
+                else:
+                    records.append([_coerce_sql_cell(cell.strip()) for cell in record.split("\x1f")])
         if records and len(records[-1]) == 1 and _psql_rowcount_footer(records[-1][0]):
             records.pop()
         if headers:
@@ -6127,15 +6490,31 @@ class _CliPg:
         for value in list(params or []):
             rendered = rendered.replace("%s", _sql_literal(value), 1)
         head = self._sql_head(rendered)
-        if head == "BEGIN" or self._session is not None:
-            if self._session is None or self._session_db != database or self._session_headers != headers:
-                if self._session is not None and head != "BEGIN":
-                    raise UpdateError("UPDATE_PRECHECK_FAILED", "read-only transaction changed database or result shape")
-                self._open_session(database, headers)
-            blob = self._session_blob(rendered)
-            if head in {"ROLLBACK", "COMMIT"}:
+        if head == "BEGIN":
+            if self._begin_sql or "READ ONLY" not in rendered.upper():
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "expected a new read-only transaction")
+            self._begin_sql = rendered
+        if self._begin_sql:
+            # A catalog sample spans databases. Keep each read-only transaction
+            # alive until the caller releases the whole sample.
+            try:
+                if head in {"ROLLBACK", "COMMIT"}:
+                    for db in list(self._sessions):
+                        self._session_blob(db, rendered)
+                    self._close_session()
+                    return []
+                database = database or self._business_db()
+                if database not in self._sessions:
+                    self._open_session(database, headers=True)
+                    self._session_blob(database, self._begin_sql)
+                if head == "BEGIN":
+                    return []
+                blob = self._session_blob(database, rendered)
+                rows = self._parse_psql(blob, headers=True)
+                return rows if headers else [list(row.values()) for row in rows]
+            except Exception:
                 self._close_session()
-            return self._parse_psql(blob, headers=headers)
+                raise
         dsn = self._dsn_for(database)
         command, env = self._client_command(dsn, headers=headers)
         command = command + [rendered]
@@ -6194,6 +6573,16 @@ class _CliPg:
 
     def query_in(self, database, sql, params=None):
         self.queries.append((sql, list(params or [])))
+        if sql.strip() == "SELECT current_user, current_database()":
+            sql = "SELECT current_user AS role, current_database() AS db"
+        pre = _pgmod()
+        sm = _secrets()
+        if sql in (sm.DB_SQL, sm.ACL_SQL, sm.DEFAULT_ACL_SQL, sm.MEMBER_SQL,
+                   pre.MAINTENANCE_ACL_SQL, pre.PREIMAGE_ROLE_SQL):
+            # Preserve SQL NULLs, signed limits, ACL arrays and nested settings.
+            wrapped = "SELECT row_to_json(sample) AS evidence FROM (" + sql + ") AS sample"
+            data = self._psql(wrapped, params, database=database, headers=True)
+            return [json.loads(row["evidence"]) for row in data]
         rows = self._psql(sql, params, database=database, headers=True)
         if "has_schema_privilege" in sql:
             for row in rows:
@@ -6264,7 +6653,7 @@ class _CliPg:
         self._close_session()
         if not self._client_name:
             return
-        subprocess.run(["docker", "rm", "-f", self._client_name], capture_output=True, text=True)
+        subprocess.run(["docker", "rm", "-fv", self._client_name], capture_output=True, text=True)
         self._client_name = None
 
 
@@ -6396,15 +6785,22 @@ def _cli_preflight(dry_run):
         if (root / name).is_file():
             raise UpdateError("RESIDUAL_FENCE_STATE", name)
     fence_file = root / FENCE_NAME
-    proven_fence = fence_file.is_file() and mf._proven_update_fence(fence_file, project=project)
+    expected_tx = document.get("writes_open_tx")
+    proven_fence = fence_file.is_file() and mf._proven_update_fence(
+        fence_file, project=project, expected_tx=expected_tx
+    ) and _commit_evidence({"project": project, "tx_id": expected_tx}, document, load_fence(root))
     if fence_file.is_file() and (dry_run or not proven_fence):
         raise UpdateError("RESIDUAL_FENCE_STATE", FENCE_NAME)
     spec, _document = _cli_spec(root, project, None)
     pending = mf.pending_sync(path)
-    # A write re-entry may hold a proven fence or a pending writes-open sync.
-    # Those are reconciled under the project lock; dry-run still fails closed.
-    if dry_run or (not pending and not proven_fence):
-        precheck_foundations(spec, root, None, None, argv=["update"], dry_run=True)
+    # Offline preflight can validate disk evidence only. The write path
+    # checks live authority and runtime prerequisites under the project lock.
+    if pending and (dry_run or not proven_fence):
+        raise UpdateError("MANIFEST_DIR_SYNC_REQUIRED", "pending update sync lacks a proven commit")
+    if Path(document["authority_root"]).resolve() != root.resolve():
+        raise UpdateError("AUTHORITY_CONFLICT", "manifest authority root does not match")
+    if document.get("challenge_state") in mf.WRITE_DISABLED_CHALLENGE_STATES:
+        raise UpdateError("WRITE_AUTHORITY_FENCED", "deployment is fenced")
     if dry_run and root.exists() and file_snapshot(root) != before:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "dry-run wrote disk")
     return root, project, spec, document
@@ -6621,6 +7017,7 @@ def _rollback_failed_update(spec, root, docker, pg):
 
 
 def cli_update(args):
+    stage_started = False
     pg = None
     docker = None
     lock = None
@@ -6642,6 +7039,7 @@ def cli_update(args):
             "update",
             read_only=True,
             docker=lock_client,
+            expected_tx=document.get("writes_open_tx"),
             authority_root=root,
             project=project,
         )
@@ -6679,19 +7077,23 @@ def cli_update(args):
             _ensure_candidate_image(spec, docker)
             docker.refresh_tags()
             _live_precheck(spec, docker, pg)
-            precheck_foundations(spec, root, docker, pg, argv=["update"], dry_run=False)
-            run_stage_a(spec, root, docker, pg)
+            precheck_foundations(spec, root, docker, pg, argv=["update"], dry_run=False,
+                                 held_lock=lock, authority_client=lock_client)
+            stage_started = True
+            pg.use(pg._business_db())
+            stage = run_stage_a(spec, root, docker, pg)
+            spec = stage["spec"]
             enter_stage_b(spec, root, docker, pg)
             prepare_commit(spec, root, docker, pg)
             result = commit_writes_open(spec, root, docker, pg)
         if not result.get("unlocked"):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "writes-open did not unlock")
     except UpdateError as exc:
-        if spec is not None and root is not None and docker is not None and pg is not None:
+        if stage_started:
             _rollback_failed_update(spec, root, docker, pg)
         return refuse(exc.code, exc.message)
     except Exception as exc:
-        if spec is not None and root is not None and docker is not None and pg is not None:
+        if stage_started:
             _rollback_failed_update(spec, root, docker, pg)
         code = getattr(exc, "code", None) or "UPDATE_PRECHECK_FAILED"
         return refuse(code, str(exc))

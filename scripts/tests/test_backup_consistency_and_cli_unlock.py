@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_backup_fence_and_isolation import backup_fixture
 
 
 def container_doc(name, image_id="sha256:" + "mega2", running=True):
@@ -19,14 +20,17 @@ def container_doc(name, image_id="sha256:" + "mega2", running=True):
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
             "ExitCode": 0,
             "StartedAt": "2026-12-17T00:00:00Z",
         },
-        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
+        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
         "RestartCount": 0,
     }
 
@@ -40,8 +44,9 @@ class FakeDocker:
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if argv[0] == "inspect" and len(argv) == 2:
-            if argv[1] in self.containers:
-                return 0, json.dumps([self.containers[argv[1]]]), ""
+            for name, doc in self.containers.items():
+                if argv[1] in (name, doc["Id"]):
+                    return 0, json.dumps([doc]), ""
             return 1, "", "no such container"
         if argv[0] == "ps":
             return 0, "", ""
@@ -99,20 +104,18 @@ def make_tree(root, files):
 class TailVerificationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.bind_root = make_tree(root / "bind", {"data/a.txt": "alpha", "data/b.txt": "beta"})
         self.mega2_root = make_tree(root / "mega2", {"config.toml": "version = 1"})
         os.chmod(self.mega2_root / "config.toml", 0o600)
         self.docker = FakeDocker(containers={"mega2": container_doc("mega2")})
-        self.fence = br.fence_state_document(
+        self.fence = backup_fixture(
             "tx-tail",
             [container_doc("mega2")],
             {"apply_order": ["mega2", "project"], "preimage": {"mega2": None, "project": None}},
         )
         self.pg = FakePg()
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def baseline(self):
         return br.capture_tail_baseline(
@@ -178,6 +181,7 @@ class TailVerificationTests(unittest.TestCase):
         self.assertIn("mega2", delta["drift"])
 
     def test_dl88_tail_check_refuses_a_new_absent_service(self):
+        self.fence["services"]["redis"] = br.absent_service_snapshot("redis")
         self.fence["absent_services"] = ["redis"]
         before = self.baseline()
         self.docker.containers["redis"] = container_doc("redis")
@@ -213,14 +217,14 @@ class TailVerificationTests(unittest.TestCase):
         (root / "appendonly.aof").symlink_to(root / "dump.rdb")
         with self.assertRaises(br.BackupError) as caught:
             br.redis_persistence_members(root)
-        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(caught.exception.code, "ARCHIVE_SYMLINK")
 
     def test_dl88_export_restores_preimages_on_tail_failure(self):
         self.pg.preimage["mega2"] = ["=Tc/owner"]
         state = br.lock_external_pg(
             self.pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres"
         )
-        fence = br.fence_state_document("tx-tail-fail", [container_doc("mega2")], state)
+        fence = backup_fixture("tx-tail-fail", [container_doc("mega2")], state)
         self.pg.executed.clear()
 
         def drift():
@@ -258,7 +262,7 @@ class TailVerificationTests(unittest.TestCase):
             self.pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres"
         )
         self.pg.executed.clear()
-        fence = br.fence_state_document("tx-tail-restore", [container_doc("mega2")], state)
+        fence = backup_fixture("tx-tail-restore", [container_doc("mega2")], state)
         restored = br.restore_external_pg_after_tail_failure(self.pg, fence)
         self.assertEqual(restored["order"], ["project", "mega2"])
         self.assertEqual(
@@ -295,7 +299,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         self.pg.stats["project"]["tup_inserted"] += 1
         after = self.baseline()
         with self.assertRaises(br.BackupError) as caught:
-            br.finalize_export(before, after, destination, self.pg, state)
+            br.finalize_export(before, after, destination, self.pg, {"external_pg_lock_state": state})
         self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
         self.assertFalse(destination.exists())
         self.assertEqual(
@@ -313,8 +317,8 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         target.write_bytes(b"x")
         destination.symlink_to(target)
         with self.assertRaises(br.BackupError) as caught:
-            br.abort_export(destination, self.pg, state)
-        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            br.abort_export(destination, self.pg, {"external_pg_lock_state": state})
+        self.assertEqual(caught.exception.code, "ARCHIVE_SYMLINK")
         self.assertEqual(len(self.pg.executed), 2)
         self.assertTrue(target.exists())
 
@@ -358,7 +362,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         state = br.lock_external_pg(
             self.pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres"
         )
-        fence = br.fence_state_document("tx-tail-restore-fail", [container_doc("mega2")], state)
+        fence = backup_fixture("tx-tail-restore-fail", [container_doc("mega2")], state)
         self.pg.executed.clear()
 
         def drift():
@@ -420,7 +424,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         link.symlink_to(self.mega2_root / "config.toml")
         with self.assertRaises(br.BackupError) as caught:
             br.runtime_members(self.mega2_root)
-        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(caught.exception.code, "ARCHIVE_SYMLINK")
 
     def test_dl130_finalize_export_deletes_archive_after_real_bind_drift(self):
         state = br.lock_external_pg(
@@ -432,7 +436,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         br.write_archive(destination, br.runtime_members(self.mega2_root))
         (self.bind_root / "data" / "a.txt").write_text("changed", encoding="utf-8")
         with self.assertRaises(br.BackupError) as caught:
-            br.finalize_export(before, self.baseline(), destination, self.pg, state)
+            br.finalize_export(before, self.baseline(), destination, self.pg, {"external_pg_lock_state": state})
         self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
         self.assertFalse(destination.exists())
         self.assertEqual(
@@ -455,7 +459,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         br.os.fsync = boom
         try:
             with self.assertRaises(OSError):
-                br.abort_export(destination, self.pg, state)
+                br.abort_export(destination, self.pg, {"external_pg_lock_state": state})
         finally:
             br.os.fsync = original
         self.assertFalse(destination.exists())
@@ -473,7 +477,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         os.chmod(destination.parent, 0o500)
         try:
             with self.assertRaises(OSError):
-                br.abort_export(destination, self.pg, state)
+                br.abort_export(destination, self.pg, {"external_pg_lock_state": state})
         finally:
             os.chmod(destination.parent, 0o700)
         self.assertTrue(destination.exists())
@@ -482,7 +486,7 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
     def test_dl130_cli_gate_is_the_real_flag(self):
         # DL-131 opens `backup`; DL-115 opens `backup verify`.
         self.assertIs(br.BACKUP_CLI_OPEN, True)
-        self.assertEqual(br.gate_state(), {"backup": True, "backup verify": True})
+        self.assertEqual(br.gate_state(), {"backup": True, "backup verify": True, "restore": True})
         self.assertIsNone(br.gate_refusal_code("backup"))
         self.assertIsNone(br.gate_refusal_code("backup verify"))
         out = io.StringIO()

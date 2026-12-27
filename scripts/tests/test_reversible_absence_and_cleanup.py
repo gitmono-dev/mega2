@@ -235,7 +235,7 @@ class AbsenceTests(unittest.TestCase):
             "features": {"traces": False, "oci": True, "ssh": False, "gpg": False, "tokens": True},
             "targets": {"core": core, "intent_root": self.root},
             "project": "project",
-            "auth": {"token": AUTH_TOKEN, "cookie": SESSION_COOKIE},
+            "auth": {"token": AUTH_TOKEN, "cookie": SESSION_COOKIE, "admin": True},
             "state_dir": self.root,
         })
 
@@ -247,7 +247,7 @@ class AbsenceTests(unittest.TestCase):
             "features": {"oci": True, "tokens": True},
             "targets": {"core": core, "intent_root": self.root},
             "project": "project",
-            "auth": {"token": AUTH_TOKEN, "cookie": SESSION_COOKIE},
+            "auth": {"token": AUTH_TOKEN, "cookie": SESSION_COOKIE, "admin": True},
             "state_dir": self.root,
         }), encoding="utf-8")
         return path
@@ -755,7 +755,14 @@ class AbsenceTests(unittest.TestCase):
             # shellcheck source=/dev/null
             source "$OPS"
             dl_test_reversible --dry-run --json --config "$CONFIG" --state-dir "$INTENT" >/dev/null
-            kill -INT $$
+            [[ -z "$(trap -p INT)" ]]
+            # Interrupt at live runner dispatch. Restore the real module for trap replay.
+            dl_ops_module() {
+                [[ "$1" == test_runner && "$2" == --mode=reversible-write ]]
+                source "$OPS"
+                kill -INT $$
+            }
+            dl_test_reversible --json --config "$CONFIG" --state-dir "$INTENT"
             printf 'survived\\n'
         """)
         env["CONFIG"] = str(armed_config)
@@ -769,14 +776,15 @@ class AbsenceTests(unittest.TestCase):
         source = (ROOT / "scripts/deploy_local/sh_40_ops.sh").read_text(encoding="utf-8")
         self.assertIn("dl_test_arm_cleanup()", source)
         self.assertIn("dl_ops_cleanup_pending()", source)
-        self.assertIn("dl_test_arm_cleanup \"$root\"", source)
+        self.assertIn("dl_test_arm_cleanup \"$DL_TEST_INTENT_ROOT\"", source)
         installer = (ROOT / "deploy-local.sh").read_text(encoding="utf-8")
         self.assertIn("dl_test_arm_cleanup()", installer)
         self.assertIn("--signal-cleanup", installer)
         self.assertIn("independent_probe", installer)
-        self.assertFalse(rev.CLI_ENABLED)
+        self.assertTrue(rev.CLI_ENABLED)
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr, environ={})
+        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr,
+                          environ={}, stage=17, unlocked=())
         self.assertEqual(rc, 78)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
         stdout = io.StringIO()
@@ -790,7 +798,7 @@ class AbsenceTests(unittest.TestCase):
         incomplete = runner.run_mode(self.make_plan(), "reversible-write", transport=None)
         self.assertNotEqual(incomplete["status"], "pass")
         out = io.StringIO()
-        # Public reversible-write stays closed; incomplete is observed on the in-set summary.
+        # An incomplete run must fail even when the public gate is open.
         self.assertTrue(incomplete["counts"]["fail"] or incomplete["counts"].get("manual") or incomplete["status"] != "pass")
         self.assertEqual(out.getvalue(), "")
 
@@ -919,25 +927,26 @@ class Dl128Tests(unittest.TestCase):
             "features": features or {"oci": True, "ssh": True, "gpg": True, "tokens": True},
             "targets": {"core": "http://127.0.0.1:9", "intent_root": self.root},
             "project": "project",
-            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user"},
+            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user", "cookie": SESSION_COOKIE, "admin": True},
         })
 
-    def test_dl128_public_cli_stays_closed_and_adapter_executes(self):
-        self.assertFalse(rev.CLI_ENABLED)
-        self.assertFalse(rev.PUBLIC_CLI_OPEN)
+    def test_dl128_public_cli_opens_and_adapter_executes(self):
+        self.assertTrue(rev.CLI_ENABLED)
+        self.assertTrue(rev.PUBLIC_CLI_OPEN)
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr, environ={})
+        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr,
+                          environ={}, stage=17, unlocked=())
         self.assertEqual(rc, 78)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
         out = io.StringIO()
         code = runner.main(["--mode=reversible-write", "--json"],
                            stdin=io.StringIO(json.dumps({"mode": "megaui"})), stdout=out, environ={})
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "INTENT_ROOT_REQUIRED")
         summary = runner.run_mode(self.plan(), "reversible-write", transport=self.fixture.transport)
         rows = {row["case"]: row for row in summary["cases"]}
-        self.assertNotEqual(rows["reversible.ssh_key"]["status"], "fail")
-        self.assertNotEqual(rows["reversible.gpg_key"]["status"], "fail")
+        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
+        self.assertIn(rows["reversible.gpg_key"]["status"], ("pass", "manual"))
         self.assertNotIn("reversible.signal_cleanup", rows)
         source = (ROOT / "scripts/deploy_local/sh_40_ops.sh").read_text(encoding="utf-8")
         self.assertIn("DL_REVERSIBLE_ADAPTER=1", source)
@@ -1016,7 +1025,7 @@ class Dl128Tests(unittest.TestCase):
             "features": {"oci": True, "ssh": True, "gpg": True, "tokens": True},
             "targets": {"core": "http://127.0.0.1:9", "intent_root": self.root},
             "project": "project",
-            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user"},
+            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user", "cookie": SESSION_COOKIE, "admin": True},
         }), encoding="utf-8")
         out = io.StringIO()
         code = runner.main(
@@ -1029,7 +1038,7 @@ class Dl128Tests(unittest.TestCase):
         self.assertNotEqual(summary["status"], "pass")
         rows = {row["case"]: row for row in summary["cases"]}
         self.assertEqual(rows["reversible.cli_gate"]["status"], "pass")
-        self.assertNotEqual(rows["reversible.ssh_key"]["status"], "fail")
+        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
         self.assertTrue(Path(self.root, "run-context.json").is_file())
         self.assertNotIn("dltest-auth-token", Path(self.root, "run-context.json").read_text(encoding="utf-8"))
         kept_root = tempfile.mkdtemp(prefix="dltest-keep-")
@@ -1092,22 +1101,23 @@ class Dl128Tests(unittest.TestCase):
 
 
 
-    def test_dl128_public_cli_stays_closed_and_adapter_executes(self):
-        self.assertFalse(rev.CLI_ENABLED)
-        self.assertFalse(rev.PUBLIC_CLI_OPEN)
+    def test_dl128_public_cli_opens_and_adapter_executes(self):
+        self.assertTrue(rev.CLI_ENABLED)
+        self.assertTrue(rev.PUBLIC_CLI_OPEN)
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr, environ={})
+        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr,
+                          environ={}, stage=17, unlocked=())
         self.assertEqual(rc, 78)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
         out = io.StringIO()
         code = runner.main(["--mode=reversible-write", "--json"],
                            stdin=io.StringIO(json.dumps({"mode": "megaui"})), stdout=out, environ={})
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "INTENT_ROOT_REQUIRED")
         summary = runner.run_mode(self.plan(), "reversible-write", transport=self.fixture.transport)
         rows = {row["case"]: row for row in summary["cases"]}
-        self.assertNotEqual(rows["reversible.ssh_key"]["status"], "fail")
-        self.assertNotEqual(rows["reversible.gpg_key"]["status"], "fail")
+        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
+        self.assertIn(rows["reversible.gpg_key"]["status"], ("pass", "manual"))
         self.assertNotIn("reversible.signal_cleanup", rows)
         source = (ROOT / "scripts/deploy_local/sh_40_ops.sh").read_text(encoding="utf-8")
         self.assertIn("DL_REVERSIBLE_ADAPTER=1", source)
@@ -1186,7 +1196,7 @@ class Dl128Tests(unittest.TestCase):
             "features": {"oci": True, "ssh": True, "gpg": True, "tokens": True},
             "targets": {"core": "http://127.0.0.1:9", "intent_root": self.root},
             "project": "project",
-            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user"},
+            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user", "cookie": SESSION_COOKIE, "admin": True},
         }), encoding="utf-8")
         out = io.StringIO()
         code = runner.main(
@@ -1199,7 +1209,7 @@ class Dl128Tests(unittest.TestCase):
         self.assertNotEqual(summary["status"], "pass")
         rows = {row["case"]: row for row in summary["cases"]}
         self.assertEqual(rows["reversible.cli_gate"]["status"], "pass")
-        self.assertNotEqual(rows["reversible.ssh_key"]["status"], "fail")
+        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
         self.assertTrue(Path(self.root, "run-context.json").is_file())
         self.assertNotIn("dltest-auth-token", Path(self.root, "run-context.json").read_text(encoding="utf-8"))
         kept_root = tempfile.mkdtemp(prefix="dltest-keep-")

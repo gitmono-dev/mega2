@@ -441,7 +441,7 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
 
         pg = FakePg([
             ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", connected),
-            ("pg_terminate_backend", [{"pg_terminate_backend": 11}]),
+            ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
             ("FROM pg_prepared_xacts", pending(0)),
         ])
         result = mg.prepare_external_pg_restore(pg, pg_lock_state(), list(MANAGED_ROLES), maintenance_db="postgres")
@@ -458,7 +458,7 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         self.assertNotIn(" IN (", drain_sql[0])
         blocked = FakePg([
             ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", connected),
-            ("pg_terminate_backend", [{"pg_terminate_backend": 11}]),
+            ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
             ("FROM pg_prepared_xacts", pending(1)),
         ])
         with self.assertRaises(mg.MigrateError) as ctx:
@@ -676,15 +676,19 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "export", "--intent=cutover"]],
             capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
         drill = subprocess.run(
             [str(script), *["migrate", "export", "--intent=drill"]],
             capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", drill.stderr)
+        self.assertEqual(os.listdir(holder.name), [])
 
     def test_dl78_deploy_local_migrate_unfreeze_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"

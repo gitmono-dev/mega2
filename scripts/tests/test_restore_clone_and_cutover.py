@@ -66,7 +66,10 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name, "Env": ["MEGA_MODE=clone"], "Cmd": ["service", "http"]},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name, "Env": ["MEGA_MODE=clone"], "Cmd": ["service", "http"]},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
@@ -74,7 +77,7 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
             "StartedAt": "2026-12-17T00:00:00Z",
         },
         "HostConfig": {
-            "RestartPolicy": {"Name": policy},
+            "RestartPolicy": {"Name": policy, "MaximumRetryCount": 0},
             "NetworkMode": "mega2_default",
         },
         "Mounts": [{"Source": "/srv/" + name, "Destination": "/var/lib/" + name}],
@@ -897,6 +900,7 @@ class Dl135R3AdditionalTests(unittest.TestCase):
             with self.assertRaises(br.BackupError) as caught:
                 run_clone(tmp, pg=CloneOutbox(rows), token="ttear")
             self.assertEqual(caught.exception.code, "CLONE_OUTBOX_UNCHECKED")
+            self.assertIsInstance(caught.exception.__cause__, RuntimeError)
             self.assertFalse((Path(tmp) / "verify-clone-ttear.yml").exists())
 
         def query_failed(n):

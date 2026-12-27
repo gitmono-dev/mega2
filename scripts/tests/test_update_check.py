@@ -78,6 +78,7 @@ def write_authority(deploy, *, remote=DIGEST_B, baseline=None, official=None, ov
     official = official or "services:\n  mega2:\n    image: genedna/mega2:1.4.0\n"
     baseline = baseline or hashlib.sha256(b"moved-baseline").hexdigest()
     manifest = {
+        **updater._manifest().new_manifest("dep-check", "mega2", authority),
         "schema_version": 1,
         "project": "mega2",
         "mode": "megaui",
@@ -394,7 +395,10 @@ class Dl32Tests(unittest.TestCase):
                 os.environ.pop("MEGA2_UPDATE_CHECK_NETWORK", None)
             else:
                 os.environ["MEGA2_UPDATE_CHECK_NETWORK"] = saved
-        self.assertEqual(registry["genedna/mega2:1.4.0"], DIGEST_B)
+        entry = registry["genedna/mega2:1.4.0"]
+        self.assertEqual(entry["digest"], DIGEST_B)
+        self.assertIn(DIGEST_B, entry["candidates"])
+        self.assertTrue(entry["level_established"])
         self.assertTrue(calls)
         report = updater.update_check(spec, registry=registry)
         self.assertTrue(report["services"][0]["changed"])
@@ -444,9 +448,10 @@ class BundledEntryTests(unittest.TestCase):
         return env
 
     def test_dl32_bundled_check_prints_readonly_and_plain_update_stays_closed(self):
-        with tempfile.TemporaryDirectory() as raw:
+        with tempfile.TemporaryDirectory() as raw, tempfile.TemporaryDirectory() as tmp_dir:
             home = Path(raw)
             env = self._env(home, home)
+            env["TMPDIR"] = tmp_dir
             checked = self._bundle(["--non-interactive", "update", "--check", "--dry-run"], env)
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)

@@ -100,6 +100,8 @@ class FakeDocker:
             return 1, "", self.daemon_error
         if not args:
             return 1, "", "no args"
+        if args == ("version", "--format", "{{.Server.Version}}"):
+            return 0, "24.0.0", ""
         head = args[0]
         if head == "inspect":
             typed = len(args) >= 4 and args[1] == "--type" and args[2] == "container"

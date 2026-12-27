@@ -8,10 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CARD = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CARD / "scripts"))
-from deploy_local.py import manifest
+from deploy_local.py import manifest, updater
 
 
 def hexid(seed):
@@ -191,6 +192,7 @@ class DriftGuardTests(unittest.TestCase):
         self.assertEqual(regular.exception.code, "IMAGE_DRIFT_BLOCKED")
         self.assertFalse(any(call[0] == "compose" for call in self.docker.calls))
 
+    @patch.object(updater, "UPDATE_CLI_OPEN", False)
     def test_dl120_blocked_hint_only_accept_image_drift_pre_dl77(self):
         self.add_pinned_image()
         self.add_current_tag()
@@ -503,25 +505,37 @@ class DriftGuardTests(unittest.TestCase):
 
     def test_dl120_drift_hints_cover_update_and_repin_wording(self):
         self.add_pinned_image()
-        self.add_current_tag()
-        messages = []
-        with self.assertRaises(manifest.AuthorityError) as config_drift:
-            manifest.check_image_drift(
-                self.doc, {"mega2": "genedna/mega2:v2"}, self.docker, project="alpha", recover_tags=False
-            )
-        messages.append(str(config_drift.exception))
-        with self.assertRaises(manifest.AuthorityError) as service_set:
-            manifest.check_image_drift(self.doc, {}, self.docker, project="alpha", recover_tags=False)
-        messages.append(str(service_set.exception))
-        self.docker.images[manifest.pinned_tag("alpha", "mega2")]["Id"] = self.other_id
-        with self.assertRaises(manifest.AuthorityError) as redirected:
-            manifest.check_image_drift(self.doc, self.image_refs, self.docker, project="alpha", recover_tags=False)
-        messages.append(str(redirected.exception))
-        self.assertEqual(len(messages), 3)
-        for message in messages:
-            self.assertIn("--accept-image-drift", message)
-            self.assertNotIn("update", message.lower())
-            self.assertNotIn("re-pin", message.lower())
+        self.assertTrue(manifest.update_guidance_enabled())
+        hint = manifest.drift_blocked_hint("alpha", "mega2")
+        self.assertIn("deploy-local.sh update", hint)
+        self.assertIn("--accept-image-drift", hint)
+        self._check_drift_wording(update_open=True)
+        with patch.object(updater, "UPDATE_CLI_OPEN", False):
+            self._check_drift_wording(update_open=False)
+
+    def _check_drift_wording(self, *, update_open):
+        for case, refs, tag_id in (
+            ("config", {"mega2": "genedna/mega2:v2"}, self.pinned_id),
+            ("service set", {}, self.pinned_id),
+            ("redirect", self.image_refs, self.other_id),
+        ):
+            with self.subTest(case=case, update_open=update_open):
+                self.add_current_tag(tag_id)
+                with self.assertRaises(manifest.AuthorityError) as caught:
+                    manifest.check_image_drift(
+                        self.doc, refs, self.docker, project="alpha", recover_tags=False
+                    )
+                self.assertEqual(caught.exception.code, "IMAGE_DRIFT_BLOCKED")
+                message = str(caught.exception)
+                self.assertIn("--accept-image-drift", message)
+                self.assertNotIn("re-pin", message.lower())
+                if case == "service set":
+                    self.assertIn("manifest image-check --accept-image-drift", message)
+                    self.assertNotIn("update", message.lower())
+                elif update_open:
+                    self.assertIn("deploy-local.sh update", message)
+                else:
+                    self.assertNotIn("update", message.lower())
 
     def test_dl120_tag_lost_after_planning_is_refused(self):
         self.add_pinned_image()
@@ -608,6 +622,12 @@ if args and args[0] == "inspect":
         sys.exit(0)
     sys.stderr.write(("No such container: " if typed else "No such object: ") + ref + "\n")
     sys.exit(1)
+if args[:3] == ["volume", "ls", "--filter"] and args[4:] == ["--format", "{{.Name}}"]:
+    label, value = args[3].removeprefix("label=").split("=", 1)
+    for name, volume in state.get("volumes", {}).items():
+        if (volume.get("Labels") or {}).get(label) == value:
+            print(name)
+    sys.exit(0)
 if args[:2] == ["volume", "inspect"]:
     volume = state.get("volumes", {}).get(args[2])
     if volume is None:
@@ -847,7 +867,7 @@ class ShellEntryPointTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["error"]["code"], "IMAGE_DRIFT_BLOCKED")
         self.assertIn("--accept-image-drift", payload["error"]["message"])
-        self.assertNotIn("update", payload["error"]["message"].lower())
+        self.assertIn("deploy-local.sh update", payload["error"]["message"])
         calls = self.calls()
         self.assertFalse(any(call and call[0] == "compose" for call in calls))
         self.assertFalse(any(len(call) > 1 and call[1] == "tag" for call in calls))

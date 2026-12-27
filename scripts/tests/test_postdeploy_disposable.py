@@ -97,9 +97,10 @@ class DisposableTests(unittest.TestCase):
             "ports": {"postgres": 15433, "mega2_http": 9000},
         })
 
-    def test_dl18_public_cli_stays_unknown_and_adapter_dry_run_creates_nothing(self):
+    def test_dl18_pre_unlock_cli_is_unknown_and_adapter_dry_run_creates_nothing(self):
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode", "full-disposable"], stdout=io.StringIO(), stderr=stderr, environ={})
+        rc = app.cli_main(["test", "--mode", "full-disposable"], stdout=io.StringIO(), stderr=stderr,
+                          environ={}, stage=17, unlocked=())
         self.assertNotEqual(rc, 0)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "UNKNOWN_SUBCOMMAND")
         before = set(Path(os.environ["DL_DISPOSABLE_ROOT"]).glob("*")) if Path(os.environ["DL_DISPOSABLE_ROOT"]).exists() else set()

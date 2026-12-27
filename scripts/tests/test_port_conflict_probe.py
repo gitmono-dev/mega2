@@ -7670,7 +7670,7 @@ class PortConflictProbeTests(unittest.TestCase):
                     'eval "$(declare -f run_py | sed "1s/^run_py/dl_real_run_py/")"\n'
                     'dl_real_run_py() { python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/app.py" "$@"; }\n'
                     f'remove_our_gateway() {{ echo "remove-gateway" >>"{marker_file}"; return 0; }}\n'
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack --probe-ports\n'
                 )
                 ap_proc = subprocess.run(["bash", "-c", apply_harness], env=env, capture_output=True, text=True)
                 self.assertEqual(ap_proc.returncode, 2, ap_proc.stdout + ap_proc.stderr)
@@ -10778,18 +10778,37 @@ class PortConflictProbeTests(unittest.TestCase):
                     )
 
                     # Codex R51 P1 + Claude R52 N2/P2-1/P2-2/P2-3 + Codex R52 P1: host-network website-db-init stock migration vs overridden listener, service:/container: namespace sharing, workdir enforcement, mutant killers, scale 0, unrecognized host service, wizard pre-teardown gate, and run_builder browser URL preservation.
-                    stock_compose_text = (Path(__file__).resolve().parents[2] / "linux-megaui-compose.yml").read_text(encoding="utf-8")
-                    stock_lines = stock_compose_text.splitlines()
-                    dbi_hdr_idx = stock_lines.index("  website-db-init:")
-                    dbi_pipe_idx = stock_lines.index("      - |", dbi_hdr_idx) + 1
-                    dbi_end_idx = dbi_pipe_idx
-                    while dbi_end_idx < len(stock_lines) and (
-                        stock_lines[dbi_end_idx] == "" or stock_lines[dbi_end_idx].startswith("        ")
-                    ):
-                        dbi_end_idx += 1
-                    stock_db_init_script = "\n".join(
-                        line[8:] if len(line) >= 8 else "" for line in stock_lines[dbi_pipe_idx:dbi_end_idx]
-                    )
+                    stock_path = STAGE / "linux-megaui-compose.yml"
+                    if stock_path.is_file():
+                        stock_compose_text = stock_path.read_text(encoding="utf-8")
+                        stock_lines = stock_compose_text.splitlines()
+                        dbi_hdr_idx = stock_lines.index("  website-db-init:")
+                        dbi_pipe_idx = stock_lines.index("      - |", dbi_hdr_idx) + 1
+                        dbi_end_idx = dbi_pipe_idx
+                        while dbi_end_idx < len(stock_lines) and (
+                            stock_lines[dbi_end_idx] == "" or stock_lines[dbi_end_idx].startswith("        ")
+                        ):
+                            dbi_end_idx += 1
+                        stock_db_init_script = "\n".join(
+                            line[8:] if len(line) >= 8 else "" for line in stock_lines[dbi_pipe_idx:dbi_end_idx]
+                        )
+                    else:
+                        # Keep an independent stock fixture for source-only shards.
+                        stock_db_init_script = "\n".join((
+                            'node -e "',
+                            "const { createRequire } = require('module');",
+                            "const requireFromDb = createRequire('/app/packages/database/package.json');",
+                            "const { Client } = requireFromDb('pg');",
+                            '(async () => {',
+                            'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
+                            'await admin.connect();',
+                            'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
+                            "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
+                            'await admin.end();',
+                            '})().catch((error) => { console.error(error); process.exit(1); });',
+                            '"',
+                            'cd /app/packages/database && pnpm exec drizzle-kit migrate',
+                        ))
                     stock_dbi_svcs = json.loads(json.dumps(env_base))
                     stock_dbi_svcs["website-db-init"] = {
                         "network_mode": "host",
@@ -11282,7 +11301,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'eval "$(declare -f run_py | sed "1s/^run_py/dl_real_run_py/")"\n'
                             'dl_real_run_py() { python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/app.py" "$@"; }\n'
                             f'remove_our_gateway() {{ echo "remove-gateway" >>"{dbi_marker}"; return 0; }}\n'
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack --probe-ports\n'
                         )
                         dbi_ap = subprocess.run(["bash", "-c", dbi_harness], capture_output=True, text=True)
                         self.assertEqual(dbi_ap.returncode, 2, dbi_ap.stdout + dbi_ap.stderr)
@@ -14785,6 +14804,8 @@ class PortConflictProbeTests(unittest.TestCase):
                                 "rustfs": {"ports": []},
                             }
                         }
+                        for service, spec in inact_cfg["services"].items():
+                            spec.setdefault("image", f"fixture/{service}:1")
                         (r67_tmp / "r70_final.json").write_text(json.dumps(inact_cfg), encoding="utf-8")
                         r70_docker_log.write_text("", encoding="utf-8")
                         r70_curl_log.write_text("", encoding="utf-8")
@@ -14798,7 +14819,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'IMAGE_MEGA2=genedna/mega2:latest; IMAGE_WEB=genedna/megaui:latest; IMAGE_DBINIT=genedna/dbinit:latest; IMAGE_COLLAB=genedna/collab:latest\n'
                             'VOL_DIR_MEGA2=mega2; VOL_DIR_POSTGRES=postgres; VOL_DIR_REDIS=redis; VOL_DIR_RUSTFS=rustfs\n'
                             'TEST_ACCOUNT_ENABLED=false; FEISHU_ENABLED=0; BIND_IP=127.0.0.1; SITE_NAME=Mega\n'
-                            'GOOGLE_ID=""; GITHUB_ID=""; EMAIL_PROVIDER=none; EMAIL_FROM=""; ADMIN_EMAILS=""; AI_BASE=""; AI_KEY=""; AI_MODEL=""\n'
+                            'GOOGLE_ID=""; GITHUB_ID=""; EMAIL_PROVIDER=test; EMAIL_FROM=""; ADMIN_EMAILS=""; AI_BASE=""; AI_KEY=""; AI_MODEL=""\n'
                             'GW_WEB=""; GW_GIT=""; GW_S3=""; GW_SSH=""\n'
                             'PORT_MEGA2=""; PORT_WEB=""; PORT_COLLAB=""\n'
                             'make_py_runtime; trap cleanup_tmp EXIT\n'
@@ -14811,7 +14832,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'dl06_write_scope_evidence() { return 0; }\n'
                             'cp "$COMPOSE_FILE" "$TMP_DIR/config.json"\n'
                             'assign_ports </dev/null\n'
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack --probe-ports\n'
                         )
                         inact_p = subprocess.run(["bash", "-c", inact_h], env=r70_env, capture_output=True, text=True)
                         self.assertEqual(inact_p.returncode, 0, (inact_lbl, inact_p.stdout, inact_p.stderr))
@@ -14889,7 +14910,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'rm -f "$TMP_DIR/previous.json"\n'
                             'cp "$COMPOSE_FILE" "$TMP_DIR/config.json"\n'
                             'assign_ports </dev/null\n'
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack --probe-ports\n'
                         )
                         req_p = subprocess.run(["bash", "-c", req_h], env=r70_env, capture_output=True, text=True)
                         self.assertNotEqual(req_p.returncode, 0, (req_lbl, req_p.stdout, req_p.stderr))
@@ -15026,7 +15047,7 @@ class PortConflictProbeTests(unittest.TestCase):
                         'OCI_ENABLED=false; ARTIFACTS_ENABLED=false; OCI_MAX_UPLOAD=1073741824; DEPLOY_PULL_POLICY=missing\n'
                         'VOL_DIR_RUSTFS=rustfs; VOL_DIR_POSTGRES=postgres; VOL_DIR_REDIS=redis; VOL_DIR_MEGA2=mega2\n'
                         'TEST_ACCOUNT_ENABLED=false; FEISHU_ENABLED=0; BIND_IP=127.0.0.1; SITE_NAME=Mega\n'
-                        'GOOGLE_ID=""; GITHUB_ID=""; EMAIL_PROVIDER=none; EMAIL_FROM=""; ADMIN_EMAILS=""; AI_BASE=""; AI_KEY=""; AI_MODEL=""\n'
+                        'GOOGLE_ID=""; GITHUB_ID=""; EMAIL_PROVIDER=test; EMAIL_FROM=""; ADMIN_EMAILS=""; AI_BASE=""; AI_KEY=""; AI_MODEL=""\n'
                         'IMAGE_MEGA2=m2; IMAGE_WEB=web; IMAGE_DBINIT=db; IMAGE_COLLAB=col; MEGA2_DEPLOY_LANG=en\n'
                         'TUI_RICH=0; TUI_COLOR=0; TUI_FD=1\n'
                         'setup_menu() { MENU_CHOICE=5; }\nquit_clean() { return 0; }\n'

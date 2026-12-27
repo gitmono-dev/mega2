@@ -23,6 +23,10 @@ IDENTITY_DOC = {
         "project": {
             "datname": "project",
             "oid": 16391,
+            "database_oid": 16391,
+            "namespace_database_oid": 16391,
+            "namespace_database_name": "project",
+            "source_fingerprint": "af" * 32,
             "system_identifier": "7300000000000000001",
             "mst2_metadata_namespace": True,
             "mst2_metadata_family_identity": True,
@@ -39,6 +43,10 @@ IDENTITY_WITHOUT_BINDING = {
         "project": {
             "datname": "project",
             "oid": 16391,
+            "database_oid": 16391,
+            "namespace_database_oid": None,
+            "namespace_database_name": None,
+            "source_fingerprint": "af" * 32,
             "system_identifier": "7300000000000000001",
             "mst2_metadata_namespace": False,
             "mst2_metadata_family_identity": False,
@@ -63,14 +71,17 @@ LOCK = {
 
 
 def container_doc(name, image_id=IMAGE, running=True, policy="unless-stopped", retry=None):
-    restart = {"Name": policy}
+    restart = {"Name": policy, "MaximumRetryCount": 0}
     if retry is not None:
         restart["MaximumRetryCount"] = retry
     return {
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
@@ -145,6 +156,10 @@ class FakeDocker:
                     if token.startswith("-"):
                         continue
                     names.append(token)
+                if "--force-recreate" in argv:
+                    for name in names:
+                        if name in self.containers:
+                            self.containers[name]["Id"] += "-recreated"
                 if "--no-start" not in argv:
                     self.running_services.update(names)
                     for name in names:
@@ -173,7 +188,7 @@ class FakeRunner:
         self.rebind_out = json.dumps({"rebound": True}) if rebind_out is None else rebind_out
         self.calls = []
 
-    def run(self, argv):
+    def run(self, argv, *, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if "--help" in argv:
@@ -231,17 +246,19 @@ def oracle_answers(database="project", database_oid=16391, schema_oid=22001, emb
         return [{
             "database_oid": database_oid,
             "core_schema_oid": schema_oid,
+            "metadata_schema_oid": schema_oid,
             "server_address": server_address,
             "server_port": server_port,
         }]
 
     return [
+        ("current_database()", [{"datname": database}]),
         ("FROM pg_namespace", schema),
         ("to_regclass", lambda sql, params: family(sql, params) if params and params[0] == "mst2_metadata_family_identity" else namespace(sql, params)),
         ("FROM pg_database WHERE datname", db_oid),
         ("pg_get_functiondef", functiondef),
-        ("FROM mst2_metadata_namespace LIMIT", binding),
-        ("FROM mst2_metadata_family_identity LIMIT", binding),
+        ("FROM mst2_metadata_namespace", binding),
+        ("FROM mst2_metadata_family_identity", binding),
     ]
 
 
@@ -333,6 +350,13 @@ class CloneTransport:
 
 
 class IdentityRebindTests(unittest.TestCase):
+    def setUp(self):
+        # Keep the synthetic rebind driver independent of inherited descriptors.
+        self.url = self.enterContext(tempfile.TemporaryFile())
+        self.url.write(b"postgresql://fixture.invalid/project")
+        self.url.seek(0)
+        self.enterContext(mock.patch.object(br, "DEFAULT_DATABASE_URL_FD", self.url.fileno()))
+
     def test_dl106_archive_identity_aborts_a_forged_document(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = identity_archive(Path(tmp) / "restore.tar.gz")
@@ -404,7 +428,7 @@ class IdentityRebindTests(unittest.TestCase):
         runner = FakeRunner()
         result = br.restore_identity_rebind(
             runner, IDENTITY_DOC,
-            {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
+            {"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": self.url.fileno()},
             target_server_address="127.0.0.1", target_server_port=15432, image=IMAGE,
         )
         self.assertTrue(result["required"])
@@ -428,6 +452,7 @@ class IdentityRebindTests(unittest.TestCase):
         )
         self.assertFalse(unbound["required"])
         self.assertFalse(unbound["rebound"])
+        self.url.seek(0)
         mismatch = FakeRunner(rebind_rc=22, rebind_out="")
         with self.assertRaises(br.BackupError) as caught:
             br.restore_identity_rebind(
@@ -504,7 +529,7 @@ class IdentityRebindTests(unittest.TestCase):
                 archive_path=archive,
                 source_identity=IDENTITY_DOC,
                 image=IMAGE,
-                target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": 3},
+                target={"server_address": "127.0.0.1", "server_port": 15432, "database_url_fd": self.url.fileno()},
                 database="project",
                 expected_oracle=expected_oracle(),
                 start_target=start_target,
@@ -608,11 +633,11 @@ class IdentityRebindTests(unittest.TestCase):
         self.assertIn(["stop", "rustfs"], docker.calls)
         was_running_unstarted = [
             name for name in ("mega2", "rustfs", "megaui-next")
-            if fence["services"][name]["running"] and not docker.containers[name]["State"]["Running"]
+            if fence["services"][name]["was_running"] and not docker.containers[name]["State"]["Running"]
         ]
         stopped_started = [
             name for name in ("mega2", "rustfs", "megaui-next")
-            if not fence["services"][name]["running"] and docker.containers[name]["State"]["Running"]
+            if not fence["services"][name]["was_running"] and docker.containers[name]["State"]["Running"]
         ]
         created = [name for name in report["absent"] if name in docker.containers]
         self.assertEqual(len(was_running_unstarted) + len(stopped_started) + len(created), 0)
@@ -705,7 +730,7 @@ class IdentityRebindTests(unittest.TestCase):
             multi = json.loads(json.dumps(IDENTITY_DOC))
             other = json.loads(json.dumps(multi["databases"]["project"]))
             other["datname"] = "other"
-            other["oid"] = 16392
+            other.update(oid=16392, database_oid=16392, namespace_database_oid=16392, namespace_database_name="other")
             multi["databases"]["other"] = other
             archive = identity_archive(Path(tmp) / "multi.tar.gz", document=multi)
             with self.assertRaises(br.BackupError) as missing:
@@ -713,12 +738,19 @@ class IdentityRebindTests(unittest.TestCase):
             self.assertEqual(missing.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
             runner = FakeRunner()
             pg = FakePg(answers=oracle_answers(database=None))
+
+            def client_for(name):
+                client = FakePg(answers=oracle_answers(database=name))
+                client.queries = pg.queries
+                return client
+
             starts = []
             with mock.patch.object(br, "verify_clone", return_value={"ready": True}) as clone:
                 report = br.prepare_restore_before_clone(
                     runner, pg, FakeDocker(),
                     archive_path=archive,
                     source_identity=multi,
+                    pg_factory=client_for,
                     image=IMAGE,
                     target={"server_address": "127.0.0.1", "server_port": 15432},
                     database="project",

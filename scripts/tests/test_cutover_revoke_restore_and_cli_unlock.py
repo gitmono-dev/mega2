@@ -3,12 +3,14 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +37,61 @@ def receipt_94(**overrides):
     return receipt
 
 
+# DL-148: the revoke rebuild needs the rendered deployment compose whose bytes match the
+# single freeze-time `rendered_compose_sha256` every existed service records.
+RENDERED_COMPOSE_NAME_94 = "deploy-local.compose.yml"
+RENDERED_COMPOSE_94 = (
+    "name: mega2\nservices:\n"
+    "  mega2:\n    image: mega2:latest\n    volumes:\n      - /srv/mega2/mega2:/data\n"
+    "  megaui:\n    image: megaui:latest\n    volumes:\n      - /srv/mega2/megaui:/data\n"
+)
+# Managed and unrelated sessions live on one PostgreSQL cluster.
+PG_SYSTEM_IDENTIFIER_94 = "7000000000000000094"
+RENDERED_COMPOSE_SHA256_94 = hashlib.sha256(RENDERED_COMPOSE_94.encode("utf-8")).hexdigest()
+
+
+def write_rendered_compose_94(authority):
+    path = Path(authority) / RENDERED_COMPOSE_NAME_94
+    path.write_text(RENDERED_COMPOSE_94, encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def frozen_runtime_94(name):
+    """The freeze-time runtime of one service container (what the rendered compose yields)."""
+    return {
+        "env": ["MEGA2_SERVICE=%s" % name, "PATH=/usr/bin"],
+        "cmd": ["/bin/%s" % name, "--serve"],
+        "entrypoint": ["/entrypoint.sh"],
+        "mounts": [["/srv/mega2/%s" % name, "/data"]],
+        "network_mode": "host",
+    }
+
+
+def stripped_runtime_94():
+    """What the image-only rollback file alone would produce."""
+    return {"env": [], "cmd": [], "entrypoint": [], "mounts": [], "network_mode": ""}
+
+
+def container_94(cid, image, runtime, *, running=False, policy="no"):
+    return {
+        "Id": cid,
+        "Image": image,
+        "Config": {
+            "Env": list(runtime["env"]),
+            "Cmd": list(runtime["cmd"]),
+            "Entrypoint": list(runtime["entrypoint"]),
+        },
+        "HostConfig": {
+            "NetworkMode": runtime["network_mode"],
+            "Binds": ["%s:%s" % (source, target) for source, target in runtime["mounts"]],
+            "RestartPolicy": {"Name": policy, "MaximumRetryCount": 0},
+        },
+        "Mounts": [{"Source": source, "Destination": target} for source, target in runtime["mounts"]],
+        "State": {"Running": running},
+    }
+
+
 def service_tuple_94(name, image_id, *, was_running=True):
     return {
         "service": name,
@@ -44,7 +101,7 @@ def service_tuple_94(name, image_id, *, was_running=True):
         "image_id": image_id,
         "repo_digests": ["registry/%s@sha256:aaa" % name],
         "rollback_tag": mg.freeze_rollback_tag("tx-94", name),
-        "rendered_compose_sha256": hashlib.sha256(name.encode("utf-8")).hexdigest(),
+        "rendered_compose_sha256": RENDERED_COMPOSE_SHA256_94,
         "was_running": was_running,
         "restart_policy": "unless-stopped" if was_running else "no",
         "max_retry_count": 0,
@@ -80,7 +137,7 @@ def lock_state_94(*, originals=None, unrelated=True):
     return state
 
 
-def pre_freeze_document_94(*, originals=None, renamed=None, sealed_modes=None, unrelated=True):
+def pre_freeze_document_94(*, originals=None, renamed=None, sealed_modes=None, unrelated=True, mount_groups=None):
     services = {
         "mega2": service_tuple_94("mega2", "sha256:mega2-94", was_running=True),
         "megaui": service_tuple_94("megaui", "sha256:megaui-94", was_running=False),
@@ -95,7 +152,7 @@ def pre_freeze_document_94(*, originals=None, renamed=None, sealed_modes=None, u
         "services": services,
         "absent_services": [],
         "external_pg_lock_state": lock_state_94(originals=originals, unrelated=unrelated),
-        "mount_groups": {},
+        "mount_groups": dict(mount_groups or {}),
         "binds": [],
         "ports": {},
         "fstab": {},
@@ -109,6 +166,17 @@ def pre_freeze_document_94(*, originals=None, renamed=None, sealed_modes=None, u
     if sealed_modes:
         document["sealed_modes"] = sealed_modes
     return document
+
+
+def write_owned_pre_freeze_94(authority, document):
+    """Write the pre-freeze fence with the identity export stamps (op/project/root).
+
+    The settled residual-fence check only lets the unfreeze/revoke recovery ops
+    re-enter a pre-freeze record whose op, project and authority_root match.
+    """
+    document["op"] = "migrate_export"
+    document["authority_root"] = str(authority)
+    return mg.write_pre_freeze_state(authority, document)
 
 
 def revoke_manifest_94(root, state="revoke_unfreezing", *, generation=5, consumed=None, tx_id="tx-94"):
@@ -129,6 +197,9 @@ def revoke_manifest_94(root, state="revoke_unfreezing", *, generation=5, consume
         "manifest_version": 1,
         "project": "mega2",
         "deployment_id": "dep-0001",
+        # commit_revoke_unfreezing stamps schema_version, so the record must
+        # already name its authority_root to stay valid after the bump.
+        "authority_root": str(root),
         "generation": generation,
         "challenge_state": state,
         "active_grant": grant,
@@ -142,6 +213,79 @@ def revoke_manifest_94(root, state="revoke_unfreezing", *, generation=5, consume
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
     return path
+
+
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
 
 
 class RevokePg:
@@ -175,6 +319,8 @@ class RevokePg:
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
+        if "pg_control_system()" in sql:
+            return [{"system_identifier": PG_SYSTEM_IDENTIFIER_94}]
         if "pg_terminate_backend" in sql:
             return [{"pg_terminate_backend": True}]
         if "FROM pg_stat_activity" in sql:
@@ -217,13 +363,15 @@ class UnrelatedPg:
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
+        if "pg_control_system()" in sql:
+            return [{"system_identifier": PG_SYSTEM_IDENTIFIER_94}]
         if "current_database()" in sql:
             return [{"db": self.database}]
         if "pg_database WHERE datname = %s" in sql:
             return [{"datname": params[0]}] if params and params[0] == self.database else []
         if sql.startswith("SELECT 1 AS live"):
             return [{"live": 1}]
-        if "SELECT token FROM mega2_freeze_live" in sql:
+        if "SELECT token FROM" in sql and "mega2_freeze_live" in sql:
             return [{"token": token} for token in self.temp_rows]
         return []
 
@@ -232,7 +380,7 @@ class UnrelatedPg:
         if "CREATE TEMP TABLE" in sql and "mega2_freeze_live" in sql:
             self.created = True
             return 1
-        if "INSERT INTO mega2_freeze_live" in sql:
+        if "INSERT INTO" in sql and "mega2_freeze_live" in sql:
             self.temp_rows.append(params[0])
             return 1
         return 1
@@ -250,8 +398,16 @@ class RollbackDocker:
         for name, snapshot in services.items():
             self.tags[snapshot["image_id"]] = snapshot["image_id"]
             self.tags[snapshot["rollback_tag"]] = snapshot["image_id"]
+            # The frozen container keeps the freeze-time runtime the rebuild must reproduce.
+            self.containers[snapshot["cid"]] = container_94(
+                snapshot["cid"], snapshot["image_id"], frozen_runtime_94(name),
+                policy=snapshot["restart_policy"],
+            )
 
-    def run(self, argv):
+    def run(self, *argv):
+        # Accept both run(["a", "b"]) and run("a", "b") (the anchored wrapper spreads argv).
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            argv = argv[0]
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if argv[:2] == ["image", "inspect"]:
@@ -266,22 +422,28 @@ class RollbackDocker:
                 return 1, "", "Error: No such image: %s" % tag
             del self.tags[tag]
             return 0, "", ""
+        if argv and argv[0] == "rmi":
+            self.tags.pop(argv[1], None)
+            return 0, "", ""
         if argv and argv[0] == "tag":
             self.tags[argv[2]] = argv[1]
             return 0, "", ""
+        if argv and argv[0] == "inspect" and "--format" in argv:
+            tag = argv[-1]
+            if tag in self.tags:
+                return 0, self.tags[tag] + "\n", ""
+            return 1, "", "no such image"
         if argv and argv[0] == "compose" and "up" in argv:
             name = argv[-1]
-            path = Path(argv[argv.index("-f") + 1])
-            pinned = br.parse_rollback_compose(path.read_text(encoding="utf-8"))
-            tag = pinned.get(name)
+            files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+            pinned = br.parse_rollback_compose(Path(files[-1]).read_text(encoding="utf-8"))
+            entry = pinned.get(name)
+            tag = entry.get("image") if isinstance(entry, dict) else entry
             image = self.services[name]["image_id"] if tag == self.services[name]["rollback_tag"] else tag
+            rendered = any(Path(item).name == RENDERED_COMPOSE_NAME_94 for item in files)
+            runtime = frozen_runtime_94(name) if rendered else stripped_runtime_94()
             cid = "%s-%s-1" % (self.project, name)
-            self.containers[cid] = {
-                "Id": cid,
-                "Image": image,
-                "HostConfig": {"RestartPolicy": {"Name": "no"}},
-                "State": {"Running": False},
-            }
+            self.containers[cid] = container_94(cid, image, runtime, running="--no-start" not in argv)
             self.containers[name + "-compose"] = cid
             return 0, "", ""
         if argv and argv[0] == "compose" and "ps" in argv:
@@ -295,7 +457,11 @@ class RollbackDocker:
             return 1, "", "no such container"
         if argv and argv[0] == "update":
             target = argv[-1]
-            self.containers[target]["HostConfig"]["RestartPolicy"]["Name"] = argv[1].split("=", 1)[1]
+            value = argv[1].split("=", 1)[1]
+            name, _, count = value.partition(":")
+            self.containers[target]["HostConfig"]["RestartPolicy"] = {
+                "Name": name, "MaximumRetryCount": int(count or 0),
+            }
             return 0, "", ""
         if argv and argv[0] == "start":
             target = argv[1]
@@ -325,8 +491,9 @@ def prepare_authority_94(root, *, originals=None, current=None, renamed=None, se
     document = pre_freeze_document_94(
         originals=originals, renamed=renamed, sealed_modes=sealed_modes, unrelated=unrelated,
     )
-    mg.write_pre_freeze_state(authority, document)
+    write_owned_pre_freeze_94(authority, document)
     mg.write_freeze_rollback_compose(authority, document["services"], "tx-94")
+    write_rendered_compose_94(authority)
     originals = originals or {
         "mega2": ["mega2_app=c/postgres"],
         "views": ["=c/postgres"],
@@ -344,6 +511,7 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.authority, self.freeze_doc, self.originals, self.current = prepare_authority_94(self.root)
         self.lock_path = self.root / "host.lock"
+        provision_write_authority(self, self.authority, "dep-0001")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -353,7 +521,9 @@ class D94RevokeResumeTests(unittest.TestCase):
             "manifest_path": manifest,
             "authority_root": self.authority,
             "tx_id": "tx-94",
-            "docker": docker or RollbackDocker(self.freeze_doc["services"]),
+            "docker": AnchoredAuthorityDocker(
+                self.authority, "dep-0001", inner=docker or RollbackDocker(self.freeze_doc["services"]),
+            ),
             "pg": pg or RevokePg(self.current, self.originals),
             "host": Host94(),
             "system": "Linux",
@@ -363,6 +533,7 @@ class D94RevokeResumeTests(unittest.TestCase):
             "dir_sync": lambda _directory: None,
             "fsync_dir": lambda _directory: None,
             "host_lock_path": str(self.lock_path),
+            "rendered_compose": self.authority / RENDERED_COMPOSE_NAME_94,
         }
         if unrelated:
             payload["unrelated_db"] = "unrelated"
@@ -388,6 +559,7 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.assertFalse(br.rollback_compose_path(self.authority, "tx-94").exists())
         info = mf.inspect_local_write_authority(
             manifest, "deploy", read_only=True, authority_root=self.authority,
+            docker=AnchoredAuthorityDocker(self.authority, "dep-0001"),
         )
         self.assertTrue(info["allowed"])
 
@@ -419,9 +591,12 @@ class D94RevokeResumeTests(unittest.TestCase):
         first, first_src = write_group(self.root, "one", [".mega2-owner-mega2"])
         renamed = [{"src": str(first_src), "frozen": str(first), "owner_markers": [".mega2-owner-mega2"]}]
         seal = mg.seal_frozen_groups(renamed)
-        document = pre_freeze_document_94(renamed=renamed)
+        # DL-111: every renamed group sits on a recorded mount group that the revoke remounts rw.
+        document = pre_freeze_document_94(
+            renamed=renamed, mount_groups={str(self.root): [first.name, first_src.name]},
+        )
         mg.bind_sealed_modes(document, seal)
-        mg.write_pre_freeze_state(self.authority, document)
+        write_owned_pre_freeze_94(self.authority, document)
         self.freeze_doc = document
         manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
         original = mg.return_external_pg_after_revoke
@@ -500,6 +675,9 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.authority, self.freeze_doc, self.originals, self.current = prepare_authority_94(
             self.root, originals=originals, current=current,
         )
+        # The fresh authority root gets its own local authority record.
+        self._local_authority_dir = None
+        provision_write_authority(self, self.authority, "dep-0001")
         pg = RevokePg(current, originals)
         residue_before = mg.external_pg_preimage_residue(pg, self.freeze_doc, maintenance_db="postgres")
         self.assertEqual(residue_before["residue"], 2)
@@ -594,10 +772,16 @@ class D94RevokeResumeTests(unittest.TestCase):
         deploy_dir = self.root / "live-state"
         authority = deploy_dir / "secrets" / "mega2"
         authority.mkdir(parents=True, mode=0o700)
-        document = pre_freeze_document_94(unrelated=False)
-        mg.write_pre_freeze_state(authority, document)
+        # AC8: the revoke return keeps an unrelated database B live, so the
+        # frozen lock state names one (production_revoke_drivers connects to it).
+        document = pre_freeze_document_94()
+        write_owned_pre_freeze_94(authority, document)
         mg.write_freeze_rollback_compose(authority, document["services"], "tx-94")
+        write_rendered_compose_94(authority)
         revoke_manifest_94(authority, "revoke_unfreezing", generation=5)
+        # Production layout: the local record lives in <deploy>/.mega2-local-authority
+        # and the fake docker binary answers the label-anchored authority evidence.
+        provision_write_authority(self, authority, "dep-0001")
         receipt_path = self.root / "live-receipt.json"
         receipt_path.write_text(json.dumps(receipt_94()), encoding="utf-8")
         bindir = self.root / "bin"
@@ -613,7 +797,19 @@ class D94RevokeResumeTests(unittest.TestCase):
                 "mega2": ["mega2_app=c/postgres"],
                 "views": ["=c/postgres"],
             },
-            "containers": {},
+            "containers": {
+                snapshot["cid"]: container_94(
+                    snapshot["cid"], snapshot["image_id"], frozen_runtime_94(name),
+                    policy=snapshot["restart_policy"],
+                )
+                for name, snapshot in document["services"].items()
+            },
+            "runtimes": {name: frozen_runtime_94(name) for name in document["services"]},
+            "rendered_compose_name": RENDERED_COMPOSE_NAME_94,
+            "system_identifier": PG_SYSTEM_IDENTIFIER_94,
+            "authority_name": mf.AUTH_NAME_PREFIX + "mega2",
+            "authority_labels": mf.expected_labels("mega2", "dep-0001", str(authority)),
+            "pin_mount_target": mf.PIN_MOUNT_TARGET,
             "tags": {
                 "sha256:mega2-94": "sha256:mega2-94",
                 "sha256:megaui-94": "sha256:megaui-94",
@@ -663,6 +859,24 @@ argv = sys.argv[1:]
 def save():
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
+authority_name = state["authority_name"]
+if argv[:1] == ["version"]:
+    print("27.0.0")
+    raise SystemExit(0)
+if argv and argv[0] == "inspect" and argv[-1] == authority_name:
+    print(json.dumps([{
+        "Id": "a" * 64,
+        "Config": {"Labels": state["authority_labels"]},
+        "State": {"Running": True},
+        "HostConfig": {"RestartPolicy": {"Name": "always"}},
+        "Mounts": [{"Type": "volume", "Name": authority_name, "Destination": state["pin_mount_target"], "RW": False}],
+    }]))
+    raise SystemExit(0)
+if argv[:2] == ["volume", "inspect"] and argv[-1] == authority_name:
+    print(json.dumps([{"Name": authority_name, "Labels": state["authority_labels"]}]))
+    raise SystemExit(0)
+if argv[:1] in (["images"], ["ps"]) or argv[:2] in (["image", "ls"], ["container", "ls"], ["volume", "ls"]):
+    raise SystemExit(0)
 if argv[:2] == ["image", "inspect"]:
     image = argv[2]
     if image in state["tags"] or image in {item["image_id"] for item in state["services"].values()}:
@@ -678,13 +892,25 @@ if argv[:2] == ["image", "rm"]:
     del state["tags"][tag]
     save()
     raise SystemExit(0)
+if argv and argv[0] == "rmi":
+    state["tags"].pop(argv[1], None)
+    save()
+    raise SystemExit(0)
 if argv and argv[0] == "tag":
     state["tags"][argv[2]] = argv[1]
     save()
     raise SystemExit(0)
+if argv and argv[0] == "inspect" and "--format" in argv:
+    tag = argv[-1]
+    if tag in state["tags"]:
+        print(state["tags"][tag])
+        raise SystemExit(0)
+    sys.stderr.write("no such image\n")
+    raise SystemExit(1)
 if argv and argv[0] == "compose" and "up" in argv:
     name = argv[-1]
-    path = Path(argv[argv.index("-f") + 1])
+    files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+    path = Path(files[-1])
     image = None
     current = None
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -695,7 +921,20 @@ if argv and argv[0] == "compose" and "up" in argv:
     snapshot = state["services"][name]
     resolved = snapshot["image_id"] if image == snapshot["rollback_tag"] else image
     cid = "mega2-%s-1" % name
-    state["containers"][cid] = {"Id": cid, "Image": resolved, "HostConfig": {"RestartPolicy": {"Name": "no"}}, "State": {"Running": False}}
+    rendered = any(Path(item).name == state["rendered_compose_name"] for item in files)
+    runtime = state["runtimes"][name] if rendered else {"env": [], "cmd": [], "entrypoint": [], "mounts": [], "network_mode": ""}
+    state["containers"][cid] = {
+        "Id": cid,
+        "Image": resolved,
+        "Config": {"Env": list(runtime["env"]), "Cmd": list(runtime["cmd"]), "Entrypoint": list(runtime["entrypoint"])},
+        "HostConfig": {
+            "NetworkMode": runtime["network_mode"],
+            "Binds": ["%s:%s" % (source, target) for source, target in runtime["mounts"]],
+            "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
+        },
+        "Mounts": [{"Source": source, "Destination": target} for source, target in runtime["mounts"]],
+        "State": {"Running": "--no-start" not in argv},
+    }
     state["containers"][name + "-compose"] = cid
     save()
     raise SystemExit(0)
@@ -714,7 +953,9 @@ if argv and argv[0] == "inspect":
     raise SystemExit(1)
 if argv and argv[0] == "update":
     target = argv[-1]
-    state["containers"][target]["HostConfig"]["RestartPolicy"]["Name"] = argv[1].split("=", 1)[1]
+    value = argv[1].split("=", 1)[1]
+    policy, _, count = value.partition(":")
+    state["containers"][target]["HostConfig"]["RestartPolicy"] = {"Name": policy, "MaximumRetryCount": int(count or 0)}
     save()
     raise SystemExit(0)
 if argv and argv[0] == "start":
@@ -759,9 +1000,47 @@ def render(values, original):
 def save():
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
+target = args[args.index("-d") + 1] if "-d" in args else ""
+database = target.rsplit("/", 1)[-1].split("?", 1)[0] if "://" in target else ""
+
+# One invocation running several statements is one session: the TEMP table
+# lives exactly as long as this script.
+if ";\n" in sql:
+    temp = None
+    output = "[]"
+    for statement in [part.strip().rstrip(";") for part in sql.split(";\n") if part.strip()]:
+        if "CREATE TEMP TABLE" in statement and "mega2_freeze_live" in statement:
+            temp = []
+        elif statement.startswith("INSERT INTO") and "mega2_freeze_live" in statement:
+            if temp is None:
+                sys.stderr.write('ERROR:  relation "pg_temp.mega2_freeze_live" does not exist\n')
+                raise SystemExit(1)
+            temp.append(statement.split("VALUES", 1)[1].strip().strip("()").strip("'"))
+        elif statement.startswith(prefix) and "mega2_freeze_live" in statement:
+            if temp is None:
+                sys.stderr.write('ERROR:  relation "pg_temp.mega2_freeze_live" does not exist\n')
+                raise SystemExit(1)
+            output = json.dumps([{"token": token} for token in temp])
+    print(output)
+    raise SystemExit(0)
+
+# Each psql invocation is its own session: a TEMP table never outlives it.
+if "mega2_freeze_live" in inner and "CREATE TEMP TABLE" not in inner:
+    sys.stderr.write('ERROR:  relation "pg_temp.mega2_freeze_live" does not exist\n')
+    raise SystemExit(1)
+if "CREATE TEMP TABLE" in inner or "DROP TABLE IF EXISTS pg_temp.mega2_freeze_live" in inner:
+    raise SystemExit(0)
+
 if inner.startswith("SELECT") or inner.startswith("select"):
     rows = []
-    if "pg_terminate_backend" in inner:
+    if "pg_control_system()" in inner:
+        rows = [{"system_identifier": state["system_identifier"]}]
+    elif "current_database()" in inner:
+        rows = [{"db": database}]
+    elif inner.startswith("SELECT datname FROM pg_database WHERE datname = "):
+        name = inner.rsplit("=", 1)[1].strip().strip("'")
+        rows = [{"datname": name}] if name in state["databases"] or name == "unrelated" else []
+    elif "pg_terminate_backend" in inner:
         rows = [{"pg_terminate_backend": True}]
     elif "FROM pg_stat_activity" in inner:
         rows = []

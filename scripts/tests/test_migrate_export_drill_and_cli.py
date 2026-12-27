@@ -12,6 +12,7 @@ import termios
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +50,11 @@ def run_public(args, home, *, pass_fds=(), stdin=None, env=None, timeout=30):
 
 def combined(proc):
     return (proc.stdout or "") + (proc.stderr or "")
+
+
+def missing_backup(home):
+    """A drill source that the open post-127 parser admits; it is never created."""
+    return ["--from-backup", str(Path(home) / "absent-backup.tar.gz")]
 
 
 class D72PassphraseTests(unittest.TestCase):
@@ -255,7 +261,9 @@ class D72PassphraseTests(unittest.TestCase):
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.read_passphrase_file(loose)
             self.assertEqual(caught.exception.code, "PASSPHRASE_FILE_PERMISSIONS")
-            public = run_public(["migrate", "export", "--intent=drill", "--passphrase-file", str(loose)], tmp)
+            public = run_public(
+                ["migrate", "export", "--intent=drill", *missing_backup(tmp), "--passphrase-file", str(loose)], tmp,
+            )
             self.assertEqual(public.returncode, 2)
             self.assertIn("PASSPHRASE_FILE_PERMISSIONS", combined(public))
             self.assertNotIn(SECRET, combined(public))
@@ -283,16 +291,23 @@ class D72PassphraseTests(unittest.TestCase):
             resolved = mg.resolve_export_passphrase({"passphrase_file": str(tight)})
             self.assertEqual(resolved["source"], "file")
             self.assertEqual(resolved["passphrase"], b"pass")
-            accepted = run_public(["migrate", "export", "--intent=drill", "--passphrase-file", str(tight)], tmp)
-            self.assertEqual(accepted.returncode, 78)
-            self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(accepted))
+            accepted = run_public(
+                ["migrate", "export", "--intent=drill", *missing_backup(tmp), "--passphrase-file", str(tight)], tmp,
+            )
+            self.assertEqual(accepted.returncode, 2, combined(accepted))
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", combined(accepted))
+            self.assertNotIn("PASSPHRASE_", combined(accepted))
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(accepted))
             self.assertNotIn("pass", combined(accepted))
+            self.assertFalse((Path(tmp) / "absent-backup.tar.gz").exists())
             link = Path(tmp) / "link.txt"
             link.symlink_to(tight)
             with self.assertRaises(mg.MigrateError) as caught_link:
                 mg.read_passphrase_file(link)
             self.assertEqual(caught_link.exception.code, "PASSPHRASE_FILE_PERMISSIONS")
-            linked = run_public(["migrate", "export", "--intent=drill", "--passphrase-file", str(link)], tmp)
+            linked = run_public(
+                ["migrate", "export", "--intent=drill", *missing_backup(tmp), "--passphrase-file", str(link)], tmp,
+            )
             self.assertEqual(linked.returncode, 2)
             self.assertIn("PASSPHRASE_FILE_PERMISSIONS", combined(linked))
             directory = Path(tmp) / "dir-secret"
@@ -351,7 +366,7 @@ class D72PassphraseTests(unittest.TestCase):
                 os.close(write_fd)
                 write_fd = None
                 proc = run_public(
-                    ["migrate", "export", "--intent=drill", "--passphrase-fd", str(read_fd)],
+                    ["migrate", "export", "--intent=drill", *missing_backup(tmp), "--passphrase-fd", str(read_fd)],
                     tmp,
                     pass_fds=(read_fd,),
                 )
@@ -360,8 +375,10 @@ class D72PassphraseTests(unittest.TestCase):
                     os.close(write_fd)
                 os.close(read_fd)
             text = combined(proc)
-            self.assertEqual(proc.returncode, 78)
-            self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", text)
+            self.assertEqual(proc.returncode, 2, text)
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", text)
+            self.assertNotIn("PASSPHRASE_", text)
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", text)
             self.assertNotIn(SECRET, text)
             self.assertNotIn("--passphrase-fd", text)
             adapter = subprocess.run(
@@ -544,7 +561,8 @@ class D72PassphraseTests(unittest.TestCase):
                 os.close(write_fd)
                 write_fd = None
                 proc = subprocess.run(
-                    [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", "--passphrase-fd", str(read_fd)],
+                    [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", *missing_backup(root),
+                     "--passphrase-fd", str(read_fd)],
                     cwd=str(_ROOT), env=env, capture_output=True, text=True, check=False,
                     pass_fds=(read_fd,), timeout=30,
                 )
@@ -552,8 +570,9 @@ class D72PassphraseTests(unittest.TestCase):
                 if write_fd is not None:
                     os.close(write_fd)
                 os.close(read_fd)
-            self.assertEqual(proc.returncode, 78)
-            self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(proc))
+            self.assertEqual(proc.returncode, 2, combined(proc))
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", combined(proc))
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(proc))
             recorded = log.read_text(encoding="utf-8")
             self.assertTrue(recorded)
             self.assertNotIn("--passphrase-fd", recorded)
@@ -562,23 +581,27 @@ class D72PassphraseTests(unittest.TestCase):
             fd = os.open(str(secret_path), os.O_RDONLY)
             try:
                 inline = subprocess.run(
-                    [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", "--passphrase-fd=%d" % fd],
+                    [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", *missing_backup(root),
+                     "--passphrase-fd=%d" % fd],
                     cwd=str(_ROOT), env=env, capture_output=True, text=True, check=False,
                     pass_fds=(fd,), timeout=30,
                 )
             finally:
                 os.close(fd)
-            self.assertEqual(inline.returncode, 78)
+            self.assertEqual(inline.returncode, 2, combined(inline))
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", combined(inline))
             recorded = log.read_text(encoding="utf-8")
             self.assertTrue(recorded)
             self.assertNotIn("--passphrase-fd", recorded)
             self.assertNotIn(SECRET, recorded)
             log.write_text("", encoding="utf-8")
             by_file = subprocess.run(
-                [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", "--passphrase-file", str(secret_path)],
+                [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", *missing_backup(root),
+                 "--passphrase-file", str(secret_path)],
                 cwd=str(_ROOT), env=env, capture_output=True, text=True, check=False, timeout=30,
             )
-            self.assertEqual(by_file.returncode, 78)
+            self.assertEqual(by_file.returncode, 2, combined(by_file))
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", combined(by_file))
             recorded = log.read_text(encoding="utf-8")
             self.assertTrue(recorded)
             self.assertNotIn("--passphrase-file", recorded)
@@ -599,7 +622,8 @@ class D72PassphraseTests(unittest.TestCase):
             self.assertNotIn(SECRET, recorded)
             self.assertNotIn(SECRET, combined(early))
             malformed = subprocess.run(
-                [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", "--passphrase-fd", SECRET],
+                [str(SCRIPT), "--non-interactive", "migrate", "export", "--intent=drill", *missing_backup(root),
+                 "--passphrase-fd", SECRET],
                 cwd=str(_ROOT), env=env, capture_output=True, text=True, check=False, timeout=30,
             )
             self.assertEqual(malformed.returncode, 2)
@@ -613,40 +637,55 @@ class D72PassphraseTests(unittest.TestCase):
             self.assertNotIn(SECRET, combined(leaked))
             self.assertIn("UNKNOWN_ARGUMENT", combined(leaked))
 
-    def test_dl72_export_gates_stay_closed_until_dl114(self):
+    def test_dl72_export_gates_are_open_post_127(self):
         err_drill = io.StringIO()
         err_cutover = io.StringIO()
-        drill_code = mg.migrate_cli(["export", "--intent=drill"], out=io.StringIO(), err=err_drill)
-        cutover_code = mg.migrate_cli(["export", "--intent=cutover"], out=io.StringIO(), err=err_cutover)
+        out = io.StringIO()
+        drill_code = mg.migrate_cli(["export", "--intent=drill"], out=out, err=err_drill)
+        cutover_code = mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err_cutover)
         self.assertEqual(drill_code, 2)
         self.assertEqual(cutover_code, 2)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err_drill.getvalue())
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err_cutover.getvalue())
+        self.assertEqual(json.loads(err_drill.getvalue())["error"]["code"], "DRILL_CONSISTENT_SOURCE_REQUIRED")
+        self.assertEqual(json.loads(err_cutover.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+        self.assertNotIn("NOT_YET_ENABLED", err_drill.getvalue() + err_cutover.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_DRILL_EXPORT_CLI_OPEN", False):
+            closed = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], out=out, err=closed), 2)
+            self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_EXPORT_NOT_YET_ENABLED")
+        with mock.patch.object(mg, "MIGRATE_CUTOVER_EXPORT_CLI_OPEN", False):
+            closed = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=closed), 2)
+            self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             os.chmod(tmp, 0o700)
             drill = run_public(["migrate", "export", "--intent=drill"], tmp)
             cutover = run_public(["migrate", "export", "--intent=cutover"], tmp)
-            self.assertEqual(drill.returncode, 78)
-            self.assertEqual(cutover.returncode, 78)
-            self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(drill))
-            self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", combined(cutover))
+            self.assertEqual(drill.returncode, 2, combined(drill))
+            self.assertEqual(cutover.returncode, 2, combined(cutover))
+            self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", combined(drill))
+            self.assertIn("CUTOVER_BUNDLE_REQUIRED", combined(cutover))
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(drill))
+            self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", combined(cutover))
             siblings = (
-                (["migrate", "import", "--intent=drill"], "MIGRATE_DRILL_NOT_YET_ENABLED", 78),
-                (["migrate", "import", "--intent=cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED", 78),
-                (["migrate", "drill-cleanup"], "MIGRATE_DRILL_NOT_YET_ENABLED", 78),
-                (["migrate", "prepare-target"], "MIGRATE_TARGET_NOT_YET_ENABLED", 78),
-                (["migrate", "revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", 78),
-                (["migrate", "authorize-cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED", 78),
+                (["migrate", "import", "--intent=drill"], "DRILL_ARCHIVE_REQUIRED", 2),
+                (["migrate", "import", "--intent=cutover"], "CUTOVER_BUNDLE_REQUIRED", 2),
+                (["migrate", "drill-cleanup"], '"scanned": 0', 0),
+                (["migrate", "prepare-target"], "SOURCE_GRANT_KEY_REQUIRED", 2),
+                (["migrate", "revoke-cutover"], "REVOKE_TARGET_REQUIRED", 2),
+                (["migrate", "authorize-cutover"], "CUTOVER_GRANT_REQUIRED", 2),
                 (["migrate", "unfreeze"], "MIGRATE_DRIVERS_REQUIRED", 2),
-                (["migrate", "unfreeze", "--revoke-receipt", "receipt.json"], "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", 78),
+                (["migrate", "unfreeze", "--revoke-receipt", "receipt.json"], "REVOKE_RECEIPT_REQUIRED", 2),
                 (["restore", "--confirm-destroy"], "RESTORE_ARCHIVE_MISSING", 2),
                 (["update", "--check"], "UPDATE_CHECK_READONLY", 0),
                 (["update"], "UPDATE_PRECHECK_FAILED", 2),
             )
             for args, code, expected_rc in siblings:
                 proc = run_public(args, tmp)
-                self.assertEqual(proc.returncode, expected_rc, args)
+                self.assertEqual(proc.returncode, expected_rc, (args, combined(proc)))
                 self.assertIn(code, combined(proc), args)
+                self.assertNotIn("NOT_YET_ENABLED", combined(proc), args)
+                self.assertNotIn("UNKNOWN_SUBCOMMAND", combined(proc), args)
             unrelated = run_public(["update", "--check", "--passphrase-file", "loose"], tmp)
             self.assertEqual(unrelated.returncode, 2)
             self.assertIn("UNKNOWN_ARGUMENT", combined(unrelated))
@@ -670,11 +709,22 @@ class D72PassphraseTests(unittest.TestCase):
                 stdout=io.StringIO(),
                 stderr=err,
             )
+            self.assertEqual(rc, 2)
+            self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", err.getvalue())
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+            admitted = ["migrate", "export", "--intent=drill", *missing_backup(tmp)]
+            err = io.StringIO()
+            rc = app.cli_main(admitted, stdout=io.StringIO(), stderr=err)
+            self.assertEqual(rc, 2)
+            self.assertIn("EXPORT_OUTPUT_REQUIRED", err.getvalue())
+            err = io.StringIO()
+            rc = app.cli_main(admitted, unlocked=(), stdout=io.StringIO(), stderr=err)
             self.assertEqual(rc, 78)
             self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
-            self.assertNotIn(114, app.DELIVERED_CLOSURES)
+            self.assertIn(114, app.DELIVERED_CLOSURES)
             self.assertIn(136, app.DELIVERED_CLOSURES)
             self.assertIn(93, app.DELIVERED_CLOSURES)
+            self.assertFalse((Path(tmp) / "absent-backup.tar.gz").exists())
 
     def test_dl72_parser_rejects_malformed_and_unrelated_flags(self):
         cases = (

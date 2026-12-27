@@ -468,14 +468,16 @@ class UnfreezeDropinAndPosixTests(TempRootMixin, unittest.TestCase):
     def test_dl92_dropin_phase_advances_through_five_persisted_states(self):
         fixture = self.fixture()
         phases = []
-        original = mg.mf.sync_manifest_durable
+        # The freeze journal is persisted by `_sync_freeze_state_durable` (the
+        # pending-marker protocol), not by the deployment-manifest writer.
+        original = mg._sync_freeze_state_durable
 
         def recording(path, document, **kwargs):
             phase = (document.get("systemd") or {}).get("dropin_unfreeze_phase")
             phases.append((phase, fixture["dropin"].exists()))
             return original(path, document, **kwargs)
 
-        with mock.patch.object(mg.mf, "sync_manifest_durable", recording):
+        with mock.patch.object(mg, "_sync_freeze_state_durable", recording):
             result = self.run_cleanup(fixture)
         self.assertEqual([item[0] for item in phases], ["unlinking", "unlinked", "dir_synced", "reloaded"])
         self.assertTrue(phases[0][1])
@@ -633,7 +635,7 @@ class UnfreezeDropinAndPosixTests(TempRootMixin, unittest.TestCase):
         def fail_once(path, document, **kwargs):
             raise OSError("write failed")
 
-        with mock.patch.object(mg.mf, "sync_manifest_durable", fail_once):
+        with mock.patch.object(mg, "_sync_freeze_state_durable", fail_once):
             with self.assertRaises(OSError):
                 self.run_cleanup(fixture)
         self.assertTrue(fixture["dropin"].is_file())
@@ -809,126 +811,210 @@ class UnfreezeDropinAndPosixTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.lstat(payload).st_mode), sealed)
         self.assertTrue(frozen.exists())
 
-
-class DropinResidueTests(unittest.TestCase):
-    """DL-145: parent fsync refusal and zero drop-in residue."""
-
-    fixture = UnfreezeDropinAndPosixTests.fixture
-    document = UnfreezeDropinAndPosixTests.document
-    run_cleanup = UnfreezeDropinAndPosixTests.run_cleanup
-
-    def test_dl145_parent_fsync_failure_refuses_storage_fence_unprovable(self):
+    def test_dl92_pending_journal_sync_blocks_unlink_until_durable(self):
         fixture = self.fixture()
 
-        def failing_fsync(directory):
-            raise OSError("fsync refused")
+        def failing(directory):
+            raise OSError("dir sync failed")
 
-        with self.assertRaises(mg.MigrateError) as ctx:
-            self.run_cleanup(fixture, fsync_dir=failing_fsync)
-        self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
-        persisted = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
-        self.assertEqual(persisted["systemd"]["dropin_unfreeze_phase"], "unlinking")
-        self.assertFalse(persisted["systemd"].get("dropin_dir_fsynced"))
-        self.assertFalse(fixture["host"].argvs())
-
-    def test_dl145_upper_directory_fsync_failure_stays_unlinked(self):
-        fixture = self.fixture()
-
-        def failing_upper(directory):
-            if str(directory) == str(fixture["systemd_dir"]):
-                raise OSError("upper fsync refused")
-
-        with self.assertRaises(mg.MigrateError) as ctx:
-            self.run_cleanup(fixture, fsync_dir=failing_upper)
-        self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
-        persisted = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
-        self.assertEqual(persisted["systemd"]["dropin_unfreeze_phase"], "unlinked")
-        self.assertFalse(fixture["host"].argvs())
-        residue = mg.dropin_residue(
-            persisted, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-            dropin_paths_on_host=[], dropin_dir_created_by_mega2=True, unit_name="srv-data.mount",
-        )
-        self.assertEqual(residue["unfsynced"], 1)
+        with self.assertRaises(mg.MigrateError) as first:
+            self.run_cleanup(fixture, dir_sync=failing)
+        self.assertEqual(first.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertTrue(fixture["dropin"].is_file())
+        with self.assertRaises(mg.MigrateError) as second:
+            self.run_cleanup(fixture, dir_sync=failing)
+        self.assertEqual(second.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertTrue(fixture["dropin"].is_file())
         result = self.run_cleanup(fixture)
-        self.assertEqual(result["phase"], "reloaded")
-        self.assertEqual(mg.dropin_residue_total(result["residue"]), 0)
-
-    def test_dl145_dropin_removal_leaves_zero_residue(self):
-        fixture = self.fixture()
-        synced = []
-        result = self.run_cleanup(fixture, fsync_dir=lambda directory: synced.append(str(directory)))
         self.assertEqual(result["phase"], "reloaded")
         self.assertFalse(fixture["dropin"].exists())
-        self.assertFalse(fixture["dropin_dir"].exists())
-        self.assertEqual(synced, [str(fixture["dropin_dir"]), str(fixture["systemd_dir"])])
-        self.assertEqual(mg.dropin_residue_total(result["residue"]), 0)
-        self.assertEqual(result["residue"], {"empty_dir": 0, "unfsynced": 0, "unreloaded": 0, "dropin_paths_left": 0})
-        persisted = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
-        self.assertTrue(persisted["systemd"]["dropin_dir_fsynced"])
-        self.assertTrue(persisted["systemd"]["systemd_dir_fsynced"])
-        reloads = [line for line in fixture["host"].argvs() if line == "systemctl daemon-reload"]
-        self.assertEqual(len(reloads), 1)
 
-    def test_dl145_retained_directories_are_not_empty_residue(self):
-        fixture = self.fixture(created_by_mega2=False)
-        result = self.run_cleanup(fixture)
-        self.assertEqual(result["phase"], "reloaded")
-        self.assertTrue(fixture["dropin_dir"].is_dir())
-        self.assertEqual(result["residue"]["empty_dir"], 0)
+    def test_dl92_unseen_unit_starts_frozen_and_reloaded_refuses_a_reappearing_rule(self):
         fixture = self.fixture()
-        (fixture["dropin_dir"] / "10-admin.conf").write_text("[Mount]\n", encoding="utf-8")
-        result = self.run_cleanup(fixture)
-        self.assertEqual(result["phase"], "reloaded")
-        self.assertTrue((fixture["dropin_dir"] / "10-admin.conf").is_file())
-        self.assertEqual(result["residue"]["empty_dir"], 0)
-        absent = self.fixture(written_by_mega2=False)
-        absent["dropin"].unlink()
-        result = self.run_cleanup(absent)
-        self.assertEqual(result["phase"], "reloaded")
-        self.assertEqual(mg.dropin_residue_total(result["residue"]), 0)
-
-    def test_dl145_each_residue_counter_can_refuse(self):
-        fixture = self.fixture()
-        self.run_cleanup(fixture)
-        document = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
-        fixture["dropin_dir"].mkdir()
-        residue = mg.dropin_residue(
-            document, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-            dropin_paths_on_host=[], dropin_dir_created_by_mega2=True, unit_name="srv-data.mount",
+        recorded = fixture["document"]["systemd"]["frozen_unit_sha256"]
+        fixture["document"]["systemd"] = {}
+        mg.write_pre_freeze_state(fixture["authority"], fixture["document"])
+        first = mg.cleanup_freeze_dropin(
+            str(fixture["authority"]),
+            fixture["document"],
+            dropin_path=str(fixture["dropin"]),
+            dropin_dir=str(fixture["dropin_dir"]),
+            frozen_unit_sha256=recorded,
+            dropin_written_by_mega2=True,
+            dropin_dir_created_by_mega2=True,
+            systemd_dir=str(fixture["systemd_dir"]),
+            host=fixture["host"],
+            unit_name="srv-data.mount",
         )
-        self.assertEqual(residue["empty_dir"], 1)
-        document["systemd"]["dropin_units"]["srv-data.mount\n%s" % fixture["dropin"]]["systemd_dir_fsynced"] = False
-        residue = mg.dropin_residue(
-            document, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-            dropin_paths_on_host=[], dropin_dir_created_by_mega2=False, unit_name="srv-data.mount",
+        self.assertEqual(first["phase"], "reloaded")
+        second_dir = fixture["systemd_dir"] / "srv-rustfs.mount.d"
+        second_dir.mkdir()
+        second_dropin = second_dir / "99-mega2-freeze.conf"
+        second_dropin.write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
+        second = mg.cleanup_freeze_dropin(
+            str(fixture["authority"]),
+            fixture["document"],
+            dropin_path=str(second_dropin),
+            dropin_dir=str(second_dir),
+            frozen_unit_sha256=mg.file_digest(second_dropin),
+            dropin_written_by_mega2=True,
+            dropin_dir_created_by_mega2=True,
+            systemd_dir=str(fixture["systemd_dir"]),
+            host=fixture["host"],
+            unit_name="srv-rustfs.mount",
         )
-        self.assertEqual(residue["unfsynced"], 1)
-        document["systemd"]["dropin_units"]["srv-data.mount\n%s" % fixture["dropin"]]["dropin_unfreeze_phase"] = "dir_synced"
-        residue = mg.dropin_residue(
-            document, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-            dropin_paths_on_host=[], dropin_dir_created_by_mega2=False, unit_name="srv-data.mount",
-        )
-        self.assertEqual(residue["unreloaded"], 1)
+        self.assertEqual(second["phase"], "reloaded")
+        self.assertFalse(second_dropin.exists())
+        fixture["dropin_dir"].mkdir(parents=True, exist_ok=True)
+        fixture["dropin"].write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.assert_dropin_residue_clear(
-                document, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-                dropin_paths_on_host=[str(fixture["dropin"])],
-                dropin_dir_created_by_mega2=False, unit_name="srv-data.mount",
+            mg.cleanup_freeze_dropin(
+                str(fixture["authority"]),
+                fixture["document"],
+                dropin_path=str(fixture["dropin"]),
+                dropin_dir=str(fixture["dropin_dir"]),
+                frozen_unit_sha256=recorded,
+                dropin_written_by_mega2=True,
+                dropin_dir_created_by_mega2=True,
+                systemd_dir=str(fixture["systemd_dir"]),
+                host=fixture["host"],
+                unit_name="srv-data.mount",
             )
         self.assertEqual(ctx.exception.code, "UNIT_DROPIN_CONFLICT")
-        with self.assertRaises(mg.MigrateError) as ctx:
-            mg.dropin_residue(
-                document, str(fixture["dropin"]), str(fixture["dropin_dir"]),
-                dropin_paths_on_host=None,
-            )
-        self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertTrue(fixture["dropin"].is_file())
 
-    def test_dl145_failed_or_listed_dropin_paths_refuse(self):
+    def test_dl92_caller_sha_cannot_replace_the_durable_freeze_digest(self):
         fixture = self.fixture()
-        fixture["host"] = FakeHost(answers=[
+        recorded = fixture["document"]["systemd"]["frozen_unit_sha256"]
+        fixture["dropin"].write_text("[Mount]\nOptions=rw\n", encoding="utf-8")
+        changed = mg.file_digest(fixture["dropin"])
+        self.assertNotEqual(recorded, changed)
+        with self.assertRaises(mg.MigrateError) as ctx:
+            self.run_cleanup(fixture, frozen_unit_sha256=changed)
+        self.assertEqual(ctx.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertTrue(fixture["dropin"].is_file())
+        disk = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
+        self.assertEqual(disk["systemd"]["frozen_unit_sha256"], recorded)
+
+    def test_dl92_group_driver_resumes_a_partial_reverse_rename(self):
+        fixture = self.fixture()
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        mount = Path(holder.name)
+        frozen = mount / ".mega2-frozen-tx-1-data"
+        frozen.mkdir()
+        payload = frozen / "file.txt"
+        payload.write_text("payload\n", encoding="utf-8")
+        os.chmod(payload, 0o600)
+        second = mount / ".mega2-frozen-tx-1-rustfs"
+        second.mkdir()
+        (second / "blob").write_text("blob\n", encoding="utf-8")
+        modes = {
+            str(frozen): mg.capture_tree_modes(frozen),
+            str(second): mg.capture_tree_modes(second),
+        }
+        mg.seal_frozen_groups([{"frozen": str(frozen)}, {"frozen": str(second)}])
+        os.rename(second, mount / "rustfs")
+        host = FakeHost(answers=[
+            ("systemctl show -p DropInPaths", (0, "DropInPaths=\n", "")),
             ("systemctl daemon-reload", (0, "", "")),
-            ("systemctl show -p DropInPaths", (1, "", "Failed to connect to bus")),
+            ("remount,rw", (0, "", "")),
         ])
+        steps = mg.restore_unfrozen_mount_group(
+            str(fixture["authority"]),
+            fixture["document"],
+            {
+                "mount_point": str(mount),
+                "dropin_path": str(fixture["dropin"]),
+                "dropin_dir": str(fixture["dropin_dir"]),
+                "frozen_unit_sha256": fixture["document"]["systemd"]["frozen_unit_sha256"],
+                "dropin_dir_created_by_mega2": True,
+                "systemd_dir": str(fixture["systemd_dir"]),
+                "unit_name": "srv-data.mount",
+                "modes": modes,
+                "renamed": [
+                    {"src": str(mount / "data"), "frozen": str(frozen)},
+                    {"src": str(mount / "rustfs"), "frozen": str(second)},
+                ],
+            },
+            host=host,
+            statvfs=lambda path: VfsFlag(0),
+        )
+        self.assertEqual(steps["dropin"]["phase"], "reloaded")
+        self.assertFalse(steps["remount"]["st_rdonly"])
+        self.assertTrue((mount / "data" / "file.txt").is_file())
+        self.assertTrue((mount / "rustfs" / "blob").is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(mount / "data" / "file.txt").st_mode), 0o600)
+        self.assertFalse(frozen.exists())
+        self.assertFalse(second.exists())
+
+    def test_dl92_group_driver_success_path_restores_modes_and_renames(self):
+        fixture = self.fixture()
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        mount = Path(holder.name)
+        frozen = mount / ".mega2-frozen-tx-1-data"
+        frozen.mkdir()
+        payload = frozen / "file.txt"
+        payload.write_text("payload\n", encoding="utf-8")
+        os.chmod(payload, 0o640)
+        modes = mg.capture_tree_modes(frozen)
+        mg.seal_frozen_groups([{"frozen": str(frozen)}])
+        host = FakeHost(answers=[
+            ("systemctl show -p DropInPaths", (0, "DropInPaths=\n", "")),
+            ("systemctl daemon-reload", (0, "", "")),
+            ("remount,rw", (0, "", "")),
+        ])
+        steps = mg.restore_unfrozen_mount_group(
+            str(fixture["authority"]),
+            fixture["document"],
+            {
+                "mount_point": str(mount),
+                "dropin_path": str(fixture["dropin"]),
+                "dropin_dir": str(fixture["dropin_dir"]),
+                "frozen_unit_sha256": fixture["document"]["systemd"]["frozen_unit_sha256"],
+                "dropin_dir_created_by_mega2": True,
+                "systemd_dir": str(fixture["systemd_dir"]),
+                "unit_name": "srv-data.mount",
+                "modes": {str(frozen): modes},
+                "renamed": [{"src": str(mount / "data"), "frozen": str(frozen)}],
+            },
+            host=host,
+            statvfs=lambda path: VfsFlag(0),
+        )
+        self.assertEqual(steps["dropin"]["phase"], "reloaded")
+        self.assertFalse(fixture["dropin"].exists())
+        self.assertTrue((mount / "data" / "file.txt").is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(mount / "data" / "file.txt").st_mode), 0o640)
+        self.assertFalse(frozen.exists())
+        self.assertEqual(steps["rename"]["restored"][0]["src"], str(mount / "data"))
+
+    def test_dl92_parent_fsync_follows_unlink_and_reloads_disk_state(self):
+        fixture = self.fixture()
+        order = []
+        real_unlink = os.unlink
+
+        def tracking_unlink(path):
+            order.append(("unlink", fixture["dropin"].exists()))
+            return real_unlink(path)
+
+        def tracking_fsync(directory):
+            order.append(("fsync", str(directory), fixture["dropin"].exists()))
+
+        fixture["document"]["systemd"]["dropin_unfreeze_phase"] = "reloaded"
+        with mock.patch.object(mg.os, "unlink", side_effect=tracking_unlink):
+            result = self.run_cleanup(fixture, fsync_dir=tracking_fsync)
+        self.assertEqual(result["phase"], "reloaded")
+        self.assertFalse(fixture["dropin"].exists())
+        self.assertEqual(order[0][0], "unlink")
+        self.assertTrue(order[0][1])
+        parent_syncs = [item for item in order if item[0] == "fsync" and item[1] == str(fixture["dropin_dir"])]
+        self.assertTrue(parent_syncs)
+        self.assertFalse(parent_syncs[0][2])
+
+    def test_dl92_daemon_reload_failure_and_listed_dropin_paths_refuse(self):
+        fixture = self.fixture()
+        fixture["host"] = FakeHost(answers=[("systemctl daemon-reload", (1, "", "reload failed"))])
         with self.assertRaises(mg.MigrateError) as ctx:
             self.run_cleanup(fixture)
         self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
@@ -939,11 +1025,30 @@ class DropinResidueTests(unittest.TestCase):
             ("systemctl daemon-reload", (0, "", "")),
             ("systemctl show -p DropInPaths", (0, "DropInPaths=%s\n" % fixture["dropin"], "")),
         ])
-        with self.assertRaises(mg.MigrateError) as ctx:
+        with self.assertRaises(mg.MigrateError) as listed:
             self.run_cleanup(fixture)
-        self.assertEqual(ctx.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertEqual(listed.exception.code, "UNIT_DROPIN_CONFLICT")
         disk = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
         self.assertEqual(disk["systemd"]["dropin_unfreeze_phase"], "dir_synced")
+
+    def test_dl92_canonical_sibling_owner_marker_survives_reverse_rename(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        mount = Path(holder.name) / "mp"
+        mount.mkdir()
+        frozen = mount / ".mega2-frozen-tx-1-data"
+        frozen.mkdir()
+        marker = mount / ".mega2-owner-mega2-abcd.json"
+        marker.write_text("owner\n", encoding="utf-8")
+        result = mg.restore_frozen_renames([{
+            "src": str(mount / "data"),
+            "frozen": str(frozen),
+            "owner_markers": [".mega2-owner-mega2-abcd.json"],
+        }])
+        self.assertTrue((mount / "data").is_dir())
+        self.assertTrue(marker.is_file())
+        self.assertEqual(result["restored"][0]["owner_markers"], [".mega2-owner-mega2-abcd.json"])
+        self.assertEqual(marker.read_text(encoding="utf-8"), "owner\n")
 
 
 class DropinResidueTests(unittest.TestCase):
@@ -1178,80 +1283,68 @@ class DropinResidueTests(unittest.TestCase):
 
 
 class MigrateCliEntryTests(unittest.TestCase):
-    """GC-06: migrate helpers are reached from the real installer CLI."""
+    """GC-06: migrate helpers are reached from the real installer CLI (post-127: every gate open)."""
+
+    def _bundle(self, *argv):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        return subprocess.run(
+            [str(script), *argv], capture_output=True, text=True, check=False,
+        )
+
+    def _assert_open_export(self):
+        proc = self._bundle("migrate", "export", "--intent=cutover")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        drill = self._bundle("--non-interactive", "migrate", "export", "--intent=drill")
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", drill.stderr)
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], err=err), 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", err.getvalue())
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], err=err), 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", err.getvalue())
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        # The closed-refusal mapping is still reachable by explicit gate injection.
+        err = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_CUTOVER_EXPORT_CLI_OPEN", False):
+            self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], err=err), 2)
+        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_DRILL_EXPORT_CLI_OPEN", False):
+            self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], err=err), 2)
+        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        self.assertNotIn("DRILL_CONSISTENT_SOURCE_REQUIRED", err.getvalue())
+
+    def _assert_open_unfreeze(self):
+        proc = self._bundle("migrate", "unfreeze")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["unfreeze"], err=err), 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", err.getvalue())
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
+            self.assertEqual(mg.migrate_cli(["unfreeze"], err=err), 2)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", err.getvalue())
+        self.assertNotIn("MIGRATE_DRIVERS_REQUIRED", err.getvalue())
 
     def test_dl92_deploy_local_migrate_export_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
-        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
-        drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self._assert_open_export()
 
     def test_dl92_deploy_local_migrate_unfreeze_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "unfreeze"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
-        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        self._assert_open_unfreeze()
 
     def test_dl145_deploy_local_migrate_export_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
-        drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self._assert_open_export()
 
     def test_dl145_deploy_local_migrate_unfreeze_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "unfreeze"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
-        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
-
-    def test_dl145_deploy_local_migrate_export_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
-        drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
-
-    def test_dl145_deploy_local_migrate_unfreeze_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "unfreeze"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
-        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        self._assert_open_unfreeze()

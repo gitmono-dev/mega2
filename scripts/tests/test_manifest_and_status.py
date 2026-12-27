@@ -91,6 +91,8 @@ class FakeDocker:
             return 1, "", self.daemon_error
         if not args:
             return 1, "", "no args"
+        if args == ("version", "--format", "{{.Server.Version}}"):
+            return 0, "24.0.0", ""
         head = args[0]
         if head == "inspect":
             typed = len(args) >= 4 and args[1] == "--type" and args[2] == "container"
@@ -291,7 +293,8 @@ class ManifestAuthorityTests(unittest.TestCase):
         seen = []
 
         def fsync_parent(parent):
-            seen.append((str(parent), path.read_text(encoding="utf-8")))
+            if path.is_file():
+                seen.append((str(parent), path.read_text(encoding="utf-8")))
 
         written = manifest.sync_manifest_durable(path, doc, fsync_parent=fsync_parent, now="2026-01-01T00:00:01Z")
         self.assertEqual(written["schema_version"], 1)
@@ -311,6 +314,8 @@ class ManifestAuthorityTests(unittest.TestCase):
         attempts = {"count": 0}
 
         def failing_fsync(parent):
+            if not path.is_file():
+                return manifest.fsync_dir(parent)
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise OSError("directory fsync failed")
@@ -2638,6 +2643,8 @@ manifest.sync_manifest_durable(path, doc)
         doc = manifest.new_manifest("dep-1", "alpha", str(self.root))
 
         def fail_parent(parent):
+            if not path.is_file():
+                return manifest.fsync_dir(parent)
             raise OSError("sync failed")
 
         with self.assertRaises(manifest.AuthorityError) as caught:

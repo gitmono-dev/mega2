@@ -456,7 +456,10 @@ class EventBus:
         self.stdout = sys.stdout if stdout is None else stdout
         self.stderr = sys.stderr if stderr is None else stderr
         self.human_lines = []
-        for secret in list(secrets) + list(secrets_mgr.runtime_secrets()):
+        # A one-shot iterable (a generator) must feed both the refusal check
+        # and the redactor, so it is materialized exactly once.
+        secrets = list(secrets)
+        for secret in secrets + list(secrets_mgr.runtime_secrets()):
             refuse_unprotectable_secret(secret)
         self.redactor = secrets_mgr.StreamingRedactor(secrets)
         self._failed = False
@@ -824,7 +827,7 @@ def _events_requested(argv):
     skip = False
     value_opts = {
         "--config", "--set", "--unset", "--secret-file", "--secret-fd", "--mode",
-        "--project", "--deploy-dir",
+        "--project", "--deploy-dir", "-p",
     }
     for arg in argv:
         if skip:
@@ -853,15 +856,64 @@ def _events_requested(argv):
 
 
 def _validate_secret_key(spec):
-    key, sep, raw_path = spec.partition("=")
-    if not sep or not key or not raw_path:
-        raise CliUsageError("SECRET_FILE_FORMAT", "the secret file was refused")
-    canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
-    if canonical not in schema.OPTIONS:
-        raise CliUsageError("UNKNOWN_OPTION", "The option is not declared.")
-    if not schema.OPTIONS[canonical].get("secret"):
-        raise CliUsageError("NOT_A_SECRET_OPTION", "Secret input requires a secret option.")
-    return canonical, raw_path
+    """Validate a `key=path` reference with the installer's own rule.
+
+    The fault preflight must refuse a malformed reference with the same code
+    and key the installer reports, before any docker probe or log directory.
+    """
+    return config_loader._secret_key(spec)
+
+
+def _read_secret_assignment(spec, env=None):
+    """Read a `key=path` secret used only to redact watch output.
+
+    The key and file go through the installer's own checks (declared
+    `secret=True` key, no symlink, current-user-owned `0600` regular file,
+    size cap, one UTF-8 line). The body is not coerced to the option's value
+    type: a watch only masks it, so a DSN-shaped key never rejects the
+    canary it must hide. Returns `(key, body)`.
+    """
+    key, reference = _validate_secret_key(spec)
+    target = schema._assert_no_symlink_path(reference, environ=env)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise schema.ConfigError("SECRET_FILE_OPEN_FAILED", "Secret file could not be opened safely.", key) from exc
+    try:
+        info = os.fstat(fd)
+        config_loader._check_regular_file(info, key)
+        limit = config_loader.MAX_SECRET_BYTES
+        if info.st_size > limit:
+            raise schema.ConfigError("SECRET_TOO_LARGE", "Secret input exceeds 64 KiB.", key)
+        chunks = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > limit:
+        raise schema.ConfigError("SECRET_TOO_LARGE", "Secret input exceeds 64 KiB.", key)
+    if data.endswith(b"\n"):
+        data = data[:-1]
+        if data.endswith(b"\r"):
+            data = data[:-1]
+    try:
+        body = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise schema.ConfigError("INVALID_SECRET_ENCODING", "Secret input must be UTF-8 on one line.", key) from exc
+    if not body or any(
+        ord(ch) < 32 or ord(ch) == 127 or (0x80 <= ord(ch) <= 0x9F) or ch in ("\u2028", "\u2029")
+        for ch in body
+    ):
+        raise schema.ConfigError("INVALID_SECRET_ENCODING", "Secret input must be nonempty UTF-8 on one line.", key)
+    refuse_unprotectable_secret(body, key)
+    return key, body
 
 
 def _docker_version():
@@ -982,6 +1034,11 @@ def run_cli(argv, env=None):
         try:
             for spec in parsed["secret_files"]:
                 _validate_secret_key(spec)
+            # The mode is validated before the docker probe, as the installer does.
+            config_loader.validate_non_interactive_mode(parsed["values"].get("--mode"))
+        except schema.ConfigError as exc:
+            _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+            return 2
         except CliUsageError as exc:
             _structured_error(exc.code, exc.message)
             return 2
@@ -989,8 +1046,6 @@ def run_cli(argv, env=None):
         if probe.returncode == 0:
             return 0
         try:
-            mode = parsed["values"].get("--mode")
-            config_loader.validate_non_interactive_mode(mode)
             loaded = _load_secret_specs(parsed["secret_files"], env)
             log_dir = _resolve_log_target(parsed, env)
         except schema.ConfigError as exc:

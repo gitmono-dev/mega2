@@ -2,6 +2,24 @@
 # Interactive installer for the mega2 and MegaUI compose stacks.
 # Bash 3.2 compatible (macOS /bin/bash). Supports downloading official Compose files
 # on demand (including `curl -fsSL ... | bash`) or using a local Compose file.
+# Bash reads a pipe one byte at a time. For piped configuration exports,
+# buffer the remaining script in an unlinked file, preserving inherited secret
+# descriptors and bash -s semantics without passing the payload through argv.
+if [[ -z "${BASH_SOURCE[0]:-}" && -p /dev/stdin && "$-" == *s* && -d "${TMPDIR:-/tmp}" ]] && command -v python3 >/dev/null 2>&1; then
+  for dl_arg in "$@"; do
+    if [[ "$dl_arg" == --print-config ]]; then
+      exec python3 -I -B -c '
+import os, shutil, sys, tempfile
+with tempfile.TemporaryFile(dir=sys.argv[2]) as script:
+    shutil.copyfileobj(sys.stdin.buffer, script)
+    script.seek(0)
+    os.dup2(script.fileno(), 0)
+    os.execv(sys.argv[1], [sys.argv[1], "-s", "--", *sys.argv[3:]])
+' "$BASH" "${TMPDIR:-/tmp}" "$@"
+    fi
+  done
+  unset dl_arg
+fi
 set -euo pipefail
 
 
@@ -24,6 +42,7 @@ TUI_FD=2
 TUI_RICH=0
 TUI_COLOR=0
 TUI_TICK=1
+TUI_PACE_FILE=""
 TUI_LAST_LINES=0
 TUI_LOG=""
 TUI_LOG_KEPT=0
@@ -103,6 +122,7 @@ tui_init() {
     T_GREEN=$'\033[32m' T_YELLOW=$'\033[33m' T_RED=$'\033[31m' T_BADGE=$'\033[1;30;46m'
   fi
   # 100 ms pacing keeps real spinner redraws at or below 10 Hz.
+  TUI_TICK=1
   if sleep 0.01 2>/dev/null; then TUI_TICK=0.10; fi
   MEGA2_TUI_MODE=plain
   [[ "$TUI_RICH" != 1 ]] || MEGA2_TUI_MODE=rich
@@ -239,6 +259,23 @@ tui_run() {
   "$@" </dev/null >>"${TUI_LOG:-/dev/null}" 2>&1
 }
 
+tui_pace_cleanup() {
+  if [[ -n "$TUI_PACE_FILE" ]]; then
+    rm -f -- "$TUI_PACE_FILE"
+    TUI_PACE_FILE=""
+  fi
+}
+
+# The parent and spinner draw serially. Share the first-draw marker so
+# switching processes never resets the delay. Without scratch space always wait.
+tui_pace_draw() {
+  if [[ -n "$TUI_PACE_FILE" && ! -s "$TUI_PACE_FILE" ]]; then
+    printf . > "$TUI_PACE_FILE"
+  else
+    sleep "$TUI_TICK"
+  fi
+}
+
 tui_spinner() {
   trap - EXIT INT TERM
   set +e +o pipefail
@@ -260,8 +297,8 @@ tui_spinner() {
       [[ ${#latest} -le $room ]] || latest="${latest:0:$((room - 1))}…"
       line="${line}  ${T_DIM}${latest}${T_RESET}"
     fi
+    tui_pace_draw
     printf '\r\033[K%s' "$line" >&"$TUI_FD"
-    sleep "$TUI_TICK"
     i=$(((i + 1) % 10))
     tick=$((tick + 1))
   done
@@ -275,11 +312,16 @@ tui_task_start() {
   TUI_TASK_OFFSET=$(tui_log_size)
   printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
   if [[ "$TUI_RICH" == 1 ]]; then
+    if [[ -z "$TUI_PACE_FILE" ]]; then
+      TUI_PACE_FILE=$(mktemp "${TMPDIR:-/tmp}/dl-tui-pace.XXXXXXXX" 2>/dev/null) || TUI_PACE_FILE=""
+      if [[ -z "$(trap -p EXIT)" ]]; then trap tui_pace_cleanup EXIT; fi
+    fi
+    tui_pace_draw
     printf '\033[?25l' >&"$TUI_FD"
     tui_spinner "$1" "$TUI_TASK_OFFSET" &
     TUI_SPIN_PID=$!
   else
-    printf '◆  %s …\n' "$1" >&"$TUI_FD"
+    printf '◆  %s …' "$1" | tui_plain_wrap "$(tui_cols)" >&"$TUI_FD"
   fi
 }
 
@@ -288,6 +330,7 @@ tui_stop_spinner() {
   kill "$TUI_SPIN_PID" 2>/dev/null || true
   wait "$TUI_SPIN_PID" 2>/dev/null || true
   TUI_SPIN_PID=""
+  tui_pace_draw
   printf '\r\033[K\033[?25h' >&"$TUI_FD"
 }
 
@@ -305,7 +348,12 @@ tui_task_end() {
   line="${color}${glyph}${T_RESET}  ${TUI_TASK_LABEL}"
   [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
   [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
-  printf '%s\n' "$line" >&"$TUI_FD"
+  if [[ "$TUI_RICH" == 1 ]]; then
+    tui_pace_draw
+    printf '%s\n' "$line" >&"$TUI_FD"
+  else
+    printf '%s' "$line" | tui_plain_wrap "$(tui_cols)" >&"$TUI_FD"
+  fi
   TUI_TASK_LABEL=""
   if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
     local cols room wrapped
@@ -461,6 +509,7 @@ cleanup_tmp() {
   fi
   DL45_PREVIEW_DIR=""
   tui_stop_spinner
+  tui_pace_cleanup
   if [[ "$TUI_RICH" == 1 ]]; then printf '\033[?25h' >&"$TUI_FD"; fi
   if [[ -n "${TEST_SRV_PID:-}" ]]; then
     kill "$TEST_SRV_PID" 2>/dev/null || true
@@ -963,13 +1012,21 @@ run_py() {
     return $?
   fi
   local dl_self="${BASH_SOURCE[0]:-}" rc=0
+  # A buffered bash -s script can use the same verified payload reader.
+  if [[ -z "$dl_self" && "$-" == *s* && -f /dev/stdin ]]; then
+    dl_self=/dev/stdin
+  fi
   if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != */sh_00_base.sh && "$dl_self" != "main" ]]; then
     python3 -I -B -c '
 import hashlib, os, re, sys
 from pathlib import Path
 src, root = sys.argv[1], Path(sys.argv[2])
 try:
-    txt = Path(src).read_text(encoding="utf-8")
+    if src == "/dev/stdin":
+        # Leave the shell parser at its current position.
+        txt = os.pread(0, os.fstat(0).st_size, 0).decode("utf-8")
+    else:
+        txt = Path(src).read_text(encoding="utf-8")
 except (OSError, UnicodeDecodeError):
     sys.exit(97)
 s_mark = "\ndl_write_payload() {\n"
@@ -1747,6 +1804,32 @@ dl45_run_dry() {
   return 0
 }
 
+# `test --dry-run` (handed to sh_40) and `update --dry-run` (run without a
+# preview) never pass through dl45_run_dry. They still must not allocate a
+# runtime inside the real deployment directory, so refuse INSECURE_PREVIEW
+# here before anything is created. Every other precheck outcome is left to the
+# command's own path, so this only adds the containment refusal.
+dl45_lifecycle_dry_containment() {
+  local parent="${TMPDIR:-/tmp}" resolved_parent="" rc=0 err_text=""
+  dl45_has_dry_run "$@" || return 0
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -n "$parent" && -d "$parent" ]]; then
+    if resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+      resolved_parent="${resolved_parent%$'\n'x}"
+    else
+      resolved_parent=""
+    fi
+  fi
+  [[ -n "$resolved_parent" ]] || return 0
+  err_text=$(dl45_canonical_precheck "$resolved_parent" 1 --dry-run 2>&1 >/dev/null) || rc=$?
+  if [[ "$rc" == 2 && "$err_text" == *'"INSECURE_PREVIEW"'* ]]; then
+    printf '%s\n' "$err_text" >&2
+    return 2
+  fi
+  return 0
+}
+
 dl45_prepare_indirect_dry_run() {
   local parent="${TMPDIR:-/tmp}" resolved_parent="" pre_rc=0 v_rc=0
   parent=${parent%/}
@@ -2098,7 +2181,7 @@ dl_sh40_subcommand() {
         ;;
     esac
   done
-  if [[ "$seen" == 0 || "$mode" == "read-only" ]]; then
+  if [[ "$seen" == 0 || "$mode" == "read-only" || "$mode" == "reversible-write" ]]; then
     return 0
   fi
   return 1
@@ -2258,8 +2341,11 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if dl_sh30_subcommand "$@" && dl_sh30_handoff "$@"; then
     exit 0
   fi
-  if dl_sh40_subcommand "$@" && dl_sh40_handoff "$@"; then
-    exit 0
+  if dl_sh40_subcommand "$@"; then
+    dl45_lifecycle_dry_containment "${@:2}" || exit $?
+    if dl_sh40_handoff "$@"; then
+      exit 0
+    fi
   fi
   if dl_prepare_wizard_skip_post_test "$@"; then
     if [[ ${#DL_WIZARD_ARGS[@]} -gt 0 ]]; then
@@ -2271,7 +2357,7 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"
     set -- "${DL_STRIPPED_ARGS[@]}"
-  elif [[ "${1:-}" != "test" ]] && { dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; }; then
+  elif [[ "${1:-}" != "test" && "${1:-}" != "status" ]] && { dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; }; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
       exit 2
@@ -2305,6 +2391,9 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     if dl45_has_dry_run "$@" && ! dl_update_invocation "$@"; then
       dl45_run_dry "$@"
       exit $?
+    fi
+    if dl_update_invocation "$@"; then
+      dl45_lifecycle_dry_containment "$@" || exit $?
     fi
     if dl45_may_be_dry_run "$@" && ! dl_update_invocation "$@"; then
       dl45_prepare_indirect_dry_run "$@" || exit $?

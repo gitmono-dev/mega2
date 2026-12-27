@@ -367,11 +367,12 @@ def assert_unchanged(before, after, kind):
 GIT_INFO_PATH = "/info/refs?service=git-upload-pack"
 
 
-def capability_advertisement(client, plan):
+def capability_advertisement(client, plan, *, clone=False):
     """One v2 advertisement for the whole run, against the repository root.
 
     Later cases reuse the cached body so refs and tombstones do not issue
-    another GET. The root path is not the Compose project name.
+    another GET. Only isolated clones may expose a repository-scoped route
+    instead of the ordinary root endpoint.
     """
     cached = plan.get("_git_advertisement")
     if cached is not None:
@@ -379,9 +380,15 @@ def capability_advertisement(client, plan):
             raise cached
         return cached
     try:
-        response = client.request("GET", GIT_INFO_PATH, headers={GIT_PROTOCOL_HEADER: GIT_PROTOCOL_V2})
+        headers = {GIT_PROTOCOL_HEADER: GIT_PROTOCOL_V2}
+        path = GIT_INFO_PATH
+        response = client.request("GET", path, headers=headers)
+        if clone and response.status == 404:
+            project = urllib.parse.quote(str(plan.get("project") or "project"), safe="")
+            path = "/" + project + ".git" + GIT_INFO_PATH
+            response = client.request("GET", path, headers=headers)
         require_status(response, 200)
-        cached = (response.body, GIT_INFO_PATH)
+        cached = (response.body, path)
     except Exception as exc:
         plan["_git_advertisement"] = exc
         raise
@@ -1342,6 +1349,9 @@ def _require_clone_probe_target(plan, transport):
 def clone_core_probes(plan, transport, *, names=CLONE_CORE_PROBES):
     """Run the four read-only probes against real mega2 routes on the clone."""
     _require_clone_probe_target(plan, transport)
+    # A shallow copy of a live plan may carry a cached live response or error.
+    plan = dict(plan)
+    plan.pop("_git_advertisement", None)
     wanted = list(names)
     client = client_for(plan, transport)
     results = []
@@ -1356,7 +1366,7 @@ def clone_core_probes(plan, transport, *, names=CLONE_CORE_PROBES):
             project = str(plan.get("project") or "project")
             require_status(client.request("GET", "/api/v1/repos/%s/artifacts/discovery" % project), 200)
         elif name == "git.capabilities":
-            capability_advertisement(client, str(plan.get("project") or "project"))
+            capability_advertisement(client, plan, clone=True)
         else:
             raise ProbeError("CLONE_PROBES_INCOMPLETE", "unknown clone probe %s" % name)
         results.append({"case": name, "group": "clone", "module": "core", "status": "pass"})

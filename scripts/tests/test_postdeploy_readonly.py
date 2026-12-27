@@ -541,12 +541,14 @@ class ReadOnlyWhitelistTests(unittest.TestCase):
         self.assertIn("dl_test_cli()", source)
         self.assertIn("dl_test_public()", source)
         self.assertIn("dl_ops_module test_runner", source)
-        gated = subprocess.run(
-            ["bash", str(script), "test", "--mode=reversible-write"],
-            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60,
-        )
-        self.assertEqual(gated.returncode, 78, gated.stderr)
-        self.assertIn("REVERSIBLE_WRITE_NOT_YET_ENABLED", gated.stderr)
+        self.assertIn(128, app.DELIVERED_CLOSURES)
+        calls = []
+        route = "REVERSIBLE_WRITE_NOT_YET_ENABLED"
+        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=io.StringIO(),
+                          environ={}, handlers={route: lambda args, err: calls.append(args)})
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [["test", "--mode=reversible-write"]])
+        self.assertTrue(callable(app.LIFECYCLE_HANDLERS.get(route)), "missing reversible-write CLI handler")
 
     def test_dl16_public_default_is_read_only_json(self):
         script = ROOT / "deploy-local.sh"
@@ -560,9 +562,10 @@ class ReadOnlyWhitelistTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "read-only")
         self.assertTrue(payload["dryRun"])
 
-    def test_dl16_reversible_write_stays_gated(self):
+    def test_dl16_reversible_write_pre_unlock(self):
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr, environ={})
+        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr,
+                          environ={}, stage=17, unlocked=())
         self.assertEqual(rc, 78)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
 

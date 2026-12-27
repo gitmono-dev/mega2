@@ -54,6 +54,16 @@ def _clean_env(extra):
 
 
 class TlsAutoCaLifecycleTests(unittest.TestCase):
+    def _storage_compose_file(self):
+        # The isolated shard contains the builder but no checkout Compose files.
+        state = schema.load_state(cli_values={
+            "deployment.mode": "storage-only", "deployment.platform": "linux",
+            "deployment.project_name": "alpha", "deployment.deploy_dir": str(self.tmp / "state"),
+        })
+        path = self.tmp / "linux-storage-only-compose.yml"
+        path.write_text(json.dumps(compose_gen.build_model(state)), encoding="utf-8")
+        return path
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -610,7 +620,7 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
             'source "$1"; make_tmp; '
             'ACCESS=external; GATEWAY_DIR="$2"; BIND_IP=192.0.2.24; DOMAIN=gateway.example.test; '
             'GW_WEB=8443; GW_GIT=9443; GW_S3=10443; '
-            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack'
         )
         wiz_dry = subprocess.run(
             ["bash", "-c", wiz_script, "bash", str(DEPLOY), str(wiz_gw)],
@@ -653,7 +663,7 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
             'ACCESS=external; GATEWAY_DIR="$2"; BIND_IP=192.0.2.24; DOMAIN=gateway.example.test; '
             'GW_WEB=8443; GW_GIT=9443; GW_S3=10443; '
             'export TMPDIR="$GATEWAY_DIR/ca"; '
-            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack'
         )
         wiz_overlap_proc = subprocess.run(
             ["bash", "-c", overlap_script, "bash", str(DEPLOY), str(wiz_overlap)],
@@ -887,6 +897,8 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
             }
         )
         model = compose_gen.build_model(state)
+        for service, spec in model["services"].items():
+            spec.setdefault("image", f"fixture/{service}:1")
         model["services"]["mega2"].setdefault("environment", {}).update({"MEGA_RUSTFS__S3_PORT": "9000"})
         model["services"]["mega2"]["network_mode"] = "host"
         model["services"]["mega2"]["command"] = ["--host", "127.0.0.1", "-p", "8000"]
@@ -901,7 +913,7 @@ source "{DEPLOY}"
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"; : >"$TUI_LOG"
 GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"; STATE_DIR="{self.tmp / "apply-state"}"; DEPLOY_DIR="$STATE_DIR"
 mkdir -p "$STATE_DIR/secrets" "$GATEWAY_DIR"
-OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{ROOT / "linux-storage-only-compose.yml"}"; COMPOSE_DIR="{ROOT}"
+OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{self._storage_compose_file()}"; COMPOSE_DIR="{self.tmp}"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="external"
 VOLUME_ACTION="keep"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"
 GW_WEB=""; GW_GIT="9443"; GW_S3="10443"; GW_SSH=""
@@ -947,7 +959,7 @@ curl() {{
   fi
   return 0
 }}
-ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; dl_ensure_modules; dl_post_deploy_test() {{ [[ "$1" == --state-dir ]]; }}; apply_stack
 """
         env = _clean_env({
             "TMPDIR": str(self.tmp),
@@ -1192,7 +1204,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                     'ACCESS="external"; MODE="storage"; PLATFORM="linux"; HOST_OS="linux"; '
                     'BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; GW_WEB="8443"; GW_GIT="9443"; GW_S3="10443"; '
                     'dl27_check_wizard_external_topology() { :; }; dl83_require_active_endpoints() { :; }; '
-                    'dl06_validate_scope_evidence() { :; }; ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                    'dl06_validate_scope_evidence() { :; }; ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack'
                 )
                 res = subprocess.run(["bash", "-c", apply_script], env=env, capture_output=True, text=True, timeout=120)
                 self.assertNotEqual(res.returncode, 0)
@@ -1434,7 +1446,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
         m21_script = (
             f'source "{DEPLOY}"; TMP_DIR="{m21_tmp}"; TUI_LOG="{m21_tmp}/tui.log"; GATEWAY_DIR="{m21_gw}"; '
             'ACCESS="external"; MODE="storage"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; '
-            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack'
         )
         m21 = subprocess.run(["bash", "-c", m21_script], env=_clean_env({"TMPDIR": str(self.tmp), "HOME": str(self.tmp), "DL45_DRY_RUN": "1", "MEGA2_TLS_MODE": "auto-ca"}), capture_output=True, text=True, timeout=120)
         self.assertEqual(m21.returncode, 0, m21.stderr)
@@ -1609,10 +1621,10 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
         eff = self.tmp / "wiz-prune-eff.json"
         eff.write_text(json.dumps({
             "services": {
-                "postgres": {"ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
-                "redis": {"ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
-                "rustfs": {"ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
-                "mega2": {"network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
+                "postgres": {"image": "fixture/postgres:1", "ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
+                "redis": {"image": "fixture/redis:1", "ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
+                "rustfs": {"image": "fixture/rustfs:1", "ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
+                "mega2": {"image": "fixture/mega2:1", "network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
             }
         }), encoding="utf-8")
         compose_file = self.tmp / "compose.yml"
@@ -1673,7 +1685,7 @@ curl() {{
   fi
   return 0
 }}
-ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; dl_ensure_modules; dl_post_deploy_test() {{ [[ "$1" == --state-dir ]]; }}; apply_stack
 """
             proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1867,7 +1879,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
 
     def test_dl86_custom_transition_refuses_unowned_tls_and_preserves_tampered_prev_backup(self):
         # Codex P1-1: unowned files in tls/ must be refused before moving to prev-<id>, and
-        # tampered/unverified prev-<id> directories must be preserved with explicit refusal on prune.
+        # tampered/unverified prev-<id> directories must be preserved and retired from cleanup with a warning.
         ca_dir = self.tmp / "p11-ca"
         ca_dir.mkdir(mode=0o700)
         ca_key = ca_dir / "ca.key"
@@ -1973,26 +1985,33 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                 hashlib.sha256(cert_a.read_bytes()).hexdigest(),
             )
 
-            # 3. Tampering prev-<id> (unexpected file) preserves it and refuses during prune.
+            # 3. Tampering prev-<id> (unexpected file) preserves it and retires ownership.
             tamper_file = prev_dir / "keep.txt"
             tamper_file.write_text("tampered-preserve", encoding="utf-8")
-            with self.assertRaises(sm.Refusal) as tamper_err:
+            ledger = gw_dir / tls_gateway._COMPLETED_BACKUPS_NAME
+            verified_ledger = ledger.read_bytes()
+            warnings = io.StringIO()
+            with contextlib.redirect_stderr(warnings):
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertEqual(tamper_err.exception.code, "TLS_RECOVERY_FAILED")
+            self.assertIn(f"TLS_CLEANUP_WARNING: preserved tampered or unverified backup directory {prev_dir}", warnings.getvalue())
             self.assertTrue(tamper_file.is_file())
             self.assertEqual(tamper_file.read_text(encoding="utf-8"), "tampered-preserve")
-            self.assertEqual(len(tls_gateway._load_completed_backups(gw_dir)), 1)
+            self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
 
-            # 4. Replacing prev-<id> with a symlink refuses without deleting target.
+            # 4. Replay the verified ledger with a symlink replacing the backup.
+            ledger.write_bytes(verified_ledger)
+            ledger.chmod(0o600)
             tamper_file.unlink()
             ext_target = self.tmp / "ext-symlink-target"
             ext_target.mkdir(mode=0o700)
             (ext_target / "keep.txt").write_text("symlink-target-intact", encoding="utf-8")
             shutil.rmtree(prev_dir)
             prev_dir.symlink_to(ext_target)
-            with self.assertRaises(sm.Refusal) as sym_err:
+            warnings = io.StringIO()
+            with contextlib.redirect_stderr(warnings):
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertEqual(sym_err.exception.code, "TLS_RECOVERY_FAILED")
+            self.assertIn(f"TLS_CLEANUP_WARNING: preserved unverified backup path {prev_dir}", warnings.getvalue())
+            self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
             self.assertTrue(prev_dir.is_symlink())
             self.assertEqual((ext_target / "keep.txt").read_text(encoding="utf-8"), "symlink-target-intact")
 
@@ -2200,7 +2219,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                 script = (
                     f'source "{DEPLOY}"; TMP_DIR="{td}"; TUI_LOG="{td}/tui.log"; GATEWAY_DIR="{gw}"; '
                     f'ACCESS="{access}"; MODE="storage"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack'
                 )
                 proc = subprocess.run(
                     ["bash", "-c", script],
@@ -3548,7 +3567,14 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                 raise OSError(errno.EIO, "injected lstat EIO")
             return real_lstat(path, *args, **kwargs)
 
-        with patch.object(tls_gateway.os, "lstat", side_effect=fail_once_lstat_mount_b):
+        # The install-lock walk also lstats the mount before reservation validation.
+        inspect_entry = tls_gateway._inspect_reservation_entry
+
+        def inspect_with_io_failure(*args, **kwargs):
+            with patch.object(tls_gateway.os, "lstat", side_effect=fail_once_lstat_mount_b):
+                return inspect_entry(*args, **kwargs)
+
+        with patch.object(tls_gateway, "_inspect_reservation_entry", side_effect=inspect_with_io_failure):
             with self.assertRaises(sm.Refusal) as lstat_err:
                 tls_gateway.prune_tls_releases(self.root, overlay_path=ov_a, commit=True)
         self.assertEqual(lstat_err.exception.code, "TLS_FILE_UNREADABLE")
@@ -3746,10 +3772,10 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
         eff = self.tmp / "wiz-recover-eff.json"
         eff.write_text(json.dumps({
             "services": {
-                "postgres": {"ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
-                "redis": {"ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
-                "rustfs": {"ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
-                "mega2": {"network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
+                "postgres": {"image": "fixture/postgres:1", "ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
+                "redis": {"image": "fixture/redis:1", "ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
+                "rustfs": {"image": "fixture/rustfs:1", "ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
+                "mega2": {"image": "fixture/mega2:1", "network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
             }
         }), encoding="utf-8")
         compose_file = self.tmp / "compose-rec.yml"
@@ -3811,7 +3837,7 @@ curl() {{
   fi
   return 0
 }}
-ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; dl_ensure_modules; dl_post_deploy_test() {{ [[ "$1" == --state-dir ]]; }}; apply_stack
 """
             return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
 
@@ -4892,10 +4918,10 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
         eff = self.tmp / "p12-eff.json"
         eff.write_text(json.dumps({
             "services": {
-                "postgres": {"ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
-                "redis": {"ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
-                "rustfs": {"ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
-                "mega2": {"network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
+                "postgres": {"image": "fixture/postgres:1", "ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
+                "redis": {"image": "fixture/redis:1", "ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
+                "rustfs": {"image": "fixture/rustfs:1", "ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
+                "mega2": {"image": "fixture/mega2:1", "network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
             }
         }), encoding="utf-8")
 
@@ -4906,7 +4932,7 @@ set -euo pipefail
 source "{DEPLOY}"
 TMP_DIR="{wiz_tmp}"; TUI_LOG="{wiz_tmp}/tui.log"; : >"$TUI_LOG"
 GATEWAY_DIR="{wiz_gw}"; AUTHORITY_ROOT="{wiz_gw}"; STATE_DIR="{wiz_state}"; DEPLOY_DIR="$STATE_DIR"
-OVERRIDE_FILE="{wiz_gw}/deploy-local.compose.yml"; COMPOSE_FILE="{ROOT / "linux-storage-only-compose.yml"}"; COMPOSE_DIR="{ROOT}"
+OVERRIDE_FILE="{wiz_gw}/deploy-local.compose.yml"; COMPOSE_FILE="{self._storage_compose_file()}"; COMPOSE_DIR="{self.tmp}"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="external"
 VOLUME_ACTION="keep"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"
 GW_WEB=""; GW_GIT="9443"; GW_S3="10443"; GW_SSH=""
@@ -4947,7 +4973,7 @@ dlwb_prepare_override() {{
   echo "injected pre-commit failure" >&2
   return 1
 }}
-ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; dl_ensure_modules; dl_post_deploy_test() {{ [[ "$1" == --state-dir ]]; }}; apply_stack
 """
         env_a = _clean_env({
             "TMPDIR": str(self.tmp),
@@ -5193,10 +5219,10 @@ dl07_restore_publication
         eff = self.tmp / "r74-p11-eff.json"
         eff.write_text(json.dumps({
             "services": {
-                "postgres": {"ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
-                "redis": {"ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
-                "rustfs": {"ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
-                "mega2": {"network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
+                "postgres": {"image": "fixture/postgres:1", "ports": [{"host_ip": "127.0.0.1", "published": 15433, "target": 5432}]},
+                "redis": {"image": "fixture/redis:1", "ports": [{"host_ip": "127.0.0.1", "published": 16380, "target": 6379}]},
+                "rustfs": {"image": "fixture/rustfs:1", "ports": [{"host_ip": "127.0.0.1", "published": 29000, "target": 9000}]},
+                "mega2": {"image": "fixture/mega2:1", "network_mode": "host", "command": ["service", "http", "--host", "127.0.0.1", "-p", "9000"], "environment": {}},
             }
         }), encoding="utf-8")
         env = _clean_env({
@@ -5213,7 +5239,7 @@ set -euo pipefail
 source "{DEPLOY}"
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"; : >"$TUI_LOG"
 GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"; STATE_DIR="{state_dir}"; DEPLOY_DIR="$STATE_DIR"
-OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{ROOT / "linux-storage-only-compose.yml"}"; COMPOSE_DIR="{ROOT}"
+OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{self._storage_compose_file()}"; COMPOSE_DIR="{self.tmp}"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="external"
 VOLUME_ACTION="keep"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"
 GW_WEB=""; GW_GIT="9443"; GW_S3="10443"; GW_SSH=""
@@ -5257,7 +5283,7 @@ _dl86_run_auto_ca_gate() {
   chmod 0600 "$GATEWAY_DIR/ca/ca.key"
   orig__dl86_run_auto_ca_gate "$@"
 }
-ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack
 """
         proc_ca = subprocess.run(["bash", "-c", script_ca], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_ca.returncode, 0)
@@ -5286,7 +5312,7 @@ _dl86_run_auto_ca_gate() {
   chmod 0600 "$GATEWAY_DIR/tls/sentinel.txt"
   orig__dl86_run_auto_ca_gate "$@"
 }
-ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack
 """
         proc_tls = subprocess.run(["bash", "-c", script_tls], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_tls.returncode, 0)
@@ -5332,7 +5358,7 @@ dlwb_prepare_override() {
   echo "injected post-ca failure" >&2
   return 1
 }
-ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; dl_ensure_modules; dl_post_deploy_test() { [[ "$1" == --state-dir ]]; }; apply_stack
 """
         proc_pos = subprocess.run(["bash", "-c", script_pos], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_pos.returncode, 0)
@@ -5611,6 +5637,8 @@ sys.exit(1)
             "deployment.deploy_dir": str(self.tmp / "r75-deploy"),
         })
         model = compose_gen.build_model(state)
+        for service, spec in model["services"].items():
+            spec.setdefault("image", f"fixture/{service}:1")
         model["services"]["mega2"].setdefault("environment", {}).update({"MEGA_RUSTFS__S3_PORT": "9000"})
         model["services"]["mega2"]["network_mode"] = "host"
         model["services"]["mega2"]["command"] = ["--host", "127.0.0.1", "-p", "8000"]
@@ -5625,7 +5653,7 @@ source "{DEPLOY}"
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"; : >"$TUI_LOG"
 GATEWAY_DIR="{gw_dir}"; AUTHORITY_ROOT="{gw_dir}"; STATE_DIR="{self.tmp / "r75-state"}"; DEPLOY_DIR="$STATE_DIR"
 mkdir -p "$STATE_DIR/secrets" "$GATEWAY_DIR"
-OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{ROOT / "linux-storage-only-compose.yml"}"; COMPOSE_DIR="{ROOT}"
+OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{self._storage_compose_file()}"; COMPOSE_DIR="{self.tmp}"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="external"
 VOLUME_ACTION="keep"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"
 GW_WEB=""; GW_GIT="9443"; GW_S3="10443"; GW_SSH=""

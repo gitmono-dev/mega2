@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_backup_fence_and_isolation import FakeDocker as AuthorityDocker
 from deploy_local.py import manifest as mf
 from deploy_local.py import test_readonly as ro
 
@@ -86,14 +87,17 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
             "ExitCode": 0,
             "StartedAt": "2026-12-17T00:00:00Z",
         },
-        "HostConfig": {"RestartPolicy": {"Name": policy}},
+        "HostConfig": {"RestartPolicy": {"Name": policy, "MaximumRetryCount": 0}},
         "RestartCount": 0,
     }
 
@@ -325,7 +329,7 @@ class RestoreAdmissionTests(unittest.TestCase):
             before = archive.read_bytes()
             with self.assertRaises(br.BackupError) as caught:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=False, confirm_destroy=True, pg=pg, managed_dbs=["project"],
                     managed_roles=["mega2_app"], maintenance_db="postgres", unrelated_db="other",
                 )
@@ -341,7 +345,7 @@ class RestoreAdmissionTests(unittest.TestCase):
             manifest = write_manifest(tmp)
             (Path(manifest).parent / ".manifest-sync-pending").write_text("pending\n", encoding="utf-8")
             with self.assertRaises(br.BackupError) as caught:
-                br.restore_preflight_gate(manifest, authority_root=tmp)
+                br.restore_preflight_gate(manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp)
             self.assertEqual(caught.exception.code, "MANIFEST_DIR_SYNC_REQUIRED")
 
     def test_dl20_closed_cli_entry_refuses_before_any_driver(self):
@@ -377,7 +381,7 @@ class RestoreAdmissionTests(unittest.TestCase):
             before = sorted(p.name for p in data_root.iterdir())
             with self.assertRaises(br.BackupError) as caught:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=br.has_existing_data(data_root),
                     confirm_destroy=False, assume_yes=True,
                 )
@@ -390,7 +394,7 @@ class RestoreAdmissionTests(unittest.TestCase):
             manifest = write_manifest(tmp)
             archive = clean_archive(Path(tmp) / "restore.tar.gz")
             report = br.restore_admission(
-                manifest, authority_root=tmp, archive_path=archive,
+                manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                 existing_data=True, confirm_destroy=True,
             )
             self.assertTrue(report["ok"])
@@ -444,7 +448,7 @@ class RestoreAdmissionTests(unittest.TestCase):
             pg = FakePg(answers=pg_answers())
             before = sorted(p.name for p in Path(tmp).iterdir())
             report = br.restore_admission(
-                manifest, authority_root=tmp, archive_path=archive,
+                manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                 existing_data=False, confirm_destroy=False, pg=pg, managed_dbs=["project"],
                 managed_roles=["mega2_app"], maintenance_db="postgres", unrelated_db="other",
             )
@@ -456,7 +460,11 @@ class RestoreAdmissionTests(unittest.TestCase):
             self.assertEqual(pg.executed, [])
             self.assertTrue(pg.queries)
             for sql, _params in pg.queries:
-                self.assertTrue(sql.lstrip().upper().startswith("SELECT"), sql)
+                if sql == br.SHARED_ROLE_SQL:
+                    self.assertTrue(sql.startswith("WITH managed_role_names"))
+                    self.assertNotRegex(sql.upper(), r"\b(DELETE|INSERT|UPDATE|ALTER|REVOKE|GRANT)\b")
+                else:
+                    self.assertTrue(sql.lstrip().upper().startswith("SELECT"), sql)
             self.assertEqual(report["provenance"]["classification"], "provenance-only")
             self.assertEqual(report["provenance"]["archive_sha256"], report["archive"]["sha256"])
             self.assertEqual(pg.control_calls, ["postgres"])
@@ -541,7 +549,7 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = write_manifest(tmp)
             with mock.patch.object(mf, "inspect_local_write_authority", spy):
-                info = br.restore_preflight_gate(manifest, authority_root=tmp)
+                info = br.restore_preflight_gate(manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp)
             self.assertTrue(info["allowed"])
             self.assertEqual(seen, ["restore"])
             self.assertEqual(info["op"], "restore")
@@ -620,7 +628,7 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
             )
             with self.assertRaises(br.BackupError) as caught:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=drill,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=drill,
                     existing_data=False, confirm_destroy=True,
                 )
             self.assertEqual(caught.exception.code, "BUNDLE_KIND_MISMATCH")
@@ -642,7 +650,7 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
             )
             with self.assertRaises(br.BackupError) as missing_caught:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=missing,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=missing,
                     existing_data=False, confirm_destroy=True,
                 )
             self.assertEqual(missing_caught.exception.code, "BUNDLE_KIND_MISMATCH")
@@ -675,13 +683,13 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
             (data_root / "existing.db").write_bytes(b"live data")
             with self.assertRaises(br.BackupError) as caught:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     confirm_destroy=True, assume_yes=True,
                 )
             self.assertEqual(caught.exception.code, "RESTORE_EXISTING_DATA_REQUIRED")
             with self.assertRaises(br.BackupError) as rooted:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     target_roots=[data_root], confirm_destroy=False, assume_yes=True,
                 )
             self.assertEqual(rooted.exception.code, "RESTORE_CONFIRM_DESTROY_REQUIRED")
@@ -756,7 +764,7 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
                 authority={"schema": "mega2.authority.v1", "deployment_id": "dep-other", "generation": 9},
             )
             report = br.restore_admission(
-                manifest, authority_root=tmp, archive_path=archive,
+                manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                 existing_data=False, confirm_destroy=True,
             )
             self.assertTrue(report["ok"])
@@ -790,25 +798,25 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
             empty.mkdir()
             with self.assertRaises(br.BackupError) as kept:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=True, target_roots=[empty], assume_yes=True,
                 )
             self.assertEqual(kept.exception.code, "RESTORE_CONFIRM_DESTROY_REQUIRED")
             with self.assertRaises(br.BackupError) as empty_roots:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=True, target_roots=[], assume_yes=True,
                 )
             self.assertEqual(empty_roots.exception.code, "RESTORE_EXISTING_DATA_REQUIRED")
             with self.assertRaises(br.BackupError) as none_roots:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     target_roots=[None], assume_yes=True,
                 )
             self.assertEqual(none_roots.exception.code, "RESTORE_EXISTING_DATA_REQUIRED")
             with self.assertRaises(br.BackupError) as truthy:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=True, confirm_destroy="false", assume_yes=True,
                 )
             self.assertEqual(truthy.exception.code, "RESTORE_CONFIRM_DESTROY_REQUIRED")
@@ -902,12 +910,12 @@ class RestoreAdmissionHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = write_manifest(tmp, project="other")
             with self.assertRaises(br.BackupError) as caught:
-                br.restore_preflight_gate(manifest, authority_root=tmp)
+                br.restore_preflight_gate(manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp)
             self.assertEqual(caught.exception.code, "AUTHORITY_CONFLICT")
             archive = clean_archive(Path(tmp) / "restore.tar.gz")
             with self.assertRaises(br.BackupError) as admitted:
                 br.restore_admission(
-                    manifest, authority_root=tmp, archive_path=archive,
+                    manifest, docker=AuthorityDocker(Path(manifest).parent), authority_root=tmp, archive_path=archive,
                     existing_data=False, confirm_destroy=True,
                 )
             self.assertEqual(admitted.exception.code, "AUTHORITY_CONFLICT")
@@ -1104,6 +1112,13 @@ class MaliciousArchiveTests(unittest.TestCase):
             self.assertEqual(written.exception.code, "ARCHIVE_MEMBER_UNSAFE")
             self.assertFalse(path.exists())
             archive = raw_archive(path, members)
+            with tarfile.open(archive, "r:gz") as source:
+                index_sha = hashlib.sha256(source.extractfile("manifest.json").read()).hexdigest()
+            anchor = br.archive_anchor_path(archive)
+            anchor.write_text(json.dumps({"schema": br.ARCHIVE_ANCHOR_SCHEMA,
+                                          "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                                          "index_sha256": index_sha}), encoding="utf-8")
+            os.chmod(anchor, 0o600)
             with self.assertRaises(br.BackupError) as verified:
                 br.verify_archive(archive)
             self.assertEqual(verified.exception.code, "ARCHIVE_MEMBER_UNSAFE")

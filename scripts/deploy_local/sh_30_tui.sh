@@ -11,7 +11,7 @@ dl_watch() {
   fi
   reset_runtime_state
   dl_ensure_modules
-  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/deploy_watch.py" watch "$@"
+  exec python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/deploy_watch.py" watch "$@"
 }
 
 dl_download() {

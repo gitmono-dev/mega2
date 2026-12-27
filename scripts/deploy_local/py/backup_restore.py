@@ -112,16 +112,16 @@ ROLE_SCOPED_PREIMAGE_FIELDS = (
     "orig_role_connlimits",
 )
 
-# Closed until the card that opens the entry lands; the unlock card rebinds
-# the matching flag, so every earlier snapshot keeps the refusal.
-BACKUP_CLI_OPEN = False
-BACKUP_VERIFY_CLI_OPEN = False
+# All three public entries are delivered.
+BACKUP_CLI_OPEN = True
+BACKUP_VERIFY_CLI_OPEN = True
 
 
 class BackupError(RuntimeError):
     """A backup refusal with a stable machine readable code."""
 
-    def __init__(self, code, message=""):
+    def __init__(self, code, message="", *, cleanup=None):
+        self.cleanup = cleanup
         super().__init__(message or code)
         self.code = code
         self.message = message or code
@@ -379,6 +379,9 @@ def _validate_snapshot(snapshot, *, prepared):
                 raise _snapshot_incomplete("rendered_compose_sha256 must be 64 lowercase hex characters")
         elif tag:
             raise _snapshot_incomplete("absent service %s must not carry a rollback_tag" % service)
+    if not existed:
+        # No restart baseline exists for an absent service.
+        return snapshot
     # Prove that the crash re-entry reader accepts exactly what DL-19 emits.
     manifest = _manifest_module()
     try:
@@ -452,7 +455,7 @@ def service_snapshot(raw, metadata=None):
     if not all(isinstance(value, str) and value for value in (cid, image_ref, image_id)):
         raise _snapshot_incomplete("missing container id, image reference, or image id for %s" % service)
     if type(running) is not bool:
-        raise _snapshot_incomplete("missing State.Running for %s" % service)
+        raise BackupError("BACKUP_WAS_RUNNING_INVALID", "invalid State.Running for %s" % service)
     if not isinstance(restart_policy, str) or not restart_policy:
         raise _snapshot_incomplete("missing RestartPolicy.Name for %s" % service)
     if not isinstance(retry, int) or isinstance(retry, bool) or retry < 0:
@@ -683,6 +686,8 @@ def fence_state_document(
         raise BackupError("FENCE_STATE_TX_INVALID", "tx_id must be a filename-safe token")
     metadata = service_metadata or {}
     services = {}
+    statuses = {}
+    configs = {}
     for raw in containers:
         if isinstance(raw, dict) and all(field in raw for field in SERVICE_SNAPSHOT_FIELDS):
             meta = metadata.get(raw.get("service"), {})
@@ -690,6 +695,9 @@ def fence_state_document(
             service_name = compose_service_name(raw)
             meta = metadata.get(service_name, {})
         snapshot = service_snapshot(raw, meta)
+        if "Config" in raw:
+            statuses[snapshot["service"]] = raw.get("State", {}).get("Status")
+            configs[snapshot["service"]] = _runtime_config(raw, _container_name(raw))
         if snapshot["service"] in services:
             raise _snapshot_incomplete("duplicate service snapshot: %s" % snapshot["service"])
         services[snapshot["service"]] = snapshot
@@ -697,6 +705,10 @@ def fence_state_document(
         services[service] = absent_service_snapshot(service, metadata.get(service))
     document = {
         "schema": FENCE_SCHEMA,
+        "service_config": configs,
+        "service_status": statuses,
+        "restart_limits": {key: item["max_retry_count"] for key, item in services.items()
+                           if item["restart_policy"] == "on-failure"},
         "phase": "prepared",
         "tx_id": tx_id,
         "op": BACKUP_OP,
@@ -770,7 +782,7 @@ def read_fence_state(authority_root):
 
 def gate_state():
     """Which CLI entries are open in this snapshot."""
-    return {"backup": BACKUP_CLI_OPEN, "backup verify": BACKUP_VERIFY_CLI_OPEN}
+    return {"backup": BACKUP_CLI_OPEN, "backup verify": BACKUP_VERIFY_CLI_OPEN, "restore": RESTORE_CLI_OPEN}
 
 
 def gate_refusal_code(entry):
@@ -779,6 +791,8 @@ def gate_refusal_code(entry):
         return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
     if entry == "backup verify":
         return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
+    if entry == "restore":
+        return None if RESTORE_CLI_OPEN else "RESTORE_NOT_YET_ENABLED"
     raise BackupError("UNKNOWN_BACKUP_ENTRY", "unknown backup entry %r" % entry)
 
 
@@ -799,7 +813,22 @@ def _manifest_module():
     return module
 
 
-def preflight_gate(manifest_path, authority_root=None, *, docker=None, project=None, op=BACKUP_OP):
+def _check_local_state(manifest, manifest_path, op, authority_root, project):
+    """Reject invalid local evidence before contacting the daemon."""
+    document, root = manifest._normalize_manifest_arg(manifest_path, authority_root)
+    if not document:
+        if not project:
+            raise BackupError("AUTHORITY_CONFLICT", "project is required")
+        return
+    manifest.validate_manifest(document)
+    if project and document.get("project") != project:
+        raise BackupError("AUTHORITY_CONFLICT", "manifest project mismatch")
+    allowed, code = manifest._op_state_allowed(document, op)
+    if not allowed:
+        raise BackupError(code, "manifest state blocks %s" % op)
+
+
+def preflight_gate(manifest_path, authority_root=None, *, docker=None, project=None, op=BACKUP_OP, environ=None, expected_tx=None):
     """Canonical (2): operation-indexed authority inspection, read-only.
 
     The operation/state decision is made before any Docker call. If it admits
@@ -809,27 +838,13 @@ def preflight_gate(manifest_path, authority_root=None, *, docker=None, project=N
     """
     manifest = _manifest_module()
     try:
+        _check_local_state(manifest, manifest_path, op, authority_root, project)
+        if docker is None:
+            raise BackupError("DOCKER_DRIVER_REQUIRED", "full authority inspection needs a Docker driver")
         info = manifest.inspect_local_write_authority(
-            manifest_path,
-            op,
-            read_only=True,
-            authority_root=authority_root,
-            project=project,
+            manifest_path, op, read_only=True, docker=ManifestDockerAdapter(docker), authority_root=authority_root,
+            project=project, environ=environ, expected_tx=expected_tx
         )
-        if info.get("allowed"):
-            if docker is None:
-                raise BackupError(
-                    "DOCKER_DRIVER_REQUIRED",
-                    "canonical backup preflight requires a Docker driver for full authority inspection",
-                )
-            info = manifest.inspect_local_write_authority(
-                manifest_path,
-                op,
-                read_only=True,
-                docker=docker,
-                authority_root=authority_root,
-                project=project,
-            )
     except BackupError:
         raise
     except (manifest.AuthorityError, manifest.ManifestError) as exc:
@@ -1264,6 +1279,7 @@ def canonical_preflight(
     docker=None,
     external_pg=True,
     project=None,
+    environ=None,
 ):
     """Canonical (1)-(2): residual/authority gate and all read-only prechecks.
 
@@ -1273,7 +1289,7 @@ def canonical_preflight(
     rollback tags plus rollback-compose-<tx_id>.yml are (5).
     """
     authority = preflight_gate(
-        manifest_path, authority_root=authority_root, docker=docker, project=project
+        manifest_path, authority_root=authority_root, docker=docker, project=project, environ=environ
     )
     if external_pg:
         if pg is None:
@@ -1357,9 +1373,15 @@ def barrier_fields(raw):
     }
 
 
-def _docker_run(docker, *args):
-    """Call the authority driver with separate arguments, never one list."""
-    return docker.run(*[str(part) for part in args])
+def _docker_run(docker, *args, **kwargs):
+    """Support both Docker driver conventions without retrying a mutation."""
+    if len(args) == 1 and isinstance(args[0], (tuple, list)):
+        args = args[0]
+    argv = [str(arg) for arg in args]
+    params = inspect.signature(docker.run).parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return docker.run(*argv, **kwargs)
+    return docker.run(argv, **kwargs)
 
 
 def publish_exclusive(path, payload, *, mode=ARCHIVE_MODE, fsync_parent=_fsync_dir, durable_marker=False):
@@ -1575,18 +1597,24 @@ def _rollback_compose_bytes(document):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def write_rollback_compose(authority_root, document):
+def write_rollback_compose(authority_root, document, tx_id=None, project=None):
     """Write the fixed `rollback-compose-<tx_id>.yml` before any stop; drift refuses."""
     validate_fence_state(document)
+    explicit_tx = tx_id is not None
+    if tx_id is not None and tx_id != document["tx_id"]:
+        raise BackupError("FENCE_STATE_TX_INVALID")
     tx_id = document["tx_id"]
     path = Path(authority_root) / (ROLLBACK_COMPOSE_PREFIX + tx_id + ".yml")
-    payload = _rollback_compose_bytes(document)
+    payload = (render_rollback_compose(tx_id, document, project).encode() if explicit_tx else _rollback_compose_bytes(document))
     if os.path.lexists(path):
         existing = _read_private_regular(path)
         if existing != payload:
             raise BackupError("FENCE_COMPOSE_DRIFT", "existing rollback Compose differs: %s" % path)
         return path
-    return publish_exclusive(path, payload)
+    published = publish_exclusive(path, payload)
+    if explicit_tx:
+        document["rollback_compose_owned"] = True
+    return published
 
 
 def _require_durable_fence(authority_root, document):
@@ -1739,15 +1767,10 @@ def close_stop_barrier(docker, names, *, recorded_ids, fence_state=None, authori
 
 
 def main(argv=None):
-    """Closed DL-19 script entry; every refusal uses the DL-42 exit code 78."""
     arguments = list(sys.argv[1:] if argv is None else argv)
-    entry = "backup verify" if arguments and arguments[0] in ("verify", "--trial-restore") else "backup"
-    code = gate_refusal_code(entry) or "ROUTE_HANDLER_NOT_REGISTERED"
-    refusal = BackupError(code, "%s entry is not wired in this snapshot" % entry)
-    print(json.dumps(refusal.as_dict()), file=sys.stderr)
-    return 78
-
-
+    if arguments[:1] == ["restore"]:
+        return restore_cli(arguments)
+    return cli(arguments)
 
 
 RESIDUAL_FENCE_CODE = "RESIDUAL_FENCE_STATE"
@@ -1784,7 +1807,7 @@ def _docker_argv(docker, *args):
     """Call the repository Docker client, which takes ``run(*argv)``."""
     if len(args) == 1 and isinstance(args[0], (list, tuple)):
         args = tuple(args[0])
-    return docker.run(*args)
+    return _docker_run(docker, *args)
 
 
 def validate_tx_id(tx_id):
@@ -1840,10 +1863,16 @@ def rollback_compose_path(authority_root, tx_id):
 
 
 def parse_rollback_compose(text):
+    return {name: spec.get("image") for name, spec in _rollback_entries(text).items()}
+
+
+def _rollback_entries(text):
     """Read the service -> image map out of the fixed rollback compose file."""
     services = {}
     current = None
     for line in text.splitlines():
+        if line in ("volumes:", "networks:"):
+            break
         if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
             current = line.strip()[:-1]
             services.setdefault(current, {})
@@ -1946,9 +1975,11 @@ def tag_existing_containers(docker, fence_state, tx_id, project):
     return tags
 
 
-def render_rollback_compose(tx_id, fence_state, project):
-    """Tag-only override: image is the rollback tag and pull_policy is never."""
+def render_rollback_compose(tx_id, fence_state, project=None):
+    """Render a standalone image-ID recovery file or a project tag override."""
     validate_tx_id(tx_id)
+    if project is None:
+        return _render_runtime_compose(fence_state)
     lines = [
         "# %s" % rollback_compose_name(tx_id),
         "# fixed before the stop window; images are rollback tags with pull_policy never",
@@ -2090,7 +2121,7 @@ def _strict_barrier_observation(raw, expected_id):
     return {"running": state["Running"], "restart_policy": policy, "status": status}
 
 
-def _inspect_image_id(docker, ref):
+def _backup_image_id(docker, ref):
     rc, out, err = _docker_argv(docker, "image", "inspect", ref)
     if rc != 0:
         raise BackupError("ROLLBACK_NOT_FIXED", "rollback tag %s is missing: %s" % (ref, (err or "").strip()))
@@ -2134,7 +2165,7 @@ def _require_barrier_artifacts(docker, names, fence_state, authority_root):
         if status in ("created", "dead"):
             raise BackupError("BACKUP_CONTAINER_NOT_STOPPABLE", "container %s is %s" % (name, status))
         tag = tags[name]
-        if _inspect_image_id(docker, tag) != snapshot.get("image_id"):
+        if _backup_image_id(docker, tag) != snapshot.get("image_id"):
             raise BackupError("ROLLBACK_NOT_FIXED", "rollback tag %s does not match the recorded image" % tag)
     return stored, ordered
 
@@ -2310,6 +2341,7 @@ def capture_pg_lock_preimage(pg, managed_dbs, apply_order, *, managed_roles=(), 
         "orig_managed_db_acl": acl,
         "orig_managed_db_settings": {db: [] for db in order},
         "orig_role_connlimits": limits,
+        "acl_only": True,
         "orig_schema_table_acl": {db: [_default_object_row(db)] for db in order},
         "roles": roles,
         "maintenance_db": maintenance_db,
@@ -2502,7 +2534,31 @@ def drain_external_pg_sessions(pg, managed_dbs, managed_roles, *, barrier=_UNSET
 
 
 def restore_external_pg_lock_state(pg, state, *, maintenance_db=None):
-    """Restore the full preimage in reverse apply_order. Validate before SQL."""
+    """Restore recorded CONNECT privileges or replay the full catalog preimage."""
+    if isinstance(state, dict) and "preimage" in state and "orig_managed_db_acl" not in state:
+        _require_complete_pg_preimages(state)
+        recorded = state.get("maintenance_db")
+        if recorded and maintenance_db and recorded != maintenance_db:
+            raise BackupError("EXTERNAL_PG_MAINTENANCE_MISMATCH")
+        maintenance = maintenance_db or recorded
+        order = list(reversed(state["apply_order"]))
+        order = [db for db in order if db != maintenance]
+        restored = []
+        for db in order:
+            identifier = _identifier(db) if "applied" in state else _canonical_restore_db(db)
+            grant = state["preimage"][db]["public_connect"]
+            sql = ("GRANT CONNECT ON DATABASE %s TO PUBLIC" if grant else
+                   "REVOKE CONNECT ON DATABASE %s FROM PUBLIC") % identifier
+            restored.append({"db": db, "sql": sql})
+            for role, allowed in state["preimage"][db].get("role_connect", {}).items():
+                if type(allowed) is not bool:
+                    raise BackupError("EXTERNAL_PG_PREIMAGE_MISSING", "invalid role CONNECT evidence")
+                if allowed:
+                    restored.append({"db": db, "sql": _grant_connect(db, role, False)})
+        for entry in restored:
+            pg.execute(entry["sql"], ())
+        return {"restored": restored, "order": order, "maintenance_untouched": maintenance,
+                "statements": [entry["sql"] for entry in restored]}
     order, roles = _require_restore_state(state)
     maintenance = _maintenance_identity(state, maintenance_db)
     reverse = list(reversed(order))
@@ -2517,8 +2573,8 @@ def restore_external_pg_lock_state(pg, state, *, maintenance_db=None):
                 statements.append(sql)
             for sql in _restore_settings(pg, db, state["orig_managed_db_settings"][db]):
                 statements.append(sql)
-        for sql in _restore_connlimits(pg, state["orig_role_connlimits"]):
-            statements.append(sql)
+        if not state.get("acl_only"):
+            statements.extend(_restore_connlimits(pg, state["orig_role_connlimits"]))
     except Exception as exc:
         done = [item["db"] for item in restored]
         raise BackupError("EXTERNAL_PG_RESTORE_PARTIAL", "restore stopped after %s: %s" % (",".join(done), exc)) from exc
@@ -2577,7 +2633,7 @@ def verify_container_image(docker, container_id, recorded_image_id):
 
 
 def _validate_rollback_compose(text, fence_state, tx_id, project):
-    pinned = parse_rollback_compose(text)
+    pinned = _rollback_entries(text)
     present = _present_services(fence_state)
     if sorted(pinned) != sorted(present) or not present:
         raise BackupError("ROLLBACK_COMPOSE_DRIFT", "rollback compose services do not match the fence")
@@ -3040,7 +3096,7 @@ def _attach_cleanup(primary, cleanup):
     return primary
 
 
-def isolated_pg_export(docker, image, copy_dir, socket_dir, out_dir, databases, user="postgres", live_dir=None):
+def isolated_pg_export(docker, image, copy_dir, socket_dir, out_dir, databases, user="postgres", live_dir=None, captured=None):
     """Start an isolated server on the writable copy, dump every database, then stop it."""
     databases = list(databases or [])
     if not databases:
@@ -3073,11 +3129,15 @@ def isolated_pg_export(docker, image, copy_dir, socket_dir, out_dir, databases, 
         container_id = (out or "").strip() or name
         _wait_for_pg_socket(docker, container_id, socket_dir, user=user)
         for database in databases:
+            _assert_isolated_identity(docker, container_id, database, captured, user=user)
             argv = pg_export_argv(container_id, database, user=user)
+            if captured:
+                argv[argv.index("-Fc")] = "-Fp"
+                argv[-1] = "%s/%s.sql" % (PG_EXPORT_MOUNT, database)
             rc, dump_out, dump_err = _docker_argv(docker, *argv)
             if rc != 0:
                 raise BackupError("PG_EXPORT_FAILED", "pg_dump failed for %s: %s" % (database, (dump_err or "").strip()))
-            dump_path = Path(out_dir) / ("%s.dump" % database)
+            dump_path = Path(out_dir) / Path(argv[-1]).name
             if dump_path.is_symlink() or not dump_path.is_file() or dump_path.stat().st_size <= 0:
                 raise BackupError("PG_EXPORT_MISSING", "pg_dump produced no output for %s" % database)
             dumps.append({"database": database, "dump": str(dump_path), "size": dump_path.stat().st_size})
@@ -3623,16 +3683,20 @@ def _isolate_archive_members(members):
         if name in seen:
             raise BackupError("ARCHIVE_MEMBER_NAME", "duplicate archive member name %s" % name)
         seen.add(name)
+    assert_restore_member_names_unique(seen, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
     return assembled
 
 
 def _archive_lock(path):
-    lock_path = path.parent / (".%s.wlock" % path.name)
-    if lock_path.is_symlink():
-        raise BackupError("ARCHIVE_SYMLINK", "archive lock must not be a symlink: %s" % lock_path)
-    handle = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    # Serialize publication without racing unlink/reopen of a lock file.
+    handle = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     fcntl.flock(handle, fcntl.LOCK_EX)
     return handle
+
+
+def archive_anchor_path(path):
+    """Sidecar written beside the archive; it covers the index bytes."""
+    return Path(str(path) + ".sha256")
 
 
 def write_archive(path, members, *, bundle_kind=BUNDLE_KIND_BACKUP, extra=None, require_provenance=False):
@@ -3666,69 +3730,23 @@ def write_archive(path, members, *, bundle_kind=BUNDLE_KIND_BACKUP, extra=None, 
         "bundle_kind": bundle_kind,
         "created_at": utc_now(),
         "members": records,
-        "extra": dict(extra or {}),
+        "extra": _identity_extra_from_members(members, records, extra),
     }
-    payload = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(index, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
     path = Path(path)
     ensure_private_dir(path.parent)
+    refuse_unusable_archive_index(payload)
     lock_handle = _archive_lock(path)
-    staged = None
     try:
-        if path.is_symlink():
-            raise BackupError("ARCHIVE_SYMLINK", "archive destination must not be a symlink: %s" % path)
-        staged = path.parent / (".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
-        flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
-        handle = os.open(str(staged), flags, 0o600)
-        try:
-            with os.fdopen(handle, "wb") as raw:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
-                    with tarfile.open(fileobj=gz, mode="w") as archive:
-                        header = tarfile.TarInfo("manifest.json")
-                        header.size = len(payload)
-                        header.mode = ARCHIVE_MODE
-                        header.mtime = 0
-                        archive.addfile(header, io.BytesIO(payload))
-                        for spec, record in zip(members, records):
-                            info = tarfile.TarInfo(record["name"])
-                            info.size = record["size"]
-                            info.mode = record["mode"]
-                            info.mtime = 0
-                            if spec.get("path"):
-                                with open(spec["path"], "rb") as source:
-                                    archive.addfile(info, source)
-                            else:
-                                body = spec.get("data")
-                                blob = body.encode("utf-8") if isinstance(body, str) else (body or b"")
-                                archive.addfile(info, io.BytesIO(blob))
-                raw.flush()
-                os.fsync(raw.fileno())
-            os.chmod(staged, ARCHIVE_MODE)
-            digest, _ = file_sha256(staged)
-            size = os.path.getsize(staged)
-            mode = mode_of(staged)
-            os.replace(staged, path)
-            staged = None
-            parent = os.open(str(path.parent), os.O_RDONLY)
-            try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
-        except Exception:
-            if staged is not None and staged.exists() and not staged.is_symlink():
-                staged.unlink()
-            raise
+        anchor = archive_anchor_path(path)
+        if path.is_symlink() or anchor.is_symlink():
+            raise BackupError("ARCHIVE_SYMLINK", "archive pair must not contain a symlink")
+        if anchor.exists() and not anchor.is_file():
+            raise BackupError("ARCHIVE_ANCHOR_UNSAFE", "index anchor is not a regular file")
+        return _publish_archive_pair(path, anchor, members, records, index, payload)
     finally:
         fcntl.flock(lock_handle, fcntl.LOCK_UN)
         os.close(lock_handle)
-    return {
-        "path": str(path),
-        "sha256": digest,
-        "size": size,
-        "mode": mode,
-        "members": records,
-        "index": index,
-    }
-
 
 
 WRITE_BIT_MASK = 0o222
@@ -4078,6 +4096,7 @@ def delete_partial_archive(path):
     if not path.is_file():
         raise BackupError("UNSAFE_PATH", "archive path is not a regular file: %s" % path)
     path.unlink()
+    archive_anchor_path(path).unlink(missing_ok=True)
     _fsync_dir(path.parent)
     return True
 
@@ -4382,6 +4401,53 @@ def _compose_key(fence_state, name):
     return str(service)
 
 
+def _render_runtime_compose(fence_state):
+    """Rebuild without the original Compose file using captured runtime settings."""
+    lines = ["services:"]
+    volumes, networks = set(), set()
+    for name in _present_services(fence_state):
+        cfg = _service_config(fence_state, name)
+        service = validate_name_token(_compose_key(fence_state, name), "service")
+        image = fence_state["services"][name]["image_id"]
+        if not image or any(c.isspace() for c in image):
+            raise BackupError("ROLLBACK_COMPOSE_DRIFT")
+        lines.extend(["  %s:" % service, "    image: %s" % image, "    pull_policy: never",
+                      "    restart: \"no\"", "    container_name: %s" % _yaml_quote(cfg.get("container_name", name))])
+        for key in ("user", "working_dir"):
+            if cfg.get(key):
+                lines.append("    %s: %s" % (key, _yaml_quote(cfg[key])))
+        for key in ("entrypoint", "command", "binds"):
+            if cfg.get(key):
+                lines.append("    %s:" % ("volumes" if key == "binds" else key))
+                for item in cfg[key]:
+                    lines.append("      - %s" % _yaml_quote(item))
+                    if key == "binds" and _is_named_volume(_bind_source(item)):
+                        volumes.add(validate_name_token(_bind_source(item), "volume"))
+        if cfg.get("env"):
+            lines.append("    environment:")
+            for pair in cfg["env"]:
+                key, _, value = pair.partition("=")
+                lines.append("      %s: %s" % (_yaml_quote(key), _yaml_quote(value)))
+        mode = cfg.get("network_mode")
+        if mode and cfg.get("aliases") and mode not in ("bridge", "default", "host", "none"):
+            networks.add(validate_name_token(mode, "network"))
+            lines.extend(["    networks:", "      %s:" % mode, "        aliases:"])
+            lines.extend("          - %s" % _yaml_quote(alias) for alias in cfg["aliases"])
+        elif mode:
+            lines.append("    network_mode: %s" % _yaml_quote(mode))
+        ports = _recovery_ports({"PortBindings": cfg.get("ports")})
+        if ports:
+            lines.extend(["    ports:", *ports])
+        if cfg.get("healthcheck"):
+            lines.extend(_healthcheck_lines(cfg["healthcheck"]))
+    for field, resources in (("volumes", volumes), ("networks", networks)):
+        if resources:
+            lines.append(field + ":")
+            for resource in sorted(resources):
+                lines.extend(["  %s:" % resource, "    external: true"])
+    return "\n".join(lines) + "\n"
+
+
 def _healthcheck_lines(health):
     lines = ["    healthcheck:"]
     test = health.get("Test")
@@ -4405,22 +4471,24 @@ def rollback_image_is_latest(image):
     return text == "latest" or text.endswith(":latest")
 
 
-def _identifier(name):
+def _plain_identifier(name):
     text = str(name)
     if not text or text[0].isdigit() or not all(char.isalnum() or char == "_" for char in text):
         raise BackupError("UNSAFE_IDENTIFIER", "refusing to quote identifier %r" % name)
     return text
 
 
+def _identifier(name):
+    return quote_pg_ident(_plain_identifier(name))
+
+
 def _acl_has_public_connect(datacl):
     """`datacl` NULL means the default ACL, where PUBLIC may connect."""
     if datacl is None:
         return True
-    for entry in datacl:
-        grantee, _, privileges = str(entry).partition("=")
-        if grantee == "" and "c" in privileges.split("/")[0]:
-            return True
-    return False
+    if isinstance(datacl, str):
+        datacl = _parse_acl_text(datacl)
+    return _public_grant(datacl)[0]
 
 
 PG_REMAINING_SQL = (
@@ -4449,6 +4517,18 @@ def confirm_scoped_quiescence(pg, managed_dbs, managed_roles, drain_result):
     return remaining
 
 
+def _runtime_snapshot(raw):
+    """Read live status independently of prepared rollback metadata."""
+    state = raw.get("State") or {}
+    policy = (raw.get("HostConfig") or {}).get("RestartPolicy") or {}
+    if not isinstance(state.get("Running"), bool):
+        raise BackupError("BACKUP_WAS_RUNNING_INVALID")
+    if not raw.get("Id") or not state.get("Status") or not policy.get("Name"):
+        raise _snapshot_incomplete("missing live service identity or status")
+    return {"id": raw["Id"], "name": _container_name(raw), "running": state["Running"],
+            "status": state["Status"], "restart_policy": policy["Name"]}
+
+
 def recheck_fenced_barrier(docker, fence_state):
     """Re-read each fenced container id and the three barrier fields.
 
@@ -4461,12 +4541,12 @@ def recheck_fenced_barrier(docker, fence_state):
         try:
             raw = inspect_container(docker, name)
         except BackupError:
-            raw = inspect_container(docker, recorded.get("id") or name)
-        snapshot = service_snapshot(raw)
-        if snapshot["id"] != recorded.get("id"):
+            raw = inspect_container(docker, recorded.get("cid") or name)
+        snapshot = _runtime_snapshot(raw)
+        if snapshot["id"] != recorded.get("cid"):
             raise BackupError(
                 "BACKUP_BARRIER_OPEN",
-                "%s was replaced: recorded %s, live %s" % (name, recorded.get("id"), snapshot["id"]),
+                "%s was replaced: recorded %s, live %s" % (name, recorded.get("cid"), snapshot["id"]),
             )
         if snapshot["running"] is not False or snapshot["restart_policy"] != "no" or snapshot["status"] != "exited":
             raise BackupError(
@@ -4956,13 +5036,21 @@ def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, projec
     resolved = {}
     rebuild_error = None
     try:
-        result = rebuild_from_rollback_compose(recorder, authority_root, fence_state, tx_id, project=project)
-        rebuilt = list(result["rebuilt"])
-        resolved = dict(result["resolved"])
+        base = ["compose", "-f", str(checked["path"]), "-p", project]
+        for service, name in checked["present"].items():
+            snapshot = fence_state["services"][name]
+            rc, _, err = recorder.run(base + ["up", "-d", "--force-recreate", "--pull", "never", service])
+            if rc:
+                raise BackupError("ROLLBACK_REBUILD_FAILED", "compose up failed for %s: %s" % (name, err))
+            rc, out, err = recorder.run(base + ["ps", "-q", service])
+            ids = out.split()
+            if rc or len(ids) != 1 or ids[0] == snapshot["cid"]:
+                raise BackupError("ROLLBACK_NOT_RECREATED", "expected one new container for %s" % name)
+            verify_container_image(recorder, ids[0], snapshot["image_id"])
+            resolved[name] = ids[0]
+            rebuilt.append(name)
     except BackupError as exc:
         rebuild_error = exc
-        rebuilt = list(getattr(exc, "rebuilt", ()) or ())
-        resolved = dict(getattr(exc, "resolved", {}) or {})
     policies, policy_failures = _restore_rebuilt_policies(recorder, fence_state, rebuilt, resolved)
     if rebuild_error is not None or policy_failures:
         details = []
@@ -5149,7 +5237,7 @@ class ManifestDockerAdapter:
         self.inner = inner
 
     def run(self, *args):
-        return self.inner.run([str(item) for item in args])
+        return _docker_run(self.inner, *args)
 
 
 class OperationalLocks:
@@ -5230,7 +5318,7 @@ CONNECTIVITY_SQL = "SELECT 1 AS ok"
 
 def _service_ref(fence_state, name):
     recorded = ((fence_state or {}).get("services") or {}).get(name) or {}
-    return recorded.get("id") or name
+    return recorded.get("cid") or name
 
 
 def close_bound_barrier(docker, fence_state):
@@ -5238,7 +5326,7 @@ def close_bound_barrier(docker, fence_state):
     fields = {}
     for name in sorted(_present_services(fence_state)):
         ref = _service_ref(fence_state, name)
-        recorded = fence_state["services"][name].get("id")
+        recorded = fence_state["services"][name].get("cid")
         try:
             rc, out, err = docker.run(["update", "--restart=no", ref])
             if rc != 0:
@@ -5251,7 +5339,7 @@ def close_bound_barrier(docker, fence_state):
             raise
         except Exception as exc:
             raise BackupError("BACKUP_BARRIER_INSPECT_FAILED", "docker barrier failed for %s: %s" % (name, exc)) from exc
-        snapshot = service_snapshot(raw)
+        snapshot = _runtime_snapshot(raw)
         if recorded and snapshot["id"] != recorded:
             raise BackupError(
                 "BACKUP_BARRIER_OPEN",
@@ -5672,6 +5760,7 @@ def apply_lock_state(pg, state, managed_roles, *, authority_root=None):
     except BaseException as exc:
         undo = dict(state)
         undo["apply_order"] = _lock_undo_order(state)
+        undo["preimage"] = {db: state["preimage"][db] for db in undo["apply_order"]}
         try:
             restore_external_pg_lock_state(pg, undo)
             state["applied"] = []
@@ -5739,10 +5828,10 @@ def remove_owned_fence(authority_root, tx_id):
 def require_running_flags(fence_state):
     """`running` must be a real boolean before any container is touched."""
     for name, snapshot in (fence_state.get("services") or {}).items():
-        if not isinstance(snapshot.get("running"), bool):
+        if not isinstance(snapshot.get("was_running"), bool):
             raise BackupError(
                 "BACKUP_WAS_RUNNING_INVALID",
-                "service %s recorded running=%r, which is not a boolean" % (name, snapshot.get("running")),
+                "service %s recorded running=%r, which is not a boolean" % (name, snapshot.get("was_running")),
             )
     return True
 
@@ -5772,7 +5861,7 @@ def restart_recorded_running(docker, fence_state):
     started = []
     failures = []
     for name in _present_services(fence_state):
-        if fence_state["services"][name].get("running") is not True:
+        if fence_state["services"][name].get("was_running") is not True:
             continue
         ref = _service_ref(fence_state, name)
         try:
@@ -6083,7 +6172,7 @@ def _rustfs_container_id(fence_state):
         labels = snapshot.get("labels") or {}
         service = labels.get("com.docker.compose.service") or snapshot.get("compose_service") or ""
         if service == "rustfs" or name == "rustfs" or name.endswith("rustfs") or name.endswith("-rustfs"):
-            return snapshot.get("id") or name
+            return snapshot.get("cid") or name
     raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "no RustFS container is present for isolated export")
 
 
@@ -6106,6 +6195,7 @@ def default_export_members(bind_root, mega2_root, managed_dbs, identity_path, *,
     members.extend(list(rustfs_members or ()))
     members.extend(list(provenance_members or ()))
     members.append({"name": PG_IDENTITY_FILE, "path": str(identity_path), "mode": ARCHIVE_MODE})
+    members.append({"name": VAULT_MARKER_MEMBER, "data": VAULT_TRIAL_VALUE, "mode": ARCHIVE_MODE})
     return members
 
 
@@ -6158,7 +6248,7 @@ def fence_builtin_pg_source(docker, pgdata, *, project="mega2", role=None):
     if raw is None:
         raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "no postgres container is present for the isolated export")
     _require_pgdata_mount(raw, pgdata)
-    snapshot = service_snapshot(raw)
+    snapshot = _runtime_snapshot(raw)
     resolved_role = resolve_pg_role(raw, role)
     was_running = snapshot.get("running") is True
     policy = snapshot.get("restart_policy") or "no"
@@ -6173,7 +6263,7 @@ def fence_builtin_pg_source(docker, pgdata, *, project="mega2", role=None):
             rc, _out, err = docker.run(["stop", ref])
             if rc != 0:
                 raise BackupError("PG_SERVER_STOP_FAILED", "docker stop failed for %s: %s" % (ref, (err or "").strip()))
-        live = service_snapshot(inspect_container(docker, ref))
+        live = _runtime_snapshot(inspect_container(docker, ref))
         if live.get("running") is not False:
             raise BackupError("PGDATA_LIVE", "the built-in postgres container is still running")
         if pgdata_is_live(pgdata):
@@ -6360,6 +6450,28 @@ def _fsync_path(path):
 
 
 def publish_staged_archive(staged, destination):
+    """Admit a complete pair, and unwind only links owned by this publication."""
+    staged, destination = Path(staged), Path(destination)
+    verify_archive(staged)
+    anchor = archive_anchor_path(staged)
+    target = archive_anchor_path(destination)
+    if target.exists() or target.is_symlink():
+        raise BackupError("BACKUP_ARCHIVE_EXISTS", "destination anchor already exists")
+    published = _link_staged_file(staged, destination)
+    try:
+        _link_staged_file(anchor, target)
+    except BaseException:
+        if os.path.lexists(destination) and os.path.samestat(destination.lstat(), published):
+            destination.unlink()
+            _fsync_dir(destination.parent)
+        raise
+    staged.unlink()
+    anchor.unlink()
+    _fsync_dir(staged.parent)
+    return destination
+
+
+def _link_staged_file(staged, destination):
     """Publish without replacing a destination that appeared during the run."""
     staged = Path(staged)
     destination = Path(destination)
@@ -6427,8 +6539,7 @@ def publish_staged_archive(staged, destination):
                     owned_sibling.unlink()
             except OSError:
                 pass
-    staged.unlink()
-    return destination
+    return owned_stat or staged.stat()
 
 
 def _exclusive_stage_path(authority_root, archive_path, tx_id):
@@ -6452,18 +6563,18 @@ def recheck_service_preimage(docker, fence_state, *, project="mega2"):
         return fence_state
     for name in _present_services(fence_state):
         recorded = fence_state["services"][name]
-        raw = inspect_container(docker, recorded.get("id") or name)
-        snapshot = service_snapshot(raw)
-        if recorded.get("id") and snapshot["id"] != recorded.get("id"):
+        raw = inspect_container(docker, recorded.get("cid") or name)
+        snapshot = _runtime_snapshot(raw)
+        if recorded.get("cid") and snapshot["id"] != recorded.get("cid"):
             raise BackupError(
                 "BACKUP_CONTAINER_REPLACED",
-                "%s was replaced: recorded %s, live %s" % (name, recorded.get("id"), snapshot["id"]),
+                "%s was replaced: recorded %s, live %s" % (name, recorded.get("cid"), snapshot["id"]),
             )
-        if snapshot.get("running") != recorded.get("running") or snapshot.get("status") != recorded.get("status"):
+        if snapshot.get("running") != recorded.get("was_running") or snapshot.get("status") != fence_state["service_status"].get(name):
             raise BackupError(
                 "BACKUP_SERVICE_STATE_DRIFT",
                 "%s changed from running=%r status=%r to running=%r status=%r"
-                % (name, recorded.get("running"), recorded.get("status"), snapshot.get("running"), snapshot.get("status")),
+                % (name, recorded.get("was_running"), fence_state["service_status"].get(name), snapshot.get("running"), snapshot.get("status")),
             )
     for name in fence_state.get("absent_services") or ():
         appeared = resolve_site_container(docker, name, project)
@@ -6480,9 +6591,9 @@ def revalidate_fence_ownership(docker, fence_state):
     if docker is None or not isinstance(fence_state, dict):
         return fence_state
     for name in _present_services(fence_state):
-        recorded = fence_state["services"][name].get("id")
+        recorded = fence_state["services"][name].get("cid")
         raw = inspect_container(docker, recorded or name)
-        snapshot = service_snapshot(raw)
+        snapshot = _runtime_snapshot(raw)
         if recorded and snapshot["id"] != recorded:
             raise BackupError(
                 "BACKUP_CONTAINER_REPLACED",
@@ -6492,10 +6603,10 @@ def revalidate_fence_ownership(docker, fence_state):
             named = inspect_container(docker, name)
         except BackupError:
             named = None
-        if named is not None and recorded and service_snapshot(named)["id"] != recorded:
+        if named is not None and recorded and _runtime_snapshot(named)["id"] != recorded:
             raise BackupError(
                 "BACKUP_CONTAINER_REPLACED",
-                "%s name now resolves to %s, not recorded %s" % (name, service_snapshot(named)["id"], recorded),
+                "%s name now resolves to %s, not recorded %s" % (name, _runtime_snapshot(named)["id"], recorded),
             )
     return fence_state
 
@@ -6515,7 +6626,9 @@ def _recover_run_backup(docker, pg, authority_root, fence_state, tx_id, *, barri
             else:
                 undo = dict(state)
                 undo["apply_order"] = _lock_undo_order(state)
-                restore_external_pg_lock_state(pg, undo)
+                undo["preimage"] = {db: state["preimage"][db] for db in undo["apply_order"]}
+                if undo["apply_order"]:
+                    restore_external_pg_lock_state(pg, undo)
                 state["applied"] = []
                 state["in_flight"] = None
                 state["undone"] = True
@@ -6609,6 +6722,8 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
         raise BackupError("BACKUP_ARCHIVE_EXISTS", "refusing to replace the existing archive %s" % archive_path)
     if lock_state_path(authority_root).exists() or lock_state_path(authority_root).is_symlink():
         raise BackupError("BACKUP_LOCK_STATE_PRESENT", "refusing to consume an existing %s" % LOCK_STATE_NAME)
+    if os.path.lexists(fence_state_path(authority_root)):
+        raise BackupError("BACKUP_FENCE_STATE_PRESENT", "refusing to consume an existing backup fence")
     require_running_flags(fence_state)
     if connect is None:
         raise BackupError("PG_IDENTITY_CONNECT_REQUIRED", "each managed database needs its own connection")
@@ -6622,7 +6737,7 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
     operational = None
     try:
         operational = acquire_operational_locks(docker, project, authority_root, anchor_image=anchor_image)
-        backup_pg_preflight(
+        preflight = backup_pg_preflight(
             pg, managed_dbs, managed_roles, maintenance_db, manifest_path, authority_root,
             docker=docker, project=project, environ=environ,
         )
@@ -6638,6 +6753,7 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
             operational.release()
         raise
     fence_state = dict(fence_state)
+    fence_state["external_pg_lock_state"] = dict(preflight["external_pg_lock_state"])
     fence_state["tx_id"] = tx_id
     try:
         if archive_path.exists() or archive_path.is_symlink():
@@ -6678,7 +6794,7 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
         try:
             for name in _present_services(fence_state):
                 snapshot = fence_state["services"][name]
-                tag = rollback_tag_name(tx_id, name)
+                tag = rollback_tag_name(project, tx_id, name)
                 refuse_existing_rollback_tag(docker, tag)
                 intents[name] = {"tag": tag, "image_id": snapshot["image_id"]}
                 write_fence_state(authority_root, fence_state)
@@ -6734,11 +6850,11 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
         persist_lock_state(authority_root, state, create=True)
         owned_lock = True
         apply_lock_state(pg, state, managed_roles, authority_root=authority_root)
-        fence_state["external_pg_lock_state"] = {
+        fence_state["external_pg_lock_state"].update({
             "apply_order": list(state["apply_order"]),
             "preimage": dict(state["preimage"]),
             "maintenance_db": maintenance_db,
-        }
+        })
         write_fence_state(authority_root, fence_state)
         frozen_dbs, frozen_roles = freeze_backup_scope(
             managed_dbs, managed_roles, fence_state, maintenance_db=maintenance_db
@@ -6945,6 +7061,14 @@ def parse_cli_args(argv):
         if token == "--dry-run":
             options["dry_run"] = True
             continue
+        if token == "--trial-restore" and options["verify"]:
+            options["trial_restore"] = True
+            continue
+        if token == "--target-server-address" and options["verify"]:
+            if not pending or pending[0].startswith("-"):
+                raise BackupError("MISSING_VALUE", "--target-server-address needs a value")
+            options["target_server_address"] = pending.pop(0)
+            continue
         if token == "--target-server-address":
             raise BackupError(
                 "UNKNOWN_ARGUMENT", "--target-server-address is not supported by the backup route"
@@ -7128,14 +7252,13 @@ def complete_site_drivers(drivers):
             absent.append(name)
             continue
         snapshot = service_snapshot(raw)
-        if not isinstance(snapshot.get("running"), bool):
-            raise BackupError("BACKUP_WAS_RUNNING_INVALID", "service %s recorded a non-boolean running flag" % name)
+
         containers.append(raw)
     if not containers:
         raise BackupError("BACKUP_SITE_STATE_INCOMPLETE", "no managed container could be inspected")
-    expected = [_container_name(raw) for raw in containers] + absent
+    expected = [compose_service_name(raw) for raw in containers] + absent
     filled["fence_state"] = fence_state_document(
-        filled["tx_id"], containers, {}, expected_services=expected
+        filled["tx_id"], containers, internal_pg_lock_state(), expected_services=expected
     )
     filled["fence_state"]["absent_services"] = sorted(set(absent))
     return filled
@@ -7189,9 +7312,14 @@ def site_drivers():
     import subprocess
 
     class DockerCli:
-        def run(self, argv):
+        def run(self, argv, *, timeout=600, input=None, stdin=None, env=None):
             try:
-                proc = subprocess.run(["docker", *argv], capture_output=True, text=True, timeout=600)
+                binary = isinstance(input, (bytes, bytearray)) or hasattr(input, "read")
+                kwargs = {"stdin": input} if hasattr(input, "read") else {"input": input if input is not None else stdin}
+                proc = subprocess.run(["docker", *argv], capture_output=True, text=not binary, timeout=timeout,
+                                      env=None if env is None else {**os.environ, **env}, **kwargs)
+                if binary:
+                    return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
             except subprocess.TimeoutExpired as exc:
                 raise BackupError("BACKUP_DOCKER_TIMEOUT", "docker %s timed out" % (argv[0] if argv else "run")) from exc
             except OSError as exc:
@@ -7216,6 +7344,11 @@ def site_drivers():
         manifest = default_manifest_path(authority)
     bundle = {
         "docker": DockerCli(),
+        "check_live_volume": True,
+        "live_services": None,
+        "images": _site_trial_images(),
+        "trial_database_url": os.environ.get("MEGA_BACKUP_TRIAL_DSN") or None,
+        "trial_image": os.environ.get("MEGA_BACKUP_TRIAL_IMAGE") or None,
         "pg": pg,
         "connect": connect if dsn else None,
         "authority_root": authority,
@@ -7241,7 +7374,11 @@ def site_drivers():
     return bundle
 
 
-DEFAULT_DISPATCH = {"backup": backup_command}
+def _verify_dispatch(options, out, err, drivers):
+    return verify_command(dict(options, drivers=drivers), out=out, err=err)
+
+
+DEFAULT_DISPATCH = {"backup": backup_command, "backup verify": _verify_dispatch}
 
 
 def cli(argv, *, out=None, err=None, drivers=None, dispatch=None):
@@ -7319,11 +7456,6 @@ def _fsync_file(path):
         os.fsync(handle)
     finally:
         os.close(handle)
-
-
-def archive_anchor_path(path):
-    """Sidecar written beside the archive; it covers the index bytes."""
-    return Path(str(path) + ".sha256")
 
 
 def normalized_rss_bytes(raw):
@@ -7459,7 +7591,7 @@ def _publish_archive_pair(path, anchor_path, members, records, index, payload):
                     archive.addfile(info, io.BytesIO(raw))
         os.chmod(stage_archive, ARCHIVE_MODE)
         _fsync_file(stage_archive)
-        digest, _ = file_sha256(stage_archive)
+        digest, staged_size, _ = file_sha256_size(stage_archive)
         index_digest = hashlib.sha256(payload).hexdigest()
         anchor = {
             "schema": ARCHIVE_ANCHOR_SCHEMA,
@@ -7504,8 +7636,8 @@ def _publish_archive_pair(path, anchor_path, members, records, index, payload):
     return {
         "path": str(path),
         "sha256": digest,
-        "size": os.path.getsize(path),
-        "mode": mode_of(path),
+        "size": staged_size,
+        "mode": ARCHIVE_MODE,
         "members": records,
         "index": index,
         "anchor": str(anchor_path),
@@ -7617,6 +7749,7 @@ def live_pg_export(docker, container_id, out_dir, databases, user="postgres", ca
     return {"databases": list(databases), "dumps": dumps, "network": "live", "name": container_id}
 
 
+# DL46_VERIFY_BEGIN
 def refuse_unusable_archive_index(raw):
     """Shared writer/verifier acceptance for the compact archive index."""
     if len(raw) > ARCHIVE_INDEX_LIMIT:
@@ -7757,6 +7890,23 @@ class _NeedMore(Exception):
     pass
 
 
+def restore_member_collision_key(name):
+    """NFC + casefold key shared by backup write, verify and restore admission."""
+    import unicodedata
+    return unicodedata.normalize("NFC", str(name)).casefold()
+
+
+def assert_restore_member_names_unique(names, *, code, detail):
+    """Refuse two names that restore would treat as the same path."""
+    seen = {}
+    for name in names:
+        key = restore_member_collision_key(name)
+        if key in seen:
+            raise BackupError(code, detail % (name, seen[key]))
+        seen[key] = name
+    return seen
+
+
 class _DeclaredMembers:
     """Sorted compact index so a large archive does not keep a name dict."""
 
@@ -7787,6 +7937,7 @@ class _DeclaredMembers:
             if previous is not None and name == previous:
                 raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats member %s" % name)
             previous = name
+        assert_restore_member_names_unique(self._names, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
         dest_of = [0] * count
         for dest, src in enumerate(order):
             dest_of[src] = dest
@@ -8021,6 +8172,7 @@ class _StreamingIndexParser:
     MEMBERS = 5
     DONE = 6
     KEEP = ("schema", "bundle_kind", "created_at")
+    IDENTITY_KEYS = ("pg_identity_sha256", "pg_identity_databases", "pg_identity_oids", "pg_identity_binding")
 
     def __init__(self):
         self.buf = bytearray()
@@ -8028,6 +8180,7 @@ class _StreamingIndexParser:
         self.fields = {}
         self.declared = _DeclaredMembers()
         self.saw_members = False
+        self.in_extra = False
         self.done = False
         self.started = False
         self.phase = self.START
@@ -8096,7 +8249,10 @@ class _StreamingIndexParser:
                     char = self._peek(final)
                     if char == 0x7D:
                         self.pos += 1
-                        self.phase = self.DONE
+                        if self.in_extra:
+                            self.in_extra = False
+                        else:
+                            self.phase = self.DONE
                         continue
                     if char == 0x2C:
                         self.pos += 1
@@ -8108,13 +8264,24 @@ class _StreamingIndexParser:
                     if self._peek(final) != 0x3A:
                         raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: expected ':'")
                     self.pos += 1
-                    if self.current_key == "members":
+                    if not self.in_extra and self.current_key == "members":
                         self.phase = self.MEMBERS_OPEN
                     else:
                         self.phase = self.VALUE
                     continue
                 if self.phase == self.VALUE:
-                    if self.current_key in self.KEEP:
+                    if self.in_extra:
+                        if self.current_key in self.IDENTITY_KEYS:
+                            self.fields["extra"][self.current_key] = self._read_value(final)
+                        else:
+                            self._skip_value(final)
+                    elif self.current_key == "extra":
+                        if self._peek(final) != 0x7B or "extra" in self.fields:
+                            raise BackupError("ARCHIVE_INDEX_SCHEMA", "invalid extra metadata")
+                        self.pos += 1
+                        self.fields["extra"] = {}
+                        self.in_extra = True
+                    elif self.current_key in self.KEEP:
                         self.fields[self.current_key] = self._read_value(final)
                     else:
                         self._skip_value(final)
@@ -8242,6 +8409,8 @@ class _StreamingIndexParser:
             return self._read_string(final)
         if char in (0x7B, 0x5B):
             self._retain_container(final)
+            if self.pos - start > 2 * IDENTITY_MEMBER_LIMIT:
+                raise BackupError("ARCHIVE_METADATA_EXPANSION", "retained index metadata exceeds the decoding budget")
             raw = bytes(self.buf[start:self.pos])
             try:
                 return json.loads(raw.decode("utf-8"))
@@ -8321,6 +8490,8 @@ class _StreamingIndexParser:
         in_string = False
         escape = False
         while self.pos < len(self.buf):
+            if self.pos - start >= 2 * IDENTITY_MEMBER_LIMIT:
+                raise BackupError("ARCHIVE_METADATA_EXPANSION", "retained metadata exceeds the decoding budget")
             byte = self.buf[self.pos]
             self.pos += 1
             if in_string:
@@ -8747,7 +8918,12 @@ def _identity_from_member(raw):
     document, estimate = _loads_bounded(raw, PG_IDENTITY_FILE, corrupt_code="PG_IDENTITY_UNREADABLE")
     if not isinstance(document, dict):
         raise BackupError("PG_IDENTITY_UNREADABLE", "pg-physical-identity.json is not an object")
-    validate_pg_identity(document)
+    try:
+        validate_pg_identity(document)
+    except BackupError as exc:
+        if exc.code == "PG_IDENTITY_BINDING_MISMATCH" or exc.message == "document binding flag disagrees with the databases":
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", exc.message) from exc
+        raise
     databases = document.get("databases")
     if not isinstance(databases, dict):
         raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "databases must be an object")
@@ -8785,6 +8961,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
     records = _MemberRecords()
     declared_by_name = _DeclaredMembers()
     declared_by_name.freeze()
+    identity_evidence = {}
     identity = None
     vault_marker = None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -8868,6 +9045,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
                     identity_raw = bytes(buffered)
                     buffered.clear()
                     identity, identity_cost = _identity_from_member(identity_raw)
+                    identity_evidence = _check_identity_source_evidence(index, identity, identity_raw)
                     del identity_raw
                     peak = max(peak, identity_cost)
                 elif name == VAULT_MARKER_MEMBER:
@@ -8927,11 +9105,112 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
         "peak_buffer": peak,
         "memory_limited": peak < STREAM_MEMORY_LIMIT,
         "identity": identity,
+        "identity_evidence": identity_evidence,
         "vault_marker": vault_marker,
     }
 
 
-def archive_integrity_classification(identity_document):
+def _check_identity_source_evidence(index, document, raw):
+    """Require source identity evidence to agree with the archived document.
+
+    The document binding flag is an `any()` aggregate. Each database keeps its
+    own flag. Incomplete `pg_identity_*` evidence is legacy, not unbound.
+    """
+    extra = (index or {}).get("extra") or {}
+    expected_sha = extra.get("pg_identity_sha256")
+    expected_dbs = extra.get("pg_identity_databases")
+    expected_oids = extra.get("pg_identity_oids")
+    expected_binding = extra.get("pg_identity_binding")
+    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "identity digest does not match the source evidence")
+    databases = document.get("databases") or {}
+    if expected_dbs is not None:
+        if not isinstance(expected_dbs, (list, tuple)) or any(not isinstance(item, str) for item in expected_dbs):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_databases is not a database list")
+        if sorted(databases) != list(expected_dbs):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
+    oids_incomplete = False
+    if expected_oids is not None:
+        if not isinstance(expected_oids, dict) or any(not isinstance(key, str) for key in expected_oids):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_oids is not a database oid map")
+        foreign = sorted(key for key in expected_oids if key not in databases)
+        if foreign:
+            raise BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "pg_identity_oids names unknown database(s) %s" % ",".join(foreign),
+            )
+        for database, entry in databases.items():
+            if database not in expected_oids:
+                oids_incomplete = True
+                continue
+            recorded = expected_oids[database]
+            if isinstance(recorded, bool) or not isinstance(recorded, int):
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "pg_identity_oids.%s is not an integer" % database,
+                )
+            if entry.get("oid") != recorded:
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "database %s oid does not match the source evidence" % database,
+                )
+    if expected_binding is not None:
+        if not isinstance(expected_binding, bool):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_binding is not a boolean")
+        if expected_binding != bool(document.get("has_mst2_physical_identity_binding")):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding does not match the source evidence")
+    missing = [
+        name for name, value in (
+            ("pg_identity_sha256", expected_sha),
+            ("pg_identity_databases", expected_dbs),
+            ("pg_identity_oids", expected_oids),
+            ("pg_identity_binding", expected_binding),
+        ) if value in (None, "", {}, [])
+    ]
+    if oids_incomplete:
+        missing.append("pg_identity_oids")
+    return {"complete": not missing, "legacy": bool(missing), "missing": missing}
+
+
+REBIND_PROBE_TIMEOUT = 15
+
+
+REBIND_REQUIRED_FLAGS = (
+    "--database-url-fd",
+    "--target-server-address",
+    "--target-server-port",
+    "--expected-identity-json",
+    "--mode",
+)
+
+
+TRIAL_IMAGE_PLACEHOLDER = "mega2-trial-image"
+
+
+TRIAL_DSN_CONTAINER_PATH = "/tmp/dl115-trial.dsn"
+
+
+REBIND_PROBE_PREFIX = "mega2-rebind-probe-"
+
+
+_TRIAL_DSN_SCHEMES = ("postgres", "postgresql")
+
+
+SQL_CATALOG_ORACLE_QUERIES = (
+    "SELECT to_regclass('mst2_metadata_namespace')",
+    "SELECT oid, datname FROM pg_catalog.pg_database WHERE datname = current_database()",
+    "SELECT n.oid, n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('mst2_metadata_namespace')",
+    "SELECT pg_get_functiondef(to_regprocedure('mst2_route_scope_valid(text)'))",
+)
+
+
+_SQL_NAMESPACE_ROW = (
+    "SELECT database_oid, database_name, core_schema_oid, core_schema, server_address, server_port "
+    "FROM %s.mst2_metadata_namespace WHERE singleton = 1"
+)
+
+
+def archive_integrity_classification(identity_document, evidence=None):
     """Offline tar verification cannot prove a physically bound archive restores.
 
     A missing identity document leaves the binding unknown. A present document
@@ -8945,6 +9224,9 @@ def archive_integrity_classification(identity_document):
         }
     if not isinstance(identity_document, dict):
         raise BackupError("PG_IDENTITY_UNREADABLE", "identity document is not an object")
+    if evidence and evidence.get("legacy"):
+        return {"classification": ARCHIVE_INTEGRITY_LEGACY, "rollback_proven": False,
+                "detail": "incomplete source identity evidence"}
     bound = identity_document.get("has_mst2_physical_identity_binding") is True
     databases = identity_document.get("databases", {})
     if not isinstance(databases, dict):
@@ -8967,6 +9249,7 @@ def archive_integrity_classification(identity_document):
     }
 
 
+# DL46_STREAM_CORE_END
 def verify_command(options, out=None, err=None):
     """Offline `backup verify`: stream every member, classify, print the verdict."""
     out = out or sys.stdout
@@ -8977,10 +9260,20 @@ def verify_command(options, out=None, err=None):
             raise BackupError("BACKUP_ARCHIVE_MISSING", "backup verify requires an archive path")
         record = verify_archive(archive)
         assert_bundle_kind(record)
+        verdict = archive_integrity_classification(record.get("identity"), record["identity_evidence"])
+        if options.get("trial_restore"):
+            if options.get("dry_run"):
+                raise BackupError("TRIAL_DRY_RUN_FORBIDDEN")
+            if verdict["classification"] == ARCHIVE_INTEGRITY_ONLY:
+                drivers = options.get("drivers") or site_drivers()
+                trial = prove_bound_trial(dict(options, drivers=drivers), record,
+                                          drivers["docker"], options.get("target_server_address"))
+            else:
+                trial = run_trial_restore(options, record)
+            verdict.update(trial)
     except BackupError as exc:
         print(json.dumps(exc.as_dict()), file=err)
         return 2
-    verdict = archive_integrity_classification(record.get("identity"))
     payload = {
         "archive": str(archive),
         "sha256": record["sha256"],
@@ -9463,106 +9756,6 @@ def _identity_extra_from_members(members, records, extra):
             }
             extra_map["pg_identity_binding"] = bool(document.get("has_mst2_physical_identity_binding"))
     return extra_map
-
-
-def _check_identity_source_evidence(index, document, raw):
-    """Require source identity evidence to agree with the archived document.
-
-    The document binding flag is an `any()` aggregate. Each database keeps its
-    own flag. Incomplete `pg_identity_*` evidence is legacy, not unbound.
-    """
-    extra = (index or {}).get("extra") or {}
-    expected_sha = extra.get("pg_identity_sha256")
-    expected_dbs = extra.get("pg_identity_databases")
-    expected_oids = extra.get("pg_identity_oids")
-    expected_binding = extra.get("pg_identity_binding")
-    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
-        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "identity digest does not match the source evidence")
-    databases = document.get("databases") or {}
-    if expected_dbs is not None:
-        if not isinstance(expected_dbs, (list, tuple)) or any(not isinstance(item, str) for item in expected_dbs):
-            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_databases is not a database list")
-        if sorted(databases) != list(expected_dbs):
-            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
-    oids_incomplete = False
-    if expected_oids is not None:
-        if not isinstance(expected_oids, dict) or any(not isinstance(key, str) for key in expected_oids):
-            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_oids is not a database oid map")
-        foreign = sorted(key for key in expected_oids if key not in databases)
-        if foreign:
-            raise BackupError(
-                "PG_IDENTITY_METADATA_MISMATCH",
-                "pg_identity_oids names unknown database(s) %s" % ",".join(foreign),
-            )
-        for database, entry in databases.items():
-            if database not in expected_oids:
-                oids_incomplete = True
-                continue
-            recorded = expected_oids[database]
-            if isinstance(recorded, bool) or not isinstance(recorded, int):
-                raise BackupError(
-                    "PG_IDENTITY_METADATA_MISMATCH",
-                    "pg_identity_oids.%s is not an integer" % database,
-                )
-            if entry.get("oid") != recorded:
-                raise BackupError(
-                    "PG_IDENTITY_METADATA_MISMATCH",
-                    "database %s oid does not match the source evidence" % database,
-                )
-    if expected_binding is not None:
-        if not isinstance(expected_binding, bool):
-            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_binding is not a boolean")
-        if expected_binding != bool(document.get("has_mst2_physical_identity_binding")):
-            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding does not match the source evidence")
-    missing = [
-        name for name, value in (
-            ("pg_identity_sha256", expected_sha),
-            ("pg_identity_databases", expected_dbs),
-            ("pg_identity_oids", expected_oids),
-            ("pg_identity_binding", expected_binding),
-        ) if value in (None, "", {}, [])
-    ]
-    if oids_incomplete:
-        missing.append("pg_identity_oids")
-    return {"complete": not missing, "legacy": bool(missing), "missing": missing}
-
-
-REBIND_PROBE_TIMEOUT = 15
-
-
-REBIND_REQUIRED_FLAGS = (
-    "--database-url-fd",
-    "--target-server-address",
-    "--target-server-port",
-    "--expected-identity-json",
-    "--mode",
-)
-
-
-TRIAL_IMAGE_PLACEHOLDER = "mega2-trial-image"
-
-
-TRIAL_DSN_CONTAINER_PATH = "/tmp/dl115-trial.dsn"
-
-
-REBIND_PROBE_PREFIX = "mega2-rebind-probe-"
-
-
-_TRIAL_DSN_SCHEMES = ("postgres", "postgresql")
-
-
-SQL_CATALOG_ORACLE_QUERIES = (
-    "SELECT to_regclass('mst2_metadata_namespace')",
-    "SELECT oid, datname FROM pg_catalog.pg_database WHERE datname = current_database()",
-    "SELECT n.oid, n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('mst2_metadata_namespace')",
-    "SELECT pg_get_functiondef(to_regprocedure('mst2_route_scope_valid(text)'))",
-)
-
-
-_SQL_NAMESPACE_ROW = (
-    "SELECT database_oid, database_name, core_schema_oid, core_schema, server_address, server_port "
-    "FROM %s.mst2_metadata_namespace WHERE singleton = 1"
-)
 
 
 _FORBIDDEN_SQL = re.compile(
@@ -10133,115 +10326,10 @@ def run_trial_restore(options, record):
         raise BackupError("BACKUP_DRIVERS_REQUIRED", "trial restore needs a docker driver")
     address = options.get("target_server_address")
     port = options.get("target_server_port")
-    needs_rebind = _trial_needs_rebind(record)
-    image_id = trial_image_id(drivers, required=needs_rebind)
-    trial_target = None
-    if needs_rebind:
-        if not address:
-            raise BackupError("MISSING_VALUE", "--trial-restore of a bound archive needs --target-server-address")
-        # AC5: the trial-only target is proven before any docker call is made.
-        trial_target = trial_target_endpoint(drivers)
-        probe_rebind_primitive(docker, image_id)
-    work, owned_root = _owned_work_root(drivers)
-    rebind_holder = {}
-    catalog = drivers.get("catalog")
+    if _trial_needs_rebind(record):
+        return prove_bound_trial(dict(options, drivers=drivers), record, docker, address)
     live_services = drivers.get("live_services")
-    if live_services is not None:
-        live_services = tuple(live_services)
-
-    def on_ready(trial):
-        nonlocal catalog
-        if not needs_rebind:
-            return
-        container_id = trial.get("container_id")
-        if not container_id:
-            raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "trial container has no verified id")
-        url = trial_target["url"]
-        if catalog is None:
-            catalog = TrialSqlCatalog(url)
-        bound_url = getattr(catalog, "database_url", None)
-        if bound_url is not None and str(bound_url) != url:
-            raise BackupError(
-                "TRIAL_TARGET_NOT_ISOLATED",
-                "the SQL Catalog Oracle is not bound to the trial database URL",
-            )
-        databases = sorted((identity or {}).get("databases") or {})
-        before = {name: read_sql_catalog_oracle(catalog, name) for name in databases}
-        # AC5: the archive's own source address must not be the trial target.
-        trial_target_endpoint(drivers, observed_addresses=[
-            before[name].get("server_address") for name in databases
-        ])
-        for name in databases:
-            compare_trial_archive_origin(identity or {}, before[name])
-        # One database URL feeds both the fd-3 rebind and the SQL Catalog Oracle.
-        install_trial_dsn(docker, container_id, trial["work_root"], url)
-        rebind_holder["before"] = before
-        host, parsed_port = split_target_server(address, port)
-        mode = "rebind" if (identity or {}).get("has_mst2_physical_identity_binding") else "verify-only"
-        if mode == "rebind":
-            rebind_holder["rebind"] = rebind_storage_identity(
-                docker,
-                identity,
-                target_server_address=host,
-                target_server_port=parsed_port,
-                container=container_id,
-                mode="rebind",
-            )
-            summary = rebind_holder["rebind"].get("document") or {}
-            if summary.get("rebound") is not True:
-                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebind returned no proof of a rebound catalogue")
-        after = {name: read_sql_catalog_oracle(catalog, name) for name in databases}
-        for name in databases:
-            entry = ((identity or {}).get("databases") or {}).get(name) or {}
-            if mode == "rebind" and entry.get("has_mst2_physical_identity_binding"):
-                if _oracle_fingerprint(before[name]) == _oracle_fingerprint(after[name]):
-                    raise BackupError(
-                        "PG_IDENTITY_METADATA_MISMATCH",
-                        "catalogue was unchanged after rebind",
-                    )
-            compare_sql_catalog_oracle(
-                identity or {},
-                after[name],
-                rebound=(mode == "rebind"),
-                target_address=host,
-                target_port=parsed_port,
-            )
-        if identity:
-            target_view = {
-                "schema": identity.get("schema") or PG_IDENTITY_SCHEMA,
-                "captured_at": identity.get("captured_at"),
-                "system_identifier": identity.get("system_identifier"),
-                "has_mst2_physical_identity_binding": any(
-                    bool(after[name].get("namespace")) for name in databases
-                ),
-                "databases": {},
-            }
-            for name in databases:
-                source = ((identity.get("databases") or {}).get(name) or {})
-                observed = after[name]
-                bound = bool(observed.get("namespace"))
-                target_view["databases"][name] = {
-                    "datname": observed.get("datname") or name,
-                    "oid": observed.get("database_oid") if not bound else source.get("oid"),
-                    "database_oid": observed.get("database_oid") if not bound else source.get("database_oid"),
-                    "namespace_database_oid": source.get("namespace_database_oid") if bound else None,
-                    "namespace_database_name": source.get("namespace_database_name") if bound else None,
-                    "system_identifier": identity.get("system_identifier"),
-                    "mst2_metadata_namespace": bound,
-                    "mst2_metadata_family_identity": bool(source.get("mst2_metadata_family_identity")) if bound else False,
-                    "has_mst2_physical_identity_binding": bound,
-                    "source_fingerprint": source.get("source_fingerprint"),
-                }
-                if bound and observed.get("database_oid") is not None:
-                    # Target OID may shift; membership and binding flags still match.
-                    target_view["databases"][name]["oid"] = source.get("oid")
-                    target_view["databases"][name]["database_oid"] = source.get("database_oid")
-            if sorted(identity.get("databases") or {}) != sorted(target_view["databases"]):
-                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
-            if bool(identity.get("has_mst2_physical_identity_binding")) != bool(target_view["has_mst2_physical_identity_binding"]):
-                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding does not match the source evidence")
-        rebind_holder["oracle"] = after
-
+    work, owned_root = _owned_work_root(drivers)
     failure = None
     trial = None
     try:
@@ -10249,12 +10337,6 @@ def run_trial_restore(options, record):
             docker,
             work_root=work,
             archive=record["path"],
-            allow_bound=True,
-            on_ready=on_ready,
-            record=record,
-            trial_image=image_id if needs_rebind else None,
-            pull_never=needs_rebind,
-            network="bridge" if needs_rebind else "none",
             live_services=live_services,
         )
     except BaseException as exc:
@@ -10274,9 +10356,6 @@ def run_trial_restore(options, record):
         "classification": verdict["classification"],
         "live_untouched": trial.get("live_untouched"),
     }
-    if needs_rebind:
-        result["rebind"] = rebind_holder.get("rebind")
-        result["catalog_oracle"] = rebind_holder.get("oracle")
     return result
 
 
@@ -11312,7 +11391,7 @@ def restart_was_running(docker, fence_state):
     left_stopped = []
     for name in _present_services(fence_state):
         snapshot = fence_state["services"][name]
-        if snapshot.get("running"):
+        if snapshot.get("was_running"):
             rc, out, err = docker.run(["start", name])
             if rc != 0:
                 raise BackupError("BACKUP_RESTART_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
@@ -11689,38 +11768,6 @@ def writeback_persisted(work_root, expected):
     return current == json.loads(json.dumps(expected))
 
 
-def prove_rollback(
-    runner,
-    *,
-    container,
-    work_root,
-    target,
-    identity_document,
-    target_server_address,
-    first_readback,
-    restart,
-):
-    """Rebind, restart, read back again: only an identical readback is `rollback_proven`."""
-    rebind = rebind_storage_identity(
-        runner, identity_document, target, target_server_address=target_server_address
-    )
-    persist_writeback(work_root, {"identity": identity_document, "target": target_server_address})
-    restart(container)
-    second = readback_identity(runner, container=container)
-    if second != first_readback:
-        raise BackupError(
-            "IDENTITY_READBACK_DRIFT",
-            "the second start readback differs from the first",
-        )
-    return {
-        "rebind": rebind,
-        "first_readback": first_readback,
-        "second_readback": second,
-        "persisted": writeback_persisted(work_root, {"identity": identity_document, "target": target_server_address}),
-        "rollback_proven": True,
-    }
-
-
 RESTORE_OP = "restore"
 
 
@@ -11730,7 +11777,7 @@ RESTORE_FENCE_SCHEMA = "mega2.restore-fence-state.v1"
 RESTORE_FENCE_STATE_NAME = "restore-fence-state.json"
 
 
-RESTORE_CLI_OPEN = False
+RESTORE_CLI_OPEN = True
 
 
 PROMOTABLE_DIR = "promotable"
@@ -11801,7 +11848,7 @@ def _independent_restore_project(authority_root, project=None):
     return "mega2"
 
 
-def write_authority_gate(manifest_path, op, *, authority_root=None, project=None):
+def write_authority_gate(manifest_path, op, *, authority_root=None, project=None, docker=None):
     """Operation-indexed write authority, read-only, for any operation.
 
     `inspect_local_write_authority(manifest, op, read_only=True)` decides
@@ -11810,8 +11857,10 @@ def write_authority_gate(manifest_path, op, *, authority_root=None, project=None
     """
     manifest = _manifest_module()
     try:
+        _check_local_state(manifest, manifest_path, op, authority_root, project)
         info = manifest.inspect_local_write_authority(
-            manifest_path, op, read_only=True, authority_root=authority_root, project=project
+            manifest_path, op, read_only=True, authority_root=authority_root, project=project,
+            docker=ManifestDockerAdapter(docker) if docker is not None else None
         )
     except Exception as exc:
         code = getattr(exc, "code", None)
@@ -11827,11 +11876,11 @@ def write_authority_gate(manifest_path, op, *, authority_root=None, project=None
     return info
 
 
-def restore_preflight_gate(manifest_path, authority_root=None, project=None):
+def restore_preflight_gate(manifest_path, authority_root=None, project=None, *, docker=None):
     """Canonical restore (1): the `restore` write-authority inspection."""
     expected = _independent_restore_project(authority_root, project)
     return write_authority_gate(
-        manifest_path, RESTORE_OP, authority_root=authority_root, project=expected
+        manifest_path, RESTORE_OP, authority_root=authority_root, project=expected, docker=docker
     )
 
 
@@ -11934,6 +11983,7 @@ def archive_preflight(archive_path, *, chunk=STREAM_CHUNK):
         seen = set()
         records = []
         provenance_payloads = {}
+        _refuse_unbounded_tar_headers(fd, free_bytes)
         scan_fd = os.dup(fd)
         try:
             with os.fdopen(scan_fd, "rb") as handle:
@@ -11948,9 +11998,10 @@ def archive_preflight(archive_path, *, chunk=STREAM_CHUNK):
                             _archive_unsafe("path traversal", name)
                         if not _member_name_is_canonical(name):
                             _archive_unsafe("non-canonical path", name)
-                        if name in seen:
+                        key = restore_member_collision_key(name)
+                        if key in seen:
                             _archive_unsafe("duplicate name", name)
-                        seen.add(name)
+                        seen.add(key)
                         kind = _tar_member_kind(member)
                         if kind in ("symlink", "hardlink"):
                             _archive_unsafe("out-of-bounds link", name, "a restore archive never carries links")
@@ -12026,7 +12077,7 @@ def archive_preflight(archive_path, *, chunk=STREAM_CHUNK):
                         })
         except BackupError:
             raise
-        except (tarfile.TarError, EOFError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (tarfile.TarError, EOFError, OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             _archive_unsafe("corrupt archive", path.name, str(exc))
         if index is None:
             raise BackupError("ARCHIVE_INDEX_MISSING", "the archive carries no manifest.json index")
@@ -12047,7 +12098,7 @@ def archive_preflight(archive_path, *, chunk=STREAM_CHUNK):
             try:
                 wanted_size = int(wanted.get("size", -1))
                 wanted_mode = int(wanted.get("mode", -1))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 _archive_unsafe("member mismatch", actual["name"], "header does not match the archive index")
             if wanted.get("name") != actual["name"] or wanted_size != actual["size"]:
                 _archive_unsafe("member mismatch", actual["name"], "header does not match the archive index")
@@ -12204,7 +12255,8 @@ def _probe_row_flag(row, column):
 
 def assert_unrelated_database_isolated(pg, name):
     """Database `B` must be catalog-visible and accept a real read-only connection."""
-    if not unrelated_database_probe(pg, name):
+    rows = pg.query("SELECT datname FROM pg_database WHERE datname = %s", (name,))
+    if not rows or len(rows) != 1 or (rows[0] or {}).get("datname") != name:
         raise BackupError(
             "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
             "unrelated database %s on the same instance is not reachable" % name,
@@ -12338,7 +12390,7 @@ def restore_external_pg_preflight(pg, managed_dbs, managed_roles, maintenance_db
         "maintenance_db": maintenance_db,
     })
     try:
-        shared = pg.query(SHARED_ROLE_SQL, (managed_roles, managed_roles))
+        shared = pg.query(SHARED_ROLE_SQL, (managed_roles, managed_dbs))
     except BackupError:
         raise
     except Exception as exc:
@@ -12440,6 +12492,7 @@ def _load_live_manifest(manifest_path):
 def restore_admission(
     manifest_path,
     *,
+    docker=None,
     authority_root,
     archive_path,
     existing_data=None,
@@ -12462,7 +12515,7 @@ def restore_admission(
     Nothing here writes: the report carries `committed=False` and an empty
     `writes` list.
     """
-    authority = restore_preflight_gate(manifest_path, authority_root=authority_root, project=project)
+    authority = restore_preflight_gate(manifest_path, authority_root=authority_root, project=project, docker=docker)
     archive = archive_preflight(archive_path)
     assert_bundle_kind({"index": archive["index"]}, BUNDLE_KIND_BACKUP)
     existing = _resolve_existing_data(existing_data, target_roots)
@@ -12477,6 +12530,9 @@ def restore_admission(
     report = {
         "ok": True,
         "authority": authority,
+        "op": RESTORE_OP,
+        "project": _independent_restore_project(authority_root, project),
+        "authority_root": str(authority_root),
         "archive": {
             "path": archive["path"],
             "sha256": archive["sha256"],
@@ -12543,10 +12599,31 @@ def parse_restore_args(argv):
 
 
 def restore_entry(options, *, out=None, err=None, drivers=None):
-    """Restore execution stays closed until the unlock card; the gate refuses first."""
+    out = out or sys.stdout
     err = err or sys.stderr
-    print(json.dumps(BackupError("RESTORE_ENTRY_UNWIRED", "restore has no handler in this snapshot").as_dict()), file=err)
-    return 2
+    try:
+        if not options.get("confirm_destroy") and not options.get("provenance_only"):
+            raise BackupError("CONFIRM_DESTROY_REQUIRED")
+        archive = options.get("archive")
+        if not archive or not Path(archive).is_file():
+            raise BackupError(RESTORE_ARCHIVE_MISSING)
+        if options.get("provenance_only"):
+            print(json.dumps(archive_provenance(archive), sort_keys=True, default=str), file=out)
+            return 0
+        params = dict(default_restore_drivers() or {}) if drivers is None else dict(drivers)
+        if not params:
+            raise BackupError("RESTORE_DRIVERS_REQUIRED")
+        if "archive_path" in params and str(params["archive_path"]) != str(archive):
+            raise BackupError("RESTORE_ARCHIVE_CONFLICT")
+        params.update(archive_path=archive, confirm_destroy=True, assume_yes=options["assume_yes"])
+        if options.get("target_server_address"):
+            params["target_server_address"] = options["target_server_address"]
+        result = run_restore(**params)
+    except BackupError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
 
 
 def restore_cli(argv, *, out=None, err=None, drivers=None):
@@ -12577,22 +12654,6 @@ TAR_BLOCK = 512
 TAR_HEADER_BODY_MAX_BYTES = 1024 * 1024
 
 
-def restore_member_collision_key(name):
-    """NFC + casefold key shared by backup write, verify and restore admission."""
-    return unicodedata.normalize("NFC", str(name)).casefold()
-
-
-def assert_restore_member_names_unique(names, *, code, detail):
-    """Refuse two names that restore would treat as the same path."""
-    seen = {}
-    for name in names:
-        key = restore_member_collision_key(name)
-        if key in seen:
-            raise BackupError(code, detail % (name, seen[key]))
-        seen[key] = name
-    return seen
-
-
 def _tar_number(raw):
     """ustar octal, or a positive GNU base-256 size."""
     if raw and raw[0] & 0x80:
@@ -12600,7 +12661,7 @@ def _tar_number(raw):
         for byte in raw[1:]:
             value = (value << 8) + byte
         return value
-    return _tar_octal(raw)
+    return _tar_octal(raw, "size")
 
 
 def _parse_pax_records(body):
@@ -12704,8 +12765,11 @@ def _refuse_unbounded_tar_headers(fd, free_bytes):
                             "tar header body %s exceeds %d bytes" % (size, TAR_HEADER_BODY_MAX_BYTES),
                         )
                     padded = _padded(size)
-                    _read_exact(raw, padded, name)
-                    total += padded
+                    while padded:
+                        take = min(padded, STREAM_CHUNK)
+                        _read_exact(raw, take, name)
+                        padded -= take
+                    total += _padded(size)
                     if total > free_bytes:
                         _archive_unsafe("compression bomb", name, "streamed size exceeds available space")
         except BackupError:
@@ -12852,14 +12916,20 @@ def restore_fence_document(tx_id, containers, external_pg_lock_state, *, expecte
     services = {}
     for raw in containers:
         snapshot = service_snapshot(raw)
-        services[snapshot["name"]] = snapshot
-    absent = sorted(set(expected_services) - set(services))
+        name = (raw.get("Name") or "").lstrip("/") or snapshot["service"]
+        if name in services or any(item["service"] == snapshot["service"] for item in services.values()):
+            raise _snapshot_incomplete("duplicate restore service")
+        services[name] = snapshot
+    absent = sorted(set(expected_services) - set(services) - {item["service"] for item in services.values()})
     return {
         "schema": RESTORE_FENCE_SCHEMA,
         "tx_id": tx_id,
         "op": RESTORE_OP,
         "created_at": created_at or utc_now(),
         "services": services,
+        "compose_services": {name: item["service"] for name, item in services.items()},
+        "restart_retry_limits": {name: item["max_retry_count"] for name, item in services.items()
+                                 if item["restart_policy"] == "on-failure"},
         "absent_services": absent,
         "external_pg_lock_state": dict(external_pg_lock_state or {}),
     }
@@ -12879,9 +12949,9 @@ def validate_restore_fence_state(document):
     if set(absent) & set(services):
         raise BackupError("RESTORE_FENCE_STATE_EMPTY", "absent and present services overlap")
     for name, snapshot in services.items():
-        if not isinstance(snapshot, dict) or snapshot.get("name") != name:
+        if not isinstance(snapshot, dict) or snapshot.get("service") != (document.get("compose_services") or {}).get(name, name):
             raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "service snapshot name does not match its key")
-        if not snapshot.get("id") or not snapshot.get("image_id"):
+        if not snapshot.get("cid") or not snapshot.get("image_id"):
             raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "service snapshot lacks container or image id")
     for name, snapshot in services.items():
         if sorted(snapshot) != sorted(SERVICE_SNAPSHOT_FIELDS):
@@ -13004,6 +13074,8 @@ def open_restore_fence_after_preflight(admission, authority_root, document):
     if not isinstance(document, dict) or document.get("op") != RESTORE_OP:
         raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence state must carry op=restore")
     document = dict(document)
+    document["authority_root"] = str(Path(authority_root).absolute())
+    document["project"] = _independent_restore_project(authority_root, admission.get("project"))
     archive = admission.get("archive") or {}
     document["admitted_archive"] = {
         "sha256": archive.get("sha256"),
@@ -13043,6 +13115,21 @@ def _rollback_lock_for(docker, project, tx_id):
     key = (str(target), str(project), str(tx_id))
     with _ROLLBACK_LOCKS_GUARD:
         return _ROLLBACK_LOCKS.setdefault(key, threading.Lock())
+
+
+def _inspect_image_id(docker, ref):
+    """Only an explicit not-found permits recovery to recreate a tag."""
+    rc, out, err = docker.run(["image", "inspect", ref])
+    if rc:
+        return ("absent" if _image_inspect_absent(err) else "uncertain"), None
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError):
+        return "uncertain", None
+    if isinstance(payload, list) and len(payload) == 1:
+        payload = payload[0]
+    image = payload.get("Id") if isinstance(payload, dict) else None
+    return ("present", image) if isinstance(image, str) and image else ("uncertain", None)
 
 
 def tag_restore_containers(docker, fence_state, tx_id, *, project="mega2", authority_root=None):
@@ -13217,7 +13304,7 @@ def restore_prepared_xacts_count(pg, managed_dbs):
 
 
 def _canonical_restore_db(name):
-    text = _identifier(name)
+    text = _plain_identifier(name)
     if text != text.lower() or not RESTORE_DB_NAME_RE.match(text):
         raise BackupError("UNSAFE_IDENTIFIER", "restore database identifier is not canonical: %r" % name)
     return text
@@ -13252,7 +13339,7 @@ def _assert_restore_db_scope(managed_dbs, unrelated_db, maintenance_db):
 def _planned_revoke_statements(managed_dbs, apply_order, managed_roles=()):
     order = [db for db in apply_order if db in set(managed_dbs)]
     order.extend(sorted(db for db in managed_dbs if db not in set(order)))
-    roles = [_identifier(role) for role in managed_roles]
+    roles = [_plain_identifier(role) for role in managed_roles]
     suffix = "PUBLIC" + ((", " + ", ".join(roles)) if roles else "")
     return ["REVOKE CONNECT ON DATABASE %s FROM %s" % (_canonical_restore_db(db), suffix) for db in order], order
 
@@ -13329,7 +13416,7 @@ def _fence_inventory(document):
         "services": sorted((document.get("services") or {})),
         "absent_services": list(document.get("absent_services") or ()),
         "ids": {
-            name: (document.get("services") or {}).get(name, {}).get("id")
+            name: (document.get("services") or {}).get(name, {}).get("cid")
             for name in _present_services(document)
         },
     }
@@ -13345,8 +13432,7 @@ def _assert_live_container_ids(docker, stored):
         except (TypeError, json.JSONDecodeError):
             raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container %s inspect is unreadable" % name)
         raw = payload[0] if isinstance(payload, list) and payload else payload
-        snapshot = service_snapshot(raw)
-        if snapshot.get("id") != stored["services"][name].get("id"):
+        if not isinstance(raw, dict) or raw.get("Id") != stored["services"][name].get("cid"):
             raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container %s does not match the fence id" % name)
 
 
@@ -13477,7 +13563,7 @@ def drain_old_generation(
     tx_id=None,
     project="mega2",
 ):
-    """DL-89 drain: REVOKE, prepared-xact check and writer check.
+    """Drain the old generation and confirm that its writers have stopped.
 
     The documented order remains `REVOKE CONNECT -> stop -> scoped terminate ->
     pg_prepared_xacts == 0 -> writers == 0`. Stop and scoped terminate are
@@ -13513,6 +13599,12 @@ def drain_old_generation(
     lock = _revoke_from_preimage(pg, lock_state, managed_dbs, managed_roles)
     if unrelated_db is not None:
         observer.append(probe_unrelated_database_observer(pg, unrelated_db, "revoke"))
+    stop = drain_managed_services(docker, stored)
+    if stop["barrier_failures"]:
+        raise BackupError("RESTORE_BARRIER_OPEN", "not all managed services stopped")
+    observer.append(probe_unrelated_database_observer(pg, unrelated_db, "stop"))
+    termination = restore_drain_external_pg_sessions(pg, managed_dbs, managed_roles, maintenance_db=maintenance_db)
+    observer.append(probe_unrelated_database_observer(pg, unrelated_db, "terminate"))
     pending = restore_prepared_xacts_count(pg, managed_dbs)
     if pending:
         raise BackupError(
@@ -13549,7 +13641,12 @@ def drain_old_generation(
         "lock": lock,
         "statements": list(lock.get("statements") or ()),
         "drain_order": list(RESTORE_DRAIN_ORDER),
-        "executed": ["revoke", "prepared", "writers"],
+        "executed": list(RESTORE_DRAIN_ORDER),
+        **stop,
+        "terminated": termination["terminated"],
+        "already_gone": termination["already_gone"],
+        "terminated_count": termination["count"],
+        "terminate_sql": termination["sql"],
         "prepared_xacts": pending,
         "backends": backends,
         "unrelated_db": unrelated_db,
@@ -13648,7 +13745,7 @@ def drain_managed_services(docker, fence_state):
     present = _present_services(fence_state)
     for name in present:
         snapshot = fence_state["services"][name]
-        expected_id = snapshot.get("id")
+        expected_id = snapshot.get("cid")
         if not expected_id:
             raise BackupError("RESTORE_CONTAINER_MISMATCH", "persisted container %s has no id" % name)
         _inspect_container_by_id(docker, name, expected_id)
@@ -14155,7 +14252,11 @@ def verify_clone(
                     primary = BackupError("CLONE_OUTBOX_MUTATED", "verify clone changed cl_webhook_outbox evidence during teardown")
             except Exception as exc:
                 if primary is None:
-                    primary = exc
+                    primary = BackupError(
+                        "CLONE_OUTBOX_UNCHECKED",
+                        "verify clone could not reread the promotable outbox during teardown",
+                    )
+                    primary.__cause__ = exc
                 report["outbox_unchanged"] = False
     if cleanup_error is not None and primary is not None:
         raise primary from cleanup_error
@@ -14257,11 +14358,13 @@ def cutover_failure_recovery(docker, pg, authority_root, fence_state, tx_id, *, 
 
 
 def run_cutover_with_recovery(action, docker, pg, authority_root, fence_state, tx_id, *, project="mega2"):
-    """Internal wrapper: a cutover failure always runs the fixed recovery.
-
-    The public `restore` CLI stays closed; this helper is the same recovery
-    boundary `stage_promotable` already uses for a staging failure.
-    """
+    """Check pins before cutover and recover according to the phase reached."""
+    stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+    try:
+        cutover_image_precheck(docker, stored)
+    except BackupError:
+        restore_external_pg_lock_state(pg, stored["external_pg_lock_state"])
+        raise
     try:
         return action()
     except BaseException as cutover_error:
@@ -14483,6 +14586,11 @@ def read_archive_identity(archive_path, *, member=None):
 
 def verify_archive_identity(document, source_observed):
     """Compare the archive identity with independent source evidence."""
+    if isinstance(document, dict) and isinstance(source_observed, dict):
+        for key in ("system_identifier", "has_mst2_physical_identity_binding"):
+            if (document.get(key) != source_observed.get(key)
+                    or type(document.get(key)) is not type(source_observed.get(key))):
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "archive and source disagree on %s" % key)
     _strict_identity_document(document)
     if not isinstance(source_observed, dict):
         raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "source identity evidence is missing")
@@ -14493,18 +14601,6 @@ def verify_archive_identity(document, source_observed):
         raise BackupError(
             "PG_IDENTITY_METADATA_MISMATCH",
             "archive and source evidence database sets differ",
-        )
-    if document.get("system_identifier") != source_observed.get("system_identifier"):
-        raise BackupError(
-            "PG_IDENTITY_METADATA_MISMATCH",
-            "archive system identifier does not match the source evidence",
-        )
-    if document.get("has_mst2_physical_identity_binding") is not source_observed.get(
-        "has_mst2_physical_identity_binding"
-    ):
-        raise BackupError(
-            "PG_IDENTITY_METADATA_MISMATCH",
-            "archive binding flag does not match the source evidence",
         )
     for database, entry in sorted(archived_databases.items()):
         observed = seen.get(database)
@@ -14591,11 +14687,16 @@ def _read_database_url_fd(fd):
         duplicate = os.dup(fd)
         with os.fdopen(duplicate, "rb", closefd=True) as handle:
             duplicate = None
-            while True:
-                block = handle.read(65536)
-                if not block:
-                    break
-                chunks.append(block)
+            position = handle.tell() if handle.seekable() else None
+            try:
+                while True:
+                    block = handle.read(65536)
+                    if not block:
+                        break
+                    chunks.append(block)
+            finally:
+                if position is not None:
+                    handle.seek(position)
     except OSError:
         if duplicate is not None:
             try:
@@ -14892,7 +14993,7 @@ def _require_fence_runtime_evidence(fence_state):
         raise BackupError("ROLLBACK_RUNTIME_MISMATCH", "restart retry limits are not a mapping")
     for name in present:
         snapshot = fence_state["services"][name]
-        _require_bool_running(snapshot.get("running"), name)
+        _require_bool_running(snapshot.get("was_running"), name)
         policy = snapshot.get("restart_policy")
         if not isinstance(policy, str) or not policy:
             raise BackupError("ROLLBACK_RUNTIME_MISMATCH", "%s restart policy evidence is incomplete" % name)
@@ -14926,7 +15027,7 @@ def rollback_restore_runtime(docker, fence_state):
     started = []
     left_stopped = []
     for name in present:
-        wanted = fence_state["services"][name]["running"]
+        wanted = fence_state["services"][name]["was_running"]
         current_raw = _inspect_restore_container(docker, name)
         current_running = _live_running(current_raw, name)
         if wanted and not current_running:
@@ -14945,7 +15046,7 @@ def rollback_restore_runtime(docker, fence_state):
     for name in present:
         final_raw = _inspect_restore_container(docker, name)
         final = service_snapshot(final_raw)
-        wanted = fence_state["services"][name]["running"]
+        wanted = fence_state["services"][name]["was_running"]
         policy = policies[name]
         observed_policy = ((final_raw.get("HostConfig") or {}).get("RestartPolicy") or {})
         if final.get("restart_policy") != policy:
@@ -15721,12 +15822,12 @@ def default_restore_drivers():
         os.environ.get("MEGA2_RESTORE_TX") or ("tx-live-%s" % os.getpid()),
         containers,
         lock_state,
-        expected_services=[service_snapshot(item)["name"] for item in containers],
+        expected_services=[service_snapshot(item)["service"] for item in containers],
     )
     image_ids = {}
     for raw in containers:
         snapshot = service_snapshot(raw)
-        service = ((raw.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service") or snapshot["name"]
+        service = ((raw.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service") or snapshot["service"]
         image_ids[service] = snapshot["image_id"]
     return {
         "manifest_path": str(manifest_path),
@@ -15881,7 +15982,7 @@ def assert_final_production_rebind(identity_document, final_result, *, target_se
     return True
 
 
-def _verify_production_oracles(pg, identity, expected_oracle, *, server_address, server_port):
+def _verify_production_oracles(pg, identity, expected_oracle, *, server_address, server_port, pg_factory=None):
     databases = sorted((identity.get("databases") or {}).keys())
     if not databases:
         raise BackupError("PG_IDENTITY_EMPTY", "bound archive names no database")
@@ -15890,7 +15991,8 @@ def _verify_production_oracles(pg, identity, expected_oracle, *, server_address,
         expected = _expected_oracle_for(expected_oracle, name, databases)
         expected["server_address"] = server_address
         expected["server_port"] = int(server_port)
-        reports[name] = verify_identity_rebind_persisted(pg, name, expected=expected)
+        client = _database_client(pg, pg_factory, name)
+        reports[name] = verify_identity_rebind_persisted(client, name, expected=expected)
     return reports
 
 
@@ -16104,14 +16206,14 @@ def _start_production_services(docker, fence_state, image_ids=None):
     mapping = dict(fence_state.get("compose_services") or {})
     for name in _present_services(fence_state):
         snapshot = fence_state["services"][name]
-        if not snapshot.get("running"):
+        if not snapshot.get("was_running"):
             continue
         rc, out, err = docker.run(["start", name])
         if rc != 0:
             raise BackupError("PRODUCTION_START_FAILED", "cannot start %s: %s" % (name, (err or "").strip()))
         raw = _inspect_restore_container(docker, name)
         current = service_snapshot(raw)
-        if not current.get("running"):
+        if not current.get("was_running"):
             raise BackupError("PRODUCTION_START_FAILED", "%s is not running after start" % name)
         if current.get("restart_policy") != (snapshot.get("restart_policy") or "no"):
             raise BackupError("PRODUCTION_START_FAILED", "%s restart policy was not restored" % name)
@@ -16130,6 +16232,7 @@ def _restore_image(image_ids):
 
 def _rebind_official_before_recovery(
     runner, pg, identity, target, *, production_server_address, production_server_port, image, expected_oracle,
+    pg_factory=None,
 ):
     final = final_production_rebind(
         runner,
@@ -16140,7 +16243,7 @@ def _rebind_official_before_recovery(
         image=image,
     )
     reports = _verify_production_oracles(
-        pg, identity, expected_oracle,
+        pg, identity, expected_oracle, pg_factory=pg_factory,
         server_address=production_server_address,
         server_port=production_server_port,
     )
@@ -16212,6 +16315,7 @@ def run_restore(
     target_server_port=None,
     production_server_address=None,
     production_server_port=None,
+    pg_factory=None,
     expected_oracle=None,
     runner=None,
     plan=None,
@@ -16243,11 +16347,19 @@ def run_restore(
     target = dict(target or {})
     authority_root = str(Path(authority_root).expanduser().absolute())
     mega2_root = Path(mega2_root or (Path(authority_root) / "var-lib-mega2"))
+    # A project can own more than one transaction over its lifetime. Bind
+    # the retry to its durable fence before touching the promotion journal.
+    if os.path.lexists(restore_fence_state_path(authority_root)):
+        prior = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+        if prior.get("project") != project or not _same_authority_root(prior.get("authority_root"), authority_root):
+            raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence belongs to another destination")
+        _archive_still_admitted(archive_path, prior.get("admitted_archive") or {})
     retry = _reconcile_restore_retry(
         authority_root, manifest_path, mega2_root, tx_id, dir_sync=dir_sync,
     )
     admission = restore_admission(
         manifest_path,
+        docker=docker,
         authority_root=authority_root,
         archive_path=archive_path,
         existing_data=existing_data,
@@ -16258,6 +16370,7 @@ def run_restore(
         managed_roles=managed_roles,
         maintenance_db=maintenance_db,
         unrelated_db=unrelated_db,
+        project=project,
     )
     admitted = dict(admission["archive"])
     identity = read_archive_identity(archive_path)
@@ -16430,6 +16543,7 @@ def run_restore(
                 image=_restore_image(image_ids),
                 target=clone_target,
                 clone_kwargs=clone_kwargs,
+                pg_factory=pg_factory,
                 database=target.get("database") or "project",
                 expected_oracle=expected_oracle,
                 start_target=start_target,
@@ -16457,7 +16571,7 @@ def run_restore(
                 image=_restore_image(image_ids),
             )
             production_readback = _verify_production_oracles(
-                pg, identity, expected_oracle,
+                pg, identity, expected_oracle, pg_factory=pg_factory,
                 server_address=production_server_address,
                 server_port=production_server_port,
             )
@@ -16588,6 +16702,7 @@ def run_restore(
                     production_server_port=production_server_port,
                     image=_restore_image(image_ids),
                     expected_oracle=expected_oracle,
+                    pg_factory=pg_factory,
                 )
             except Exception as rebind_exc:
                 original = exc if isinstance(exc, BackupError) else BackupError("RESTORE_FAILED", str(exc))
@@ -16596,10 +16711,12 @@ def run_restore(
                     "recovery refused to start old containers without the official-address rebind",
                 ) from rebind_exc
         try:
-            if drain is None and not _barrier_is_closed(docker, document):
+            if drain is None:
                 restore_external_pg_lock_state(
                     pg, document.get("external_pg_lock_state") or {}, maintenance_db=maintenance_db,
                 )
+                _assert_live_container_ids(docker, document)
+                rollback_restore_runtime(docker, document)
             else:
                 cutover_failure_recovery(
                     docker, pg, authority_root, document, tx_id, project=project, maintenance_db=maintenance_db,
@@ -16620,15 +16737,6 @@ ARCHIVE_MAX_RATIO = 200
 
 
 CONTROL_CONNECT_SQL = "SELECT 1 AS control_connect"
-
-
-UNSAFE_MEMBER_RULES = (
-    ("absolute", "absolute paths and `..` traversal"),
-    ("link", "symlink and hardlink members pointing out of the archive root"),
-    ("duplicate", "duplicate member names"),
-    ("bomb", "compression bombs past the declared size or the expansion ratio"),
-    ("tamper", "members whose SHA-256 does not match the archive index"),
-)
 
 
 RESTORE_INSTALLER_ROLE = "postgres"
@@ -16675,8 +16783,6 @@ SQL_CATALOG_ORACLE_SQL = (
     "WHERE t.tgname = ANY(%s)"
 )
 
-if __name__ == "__main__":
-    sys.exit(main())
 
 # --- DL-121 promotable staging (rebased) ---
 
@@ -17012,7 +17118,10 @@ def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, proje
     text = path.read_text(encoding="utf-8")
     if ":latest" in text:
         raise BackupError("SHARED_LATEST_MUTATION", "rollback compose must not reference the shared :latest tag")
-    pinned = parse_rollback_compose(text)
+    entries = _rollback_entries(text)
+    if any(entry.get("pull_policy") != "never" for entry in entries.values()):
+        raise BackupError("ROLLBACK_COMPOSE_DRIFT", "recovery must never pull images")
+    pinned = {name: entry.get("image") for name, entry in entries.items()}
     present = list(_present_services(fence_state))
     if sorted(name for name, ref in pinned.items() if ref) != sorted(present):
         raise BackupError(
@@ -17175,21 +17284,21 @@ def _restore_recorded_runtime(docker, name, snapshot):
     rc, out, err = docker.run(["update", "--restart=%s" % policy, name])
     if rc != 0:
         raise BackupError("ROLLBACK_RESTART_POLICY_FAILED", "restart policy restore failed for %s: %s" % (name, err.strip()))
-    wanted_running = bool(snapshot.get("running"))
+    wanted_running = bool(snapshot.get("was_running"))
     current = service_snapshot(_inspect_restore_container(docker, name))
-    if wanted_running and not current.get("running"):
+    if wanted_running and not current.get("was_running"):
         rc, out, err = docker.run(["start", name])
         if rc != 0:
             raise BackupError("ROLLBACK_REBUILD_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
-    if not wanted_running and current.get("running"):
+    if not wanted_running and current.get("was_running"):
         rc, out, err = docker.run(["stop", name])
         if rc != 0:
             raise BackupError("ROLLBACK_REBUILD_FAILED", "docker stop failed for %s: %s" % (name, err.strip()))
     final = service_snapshot(_inspect_restore_container(docker, name))
     if final.get("restart_policy") != policy:
         raise BackupError("ROLLBACK_RESTART_POLICY_FAILED", "%s restart policy is %s, recorded %s" % (name, final.get("restart_policy"), policy))
-    if bool(final.get("running")) != wanted_running:
-        raise BackupError("ROLLBACK_REBUILD_FAILED", "%s running state is %s, recorded %s" % (name, final.get("running"), wanted_running))
+    if bool(final.get("was_running")) != wanted_running:
+        raise BackupError("ROLLBACK_REBUILD_FAILED", "%s running state is %s, recorded %s" % (name, final.get("was_running"), wanted_running))
     return {"restart_policy": policy, "running": wanted_running}
 
 
@@ -17214,12 +17323,10 @@ def rebuild_restore_containers(docker, authority_root, fence_state, tx_id, *, pr
         recorded = stored["services"][name]["image_id"]
         snapshot = stored["services"][name]
         raw = inspected[name]
-        old_id = raw.get("Id") or snapshot.get("id")
+        old_id = raw.get("Id") or snapshot.get("cid")
         service = _recovery_service_name(raw, name)
-        argv = ["compose", "-f", str(recovery), "-p", project, "up", "-d", "--force-recreate", "--pull", "never"]
-        if not snapshot.get("running"):
-            argv.append("--no-start")
-        argv.append(service)
+        argv = ["compose", "-f", str(recovery), "-p", project, "up", "--no-start",
+                "--force-recreate", "--pull", "never", service]
         rc, out, err = docker.run(argv)
         if rc != 0:
             raise BackupError("ROLLBACK_REBUILD_FAILED", "compose rebuild failed for %s: %s" % (name, err.strip()))
@@ -17235,6 +17342,10 @@ def rebuild_restore_containers(docker, authority_root, fence_state, tx_id, *, pr
         "images": images,
         "compose": path.name,
         "recovery_compose": recovery.name,
+        "started": sorted(name for name, state in runtime.items() if state["running"]),
+        "left_stopped": sorted(name for name, state in runtime.items() if not state["running"]),
+        "subset_failures": sum(state["running"] != stored["services"][name]["was_running"]
+                               for name, state in runtime.items()),
         "runtime": runtime,
         "pull": "never",
         "shared_latest_touched": False,
@@ -17309,6 +17420,7 @@ def stage_promotable(
     archive_path,
     *,
     payload_phase=None,
+    admitted=None,
     project="mega2",
     apply_order=None,
 ):
@@ -17327,7 +17439,13 @@ def stage_promotable(
     stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
     claimed = _claim_promotable_root(authority_root)
     try:
-        staged = extract_promotable(archive_path, authority_root, admitted=stored.get("admitted_archive"))
+        frozen = stored.get("admitted_archive")
+        if frozen is not None and admitted is not None and any(
+                frozen.get(field) != admitted.get(field) for field in ("sha256", "identity")):
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "staging admission differs from the fence")
+        if frozen or admitted:
+            _archive_still_admitted(archive_path, frozen or admitted)
+        staged = extract_promotable(archive_path, authority_root, admitted=frozen or admitted)
         if payload_phase is not None:
             payload_phase(staged)
     except BaseException as staging_error:
@@ -17346,3 +17464,7 @@ def stage_promotable(
             raise staging_error from recovery_error
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
+
+
+if __name__ == "__main__":
+    sys.exit(main())

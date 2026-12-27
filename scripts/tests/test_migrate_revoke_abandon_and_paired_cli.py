@@ -3,6 +3,7 @@ legal exit from `REVOKED`."""
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -18,8 +19,81 @@ OTHER_FINGERPRINT = "cd" * 32
 TARGET_ID = "target-0001"
 
 
-def prepared_workspace(root, *, challenge_state="clean"):
-    authority = Path(root) / "authority"
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
+
+def prepared_workspace(testcase, root, *, challenge_state="clean"):
+    authority = Path(root) / "secrets" / "mega2"
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = {
         "manifest_version": 1,
@@ -31,11 +105,13 @@ def prepared_workspace(root, *, challenge_state="clean"):
     path = authority / mf.MANIFEST_NAME
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID}
+    docker = provision_write_authority(testcase, authority, document["deployment_id"])
+    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID,
+            "docker": docker}
 
 
-def revoked_workspace(root, *, assets=None):
-    workspace = prepared_workspace(root)
+def revoked_workspace(testcase, root, *, assets=None):
+    workspace = prepared_workspace(testcase, root)
     drivers = dict(workspace)
     if assets is not None:
         drivers["assets"] = list(assets)
@@ -44,16 +120,31 @@ def revoked_workspace(root, *, assets=None):
     return workspace
 
 
+def isolate_cli_env(testcase):
+    """Point HOME / MEGA2_DEPLOY_DIR / XDG_CONFIG_HOME at a private tree for in-process CLI calls."""
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    patcher = mock.patch.dict(os.environ, {
+        "HOME": str(root / "home"),
+        "MEGA2_DEPLOY_DIR": str(root / "deploy"),
+        "XDG_CONFIG_HOME": str(root / "xdg"),
+    })
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return root
+
+
 class D96RevokeAndExitTests(unittest.TestCase):
     """DL-96: the `PENDING -> REVOKED` commit, the receipt and the two legal exits."""
 
     def test_dl96_revoke_cutover_accepts_only_pending_and_commits_revoked_without_a_bump(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             before = Path(workspace["manifest_path"]).read_bytes()
             info = mf.inspect_local_write_authority(
                 workspace["manifest_path"], "migrate_revoke_cutover",
-                read_only=True, authority_root=workspace["authority_root"],
+                read_only=True, authority_root=workspace["authority_root"], docker=workspace["docker"],
             )
             self.assertFalse(info["allowed"])
             self.assertEqual(info["error"]["code"], "AUTHORITY_STATE_BLOCKED")
@@ -74,7 +165,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             info = mf.inspect_local_write_authority(
                 workspace["manifest_path"], "migrate_revoke_cutover",
-                read_only=True, authority_root=workspace["authority_root"],
+                read_only=True, authority_root=workspace["authority_root"], docker=workspace["docker"],
             )
             self.assertTrue(info["allowed"])
             synced = []
@@ -111,14 +202,14 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), revoked_bytes)
             info = mf.inspect_local_write_authority(
                 workspace["manifest_path"], "migrate_revoke_cutover",
-                read_only=True, authority_root=workspace["authority_root"],
+                read_only=True, authority_root=workspace["authority_root"], docker=workspace["docker"],
             )
             self.assertFalse(info["allowed"])
             self.assertEqual(info["error"]["code"], "AUTHORITY_STATE_BLOCKED")
 
     def test_dl96_source_reader_consumes_the_target_receipt_against_the_grant(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             prepared = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             secret = mg.read_revoke_secret(workspace["authority_root"])
             result = mg.revoke_cutover({}, drivers=workspace)
@@ -145,7 +236,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_revoke_cutover_refuses_a_foreign_revoke_secret(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             secret_path = Path(workspace["authority_root"]) / "revoke-secret.json"
             payload = json.loads(secret_path.read_text(encoding="utf-8"))
@@ -172,7 +263,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_abandon_exits_revoked_to_a_clean_single_machine(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = revoked_workspace(tmp)
+            workspace = revoked_workspace(self, tmp)
             result = mg.prepare_target({"abandon": True}, drivers=workspace)
             self.assertEqual(result["mode"], "abandon")
             self.assertEqual(result["challenge_state"], "clean")
@@ -187,7 +278,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertFalse((Path(workspace["authority_root"]) / "revoke-secret.json").exists())
             info = mf.inspect_local_write_authority(
                 workspace["manifest_path"], "deploy", read_only=True,
-                authority_root=workspace["authority_root"],
+                authority_root=workspace["authority_root"], docker=workspace["docker"],
             )
             self.assertTrue(info["allowed"])
             again = mg.prepare_target({"source_grant_key_sha256": OTHER_FINGERPRINT}, drivers=workspace)
@@ -198,7 +289,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
         accepted = 0
         for state in ("PENDING", "committing"):
             with tempfile.TemporaryDirectory() as tmp:
-                workspace = prepared_workspace(tmp, challenge_state=state)
+                workspace = prepared_workspace(self, tmp, challenge_state=state)
                 before = Path(workspace["manifest_path"]).read_bytes()
                 try:
                     mg.exit_revoked({"abandon": True}, drivers=workspace)
@@ -220,7 +311,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
             asset = root / "promotable-stack"
             asset.mkdir()
             (asset / "row.txt").write_text("stack", encoding="utf-8")
-            workspace = revoked_workspace(root, assets=[str(asset)])
+            workspace = revoked_workspace(self, root, assets=[str(asset)])
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.exit_revoked({"wipe": True}, drivers=workspace)
             self.assertEqual(caught.exception.code, "WIPE_CONFIRM_REQUIRED")
@@ -243,7 +334,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
     def test_dl96_wipe_refuses_an_incomplete_target_revoke(self):
         for state in ("revoking", "revoke_pending", "revoke_unfreezing"):
             with tempfile.TemporaryDirectory() as tmp:
-                workspace = prepared_workspace(tmp, challenge_state=state)
+                workspace = prepared_workspace(self, tmp, challenge_state=state)
                 secret = Path(workspace["authority_root"]) / "revoke-secret.json"
                 secret.write_text("keep", encoding="utf-8")
                 before = Path(workspace["manifest_path"]).read_bytes()
@@ -258,7 +349,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_dir_sync_failure_keeps_the_receipt_and_blocks_both_exits(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             calls = {"n": 0}
 
@@ -270,7 +361,8 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=fail_second))
-            self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
+            # Settled manifest contract: the post-replace parent sync failure is MANIFEST_DIR_SYNC_PENDING.
+            self.assertEqual(caught.exception.code, "MANIFEST_DIR_SYNC_PENDING")
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             self.assertEqual(document["challenge_state"], "REVOKED")
             receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
@@ -302,7 +394,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
             root = Path(tmp)
             asset = root / "stack"
             asset.mkdir()
-            workspace = revoked_workspace(root, assets=[str(asset)])
+            workspace = revoked_workspace(self, root, assets=[str(asset)])
             path = Path(workspace["manifest_path"])
             document = json.loads(path.read_text(encoding="utf-8"))
             document["active_grant"] = {"grant_tx_id": "g-1"}
@@ -310,7 +402,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
             os.chmod(path, 0o600)
             info = mf.inspect_local_write_authority(
                 workspace["manifest_path"], "wipe", read_only=True,
-                authority_root=workspace["authority_root"],
+                authority_root=workspace["authority_root"], docker=workspace["docker"],
             )
             self.assertFalse(info["allowed"])
             before = path.read_bytes()
@@ -323,7 +415,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_failed_pending_commit_unlinks_the_new_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             before = Path(workspace["manifest_path"]).read_bytes()
 
@@ -340,7 +432,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_busy_dual_lock_refuses_revoke_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             handles = mg.acquire_dual_locks(workspace["authority_root"], workspace["manifest_path"])
             try:
@@ -355,7 +447,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
 
     def test_dl96_receipt_mode_and_schema_are_enforced_on_read(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = revoked_workspace(tmp)
+            workspace = revoked_workspace(self, tmp)
             receipt_path = Path(workspace["authority_root"]) / "revoke-receipt.json"
             os.chmod(receipt_path, 0o644)
             with self.assertRaises(mg.MigrateError) as caught:
@@ -371,10 +463,11 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_REQUIRED")
             self.assertEqual(mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"], "REVOKED")
 
-    def test_dl96_public_clis_stay_closed_and_wipe_flags_are_registered(self):
+    def test_dl96_public_clis_are_open_post_127_and_wipe_flags_are_registered(self):
+        private = isolate_cli_env(self)
         self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
         self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["revoke-cutover"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
@@ -387,8 +480,18 @@ class D96RevokeAndExitTests(unittest.TestCase):
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
         self.assertNotIn("MIGRATE_TARGET_NOT_YET_ENABLED", err.getvalue())
         out, err = io.StringIO(), io.StringIO()
+        # Standalone `migrate cutover` is the one entry that stays unwired post-127.
         self.assertEqual(mg.migrate_cli(["cutover"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_ENTRY_UNWIRED")
+        self.assertFalse(mg.migrate_gate_state()["migrate cutover"])
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_REVOKE_CUTOVER_CLI_OPEN", False):
+            closed_err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["revoke-cutover"], out=io.StringIO(), err=closed_err), 2)
+        self.assertEqual(
+            json.loads(closed_err.getvalue())["error"]["code"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED",
+        )
+        self.assertEqual(sorted(path.name for path in private.iterdir()), [])
         parsed = mg.parse_migrate_args(["prepare-target", "--abandon"])
         self.assertTrue(parsed["abandon"])
         parsed = mg.parse_migrate_args(["revoke-cutover", "--wipe", "--confirm-wipe"])
@@ -403,7 +506,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
 
     def test_dl151_abandon_keeps_the_original_challenge_in_revoke_history(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             prepared = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             mg.revoke_cutover({}, drivers=workspace)
             mg.prepare_target({"abandon": True}, drivers=workspace)
@@ -423,7 +526,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
 
     def test_dl151_wipe_keeps_the_original_challenge_in_revoke_history(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = revoked_workspace(tmp)
+            workspace = revoked_workspace(self, tmp)
             before = mf.load_manifest(Path(workspace["manifest_path"]))
             original = before["target_prepare"]["challenge"]
             mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
@@ -438,7 +541,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
 
     def test_dl151_history_appends_across_two_exit_cycles(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_workspace(tmp)
+            workspace = prepared_workspace(self, tmp)
             first = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             mg.revoke_cutover({}, drivers=workspace)
             mg.prepare_target({"abandon": True}, drivers=workspace)
@@ -459,7 +562,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
                 root = Path(tmp)
                 asset = root / "stack"
                 asset.mkdir()
-                workspace = revoked_workspace(root, assets=[str(asset)])
+                workspace = revoked_workspace(self, root, assets=[str(asset)])
                 path = Path(workspace["manifest_path"])
                 document = mf.load_manifest(path)
                 document["target_prepare"] = {"target_id": TARGET_ID}
@@ -478,7 +581,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
                 root = Path(tmp)
                 asset = root / "stack"
                 asset.mkdir()
-                workspace = revoked_workspace(root, assets=[str(asset)])
+                workspace = revoked_workspace(self, root, assets=[str(asset)])
                 path = Path(workspace["manifest_path"])
                 document = json.loads(path.read_text(encoding="utf-8"))
                 original = document["target_prepare"]["challenge"]
@@ -499,7 +602,7 @@ class D151RevokeHistoryTests(unittest.TestCase):
             root = Path(tmp)
             asset = root / "stack"
             asset.mkdir()
-            workspace = revoked_workspace(root, assets=[str(asset)])
+            workspace = revoked_workspace(self, root, assets=[str(asset)])
             path = Path(workspace["manifest_path"])
             document = json.loads(path.read_text(encoding="utf-8"))
             document["revoke_history"] = [None]
@@ -513,10 +616,12 @@ class D151RevokeHistoryTests(unittest.TestCase):
             self.assertTrue((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
             self.assertTrue(asset.exists())
 
-    def test_dl151_public_clis_stay_closed(self):
+    def test_dl151_public_clis_are_open_post_127(self):
+        private = isolate_cli_env(self)
         self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
         self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target", "--abandon"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
@@ -527,7 +632,20 @@ class D151RevokeHistoryTests(unittest.TestCase):
         self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_GRANT_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        for argv, flag, closed_code in (
+            (["prepare-target", "--abandon"], "MIGRATE_TARGET_CLI_OPEN", "MIGRATE_TARGET_NOT_YET_ENABLED"),
+            (["revoke-cutover", "--wipe", "--confirm-wipe"], "MIGRATE_REVOKE_CUTOVER_CLI_OPEN",
+             "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"),
+            (["authorize-cutover"], "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN", "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+        ):
+            with mock.patch.object(mg, flag, False):
+                closed_err = io.StringIO()
+                self.assertEqual(mg.migrate_cli(argv, out=io.StringIO(), err=closed_err), 2, argv)
+            self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], closed_code, argv)
+        self.assertEqual(sorted(path.name for path in private.iterdir()), [])
 
 
 if __name__ == "__main__":

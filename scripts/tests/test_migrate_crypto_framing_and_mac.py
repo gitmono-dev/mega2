@@ -870,19 +870,42 @@ class D110FramingAndMacTests(unittest.TestCase):
         # copy (the pre-streaming pipeline peaked at 5-6x the payload).
         self.assertLess(large - small, 16 * 1024, (small, large))
 
-    def test_dl110_export_cli_stays_closed(self):
+    def test_dl110_export_cli_is_open_post_127(self):
+        self.assertIsNone(mg.migrate_gate_refusal_code("migrate export drill"))
         out = io.StringIO()
         err = io.StringIO()
         code = mg.migrate_cli(["export", "--intent=drill"], out=out, err=err)
         self.assertEqual(code, 2)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", err.getvalue())
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_DRILL_EXPORT_CLI_OPEN", False):
+            closed_err = io.StringIO()
+            closed = mg.migrate_cli(["export", "--intent=drill"], out=io.StringIO(), err=closed_err)
+        self.assertEqual(closed, 2)
+        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", closed_err.getvalue())
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), "migrate", "export", "--intent=drill"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", proc.stdout + proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            scratch = Path(tmp) / "tmp"
+            home.mkdir()
+            scratch.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home),
+                "TMPDIR": str(scratch),
+                "MEGA2_DEPLOY_DIR": str(Path(tmp) / "deploy"),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            proc = subprocess.run(
+                [str(script), "migrate", "export", "--intent=drill"],
+                capture_output=True, text=True, check=False, env=env, stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", proc.stdout + proc.stderr)
+            self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", proc.stdout + proc.stderr)
+            self.assertEqual(sorted(path.name for path in home.iterdir()), [])
+            self.assertFalse((Path(tmp) / "deploy").exists())
 
     def test_dl110_paired_guides_state_the_bundle_contract(self):
         root = Path(__file__).resolve().parents[2]

@@ -26,6 +26,70 @@ STAGE = Path(__file__).resolve().parents[2]
 DEPLOY = STAGE / "deploy-local.sh"
 
 
+def install_authority_docker(path):
+    """Persist the DL-15 daemon double across individual installer subprocesses."""
+    import inspect
+    from tests.test_manifest_and_status import FakeDocker, hexid
+
+    path.write_text(
+        "#!/usr/bin/env python3\nimport hashlib, json, os, sys\nfrom pathlib import Path\n"
+        + inspect.getsource(hexid) + "\n" + inspect.getsource(FakeDocker)
+        + r"""
+args = sys.argv[1:]
+state = Path(__file__).with_name("daemon.json")
+inventory = Path(__file__).with_name("inventory")
+if inventory.exists() and (args[0] in ("ps", "compose") or args[:2] == ["volume", "ls"]):
+    os.execv(inventory, [str(inventory), *args])
+wipe = Path(__file__).with_name("wipe")
+if wipe.exists() and (args[:1] == ["compose"] or (
+        os.environ.get("COMPOSE_DISABLE_ENV_FILE") == "1" and
+        (args[:2] == ["ps", "-aq"] or args[:2] == ["volume", "ls"]))):
+    os.execv(wipe, [str(wipe), *args])
+docker = FakeDocker()
+if state.exists():
+    vars(docker).update(json.loads(state.read_text()))
+if os.environ.get("FAKE_DOCKER_LOG"):
+    with open(os.environ["FAKE_DOCKER_LOG"], "a") as stream:
+        print(*args, file=stream)
+if args[:2] == ["image", "inspect"]:
+    docker.add_image(args[-1])
+if args == ["compose", "-p", "proj_bind_ok", "down", "-v"]:
+    Path(os.environ["FAKE_MANAGED_CONTAINER"]).unlink()
+if args[:1] == ["compose"] and "--format" in args:
+    print(os.environ["FAKE_COMPOSE_MODEL"])
+    sys.exit(0)
+if Path(__file__).with_name("has-volume").exists():
+    project = os.environ.get("FAKE_VOLUME_PROJECT", "mega2")
+    volume = project + "_pg_data"
+    if args[:2] == ["volume", "ls"] and ("--format" in args or
+            ("FAKE_VOLUME_PROJECT" in os.environ and "label=com.docker.compose.project=" + project in args)):
+        print(volume)
+        sys.exit(0)
+    if args[:3] == ["volume", "inspect", volume]:
+        print(json.dumps([{"Name": volume, "Labels": {"com.docker.compose.project": project}}]))
+        sys.exit(0)
+rc, out, err = docker.run(*args)
+docker.calls.clear()
+state.write_text(json.dumps(vars(docker)))
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.exit(rc)
+""", encoding="utf-8")
+    path.chmod(0o700)
+
+
+def install_wipe_docker(path, deploy_dir, project):
+    """Route only Compose down and its residual checks to the scenario script."""
+    root = deploy_dir / "secrets" / project
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / "deploy-local.compose.yml").write_text(f"name: {project}\nservices: {{}}\n")
+    path.rename(path.with_name("wipe"))
+    install_authority_docker(path)
+    # Repeated failure scenarios retain the project's DL-15 anchors.
+    state = deploy_dir / (project + ".daemon.json")
+    path.with_name("daemon.json").symlink_to(state)
+
+
 def deploy_env(tmp_dir, **overrides):
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
@@ -1112,14 +1176,10 @@ class CliSafetyFlagTests(unittest.TestCase):
             managed = root / "managed-container"
             log = root / "docker.log"
             managed.write_text("running", encoding="utf-8")
-            fake.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                "printf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n"
-                "rm -f \"$FAKE_MANAGED_CONTAINER\"\n",
-                encoding="utf-8",
-            )
-            fake.chmod(0o700)
+            install_authority_docker(fake)
+            project_root = deploy_dir / "secrets" / "proj_bind_ok"
+            project_root.mkdir(mode=0o700, parents=True)
+            (project_root / "deploy-local.compose.yml").write_text("name: proj_bind_ok\nservices: {}\n")
 
             bind = root / "host-bind"
             bind.mkdir(mode=0o700)
@@ -1442,6 +1502,7 @@ class CliSafetyFlagTests(unittest.TestCase):
             miss_docker = miss_bin / "docker"
             miss_docker.write_text("#!/usr/bin/env bash\necho 'Warning: No resource found to remove' >&2\nexit 0\n", encoding="utf-8")
             miss_docker.chmod(0o700)
+            install_wipe_docker(miss_docker, wipe_dep, "missing_proj")
             miss_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=missing_proj"],
                 cwd=STAGE,
@@ -1468,6 +1529,7 @@ class CliSafetyFlagTests(unittest.TestCase):
                 encoding="utf-8",
             )
             err_docker.chmod(0o700)
+            install_wipe_docker(err_docker, wipe_dep, "err_proj")
             err_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=err_proj"],
                 cwd=STAGE,
@@ -1493,6 +1555,7 @@ class CliSafetyFlagTests(unittest.TestCase):
             raw_docker = raw_bin / "docker"
             raw_docker.write_text("#!/usr/bin/env bash\nprintf 'secret-raw-text \\377\\n' >&2\nexit 1\n", encoding="utf-8")
             raw_docker.chmod(0o700)
+            install_wipe_docker(raw_docker, wipe_dep, "raw_proj")
             raw_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=raw_proj"],
                 cwd=STAGE,
@@ -1520,6 +1583,7 @@ class CliSafetyFlagTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 cat_docker.chmod(0o700)
+                install_wipe_docker(cat_docker, wipe_dep, "cat_proj")
                 cat_wipe = subprocess.run(
                     ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=cat_proj"],
                     cwd=STAGE,
@@ -1538,6 +1602,7 @@ class CliSafetyFlagTests(unittest.TestCase):
             inuse_docker = inuse_bin / "docker"
             inuse_docker.write_text("#!/usr/bin/env bash\necho 'Volume v1: Resource is still in use' >&2\nexit 0\n", encoding="utf-8")
             inuse_docker.chmod(0o700)
+            install_wipe_docker(inuse_docker, wipe_dep, "inuse_proj")
             inuse_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=inuse_proj"],
                 cwd=STAGE,
@@ -1559,6 +1624,7 @@ class CliSafetyFlagTests(unittest.TestCase):
                 encoding="utf-8",
             )
             left_docker.chmod(0o700)
+            install_wipe_docker(left_docker, wipe_dep, "left_proj")
             left_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=left_proj"],
                 cwd=STAGE,
@@ -1583,6 +1649,7 @@ class CliSafetyFlagTests(unittest.TestCase):
                 encoding="utf-8",
             )
             vol_docker.chmod(0o700)
+            install_wipe_docker(vol_docker, wipe_dep, "vol_proj")
             vol_wipe = subprocess.run(
                 ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=vol_proj"],
                 cwd=STAGE,
@@ -1620,6 +1687,7 @@ class CliSafetyFlagTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 vf_docker.chmod(0o700)
+                install_wipe_docker(vf_docker, wipe_dep, "vf_proj")
                 vf_wipe = subprocess.run(
                     ["bash", str(DEPLOY), "wipe", "--confirm-wipe", "--set", "deployment.project_name=vf_proj"],
                     cwd=STAGE,

@@ -1038,7 +1038,7 @@ class Rotation(unittest.TestCase):
         script = f"""
 set -euo pipefail
 export MEGA2_DEPLOY_LANG="en"
-source "{STAGE / 'deploy-local.sh'}"
+source "{STAGE / 'deploy-local.sh'}"; dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{deploy_dir}"; STATE_DIR="{deploy_dir}"; GATEWAY_DIR="{self.root}"
 PROJECT="beta"; MODE="storage"; ACCESS="local"; PORT_MEGA2="9000"
@@ -4422,6 +4422,31 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                         '  exit 0\n'
                         'fi\n'
                         'if [ "$1" = "ps" ]; then printf "pg-nb-1\\n"; exit 0; fi\n'
+                        # Reuse the manifest double across Docker CLI invocations so the
+                        # installer can inspect, acquire, verify and release its lock.
+                        'case "$*" in\n'
+                        '  "inspect --type container "*|image\\ *|volume\\ *|run\\ *|rm\\ *|start\\ *)\n'
+                        '    exec python3 -I -B - "$@" <<\'PY\'\n'
+                        'import json, sys\n'
+                        'from pathlib import Path\n'
+                        f'sys.path.insert(0, {str(STAGE / "scripts")!r})\n'
+                        'from tests.test_manifest_and_status import FakeDocker\n'
+                        f'state = Path({str(nb_bin / "docker-state.json")!r})\n'
+                        'docker = FakeDocker()\n'
+                        'if state.exists():\n'
+                        '    for key, value in json.loads(state.read_text()).items():\n'
+                        '        setattr(docker, key, value)\n'
+                        'else:\n'
+                        '    docker.add_image("nginx:stable-alpine")\n'
+                        'rc, out, err = docker.run(*sys.argv[1:])\n'
+                        'keys = ("containers", "volumes", "images", "counter")\n'
+                        'state.write_text(json.dumps({k: getattr(docker, k) for k in keys}))\n'
+                        'sys.stdout.write(out)\n'
+                        'sys.stderr.write(err)\n'
+                        'sys.exit(rc)\n'
+                        'PY\n'
+                        '    ;;\n'
+                        'esac\n'
                         'if [ "$1" = "inspect" ]; then\n'
                         '  case "$*" in\n'
                         '    *Config.Env*) printf "[]"; exit 0 ;;\n'
@@ -4431,7 +4456,8 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
                         '  esac\n'
                         'fi\n'
                         'if [ "$1" = "exec" ]; then\n'
-                        '  pw=$(head -n1)\n'
+                        '  IFS= read -r pw\n'
+                        f'  if grep -q "ALTER ROLE"; then touch "{nb_alters_log}"; exit 1; fi\n'
                         f'  cur=$(cat "{nb_pw_file}")\n'
                         '  if [ "$pw" != "$cur" ]; then echo "password authentication failed" >&2; exit 2; fi\n'
                         '  printf "mega2\\n"; exit 0\n'

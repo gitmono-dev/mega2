@@ -881,18 +881,20 @@ def _cli_plan_pull(argv, *, execute=False):
         return _cli_error(code, "pull plan refused")
     sys.stdout.write(json.dumps(plan, sort_keys=True) + "\n")
     sys.stdout.flush()
-    return 0
+    return 1 if execute and not plan["ok"] else 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        sys.stderr.write("usage: download_pull.py download|plan-pull [options]\n")
+        sys.stderr.write("usage: download_pull.py download|plan-pull|up [options]\n")
         return 2
     command, rest = argv[0], argv[1:]
     try:
         if command == "download":
             return _cli_download(rest)
+        if command == "up":
+            return _cli_plan_pull(rest, execute=True)
         if command == "plan-pull":
             return _cli_plan_pull(rest)
     except ValueError as exc:
@@ -982,6 +984,8 @@ def compose_pull_argv(project, files, services, *, platform=None):
     for path in files:
         argv.extend(["-f", str(path)])
     argv.append("pull")
+    if platform:
+        argv.extend(["--platform", platform])
     argv.extend(str(service) for service in services)
     return argv
 

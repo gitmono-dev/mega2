@@ -31,6 +31,16 @@ ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy-local.sh"
 
 
+# Direct apply fixtures use a simulated engine with no authority container
+# or deployment manifest. Keep these adapters local to that shell.
+_FAKE_AUTHORITY = """
+dl15_precheck_write() { return 0; }
+dl15_run_guarded() { shift; "$@"; }
+dl15_authority_override_path() { return 1; }
+dl_post_deploy_test() { return 0; }
+"""
+
+
 class _Stream:
     def __init__(self):
         self.text = ""
@@ -713,7 +723,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 '      cat "$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY" > "$TEST_ROOT/observed_key_before_fail"; '
                 '      return 1; '
                 '    fi; '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -721,7 +731,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl06_validate_scope_evidence() { return 0; }; '
                 'dl06_stamp_scope_labels() { : >"$TMP_DIR/dl06-labels.yml"; DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; '
                 'dl08_cedar_install_guard() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             wiz_proc = subprocess.run(
                 ["bash", "-c", wiz_script, "bash", str(DEPLOY), str(wiz_root)],
@@ -1552,7 +1563,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl06_validate_scope_evidence() { return 0; }; '
                 'dl06_stamp_scope_labels() { cp "$TMP_DIR/dlwb-override.yml" "$TEST_ROOT/first_override.yml"; return 9; }; '
                 'dl08_cedar_install_guard() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             p3 = subprocess.run(["bash", "-c", script3, "bash", str(DEPLOY), str(root)], env=apply_env, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(p3.returncode, 0)
@@ -1639,7 +1651,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'IMAGE_MEGA2="genedna/mega2:latest" IMAGE_WEB="genedna/megaui:latest" '
                 'IMAGE_DBINIT="genedna/megaui-db-init:latest" IMAGE_COLLAB="genedna/megaui-collab:latest" '
                 'DEPLOY_PULL_POLICY=always FEISHU_ENABLED=0; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             p4b = subprocess.run(["bash", "-c", script4b, "bash", str(DEPLOY), str(rerun_root)], env=env_with_new, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(p4b.returncode, 0)
@@ -1675,7 +1688,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'DL28_WIZARD_EMAIL_EDITED=1; SMTP_HOST="tui-smtp.example"; '
                 'DL28_WIZARD_AI_EDITED=1; AI_MODEL="tui-model"; '
                 'DL28_WIZARD_GOOGLE_EDITED=1; GOOGLE_ID="tui-gid"; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             p4c = subprocess.run(["bash", "-c", script4c, "bash", str(DEPLOY), str(rerun_root)], env=env_with_new, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(p4c.returncode, 0)
@@ -1727,7 +1741,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'DL28_WIZARD_AI_EDITED=1; AI_BASE=""; AI_KEY=""; AI_MODEL=""; '
                 'DL28_WIZARD_EMAIL_EDITED=1; EMAIL_PROVIDER="test"; EMAIL_FROM="noreply@mega2-local.test"; '
                 'SMTP_HOST=""; SMTP_PORT=""; SMTP_USER=""; SMTP_PASS=""; RESEND_KEY=""; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             p4d = subprocess.run(["bash", "-c", script4d, "bash", str(DEPLOY), str(rerun_root)], env=env_clear_test, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(p4d.returncode, 0)
@@ -1800,7 +1815,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 'docker_compose() { '
                 '  if [[ "${1:-}" == config && "${2:-}" == --format && "${3:-}" == json ]]; then '
                 '    if [[ -n "${DL06_LABELS_FILE:-}" ]]; then printf "FEISHU_APP_ID=fixture\\n" >&2; fi; '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -1831,7 +1846,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl07_backup_publication() { return 0; }; '
                 'dl07_arm_rollback_traps() { return 0; }; '
                 'dl07_restore_publication() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             proc = subprocess.run(["bash", "-c", clean_script, "bash", str(DEPLOY), str(root)], env=env, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(proc.returncode, 0)
@@ -1841,9 +1857,9 @@ class MegauiFeishuTests(unittest.TestCase):
 
             # Also verify PIPESTATUS preserves failing rerender exit status through dl28_run_stderr_to_log.
             fail_script = clean_script.replace(
-                'printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0;',
+                'printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0;',
                 'if [[ -n "${DL06_LABELS_FILE:-}" && -f "$TEST_ROOT/tmp/dlwb-override.yml" ]] && grep -q "11111111-1111-4111-8111-111111111111" "$TEST_ROOT/tmp/dlwb-override.yml"; then return 7; fi; '
-                'printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0;'
+                'printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0;'
             )
             fail_proc = subprocess.run(["bash", "-c", fail_script, "bash", str(DEPLOY), str(root)], env=env, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(fail_proc.returncode, 0)
@@ -1891,7 +1907,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 'docker() { return 0; }; '
                 'docker_compose() { '
                 '  if [[ "${1:-}" == config && "${2:-}" == --format && "${3:-}" == json ]]; then '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -1930,7 +1946,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl07_backup_publication() { return 0; }; '
                 'dl07_arm_rollback_traps() { return 0; }; '
                 'dl07_restore_publication() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             proc = subprocess.run(
                 ["bash", "-c", race_script, "bash", str(DEPLOY), str(root), key_e],
@@ -1979,7 +1996,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 'docker() { return 0; }; '
                 'docker_compose() { '
                 '  if [[ "${1:-}" == config && "${2:-}" == --format && "${3:-}" == json ]]; then '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -2008,7 +2025,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 '  if [[ "${1:-}" == stage-candidate ]]; then printf "stage-candidate\\n" >"$TEST_ROOT/stage_reached"; return 9; fi; '
                 '  return 0; '
                 '}; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             own_proc = subprocess.run(
                 ["bash", "-c", own_script, "bash", str(DEPLOY), str(own_root)],
@@ -2096,7 +2114,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 '      cat "$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY" > "$TEST_ROOT/observed_key_attempt"; '
                 '      return 1; '
                 '    fi; '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -2104,7 +2122,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl06_validate_scope_evidence() { return 0; }; '
                 'dl06_stamp_scope_labels() { : >"$TMP_DIR/dl06-labels.yml"; DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; '
                 'dl08_cedar_install_guard() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             for attempt in (1, 2):
                 proc = subprocess.run(
@@ -2404,7 +2423,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 '      chmod 500 "$AUTHORITY_ROOT/private"; '
                 '      return 1; '
                 '    fi; '
-                '    printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; return 0; '
+                '    printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; return 0; '
                 '  fi; '
                 '  return 0; '
                 '}; '
@@ -2412,7 +2431,8 @@ class MegauiFeishuTests(unittest.TestCase):
                 'dl06_validate_scope_evidence() { return 0; }; '
                 'dl06_stamp_scope_labels() { : >"$TMP_DIR/dl06-labels.yml"; DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; '
                 'dl08_cedar_install_guard() { return 0; }; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                + _FAKE_AUTHORITY
+                + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
             )
             try:
                 proc = subprocess.run(
@@ -3138,7 +3158,7 @@ class MegauiFeishuTests(unittest.TestCase):
             }, ('AUTH_PROVIDER: "feishu"', 'AUTH_MODE: "enterprise"', 'SMTP_HOST: "smtp.mixed.example"', 'AI_MODEL: "gpt-mixed"'), True),
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             bin_dir = root / "bin"
             bin_dir.mkdir(mode=0o700)
             fake_docker = bin_dir / "docker"
@@ -3151,7 +3171,8 @@ class MegauiFeishuTests(unittest.TestCase):
                     c_root.mkdir(mode=0o700)
                     state_dir = c_root / "state"
                     auth = state_dir / "secrets" / "p1"
-                    (auth / "private").mkdir(parents=True, mode=0o700)
+                    auth.mkdir(parents=True, mode=0o700)
+                    (auth / "private").mkdir(mode=0o700)
                     (c_root / "compose.yml").write_text(
                         "name: p1\n"
                         "services:\n"
@@ -3224,7 +3245,8 @@ class MegauiFeishuTests(unittest.TestCase):
                         'dl06_stamp_scope_labels() { :; }; '
                         'dl06_verify_final_labels() { return 0; }; '
                         'dl08_cedar_install_guard() { return 0; }; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                        + _FAKE_AUTHORITY
+                        + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                     )
                     proc = subprocess.run(
                         ["bash", "-c", script, "bash", str(DEPLOY), str(c_root), str(root / "merge_env.py")],
@@ -3233,7 +3255,11 @@ class MegauiFeishuTests(unittest.TestCase):
                         text=True,
                         timeout=120,
                     )
-                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    log = c_root / "tmp" / "install.log"
+                    self.assertEqual(
+                        proc.returncode, 0,
+                        proc.stdout + proc.stderr + (log.read_text() if proc.returncode and log.is_file() else ""),
+                    )
                     pub_dlwb = auth / "dlwb-override.yml"
                     self.assertTrue(pub_dlwb.is_file())
                     self.assertEqual(stat.S_IMODE(pub_dlwb.stat().st_mode), 0o600)
@@ -3430,7 +3456,8 @@ class MegauiFeishuTests(unittest.TestCase):
                     'dl06_verify_final_labels() { return 0; }; '
                     'dl08_cedar_install_guard() { return 0; }; '
                     f'{post_runtime_trap}'
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                    + _FAKE_AUTHORITY
+                    + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                 )
 
             # 1) Exit 77 during dl06_stamp_scope_labels after prepare replaced the OTP key.
@@ -3699,8 +3726,8 @@ class MegauiFeishuTests(unittest.TestCase):
                     'dl06_stamp_scope_labels() { : >"$TMP_DIR/dl06-labels.yml"; DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; '
                     'dl06_verify_final_labels() { return 0; }; '
                     'dl08_cedar_install_guard() { return 0; }; '
-                    + gw_hook + strip_hook +
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                    + gw_hook + strip_hook + _FAKE_AUTHORITY
+                    + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                 )
                 proc = subprocess.run(
                     ["bash", "-c", wiz_script, "bash", str(DEPLOY), str(case_dir), str(merge_helper)],
@@ -4481,7 +4508,8 @@ class MegauiFeishuTests(unittest.TestCase):
                     'dl08_cedar_install_guard() { return 0; }; '
                     'prepare_deployment "$TEST_ROOT/compose.yml"; '
                     f'PORT_MEGA2=9000 PORT_WEB=7001 PORT_COLLAB=7002 PORT_POSTGRES=15433 PORT_REDIS=16380 PORT_RUSTFS=29000 VOLUME_ACTION={vol_action} SSH_ENABLED=false ARTIFACTS_ENABLED=false OCI_ENABLED=false; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                    + _FAKE_AUTHORITY
+                    + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                 )
                 return subprocess.run(
                     ["bash", "-c", script, "bash", str(DEPLOY), str(root), str(root / "merge_env.py")],
@@ -5173,7 +5201,7 @@ class MegauiFeishuTests(unittest.TestCase):
                         '    if [[ -n "${DL06_LABELS_FILE:-}" ]]; then '
                         '      printf \'%s\\n\' \'{"services":{"mega2":{"environment":{"MEGA_CEDAR__ENFORCEMENT":"bogus"},"ports":[]},"megaui-next":{"ports":[]}}}\'; '
                         '    else '
-                        '      printf \'%s\\n\' \'{"services":{"mega2":{"ports":[]},"megaui-next":{"ports":[]}}}\'; '
+                        '      printf \'%s\\n\' \'{"services":{"mega2":{"image":"genedna/mega2:latest","ports":[]},"megaui-next":{"image":"genedna/megaui:latest","ports":[]}}}\'; '
                         '    fi; '
                         '    return 0; '
                         '  fi; '
@@ -5189,7 +5217,8 @@ class MegauiFeishuTests(unittest.TestCase):
                         '}; '
                         'dl06_validate_scope_evidence() { return 0; }; '
                         'dl06_stamp_scope_labels() { : >"$TMP_DIR/dl06-labels.yml"; DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                        + _FAKE_AUTHORITY
+                        + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                     )
                     proc = subprocess.run(
                         ["bash", "-c", script, "bash", str(DEPLOY), str(case_dir), access_mode],
@@ -7943,7 +7972,8 @@ class MegauiFeishuTests(unittest.TestCase):
                             'prepare_deployment "$TEST_ROOT/compose.yml"; '
                             'PORT_MEGA2=9000 PORT_WEB=7001 PORT_COLLAB=7002 PORT_POSTGRES=15433 PORT_REDIS=16380 PORT_RUSTFS=29000 '
                             f'VOLUME_ACTION={action} SSH_ENABLED=false ARTIFACTS_ENABLED=false OCI_ENABLED=false; '
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
+                            + _FAKE_AUTHORITY
+                            + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                         )
                         proc = subprocess.run(
                             ["bash", "-c", script, "bash", str(DEPLOY), str(case_dir), str(merge_helper)],

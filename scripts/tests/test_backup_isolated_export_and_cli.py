@@ -61,7 +61,7 @@ def _object_listing(key, payload=None):
 
 
 def _inventory_pins():
-    compose = (HEAD_ROOT / "linux-storage-only-compose.yml").read_text(encoding="utf-8")
+    compose = (HEAD_ROOT / "scripts/deploy_local/py/options_schema.py").read_text(encoding="utf-8")
     bundle = (HEAD_ROOT / "deploy-local.sh").read_text(encoding="utf-8")
     return compose, bundle
 
@@ -1152,7 +1152,7 @@ class IsolatedExportTests(unittest.TestCase):
 
             def tracking_open(path, flags, mode=0o777, *args, **kwargs):
                 handle = real_open(path, flags, mode, *args, **kwargs)
-                if str(path).endswith(".tmp"):
+                if str(path).endswith(".partial"):
                     opened.append((str(path), stat.S_IMODE(os.fstat(handle).st_mode), flags))
                 return handle
 
@@ -1175,7 +1175,7 @@ class IsolatedExportTests(unittest.TestCase):
                     br.write_archive(destination, [br.provenance_member(authority)])
             self.assertEqual(destination.read_bytes(), prior)
             self.assertEqual(stat.S_IMODE(os.stat(destination).st_mode), 0o600)
-            leftovers = [path.name for path in Path(tmp).iterdir() if path.name.endswith(".tmp")]
+            leftovers = [path.name for path in Path(tmp).iterdir() if path.name.endswith(".partial")]
             self.assertEqual(leftovers, [])
 
             victim = Path(tmp) / "victim.txt"
@@ -1193,6 +1193,8 @@ class IsolatedExportTests(unittest.TestCase):
 
             def racing_replace(src, dst):
                 real_replace(src, dst)
+                if Path(dst) != raced:
+                    return
                 published["staging"] = Path(dst).read_bytes()
                 Path(dst).write_bytes(b"OTHER-PUBLICATION")
 
@@ -1207,9 +1209,7 @@ class IsolatedExportTests(unittest.TestCase):
 
 
 class BackupCliGateTests(unittest.TestCase):
-    def test_dl67_backup_entry_stays_closed(self):
-        # DL-131 opened the public `backup` route. Only the now-false closed-gate
-        # expectations are updated; `backup verify` stays shut (next method).
+    def test_dl67_backup_entry_is_open(self):
         self.assertIs(br.BACKUP_CLI_OPEN, True)
         self.assertIsNone(br.gate_refusal_code("backup"))
         out = io.StringIO()
@@ -1225,18 +1225,18 @@ class BackupCliGateTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_DRIVERS_REQUIRED")
 
-    def test_dl67_backup_verify_entry_stays_closed(self):
-        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, False)
-        self.assertEqual(br.gate_refusal_code("backup verify"), "BACKUP_VERIFY_NOT_YET_ENABLED")
+    def test_dl67_backup_verify_entry_is_open(self):
+        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, True)
+        self.assertIsNone(br.gate_refusal_code("backup verify"))
         out = io.StringIO()
         err = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = br.main(["verify", "/nonexistent.tar.gz"])
-        self.assertEqual(code, 78)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")
 
         app_err = io.StringIO()
         app_out = io.StringIO()
         rc = app.cli_main(["backup", "verify", "/nonexistent.tar.gz"], stdout=app_out, stderr=app_err)
-        self.assertEqual(rc, 78)
-        self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")

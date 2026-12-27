@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_backup_fence_and_isolation import attach_authority, backup_fixture, successful_pg, SQL_SHARED, SQL_REVOKE
 from deploy_local.py import manifest as manifest_mod
 
 CLOSED_BARRIER = {"locked": {"mega2": True, "rustfs": True}, "open": []}
@@ -79,7 +80,10 @@ def container_doc(name, image_id=None, running=True, policy="unless-stopped", re
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id or ("sha256:" + name),
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
@@ -184,6 +188,8 @@ class FakePg:
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
+        if sql == br.EXPORTER_CAPABILITY_SQL:
+            return [dict.fromkeys(br.EXPORTER_CAPABILITY_FIELDS, 0) | {"datname": self.database}]
         self.assert_allowed(sql)
         if sql == PG_CONTROL_SQL:
             return [{"system_identifier": self.cluster}]
@@ -394,7 +400,7 @@ class RecoveryTests(unittest.TestCase):
             container_doc("mega2", policy="on-failure", retry=3),
             container_doc("rustfs", running=False, policy="unless-stopped"),
         ]
-        self.fence = br.fence_state_document(
+        self.fence = backup_fixture(
             "tx-rec", containers, {"apply_order": ["mega2", "project"], "preimage": {"mega2": None}}
         )
         self.docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
@@ -458,7 +464,7 @@ class RecoveryTests(unittest.TestCase):
             doc["State"]["Running"] = False
             doc["State"]["Status"] = "exited"
         docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers}, recreate=False)
-        fence = br.fence_state_document("tx-rec", containers, {"apply_order": ["mega2"]})
+        fence = backup_fixture("tx-rec", containers, {"apply_order": ["mega2"]})
         br.write_rollback_compose(self.root, fence, "tx-rec")
         with self.assertRaises(br.BackupError) as caught:
             br.recover_backup_failure(docker, self.root, fence, "tx-rec")
@@ -510,8 +516,8 @@ class GuardedExportTests(unittest.TestCase):
             container_doc("rustfs", running=False, policy="no"),
         ]
         self.docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
-        state = br.lock_external_pg(self.pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"])
-        self.fence = br.fence_state_document("tx-seq", containers, state)
+        state = br.lock_external_pg(self.pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres")
+        self.fence = backup_fixture("tx-seq", containers, state)
         self.pg.executed.clear()
         self.recovered = []
 
@@ -682,7 +688,7 @@ class GuardedExportTests(unittest.TestCase):
         containers[0]["HostConfig"]["PortBindings"] = {
             "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}],
         }
-        fence = br.fence_state_document("tx-shape", containers, {})
+        fence = backup_fixture("tx-shape", containers, {})
         text = br.render_rollback_compose("tx-shape", fence)
         self.assertIn('container_name: "mega2"', text)
         self.assertIn('network_mode: "mega2_default"', text)
@@ -701,7 +707,7 @@ class Dl105HardeningTests(unittest.TestCase):
             "com.docker.compose.service": "postgres",
         }
         doc["HostConfig"]["Binds"] = ["proj_mega2-data:/var/lib/mega2:rw"]
-        fence = br.fence_state_document("tx-vol", [doc], {})
+        fence = backup_fixture("tx-vol", [doc], {})
         text = br.render_rollback_compose("tx-vol", fence)
         self.assertIn("  postgres:", text)
         self.assertIn('container_name: "mega2-postgres-1"', text)
@@ -729,7 +735,7 @@ class Dl105HardeningTests(unittest.TestCase):
              "Destination": "/var/lib/mega2", "RW": True},
         ]
         doc["NetworkSettings"] = {"Networks": {"mega2_default": {"Aliases": ["mega2-mega2-1", "mega2"]}}}
-        fence = br.fence_state_document("tx-shape2", [doc], {})
+        fence = backup_fixture("tx-shape2", [doc], {})
         text = br.render_rollback_compose("tx-shape2", fence)
         self.assertIn("  mega2:", text)
         self.assertNotIn("  mega2-mega2-1:", text)
@@ -752,7 +758,7 @@ class Dl105HardeningTests(unittest.TestCase):
             os.chmod(tmp, 0o700)
             doc = container_doc("mega2", image_id="mega2:latest", running=False, policy="no")
             doc["Config"]["Env"] = ["RUNNER_IMAGE=foo/bar:latest"]
-            fence = br.fence_state_document("tx-latest", [doc], {})
+            fence = backup_fixture("tx-latest", [doc], {})
             root = Path(tmp)
             br.write_rollback_compose(root, fence, "tx-latest")
             docker = FakeDocker({"mega2": doc})
@@ -764,7 +770,7 @@ class Dl105HardeningTests(unittest.TestCase):
     def test_dl105_running_or_replaced_container_is_refused(self):
         running = container_doc("mega2", running=True, policy="unless-stopped")
         rustfs = container_doc("rustfs", running=False, policy="no")
-        fence = br.fence_state_document("tx-live", [running, rustfs], {
+        fence = backup_fixture("tx-live", [running, rustfs], {
             "apply_order": ["mega2"], "preimage": {"mega2": {"public_connect": True}}, "roles": ["mega2_app"],
         })
         docker = FakeDocker({"mega2": running, "rustfs": rustfs})
@@ -772,7 +778,7 @@ class Dl105HardeningTests(unittest.TestCase):
             br.recheck_fenced_barrier(docker, fence)
         self.assertEqual(caught.exception.code, "BACKUP_BARRIER_OPEN")
         stopped = container_doc("mega2", running=False, policy="no")
-        fence = br.fence_state_document("tx-live", [stopped, rustfs], {
+        fence = backup_fixture("tx-live", [stopped, rustfs], {
             "apply_order": ["mega2"], "preimage": {"mega2": {"public_connect": True}}, "roles": ["mega2_app"],
         })
         replaced = json.loads(json.dumps(stopped))
@@ -784,12 +790,12 @@ class Dl105HardeningTests(unittest.TestCase):
 
     def test_dl105_scope_omission_and_empty_roles_are_refused(self):
         pg = FakePg("mega2")
-        state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"])
+        state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres")
         containers = [
             container_doc("mega2", running=False, policy="no"),
             container_doc("rustfs", running=False, policy="no"),
         ]
-        fence = br.fence_state_document("tx-scope", containers, state)
+        fence = backup_fixture("tx-scope", containers, state)
         with self.assertRaises(br.BackupError) as caught:
             br.freeze_backup_scope(["mega2"], ["mega2_app"], fence)
         self.assertEqual(caught.exception.code, "EXTERNAL_PG_LOCK_STATE_INCOMPLETE")
@@ -807,13 +813,13 @@ class Dl105HardeningTests(unittest.TestCase):
             runtime.mkdir()
             pg = FakePg("mega2")
             project = FakePg("project", oid=202, bound=False)
-            state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"])
+            state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres")
             pg.executed.clear()
             containers = [
                 container_doc("mega2", running=False, policy="no"),
                 container_doc("rustfs", running=False, policy="no"),
             ]
-            fence = br.fence_state_document("tx-recov", containers, state)
+            fence = backup_fixture("tx-recov", containers, state)
             docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
             with self.assertRaises(br.BackupError) as caught:
                 br.run_guarded_export(
@@ -843,7 +849,7 @@ class Dl105HardeningTests(unittest.TestCase):
                 container_doc("mega2", running=False, policy="no"),
                 container_doc("rustfs", running=False, policy="no"),
             ]
-            fence = br.fence_state_document("tx-empty", containers, {"external": True})
+            fence = backup_fixture("tx-empty", containers, {"external": True})
             fence["external_pg_lock_state"] = {}
             docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
             with self.assertRaises(br.BackupError) as caught:
@@ -864,7 +870,7 @@ class Dl105HardeningTests(unittest.TestCase):
                 container_doc("mega2", policy="on-failure", retry=3),
                 container_doc("rustfs", running=False, policy="unless-stopped"),
             ]
-            fence = br.fence_state_document("tx-partial", containers, {})
+            fence = backup_fixture("tx-partial", containers, {})
             docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
             br.write_rollback_compose(root, fence, "tx-partial")
             original = docker.run
@@ -929,8 +935,8 @@ class Dl105HardeningTests(unittest.TestCase):
                 live["Id"] = snap["Id"]
             pg = FakePg("mega2")
             project = FakePg("project", oid=202, bound=False)
-            state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"])
-            fence = br.fence_state_document("tx-e2e", recorded, state)
+            state = br.lock_external_pg(pg, ["mega2", "project"], ["mega2_app"], ["mega2", "project"], maintenance_db="postgres")
+            fence = backup_fixture("tx-e2e", recorded, state)
             docker = FakeDocker({doc["Name"].lstrip("/"): doc for doc in containers})
             br.write_rollback_compose(root, fence, "tx-e2e")
 
@@ -959,8 +965,13 @@ class StatefulDocker(FakeDocker):
     def __init__(self, containers, *, recreate=True):
         super().__init__(containers, recreate=recreate)
         self.export_servers = {}
+        from tests.test_backup_isolated_export_and_cli import StatefulRustfsDocker
+        self.rustfs = StatefulRustfsDocker([{"key": "object.bin", "size": len(b"BODY:object.bin")}])
 
-    def run(self, argv):
+    def run(self, argv, **kwargs):
+        if kwargs or "curl" in argv or argv[-1] == self.rustfs.name:
+            self.calls.append(list(argv))
+            return self.rustfs.run(argv, **kwargs)
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if argv[0] == "inspect" and len(argv) == 2:
@@ -1130,14 +1141,34 @@ class BackupRunTests(unittest.TestCase):
         (redis / "dump.rdb").write_bytes(b"RDB-BACKUP")
         rustfs = root / "rustfs"
         rustfs.mkdir()
-        (rustfs / "object.bin").write_bytes(b"rustfs-object")
+        (rustfs / "object.bin").write_bytes(b"BODY:object.bin")
         document = manifest_mod.new_manifest("dep-dl131", "mega2", root)
         (root / "deployment-manifest.json").write_text(json.dumps(document), encoding="utf-8")
         containers = [container_doc("mega2"), container_doc("rustfs", running=False)]
         docker = StatefulDocker({doc["Name"].lstrip("/"): doc for doc in containers})
         mega2 = FakePg("mega2", oid=101, bound=True)
         project = FakePg("project", oid=202, bound=False)
-        fence = br.fence_state_document("tx-run", containers, {})
+        postgres = container_doc("postgres", running=False, policy="no")
+        postgres["Config"]["Env"] = ["POSTGRES_USER=admin"]
+        postgres["Mounts"] = [{"Source": str(pgdata), "Destination": "/var/lib/postgresql/data", "Type": "bind"}]
+        docker.containers["postgres"] = postgres
+        attach_authority(docker, root, "dep-dl131")
+        catalog = successful_pg()
+        catalog.databases["mega2"] = catalog._database("admin", include_admin_grant=True)
+        mega2.read = catalog.read
+        original_query = mega2.query
+
+        def query(sql, params=()):
+            if sql in (br.IDENTITY_SQL, br.REVOKE_CONNECT_SQL, br.SHARED_ROLE_SQL,
+                       br.ROLE_SESSION_SQL, br.TARGET_CONNECT_SQL, br.DB_PREIMAGE_SQL,
+                       br.ROLE_PREIMAGE_SQL, br.ROLE_PRIVS_SQL, br.DB_GUC_SQL,
+                       br.DB_CONNLIMIT_SQL, br.DEFAULT_ACL_SQL, br.MEMBERSHIP_SQL) or sql in [item[1] for item in br.EXTERNAL_PG_CHECKS]:
+                mega2.queries.append((sql, tuple(params)))
+                return catalog.query(sql, params)
+            return original_query(sql, params)
+
+        mega2.query = query
+        fence = backup_fixture("tx-run", containers, {})
         archive = root / "out.tar.gz"
         drivers = {
             "docker": docker,
@@ -1147,6 +1178,8 @@ class BackupRunTests(unittest.TestCase):
             "fence_state": fence,
             "tx_id": "tx-run",
             "archive_path": archive,
+            "maintenance_db": "postgres",
+            "anchor_image": "nginx:stable-alpine",
             "bind_root": bind,
             "mega2_root": runtime,
             "managed_dbs": ["mega2", "project"],
@@ -1186,7 +1219,11 @@ class BackupRunTests(unittest.TestCase):
         self.assertEqual(docker.containers["mega2"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
         self.assertTrue(any(call[:1] == ["run"] and "--network" in call and "none" in call for call in docker.calls))
         self.assertTrue(any(call[:1] == ["run"] and "-d" in call and "postgres" in call for call in docker.calls))
-        self.assertFalse(any(call[:1] == ["run"] and "--network" in call and str(call[call.index("--network") + 1]).startswith("container:") for call in docker.calls))
+        joined = [call[call.index("--network") + 1] for call in docker.calls
+                  if call[:1] == ["run"] and "--network" in call
+                  and call[call.index("--network") + 1].startswith("container:")]
+        self.assertEqual(joined, ["container:" + docker.rustfs.isolated_id])
+        self.assertTrue(docker.rustfs.stopped)
         with tarfile.open(archive, "r:gz") as packed:
             names = set(packed.getnames())
             archived = json.loads(packed.extractfile(br.PG_IDENTITY_FILE).read().decode("utf-8"))
@@ -1224,7 +1261,7 @@ class BackupRunTests(unittest.TestCase):
         original = docker.run
 
         def fail_rustfs(argv):
-            if argv[0] == "tag" and str(argv[2]).endswith("rustfs"):
+            if argv[0] == "tag" and argv[2] == br.rollback_tag_name("mega2", "tx-run", "rustfs"):
                 docker.calls.append([str(part) for part in argv])
                 return 1, "", "tag failed"
             return original(argv)
@@ -1324,7 +1361,7 @@ class BackupRunTests(unittest.TestCase):
     def test_dl131_cli_dry_run_emits_a_real_preflight(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
         out, err = io.StringIO(), io.StringIO()
-        code = br.cli(["--dry-run", str(archive)], out=out, err=err)
+        code = br.cli(["--dry-run", str(archive)], out=out, err=err, drivers=drivers)
         self.assertEqual(code, 0, err.getvalue())
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], "BACKUP_DRY_RUN_PREFLIGHT")
@@ -1423,6 +1460,7 @@ class BackupRunTests(unittest.TestCase):
 
     def test_dl131_absent_service_is_never_started(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
+        fence["services"]["web"] = br.absent_service_snapshot("web")
         fence["absent_services"] = ["web"]
         drivers["fence_state"] = fence
         result = br.run_backup(**drivers)
@@ -1432,7 +1470,7 @@ class BackupRunTests(unittest.TestCase):
 
     def test_dl131_non_boolean_running_is_refused_before_docker(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
-        fence["services"]["mega2"]["running"] = "yes"
+        fence["services"]["mega2"]["was_running"] = "yes"
         with self.assertRaises(br.BackupError) as caught:
             br.run_backup(**drivers)
         self.assertEqual(caught.exception.code, "BACKUP_WAS_RUNNING_INVALID")
@@ -1542,8 +1580,8 @@ class BackupRunTests(unittest.TestCase):
         filled = br.complete_site_drivers(drivers)
         self.assertTrue(filled["tx_id"])
         self.assertEqual(sorted(filled["fence_state"]["services"]), ["mega2", "rustfs"])
-        self.assertIs(filled["fence_state"]["services"]["mega2"]["running"], True)
-        self.assertIs(filled["fence_state"]["services"]["rustfs"]["running"], False)
+        self.assertIs(filled["fence_state"]["services"]["mega2"]["was_running"], True)
+        self.assertIs(filled["fence_state"]["services"]["rustfs"]["was_running"], False)
 
 
 class Dl131HardeningTests(unittest.TestCase):
@@ -1574,14 +1612,14 @@ class Dl131HardeningTests(unittest.TestCase):
         self.assertEqual(docker.calls, [])
 
     def test_dl131_preflight_sql_joins_real_catalogs(self):
-        self.assertIn("FROM pg_database d JOIN pg_roles r", br.REVOKE_CONNECT_SQL)
+        self.assertEqual(br.REVOKE_CONNECT_SQL, SQL_REVOKE)
         self.assertIn("m2.rolname AS member", br.SHARED_ROLE_SQL)
         self.assertNotIn("m.rolname AS member", br.SHARED_ROLE_SQL)
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
         br.run_backup(**drivers)
         queried = [sql for sql, _params in pg.queries]
-        self.assertIn(REVOKE_CONNECT_SQL, queried)
-        self.assertIn(SHARED_ROLE_SQL, queried)
+        self.assertIn(SQL_REVOKE, queried)
+        self.assertIn(SQL_SHARED, queried)
 
     def test_dl131_inspect_failure_is_not_absence(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
@@ -1613,7 +1651,8 @@ class Dl131HardeningTests(unittest.TestCase):
         drivers["services"] = ["mega2", "rustfs"]
         drivers["project"] = "mega2"
         filled = br.complete_site_drivers(drivers)
-        self.assertIn("mega2-rustfs", filled["fence_state"]["services"])
+        self.assertEqual(filled["fence_state"]["services"]["rustfs"]["cid"], raw["Id"])
+        self.assertEqual(filled["fence_state"]["service_config"]["rustfs"]["container_name"], "mega2-rustfs")
         self.assertNotIn("rustfs", filled["fence_state"].get("absent_services") or [])
 
     def test_dl131_raw_running_string_is_refused(self):
@@ -1671,6 +1710,7 @@ class Dl131HardeningTests(unittest.TestCase):
                 docker,
                 authority_root=self.tmp.name,
                 tx_id="tx-mismatch",
+                captured=captured,
                 bind_root=drivers["bind_root"],
                 mega2_root=drivers["mega2_root"],
                 managed_dbs=drivers["managed_dbs"],
@@ -1721,8 +1761,8 @@ class Dl131HardeningTests(unittest.TestCase):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
         docker.containers["rustfs"]["State"]["Running"] = True
         docker.containers["rustfs"]["State"]["Status"] = "running"
-        fence["services"]["rustfs"]["running"] = True
-        fence["services"]["rustfs"]["status"] = "running"
+        fence["services"]["rustfs"]["was_running"] = True
+        fence["service_status"]["rustfs"] = "running"
         original = docker.run
 
         def fail_mega2_policy(argv):
@@ -1782,16 +1822,18 @@ class Dl131HardeningTests(unittest.TestCase):
         staged = parent / "stage.tar.gz"
         destination = parent / "out.tar.gz"
         sibling = parent / ".out.tar.gz.publish"
-        staged.write_bytes(b"staged-bytes")
+        br.write_archive(staged, [{"name": "payload/data", "data": b"staged-bytes"}])
+        staged_bytes = staged.read_bytes()
         sibling.write_bytes(b"foreign-sibling")
         published = br.publish_staged_archive(staged, destination)
         self.assertEqual(published, destination)
-        self.assertEqual(destination.read_bytes(), b"staged-bytes")
+        self.assertEqual(destination.read_bytes(), staged_bytes)
         self.assertEqual(sibling.read_bytes(), b"foreign-sibling")
         self.assertFalse(staged.exists())
 
     def test_dl131_failed_export_never_starts_an_absent_service(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
+        fence["services"]["web"] = br.absent_service_snapshot("web")
         fence["absent_services"] = ["web"]
         drivers["fence_state"] = fence
         drivers["export_phase"] = lambda staged: (_ for _ in ()).throw(OSError("export failed"))
@@ -1819,7 +1861,7 @@ class Dl131HardeningTests(unittest.TestCase):
 
     def test_dl131_rollback_tag_collision_and_ambiguous_inspect_refuse(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        tag = br.rollback_tag_name("tx-run", "mega2")
+        tag = br.rollback_tag_name("mega2", "tx-run", "mega2")
         docker.tags[tag] = "sha256:foreign"
         with self.assertRaises(br.BackupError) as caught:
             br.run_backup(**drivers)
@@ -1893,7 +1935,8 @@ class Dl131HardeningTests(unittest.TestCase):
         parent = Path(self.tmp.name)
         staged = parent / "stage.tar.gz"
         destination = parent / "out.tar.gz"
-        staged.write_bytes(b"cross-device")
+        br.write_archive(staged, [{"name": "payload/data", "data": b"cross-device"}])
+        staged_bytes = staged.read_bytes()
         original = os.link
         calls = {"n": 0}
 
@@ -1909,7 +1952,7 @@ class Dl131HardeningTests(unittest.TestCase):
         finally:
             os.link = original
         self.assertEqual(published, destination)
-        self.assertEqual(destination.read_bytes(), b"cross-device")
+        self.assertEqual(destination.read_bytes(), staged_bytes)
         self.assertFalse(any(path.name.endswith(".publish") for path in parent.iterdir()))
 
     def test_dl131_acl_array_text_keeps_public_connect(self):
@@ -1959,8 +2002,8 @@ class Dl131HardeningTests(unittest.TestCase):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
         docker.containers["rustfs"]["State"]["Running"] = True
         docker.containers["rustfs"]["State"]["Status"] = "running"
-        fence["services"]["rustfs"]["running"] = True
-        fence["services"]["rustfs"]["status"] = "running"
+        fence["services"]["rustfs"]["was_running"] = True
+        fence["service_status"]["rustfs"] = "running"
         original = docker.run
 
         def boom(argv):
@@ -1986,7 +2029,8 @@ class Dl131HardeningTests(unittest.TestCase):
                 info = os.fstat(fd)
             except OSError:
                 return original(fd)
-            if compose.exists() and compose.stat().st_ino == info.st_ino:
+            candidates = compose.parent.glob(".%s.*.tmp" % compose.name)
+            if any(os.path.samestat(path.stat(), info) for path in candidates):
                 raise OSError("compose fsync failed")
             return original(fd)
 
@@ -2003,7 +2047,8 @@ class Dl131HardeningTests(unittest.TestCase):
         parent = Path(self.tmp.name)
         staged = parent / "stage.tar.gz"
         destination = parent / "out.tar.gz"
-        staged.write_bytes(b"staged-bytes")
+        br.write_archive(staged, [{"name": "payload/data", "data": b"staged-bytes"}])
+        staged_bytes = staged.read_bytes()
         original = br._fsync_path
 
         def fail_stage(path):
@@ -2018,7 +2063,7 @@ class Dl131HardeningTests(unittest.TestCase):
         finally:
             br._fsync_path = original
         self.assertFalse(destination.exists())
-        self.assertEqual(staged.read_bytes(), b"staged-bytes")
+        self.assertEqual(staged.read_bytes(), staged_bytes)
 
     def test_dl131_replaced_container_is_not_stopped_or_restarted(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
@@ -2072,6 +2117,7 @@ class Dl131HardeningTests(unittest.TestCase):
 
     def test_dl131_absent_service_label_resolution_refuses_a_late_writer(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
+        fence["services"]["redis"] = br.absent_service_snapshot("redis")
         fence["absent_services"] = ["redis"]
         drivers["fence_state"] = fence
         appeared = container_doc("mega2-redis-1")
@@ -2127,7 +2173,8 @@ class Dl131HardeningTests(unittest.TestCase):
         parent = Path(self.tmp.name)
         staged = parent / "stage.tar.gz"
         destination = parent / "out.tar.gz"
-        staged.write_bytes(b"cross-device")
+        br.write_archive(staged, [{"name": "payload/data", "data": b"cross-device"}])
+        staged_bytes = staged.read_bytes()
         sibling = parent / ".out.tar.gz.0000000000000000.publish"
         sibling.write_bytes(b"sentinel")
         original_link = os.link
@@ -2179,7 +2226,8 @@ class Dl131HardeningTests(unittest.TestCase):
         parent = Path(self.tmp.name)
         staged = parent / "stage.tar.gz"
         destination = parent / "out.tar.gz"
-        staged.write_bytes(b"linked")
+        br.write_archive(staged, [{"name": "payload/data", "data": b"linked"}])
+        staged_bytes = staged.read_bytes()
         original = os.link
 
         def refuse(src, dst):
@@ -2192,7 +2240,7 @@ class Dl131HardeningTests(unittest.TestCase):
         finally:
             os.link = original
         self.assertFalse(destination.exists())
-        self.assertEqual(staged.read_bytes(), b"linked")
+        self.assertEqual(staged.read_bytes(), staged_bytes)
 
     def test_dl131_cli_converts_driver_errors_to_json(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
@@ -2204,7 +2252,7 @@ class Dl131HardeningTests(unittest.TestCase):
         err = io.StringIO()
         code = br.cli([str(archive)], err=err, drivers=drivers)
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_FAILED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DAEMON_UNREACHABLE")
         self.assertFalse(archive.exists())
 
 if __name__ == "__main__":

@@ -1042,7 +1042,8 @@ def locked_saved_state(path, schema=None, environ=None):
 def _dl08_atomic_write_file_bytes(target_path, payload, mode=0o600, *, on_replaced=None):
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
+    # Match the short sibling name budget used by Compose path preflight.
+    fd, temporary = tempfile.mkstemp(prefix=".m2t.", dir=target.parent)
     replaced = False
     try:
         os.fchmod(fd, mode)
@@ -3510,6 +3511,7 @@ def _dl08_install_app_hooks():
             state_stat=None,
             wipe_runner=None,
             preview_parent=None,
+            authority_docker=None,
         ):
             from deploy_local.py import config_loader
 
@@ -3531,6 +3533,7 @@ def _dl08_install_app_hooks():
                     state_stat=state_stat,
                     wipe_runner=wipe_runner,
                     preview_parent=preview_parent,
+                    authority_docker=authority_docker,
                 )
             cli_ni = bool(err_rc is None and parsed.get("non_interactive"))
             is_mutating_override = (
@@ -3576,6 +3579,7 @@ def _dl08_install_app_hooks():
                     state_stat=state_stat,
                     wipe_runner=wipe_runner,
                     preview_parent=preview_parent,
+                    authority_docker=authority_docker,
                 )
             finally:
                 _DL08_PENDING_EXTERNAL_TRACES_CTX.reset(ext_token)

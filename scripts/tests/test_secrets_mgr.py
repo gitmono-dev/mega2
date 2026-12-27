@@ -18,6 +18,48 @@ SCRIPT = STAGE / 'deploy-local.sh'
 from deploy_local.py import app, compose_gen, options_schema, secrets_mgr as sm
 
 
+def storage_compose_fixture(directory, *, legacy=False):
+    """Supply the fake Docker model in script-only test archives."""
+    source = STAGE / 'linux-storage-only-compose.yml'
+    if source.is_file():
+        return source
+    fixture = directory / source.name
+    images = {
+        'postgres': 'postgres:18.7-alpine3.24',
+        'redis': 'redis:8.10.1-alpine3.23',
+        'rustfs': 'rustfs/rustfs:1.0.7',
+        'rustfs-init': 'rustfs/rc:v0.1.38',
+        'mega2': 'genedna/mega2:latest',
+    }
+    services = {name: {'image': image} for name, image in images.items()}
+    if legacy:
+        services['postgres']['environment'] = {'POSTGRES_PASSWORD': 'mega2_local_password'}
+        services['rustfs']['environment'] = {'RUSTFS_ACCESS_KEY': 'rustfs', 'RUSTFS_SECRET_KEY': 'rustfs_secret'}
+    fixture.write_text(json.dumps({'services': services}), encoding='utf-8')
+    return fixture
+
+
+# Unpack and verify the wizard runtime before stubbing run_py. The manifest
+# precheck needs its modules in the parent shell before apply_stack starts.
+WIZARD_BOOTSTRAP = f'source "{SCRIPT}"; run_py normalize-size 1G >/dev/null'
+
+
+ENGINE_FIXTURE = r"""
+export ENGINE_SNAPSHOT='{"DaemonID":"test-daemon","ServerAPIVersion":"1.47","endpoint":"unix:///var/run/docker.sock","mode":"rootful"}'
+export ENGINE_ENDPOINT=""
+dl_engine_check() { return 0; }
+dl_assert_engine_pin() { return 0; }
+dl_compose_caps() {
+    echo '{"version":"2.24.4","override":true,"pull_policy":"never","up":{"pull":true},"run":{"pull":true}}'
+}
+dl_resources() {
+    cat >/dev/null
+    echo '{"warnings":[],"compose":{"up":{"pull":true},"run":{"pull":true}},"digests":{}}'
+}
+dl_volumes() { cat >/dev/null; echo '[]'; }
+"""
+
+
 class Secrets(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -471,10 +513,10 @@ export PATH="{bin_dir}:$PATH"
 export HOME="{self.home}"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
-source "{SCRIPT}"
+{WIZARD_BOOTSTRAP}
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
-OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{STAGE / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{STAGE}"
+OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{storage_compose_fixture(self.base)}"; COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="local"
 VOLUME_ACTION="wipe"; VOL_DIR_POSTGRES=""; VOL_DIR_RUSTFS=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""
 ARTIFACTS_ENABLED="true"; OCI_ENABLED="false"; OCI_MAX_UPLOAD="1073741824"; IMAGE_MEGA2="genedna/mega2:latest"
@@ -1041,11 +1083,11 @@ set -euo pipefail
 export PATH="{bin_dir}:$PATH"
 export HOME="{self.home}"
 export MEGA2_DEPLOY_LANG="en"
-source "{STAGE / 'scripts' / 'deploy_local' / 'sh_00_base.sh'}"
-source "{STAGE / 'scripts' / 'deploy_local' / 'sh_10_wizard.sh'}"
+export TMPDIR="{tmp_dir}"
+{WIZARD_BOOTSTRAP}
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
-OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{STAGE / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{STAGE}"
+OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{storage_compose_fixture(self.base)}"; COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
 PROJECT="alpha"; PLATFORM="macos"; HOST_OS="macos"; RECREATE=0; MODE="storage"; ACCESS="local"
 VOLUME_ACTION="keep"; VOL_DIR_POSTGRES=""; VOL_DIR_RUSTFS=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""
 ARTIFACTS_ENABLED="true"; OCI_ENABLED="true"; OCI_MAX_UPLOAD=""; IMAGE_MEGA2="genedna/mega2:latest"
@@ -1078,6 +1120,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
 """
             proc = subprocess.run(['bash', '-c', bash_script], capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(events_log.is_file(), proc.stderr)
             events = events_log.read_text(encoding='utf-8').splitlines()
             self.assertIn('docker_candidate_check', events)
             if branch in ('changed', 'unchanged'):
@@ -1186,16 +1229,20 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
         self.assertTrue((stage_dir / 'postgres.env').is_file())
 
     def _bundle_apply_env(self, tmp_dir, state_dir, gw_dir, live_compose, extra=''):
+        # No live services exist in these fake-Docker publication tests.
+        engine = '' if 'ENGINE_SNAPSHOT=' in extra else ENGINE_FIXTURE
         return f"""
 set -euo pipefail
 export PATH="{tmp_dir}/bin:$PATH"
 export HOME="{self.home}"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
-source "{SCRIPT}"
+{WIZARD_BOOTSTRAP}
+{engine}
+dl_test() {{ [[ "$1" == --post-deploy ]]; }}
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
-OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{STAGE / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{STAGE}"
+OVERRIDE_FILE="{live_compose}"; COMPOSE_FILE="{storage_compose_fixture(self.base)}"; COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
 PROJECT="alpha"; PLATFORM="linux"; HOST_OS="linux"; RECREATE=0; MODE="storage"; ACCESS="local"
 VOLUME_ACTION="keep"; VOL_DIR_POSTGRES=""; VOL_DIR_RUSTFS=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""
 ARTIFACTS_ENABLED="true"; OCI_ENABLED="false"; OCI_MAX_UPLOAD="1073741824"; IMAGE_MEGA2="genedna/mega2:latest"
@@ -2872,7 +2919,8 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
             'fi\n'
             'if [[ "$*" == *"config --quiet"* && "$*" == *"deploy-local.compose.yml.candidate"* ]]; then\n'
             f'  : > "{beta_ready}"\n'
-            f'  for _ in $(seq 1 200); do [[ -f "{alpha_done}" ]] && break; sleep 0.05; done\n'
+            f'  for _ in $(seq 1 1200); do [[ -f "{alpha_done}" ]] && break; sleep 0.05; done\n'
+            f'  [[ -f "{alpha_done}" ]] || exit 78\n'
             '  exit 0\n'
             'fi\n'
             'exit 0\n',
@@ -2921,7 +2969,7 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                 '  local last="" arg; for arg in "$@"; do last="$arg"; done\n'
                 '  if [[ "$last" == */scope-labels.yml ]]; then\n'
                 f'    : > "{alpha_done}"\n'
-                '    for _ in $(seq 1 200); do [[ -f "' + str(tmp_b / 'beta.rc') + '" ]] && break; sleep 0.05; done\n'
+                '    for _ in $(seq 1 1200); do [[ -f "' + str(tmp_b / 'beta.rc') + '" ]] && break; sleep 0.05; done\n'
                 '    return 1\n'
                 '  fi\n'
                 '  command mv "$@"\n'
@@ -2929,20 +2977,34 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'
             ),
         )
-        beta_proc = subprocess.Popen(
-            ['bash', '-c', f'{beta_sync_script}; printf "%s" "$?" > "{tmp_b}/beta.rc"'],
+        # Match the other two-writer fixture's startup budget. Require both
+        # handoffs and always drain the worker, even on an early assertion.
+        with subprocess.Popen(
+            ['bash', '-c', f'{beta_sync_script}\nprintf "%s" "$?" > "{tmp_b}/beta.rc"'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-        )
-        for _ in range(200):
-            if beta_ready.exists():
-                break
-            time.sleep(0.05)
-        self.assertTrue(beta_ready.exists())
-        alpha_proc = subprocess.run(['bash', '-c', alpha_sync_script], capture_output=True, text=True)
-        beta_out, beta_err = beta_proc.communicate(timeout=30)
-        self.assertEqual(beta_proc.returncode, 0, beta_out + beta_err)
+        ) as beta_proc:
+            try:
+                deadline = time.monotonic() + 60
+                while not beta_ready.exists() and time.monotonic() < deadline:
+                    if beta_proc.poll() is not None:
+                        self.fail('beta exited before barrier: ' + ''.join(beta_proc.communicate()))
+                    time.sleep(0.05)
+                self.assertTrue(beta_ready.exists())
+                alpha_proc = subprocess.run(['bash', '-c', alpha_sync_script], capture_output=True, text=True)
+                self.assertTrue(alpha_done.exists(), alpha_proc.stderr)
+                beta_out, beta_err = beta_proc.communicate(timeout=30)
+                self.assertEqual(beta_proc.returncode, 0, beta_out + beta_err)
+                self.assertEqual((tmp_b / 'beta.rc').read_text(encoding='utf-8'), '0')
+            finally:
+                if beta_proc.poll() is None:
+                    alpha_done.touch()
+                    try:
+                        beta_proc.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        beta_proc.kill()
+                        beta_proc.communicate()
         self.assertNotEqual(alpha_proc.returncode, 0)
         self.assertEqual(fc_skip.read_text(encoding='utf-8'), 'services:\n  shared-v2: {}\n')
 
@@ -4070,7 +4132,9 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
         )
         script = self._bundle_apply_env(tmp_dir, state_dir, gw_dir, live_compose, extra=hooks)
         proc = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 42, proc.stdout + proc.stderr)
+        # Incomplete rollback takes precedence over the original render status.
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn('forced dlwb err', proc.stderr)
         self.assertIn('Rollback incomplete; forced failure', proc.stderr)
         self.assertIn('Could not render the ports and images override', proc.stderr)
 
@@ -6277,7 +6341,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
                 if fault == 'truncate':
                     cp_hook = (
                         'cp() {\n'
-                        '  if [[ "$1" == "$DLWB_OVERRIDE_FILE" && "$2" == "$GATEWAY_DIR/.m2w.$$" ]]; then\n'
+                        '  if [[ "$1" == "$TMP_DIR/dlwb-override.published.yml" && "$2" == "$GATEWAY_DIR/.m2w.$$" ]]; then\n'
                         '    : > "$2"\n'
                         '    return 0\n'
                         '  fi\n'
@@ -6289,7 +6353,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
                 elif fault == 'same_size_corrupt':
                     cp_hook = (
                         'cp() {\n'
-                        '  if [[ "$1" == "$DLWB_OVERRIDE_FILE" && "$2" == "$GATEWAY_DIR/.m2w.$$" ]]; then\n'
+                        '  if [[ "$1" == "$TMP_DIR/dlwb-override.published.yml" && "$2" == "$GATEWAY_DIR/.m2w.$$" ]]; then\n'
                         '    command cp "$@" || return $?\n'
                         '    command python3 -I -B -c \'import pathlib, sys\n'
                         'p = pathlib.Path(sys.argv[1])\n'
@@ -6747,6 +6811,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
             'tenant\\sub',
             'tenant\x00bad',
             'tenant\nbad',
+            None,
             123,
             True,
             ['tenant'],
@@ -7515,7 +7580,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
         dry_deploy = self.base / 'dl33-img-dry-deploy'
         dry_proj = dry_deploy / 'secrets' / 'mega2'
         dry_proj.mkdir(parents=True, mode=0o700)
-        shutil.copy2(STAGE / 'linux-storage-only-compose.yml', dry_deploy / 'linux-storage-only-compose.yml')
+        shutil.copy2(storage_compose_fixture(self.base, legacy=True), dry_deploy / 'linux-storage-only-compose.yml')
         sm.atomic_write(dry_proj / 'deploy-local.compose.yml', json.dumps({'services': {'mega2': {'image': 'genedna/mega2:latest'}}}))
         dry_before = {p.name: p.read_bytes() for p in dry_proj.iterdir()}
 

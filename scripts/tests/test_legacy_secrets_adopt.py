@@ -18,6 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 REPO_ROOT = Path(__file__).resolve().parents[2]
 from deploy_local.py import app, options_schema, secrets_mgr as sm
+from tests.test_cli_safety_flags import install_authority_docker
 
 
 SCRAM_RULES = json.dumps([
@@ -1196,6 +1197,7 @@ export PATH="{bin_dir}:$PATH"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
 OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{REPO_ROOT / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -1820,28 +1822,10 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
         })
         bin_dir = self.temp_root / 'inst-regen-bin'
         bin_dir.mkdir(mode=0o700)
-        vol_flag = self.temp_root / 'has-volume'
-        fake_docker = bin_dir / 'docker'
-        fake_docker.write_text(
-            '#!/usr/bin/env bash\n'
-            'if [[ "$1" == "compose" && "$*" == *"--format json"* ]]; then\n'
-            f"  printf '%s\\n' '{empty_model}'\n"
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "$1" == "ps" ]]; then\n'
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "$1" == "volume" && "$2" == "ls" ]]; then\n'
-            f'  if [[ -f "{vol_flag}" ]]; then\n'
-            '    if [[ "$*" == *"--format"* ]]; then echo "mega2_pg_data"; fi\n'
-            '  fi\n'
-            '  exit 0\n'
-            'fi\n'
-            'exit 1\n',
-            encoding='utf-8',
-        )
-        fake_docker.chmod(0o700)
+        vol_flag = bin_dir / 'has-volume'
+        install_authority_docker(bin_dir / 'docker')
         env_clean = {
+            'FAKE_COMPOSE_MODEL': empty_model,
             'PATH': f"{bin_dir}:{os.environ['PATH']}",
             'HOME': str(home_dir),
             'TMPDIR': str(self.temp_root),
@@ -3072,7 +3056,8 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
             f'dl_credentials() {{ if [[ "${{1:-}}" == "preflight" ]]; then printf "%s\\n" "${{DL_BASE_COMPOSE:-}}" > "{env_log}"; return 99; fi; return 0; }}\n'
             'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack || true\n'
         )
-        subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=False)
+        proc = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=False)
+        self.assertTrue(env_log.exists(), proc.stderr)
         self.assertEqual(env_log.read_text(encoding='utf-8').strip(), str(base_tpl))
 
     def test_dl33_same_compose_file_transient_pg_override_refuses_rotation(self):
@@ -4399,17 +4384,8 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
                 custom_tpl.write_text('services:\n  postgres:\n    image: postgres:18.7-alpine3.24\n', encoding='utf-8')
                 mig_bin = self.temp_root / f'mig-bin-{regen_mode}'
                 mig_bin.mkdir(mode=0o700)
-                (mig_bin / 'docker').write_text(
-                    '#!/usr/bin/env bash\n'
-                    'if [[ "$1" == "compose" && "$*" == *"--format json"* ]]; then\n'
-                    f"  printf '%s\\n' '{json.dumps(clean_model)}'\n"
-                    '  exit 0\n'
-                    'fi\n'
-                    'exit 0\n',
-                    encoding='utf-8',
-                )
-                (mig_bin / 'docker').chmod(0o700)
-                mig_env = {'PATH': f"{mig_bin}:{os.environ['PATH']}", 'HOME': str(mig_home), 'TMPDIR': str(self.temp_root), 'MEGA2_DEPLOY_DIR': str(mig_deploy)}
+                install_authority_docker(mig_bin / 'docker')
+                mig_env = {'FAKE_COMPOSE_MODEL': json.dumps(clean_model), 'PATH': f"{mig_bin}:{os.environ['PATH']}", 'HOME': str(mig_home), 'TMPDIR': str(self.temp_root), 'MEGA2_DEPLOY_DIR': str(mig_deploy)}
                 before_mig = {p.name: p.read_bytes() for p in mig_root.iterdir()}
                 dry_mig = subprocess.run(
                     [
@@ -5631,17 +5607,8 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
         tpl.write_text('services:\n  postgres:\n    image: postgres:18.7-alpine3.24\n', encoding='utf-8')
         bin_dir = self.temp_root / 'r36-p11-bin'
         bin_dir.mkdir(mode=0o700)
-        (bin_dir / 'docker').write_text(
-            '#!/usr/bin/env bash\n'
-            'if [[ "$1" == "compose" && "$*" == *"--format json"* ]]; then\n'
-            f"  printf '%s\\n' '{json.dumps(cand_model)}'\n"
-            '  exit 0\n'
-            'fi\n'
-            'exit 0\n',
-            encoding='utf-8',
-        )
-        (bin_dir / 'docker').chmod(0o700)
-        env = {'PATH': f"{bin_dir}:{os.environ['PATH']}", 'HOME': str(home_dir), 'TMPDIR': str(self.temp_root), 'MEGA2_DEPLOY_DIR': str(deploy_dir)}
+        install_authority_docker(bin_dir / 'docker')
+        env = {'FAKE_COMPOSE_MODEL': json.dumps(cand_model), 'PATH': f"{bin_dir}:{os.environ['PATH']}", 'HOME': str(home_dir), 'TMPDIR': str(self.temp_root), 'MEGA2_DEPLOY_DIR': str(deploy_dir)}
         res = subprocess.run(
             [
                 str(REPO_ROOT / 'deploy-local.sh'),
@@ -6232,39 +6199,12 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
         custom_compose.write_text('name: mega2-linux\nservices:\n  postgres:\n    image: postgres:18.7-alpine3.24\n', encoding='utf-8')
         bin_dir = self.temp_root / 'legacy-only-bin'
         bin_dir.mkdir(mode=0o700)
-        vol_flag = self.temp_root / 'legacy-vol-retained'
+        vol_flag = bin_dir / 'has-volume'
         vol_flag.write_text('1', encoding='utf-8')
-        fake_docker = bin_dir / 'docker'
-        fake_docker.write_text(
-            '#!/usr/bin/env bash\n'
-            'if [[ "$1" == "compose" && "$*" == *"--format json"* ]]; then\n'
-            f"  printf '%s\\n' '{empty_model}'\n"
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "$1" == "ps" ]]; then\n'
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "$1" == "volume" && "$2" == "ls" ]]; then\n'
-            f'  if [[ -f "{vol_flag}" ]]; then\n'
-            '    if [[ "$*" == *"--format"* ]]; then\n'
-            '      echo "mega2-linux_pg_data"\n'
-            '    elif [[ "$*" == *"com.docker.compose.project=mega2-linux"* ]]; then\n'
-            '      echo "mega2-linux_pg_data"\n'
-            '    fi\n'
-            '  fi\n'
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "$1" == "volume" && "$2" == "inspect" ]]; then\n'
-            f'  if [[ -f "{vol_flag}" && "$3" == mega2-linux_* ]]; then\n'
-            '    exit 0\n'
-            '  fi\n'
-            '  exit 1\n'
-            'fi\n'
-            'exit 1\n',
-            encoding='utf-8',
-        )
-        fake_docker.chmod(0o700)
+        install_authority_docker(bin_dir / 'docker')
         env_clean = {
+            'FAKE_COMPOSE_MODEL': empty_model,
+            'FAKE_VOLUME_PROJECT': 'mega2-linux',
             'PATH': f"{bin_dir}:{os.environ['PATH']}",
             'HOME': str(home_dir),
             'TMPDIR': str(self.temp_root),
@@ -6969,6 +6909,8 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
             encoding='utf-8',
         )
         fake_docker.chmod(0o700)
+        fake_docker.rename(bin_dir / 'inventory')
+        install_authority_docker(fake_docker)
         env_clean = {
             'PATH': f"{bin_dir}:{os.environ['PATH']}",
             'HOME': str(home_dir),
@@ -7102,6 +7044,7 @@ export PATH="{bin_dir}:$PATH"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
 OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{REPO_ROOT / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -7208,6 +7151,7 @@ export PATH="{bin_dir}:$PATH"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
 OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{REPO_ROOT / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -7462,6 +7406,7 @@ export PATH="{rb_bin}:$PATH"
 export TMPDIR="{rb_tmp}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{rb_tmp}"; TUI_LOG="{rb_tmp}/tui.log"
 DEPLOY_DIR="{rb_state}"; STATE_DIR="{rb_state}"; AUTHORITY_ROOT="{rb_gw}"; GATEWAY_DIR="{rb_gw}"
 OVERRIDE_FILE="{rb_gw}/deploy-local.compose.yml"; COMPOSE_FILE="{REPO_ROOT / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -8308,6 +8253,7 @@ export PATH="{bin_dir}:$PATH"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
 OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{REPO_ROOT / 'linux-storage-only-compose.yml'}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -8572,6 +8518,10 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
                     'megaui-collab': {'image': 'genedna/megaui-collab:latest', 'network_mode': 'host', 'environment': {'MEGA_COLLAB_BIND': '127.0.0.1', 'MEGA_COLLAB_PORT': '7002'}},
                     'megaui-next': {'image': 'genedna/megaui:latest', 'network_mode': 'host', 'environment': {'HOSTNAME': '127.0.0.1', 'PORT': '7001'}},
                 })
+                # DL-08: an external-access MegaUI stack must render final Cedar
+                # enforcement, and enforce requires the review push policy.
+                base_svcs['mega2']['environment']['MEGA_CEDAR__ENFORCEMENT'] = 'enforce'
+                base_svcs['mega2']['environment']['MEGA_MONOREPO__PUSH_POLICY'] = 'review'
                 ephemeral_keys = ('rustfs-secret', 'admin-token', 'auth-secret', 'collab-token', 'mail-token')
             else:
                 ephemeral_keys = ('rustfs-secret',)
@@ -8613,6 +8563,7 @@ export PATH="{bin_dir}:$PATH"
 export TMPDIR="{tmp_dir}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{tmp_dir}"; TUI_LOG="{tmp_dir}/tui.log"
 DEPLOY_DIR="{state_dir}"; STATE_DIR="{state_dir}"; AUTHORITY_ROOT="{gw_dir}"; GATEWAY_DIR="{gw_dir}"
 OVERRIDE_FILE="{gw_dir}/deploy-local.compose.yml"; COMPOSE_FILE="{compose_tpl}"; COMPOSE_DIR="{REPO_ROOT}"
@@ -9053,6 +9004,7 @@ export PATH="{cur_bin}:$PATH"
 export TMPDIR="{cur_tmp}"
 export MEGA2_DEPLOY_LANG="en"
 source "{REPO_ROOT / 'deploy-local.sh'}"
+dl_ensure_modules
 TMP_DIR="{cur_tmp}"; TUI_LOG="{cur_tmp}/tui.log"
 DEPLOY_DIR="{cur_state}"; STATE_DIR="{cur_state}"; AUTHORITY_ROOT="{cur_gw}"; GATEWAY_DIR="{cur_gw}"
 OVERRIDE_FILE="{cur_gw}/deploy-local.compose.yml"; COMPOSE_FILE="{compose_tpl}"; COMPOSE_DIR="{REPO_ROOT}"

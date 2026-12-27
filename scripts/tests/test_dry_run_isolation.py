@@ -721,10 +721,13 @@ class DryRunIsolationTests(unittest.TestCase):
 
             for label, cmd_args, use_env_dir, use_home, is_piped, exp_code in [
                 *[(lb, ca, ed, eh, ip, "INSECURE_PREVIEW") for lb, ca, ed, eh, ip in cases],
-                ("lifecycle_test", [str(DEPLOY), "test", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
-                ("lifecycle_backup", [str(DEPLOY), "backup", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
+                # Post-127 `test --dry-run`, `backup --dry-run` and `update --dry-run`
+                # are registered routes. A TMPDIR inside the real deployment
+                # directory is still refused before anything is allocated.
+                ("lifecycle_test", [str(DEPLOY), "test", "--dry-run"], str(real_state), env["HOME"], False, "INSECURE_PREVIEW"),
+                ("lifecycle_backup", [str(DEPLOY), "backup", "--dry-run"], str(real_state), env["HOME"], False, "INSECURE_PREVIEW"),
                 ("lifecycle_restore", [str(DEPLOY), "restore", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
-                ("lifecycle_update", [str(DEPLOY), "update", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
+                ("lifecycle_update", [str(DEPLOY), "update", "--dry-run"], str(real_state), env["HOME"], False, "INSECURE_PREVIEW"),
                 ("lifecycle_migrate", [str(DEPLOY), "migrate", "export", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
                 ("lifecycle_set_dry", [str(DEPLOY), "backup", "--set", "deployment.dry_run=true"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),
                 ("dup_dry_run", [str(DEPLOY), "--dry-run", "--dry-run"], str(real_state), env["HOME"], False, "UNKNOWN_ARGUMENT"),

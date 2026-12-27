@@ -241,7 +241,8 @@ def fresh_credentials():
     }
 
 
-def local_stand_ins(inventory, reserved=None):
+def local_stand_ins(inventory, reserved=None, *, run_id):
+    blank = blank_schema_defaults(run_id)
     reserved = set(reserved or [])
     reserved.update(int(item["port"]) for item in inventory.get("published") or [])
     ports = {}
@@ -249,7 +250,12 @@ def local_stand_ins(inventory, reserved=None):
         ports[name] = allocate_port(reserved)
         reserved.add(ports[name])
     return {
-        "database": {"host": "127.0.0.1", "port": ports["postgres"]},
+        "database": {
+            "host": "127.0.0.1",
+            "port": ports["postgres"],
+            "database": blank["database"],
+            "schema": blank["schema"],
+        },
         "objects": {"host": "127.0.0.1", "port": ports["rustfs"]},
         "ports": ports,
         "credentials": fresh_credentials(),
@@ -350,7 +356,7 @@ def render_stack(plan, run_id, production, compose_builder=None):
         "ports": (plan or {}).get("ports") if isinstance(plan, dict) else {},
         "targets": (plan or {}).get("targets") if isinstance(plan, dict) else {},
     })
-    stand_ins = local_stand_ins(inventory)
+    stand_ins = local_stand_ins(inventory, run_id=run_id)
     model = stack_model(plan if isinstance(plan, dict) else {"mode": "megaui"}, run_id, stand_ins)
     builder = compose_builder or _compose_builder()
     rendered_model = builder(model, production or {}, run_id, stand_ins)

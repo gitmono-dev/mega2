@@ -132,7 +132,7 @@ class ReversibleWriteTests(unittest.TestCase):
     def plan(self, **overrides):
         targets = {"core": "http://127.0.0.1:9000", "intent_root": self.root}
         targets.update(overrides.pop("targets", {}))
-        auth = overrides.pop("auth", {"token": "dltest-auth-token", "cookie": SESSION_COOKIE})
+        auth = overrides.pop("auth", {"token": "dltest-auth-token", "cookie": SESSION_COOKIE, "admin": True})
         return make_plan(targets=targets, auth=auth, **overrides)
 
     def test_dl17_whitelist_allows_only_six_classes(self):
@@ -218,8 +218,8 @@ class ReversibleWriteTests(unittest.TestCase):
             "features": {"oci": True, "ssh": True, "gpg": True},
             "auth": {"token": "dltest-auth-token", "cookie": SESSION_COOKIE, "admin": True},
         })
-        self.assertEqual(enabled["ssh_key"], "deferred-dl-128")
-        self.assertEqual(enabled["gpg_key"], "deferred-dl-128")
+        self.assertEqual(enabled["ssh_key"], "")
+        self.assertEqual(enabled["gpg_key"], "")
         mounted = rev.shape_matrix({
             "mode": "storage-only",
             "features": {"oci": True, "tokens": True, "ssh": True, "gpg": True},
@@ -622,18 +622,16 @@ class ReversibleWriteTests(unittest.TestCase):
         self.assertNotIn(sentinel, gen_row.get("detail", ""))
         self.assertEqual(gen_row.get("detail"), rev.TOKEN_GENERATE_FAILED)
 
-    def test_dl17_cli_gate_refuses_until_probe_lands(self):
-        self.assertFalse(rev.CLI_ENABLED)
-        self.assertEqual(rev.REVERSIBLE_WRITE_NOT_YET_ENABLED, "REVERSIBLE_WRITE_NOT_YET_ENABLED")
-        with mock.patch.object(rev, "CLI_ENABLED", False):
-            with self.assertRaises(rev.ModeGateError) as caught:
-                rev.cli_gate()
-            self.assertEqual(caught.exception.code, rev.REVERSIBLE_WRITE_NOT_YET_ENABLED)
-            out = io.StringIO()
-            code = runner.main(["--mode=reversible-write", "--json"],
-                               stdin=io.StringIO(json.dumps({"mode": "megaui"})), stdout=out)
-            self.assertEqual(code, 2)
-            self.assertEqual(json.loads(out.getvalue())["error"]["code"], rev.REVERSIBLE_WRITE_NOT_YET_ENABLED)
+    def test_dl17_cli_gate_open_requires_persistent_intent_root(self):
+        self.assertTrue(rev.CLI_ENABLED)
+        self.assertTrue(rev.PUBLIC_CLI_OPEN)
+        self.assertIn(128, rev.DELIVERED_CLOSURES)
+        self.assertTrue(rev.cli_gate())
+        out = io.StringIO()
+        code = runner.main(["--mode=reversible-write", "--json"],
+                           stdin=io.StringIO(json.dumps({"mode": "megaui"})), stdout=out)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "INTENT_ROOT_REQUIRED")
         dry = io.StringIO()
         self.assertEqual(runner.main(["--mode=reversible-write", "--dry-run", "--json"],
                                      stdin=io.StringIO(json.dumps({"mode": "megaui", "auth": {"token": "x"}})), stdout=dry), 0)

@@ -792,7 +792,7 @@ This phase walks through all MegaUI browser workflows and BFF endpoints. Loopbac
      curl -sI http://127.0.0.1:7001/en/workspace | grep -i location
      curl -s http://127.0.0.1:7001/api/mega/home
      ```
-     Expected: `/` redirects `302` to `/en` or `/zh-CN`; unauthenticated `/en/workspace` redirects `302` to `/en/signin?callbackUrl=%2Fen%2Fworkspace`; unauthenticated API returns `401`.
+     Expected: `/` redirects `302` to `/en` or `/zh-CN`; unauthenticated `/en/workspace` redirects `302` to `/en/signin?callbackUrl=%2Fen%2Fworkspace`; unauthenticated API returns `401` (`errors.auth.unauthorized`).
   2. **Sign In with Default `tester` Account**:
      - Open `http://127.0.0.1:7001/en/signin` (Google/GitHub buttons render only when OAuth env vars are configured).
      - Sign in with email `tester@mega2.local` and the password from `test-account.json` (**email, not username**); verify wrong password displays `Invalid email or password`.

@@ -84,14 +84,17 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "Name": "/" + name,
         "Id": "cid-" + name,
         "Image": image_id,
-        "Config": {"Image": "mega2:" + name},
+        "Config": {"Labels": {br.COMPOSE_SERVICE_LABEL: name}, "Image": "mega2:" + name},
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {
             "Status": "running" if running else "exited",
             "Running": running,
             "ExitCode": 0,
             "StartedAt": "2026-12-17T00:00:00Z",
         },
-        "HostConfig": {"RestartPolicy": {"Name": policy}},
+        "HostConfig": {"RestartPolicy": {"Name": policy, "MaximumRetryCount": 0}},
         "RestartCount": 0,
     }
 
@@ -790,7 +793,7 @@ class Dl121R3AdditionalTests(unittest.TestCase):
             }
             raw["Mounts"] = [{"Source": "/data/config", "Destination": "/config", "RW": False}]
             fence = br.restore_fence_document("tx-recovery", [raw], STAGE_LOCK)
-            fence["rollback_tags"] = {"mega2-postgres-1": "mega2-rollback-restore/mega2/mega2:tx-recovery"}
+            fence["rollback_tags"] = {"mega2-postgres-1": "mega2-rollback-restore/mega2/postgres:tx-recovery"}
             text = br.render_restore_recovery_compose(fence, "tx-recovery", {"mega2-postgres-1": raw})
             self.assertIn("127.0.0.1:18125:8125/udp", text)
             self.assertIn("127.0.0.1:5432:5432/tcp", text)

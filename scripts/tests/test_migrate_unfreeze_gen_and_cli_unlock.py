@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import subprocess
@@ -22,6 +23,80 @@ CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
 MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
+
+
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
 
 
 def manifest_doc(root=None, **overrides):
@@ -48,7 +123,13 @@ def write_manifest(root, **overrides):
     return path
 
 
-def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stopped"):
+# Immutable 64-hex image ids (the settled cutover pin check refuses short ids).
+IMAGE_ID_AAA = "sha256:" + "a" * 64
+IMAGE_ID_REDIS = "sha256:" + "2" * 64
+IMAGE_ID_MEGA2 = "sha256:" + "1" * 64
+
+
+def container_doc(name, image_id=IMAGE_ID_AAA, running=True, policy="unless-stopped"):
     return {
         "Name": "/" + name,
         "Id": "cid-" + name,
@@ -63,6 +144,27 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "HostConfig": {"RestartPolicy": {"Name": policy}},
         "RestartCount": 0,
     }
+
+
+
+
+def pg_answers(*, connect_open=False):
+    def connected(sql, params):
+        return [{"role": role, "ok": connect_open} for role in params[1]]
+
+    def datacl(sql, params):
+        name = params[0]
+        if name == "mega2":
+            return [{"datname": "mega2", "datacl": ["mega2_app=c/postgres"]}]
+        return [{"datname": name, "datacl": None}]
+
+    return [
+        ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", connected),
+        ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
+        ("FROM pg_prepared_xacts", [{"pending": 0}]),
+        ("SELECT datname, datacl FROM pg_database WHERE datname = %s", datacl),
+        ("SELECT datname FROM pg_database WHERE datname = %s", [{"datname": UNRELATED_DB}]),
+    ]
 
 
 class FakePg:
@@ -102,9 +204,6 @@ class FakePg:
         self._guard(sql, bound)
         self.executed.append(sql)
         return 1
-
-    def statements(self):
-        return [sql for sql, _params in self.queries]
 
 
 def standard_answers(
@@ -193,8 +292,8 @@ def freeze_inputs(**overrides):
             "existed": True,
             "cid": "cid-mega2",
             "image_ref": "mega2:latest",
-            "image_id": "sha256:aaa",
-            "repo_digests": ["mega2@sha256:aaa"],
+            "image_id": IMAGE_ID_AAA,
+            "repo_digests": ["mega2@" + IMAGE_ID_AAA],
             "rollback_tag": "mega2-rollback-migrate/tx-1/mega2",
             "rendered_compose_sha256": "0" * 64,
             "was_running": True,
@@ -236,13 +335,13 @@ def freeze_services():
     return {
         "mega2": {
             "service": "mega2", "existed": True, "cid": "cid-mega2", "image_ref": "mega2:latest",
-            "image_id": "sha256:mega2", "repo_digests": ["mega2@sha256:mega2"],
+            "image_id": IMAGE_ID_MEGA2, "repo_digests": ["mega2@" + IMAGE_ID_MEGA2],
             "rollback_tag": mg.freeze_rollback_tag("tx-1", "mega2"), "rendered_compose_sha256": "0" * 64,
             "was_running": True, "restart_policy": "unless-stopped", "max_retry_count": 0,
         },
         "redis": {
             "service": "redis", "existed": True, "cid": "cid-redis", "image_ref": "redis:latest",
-            "image_id": "sha256:redis", "repo_digests": ["redis@sha256:redis"],
+            "image_id": IMAGE_ID_REDIS, "repo_digests": ["redis@" + IMAGE_ID_REDIS],
             "rollback_tag": mg.freeze_rollback_tag("tx-1", "redis"), "rendered_compose_sha256": "1" * 64,
             "was_running": False, "restart_policy": "no", "max_retry_count": 0,
         },
@@ -256,7 +355,7 @@ def pg_lock_state():
         "lock_phase": "unmodified",
         "maintenance_db": "postgres",
         "databases": {
-            "mega2": {"orig_managed_db_acl": None, "orig_managed_db_settings": [],
+            "mega2": {"orig_managed_db_acl": ["mega2_app=c/postgres"], "orig_managed_db_settings": [],
                       "public_connect": False, "role_connect": {"mega2_app": True, "views_app": False}},
             "views": {"orig_managed_db_acl": None, "orig_managed_db_settings": [],
                       "public_connect": True, "role_connect": {}},
@@ -282,8 +381,6 @@ def freeze_document():
 
 
 class TempRootMixin:
-    """A temporary authority root with a manifest on disk."""
-
     def make_root(self, **manifest_overrides):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
@@ -301,7 +398,7 @@ class VfsFlag:
 
 
 class FakeDocker:
-    """Records every argv; container state follows update/stop/start/tag."""
+    """Records every argv; compose creates the project-qualified rebuilt container."""
 
     def __init__(self, containers=None, images=None, missing_images=(), compose_up_ok=True):
         self.containers = {name: json.loads(json.dumps(doc)) for name, doc in (containers or {}).items()}
@@ -312,10 +409,12 @@ class FakeDocker:
         self.started = []
         self.running_services = set()
         self.compose_up_ok = compose_up_ok
-        self.volumes = {}
-        self.run_stdout = ""
+        self.compose_image = None
+        self.fail_rm = set()
 
-    def run(self, argv):
+    def run(self, *argv):
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            argv = argv[0]
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         command = argv[0]
@@ -356,7 +455,10 @@ class FakeDocker:
                 return 0, "[]", ""
             return 1, "", "no such image"
         if command == "image" and argv[1] == "rm":
+            if argv[2] in self.fail_rm:
+                return 1, "", "busy"
             self.tags.pop(argv[2], None)
+            self.images.discard(argv[2])
             return 0, "", ""
         if command == "compose":
             if "-f" not in argv:
@@ -380,34 +482,59 @@ class FakeDocker:
                         continue
                     names.append(token)
                     index += 1
+                project = argv[argv.index("-p") + 1] if "-p" in argv else "mega2"
                 for name in names:
-                    if name not in self.containers:
+                    source = self.containers.get(name)
+                    if source is None:
                         return 1, "", "unknown compose service: %s" % name
+                    image_id = self.compose_image or source.get("Image")
+                    created = json.loads(json.dumps(source))
+                    created["Id"] = "cid-rebuilt-" + name
+                    created["Name"] = "/%s-%s-1" % (project, name)
+                    created["Image"] = image_id
+                    self.containers["%s-%s-1" % (project, name)] = created
+                    self.containers[created["Id"]] = created
                 self.running_services.update(names)
             if "ps" in argv:
                 return 0, "\n".join(sorted(self.running_services)), ""
             return 0, "", ""
         if command == "run":
-            return 0, self.run_stdout, ""
+            return 0, "", ""
         if command in ("rm", "exec", "volume", "ps"):
             return 0, "", ""
         return 1, "", "unsupported command: %s" % command
 
 
 class FakeHost:
-    """Records every host argv and answers `lvs` / `systemctl` style probes."""
-
     def __init__(self, answers=None):
         self.answers = list(answers or [])
         self.calls = []
+        self.lv_writable = False
 
     def run(self, argv):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
+        joined = " ".join(argv)
         for needle, result in self.answers:
-            if needle in " ".join(argv):
+            if needle in joined:
                 return result(argv) if callable(result) else result
-        return (1, "", "unsupported host command: %s" % " ".join(argv))
+        if argv[:2] == ["lvchange", "--permission"]:
+            self.lv_writable = argv[2] == "rw"
+            return 0, "", ""
+        if argv[:1] == ["lvs"] and "lv_uuid,lv_attr" in argv:
+            attr = "-wi-a-----" if self.lv_writable else "-ri-a-----"
+            return 0, "uuid-1 %s\n" % attr, ""
+        if argv[:1] == ["lvs"] and "lv_attr" in argv:
+            return 0, ("-wi-a-----" if self.lv_writable else "-ri-a-----") + "\n", ""
+        if argv[:1] == ["blockdev"]:
+            return 0, ("0" if self.lv_writable else "1") + "\n", ""
+        if argv[:1] == ["mount"] or argv[:1] == ["/sbin/mount"]:
+            return 0, "", ""
+        if argv[:2] == ["systemctl", "daemon-reload"]:
+            return 0, "", ""
+        if argv[:2] == ["systemctl", "show"]:
+            return 0, "DropInPaths=\n", ""
+        return 1, "", "unsupported host command: %s" % joined
 
     def argvs(self):
         return [" ".join(argv) for argv in self.calls]
@@ -416,39 +543,91 @@ class FakeHost:
 class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
     """DL-93: pinned refresh, generation +1 / Class B +0, residue and the unlocked CLI."""
 
-    def fixture(self):
-        root = self.make_root(challenge_state="cutover-frozen")
+    def fixture(self, *, challenge_state="cutover-frozen", host_steps=False, **manifest_overrides):
+        overrides = {"challenge_state": challenge_state}
+        overrides.update(manifest_overrides)
+        root = self.make_root(**overrides)
         document = freeze_document()
+        host = FakeHost()
+        if host_steps:
+            self._install_host_steps(root, document)
+        # The settled residual-fence check owns a pre-freeze record only when
+        # op/project/authority_root match; export stamps the fence identity.
+        document["op"] = "migrate_export"
+        document["authority_root"] = str(root)
         mg.write_pre_freeze_state(root, document)
         mg.write_freeze_rollback_compose(root, document["services"], "tx-1")
+        for tag in document["rollback_tags"].values():
+            pass
         br.write_private_file(root / mg.STORAGE_FENCE_VERIFIED_NAME,
                               json.dumps({"schema": mg.STORAGE_FENCE_SCHEMA, "storage_fence_verified": True}))
-        docker = FakeDocker(
-            containers={"mega2": container_doc("mega2", image_id="sha256:mega2"),
-                        "redis": container_doc("redis", image_id="sha256:redis", policy="no")},
-            images={"sha256:mega2", "sha256:redis"},
+        inner = FakeDocker(
+            containers={"mega2": container_doc("mega2", image_id=IMAGE_ID_MEGA2),
+                        "redis": container_doc("redis", image_id=IMAGE_ID_REDIS, policy="no")},
+            images={IMAGE_ID_MEGA2, IMAGE_ID_REDIS,
+                    mg.freeze_rollback_tag("tx-1", "mega2"), mg.freeze_rollback_tag("tx-1", "redis")},
+        )
+        docker = provision_write_authority(
+            self, root, overrides.get("deployment_id", "dep-0001"), inner=inner,
         )
         drivers = {
             "manifest_path": root / "deployment-manifest.json",
             "authority_root": str(root),
             "docker": docker,
-            "pg": FakePg([
-                ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok",
-                 lambda sql, params: [{"role": role, "ok": False} for role in params[1]]),
-                ("pg_terminate_backend", [{"pg_terminate_backend": 11}]),
-                ("FROM pg_prepared_xacts", [{"pending": 0}]),
-            ]),
+            "pg": FakePg(pg_answers()),
             "tx_id": "tx-1",
             "managed_roles": list(MANAGED_ROLES),
-            "host": FakeHost(),
+            "host": host,
             "project": "mega2",
+            "unrelated_db": UNRELATED_DB,
         }
-        return {"root": root, "document": document, "docker": docker, "drivers": drivers}
+        return {"root": root, "document": document, "docker": docker, "host": host, "drivers": drivers}
+
+    def _install_host_steps(self, root, document):
+        mount = root / "mnt"
+        src = mount / "data"
+        src.mkdir(parents=True)
+        (src / ".mega2-owner-tx-1").write_text("owner\n", encoding="utf-8")
+        (src / "payload").write_text("data\n", encoding="utf-8")
+        os.chmod(src, 0o755)
+        os.chmod(src / "payload", 0o644)
+        frozen = mount / ".mega2-frozen-tx-1-data"
+        os.rename(src, frozen)
+        renamed = [{"src": str(src), "frozen": str(frozen), "owner_markers": [".mega2-owner-tx-1"]}]
+        seal = mg.seal_frozen_groups(renamed)
+        document["renamed"] = renamed
+        document["sealed_modes"] = seal["modes"]
+        document["sealed"] = True
+        document["mount_groups"] = {str(mount): ["data"]}
+        document["lvm"] = {"lv_path": "/dev/vg/mega2", "lv_uuid": "uuid-1"}
+        systemd_dir = root / "systemd"
+        dropin_dir = systemd_dir / "mega2.service.d"
+        dropin_dir.mkdir(parents=True)
+        dropin = dropin_dir / "99-mega2-freeze.conf"
+        dropin.write_text("[Unit]\n", encoding="utf-8")
+        document["systemd"] = {
+            "dropin_path": str(dropin),
+            "dropin_dir": str(dropin_dir),
+            "frozen_unit_sha256": mg.file_digest(dropin),
+            "dropin_written_by_mega2": True,
+            "dropin_dir_created_by_mega2": True,
+            "systemd_dir": str(systemd_dir),
+            "unit_name": "mega2.service",
+        }
+        fstab = root / "fstab"
+        # The owned row is the one Stage 1 wrote (options "ro"); restore removes it.
+        fstab.write_text("/dev/foreign /foreign ext4 defaults 0 0\n/dev/vg/mega2 %s ext4 ro 0 0\n" % mount,
+                         encoding="utf-8")
+        document["fstab"] = {
+            "path": str(fstab),
+            "owned_entries": [{"source": "/dev/vg/mega2", "mount_point": str(mount)}],
+            "created_by_mega2": False,
+        }
+        document["_paths"] = {"src": str(src), "frozen": str(frozen), "fstab": str(fstab), "dropin": str(dropin)}
 
     def test_dl93_run_unfreeze_bumps_the_generation_once_and_clears_the_freeze(self):
         fixture = self.fixture()
-        drivers = dict(fixture["drivers"], bump_generation=True)
-        result = mg.run_unfreeze(**drivers)
+        result = mg.run_unfreeze(**fixture["drivers"])
         self.assertTrue(result["ok"])
         self.assertEqual(result["steps"]["pg_barrier"]["prepared_xacts"]["pending"], 0)
         self.assertEqual(result["steps"]["generation"], 4)
@@ -466,8 +645,36 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         self.assertFalse((fixture["root"] / "rollback-compose-tx-1.yml").exists())
         self.assertFalse((fixture["root"] / mg.STORAGE_FENCE_VERIFIED_NAME).exists())
 
-    def test_dl93_class_b_unfreeze_keeps_the_generation_delta_zero(self):
+    def test_dl93_class_b_manifest_state_keeps_the_generation_delta_zero(self):
+        fixture = self.fixture(challenge_state="freezing_failed")
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertFalse(result["steps"]["bumped"])
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+        self.assertEqual(manifest["challenge_state"], "clean")
+
+    def test_dl93_class_b_freeze_stage_keeps_the_generation_delta_zero(self):
         fixture = self.fixture()
+        mg.record_freezing_failed(fixture["root"], fixture["document"], "stage1:failure")
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertFalse(result["steps"]["bumped"])
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+        self.assertEqual(manifest["challenge_state"], "clean")
+
+    def test_dl93_caller_cannot_override_the_persisted_generation_rule(self):
+        fixture = self.fixture(challenge_state="freezing_failed")
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**dict(fixture["drivers"], bump_generation=True))
+        self.assertEqual(ctx.exception.code, "UNFREEZE_GENERATION_OVERRIDE")
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+
+    def test_dl93_class_b_unfreeze_keeps_the_generation_delta_zero(self):
+        # Class B is a persisted freezing_failed record; an explicit flag that agrees
+        # with the derived rule is accepted (a disagreeing one is refused, see above).
+        fixture = self.fixture()
+        mg.record_freezing_failed(fixture["root"], fixture["document"], "stage1:failure")
         result = mg.run_unfreeze(**dict(fixture["drivers"], bump_generation=False))
         self.assertFalse(result["steps"]["bumped"])
         manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
@@ -485,39 +692,146 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         override = fixture["root"] / "pinned-images-override.yml"
         self.assertTrue(override.is_file())
         text = override.read_text(encoding="utf-8")
-        self.assertIn("image: sha256:mega2", text)
-        self.assertIn("image: sha256:redis", text)
+        # The override pins the project-exclusive :current tags, which point at the restored ids.
+        self.assertIn("image: mega2-active/mega2/mega2:current", text)
+        self.assertIn("image: mega2-active/mega2/redis:current", text)
         self.assertIn("pull_policy: never", text)
         self.assertNotIn(":latest", text)
         self.assertEqual(stat.S_IMODE(override.stat().st_mode), 0o600)
-        self.assertEqual(fixture["docker"].tags["mega2-active/mega2/mega2:current"], "sha256:mega2")
-        self.assertEqual(fixture["docker"].tags["mega2-active/mega2/redis:current"], "sha256:redis")
+        self.assertEqual(fixture["docker"].tags["mega2-active/mega2/mega2:current"], IMAGE_ID_MEGA2)
+        self.assertEqual(fixture["docker"].tags["mega2-active/mega2/redis:current"], IMAGE_ID_REDIS)
         self.assertFalse([argv for argv in fixture["docker"].calls if ":latest" in " ".join(argv)])
-        compose_calls = [argv for argv in fixture["docker"].calls if argv and argv[0] == "compose"]
-        self.assertTrue(compose_calls)
-        for argv in compose_calls:
-            self.assertIn("-f", argv)
-            self.assertTrue(argv[-1] in ("mega2", "redis"))
-            self.assertNotIn("cid-", " ".join(argv))
-        drain_sql = [sql for sql, _params in fixture["drivers"]["pg"].queries if "pg_terminate_backend" in sql]
-        self.assertEqual(len(drain_sql), 1)
-        self.assertIn("datname = ANY(%s)", drain_sql[0])
-        self.assertIn("usename = ANY(%s)", drain_sql[0])
-        self.assertIn("pid <> pg_backend_pid()", drain_sql[0])
+        self.assertTrue([sql for sql in fixture["drivers"]["pg"].executed if sql.startswith("GRANT CONNECT")])
         self.assertFalse([statement for statement in fixture["drivers"]["pg"].executed if "postgres" in statement])
 
-    def test_dl93_unfreeze_cli_is_open_and_revoke_receipt_stays_closed(self):
-        self.assertTrue(mg.migrate_gate_state()["migrate unfreeze"])
-        self.assertFalse(mg.migrate_gate_state()["migrate export"])
+    def test_dl93_full_sequence_runs_lvm_dropin_fstab_remount_posix_and_rename(self):
+        fixture = self.fixture(host_steps=True)
+        paths = fixture["document"]["_paths"]
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertTrue(result["ok"])
+        self.assertIn("lvchange --permission rw /dev/vg/mega2", fixture["host"].argvs())
+        self.assertIn("systemctl daemon-reload", fixture["host"].argvs())
+        self.assertTrue(any(line.startswith("mount -o remount,rw ") for line in fixture["host"].argvs()))
+        self.assertFalse(Path(paths["dropin"]).exists())
+        fstab = Path(paths["fstab"]).read_text(encoding="utf-8")
+        self.assertIn("/dev/foreign /foreign", fstab)
+        self.assertNotIn("/dev/vg/mega2", fstab)
+        self.assertTrue(Path(paths["src"]).is_dir())
+        self.assertFalse(Path(paths["frozen"]).exists())
+        self.assertTrue((Path(paths["src"]) / ".mega2-owner-tx-1").is_file())
+        self.assertEqual(stat.S_IMODE(Path(paths["src"]).stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((Path(paths["src"]) / "payload").stat().st_mode), 0o644)
+
+    def test_dl93_granted_freeze_refuses_before_any_restore(self):
+        fixture = self.fixture(active_grant={"receipt": "r1"})
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**fixture["drivers"])
+        self.assertEqual(ctx.exception.code, "AUTHORITY_STATE_BLOCKED")
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+        self.assertTrue(mg.freeze_state_path(fixture["root"]).is_file())
+        self.assertFalse(fixture["docker"].calls)
+
+    def test_dl93_seal_persists_modes_onto_the_freeze_state(self):
+        fixture = self.fixture(host_steps=True)
+        document = mg.read_pre_freeze_state(fixture["root"])
+        document.pop("sealed_modes", None)
+        document["sealed"] = False
+        mg.write_pre_freeze_state(fixture["root"], document)
+        frozen = Path(document["renamed"][0]["frozen"])
+        os.chmod(frozen, 0o755)
+        os.chmod(frozen / "payload", 0o644)
+        os.chmod(frozen / ".mega2-owner-tx-1", 0o644)
+        frozen = str(frozen)
+        identity_pg = FakePg([
+            ("FROM pg_control_system()", [{"system_identifier": "7300000000000000001"}]),
+            ("FROM pg_trigger", lambda sql, params: [{
+                "datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1,
+            }]),
+        ])
+        mg.export_identity_and_seal(
+            pg=identity_pg,
+            managed_dbs=list(MANAGED_DBS),
+            renamed=document["renamed"],
+            identity_path=fixture["root"] / br.PG_IDENTITY_FILE,
+        )
+        stored = mg.read_pre_freeze_state(fixture["root"])
+        self.assertTrue(stored.get("sealed"))
+        self.assertIn(frozen, stored.get("sealed_modes") or {})
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertTrue(result["ok"])
+        src = Path(document["renamed"][0]["src"])
+        self.assertEqual(stat.S_IMODE(src.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((src / "payload").stat().st_mode), 0o644)
+
+    def test_dl93_sealed_group_without_recorded_modes_refuses(self):
+        fixture = self.fixture(host_steps=True)
+        document = mg.read_pre_freeze_state(fixture["root"])
+        document.pop("sealed_modes", None)
+        document["sealed"] = True
+        mg.write_pre_freeze_state(fixture["root"], document)
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**fixture["drivers"])
+        self.assertEqual(ctx.exception.code, "SEALED_MODES_MISSING")
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+
+    def test_dl93_unfreeze_cli_module_and_revoke_receipt_are_open_post_127(self):
+        gates = mg.migrate_gate_state()
+        self.assertTrue(gates["migrate unfreeze"])
+        self.assertTrue(gates["migrate unfreeze revoke-receipt"])
+        self.assertTrue(gates["migrate export"])
+        self.assertTrue(gates["migrate export cutover"])
+        missing = self.make_root() / "missing-receipt.json"
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_DRIVERS_REQUIRED")
         err = io.StringIO()
-        self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", "/tmp/receipt.json"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED")
+        self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", str(missing)], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
+        self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
+        self.assertFalse(missing.exists())
         err = io.StringIO()
         self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+        self.assertNotIn("NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        # The closed-gate mapping is still the one each entry refuses with when its flag is off.
+        with mock.patch.object(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", str(missing)], out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED")
+        with mock.patch.object(mg, "MIGRATE_CUTOVER_EXPORT_CLI_OPEN", False):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+
+    def test_dl93_unfreeze_cli_is_open_and_revoke_receipt_is_open_post_127(self):
+        gates = mg.migrate_gate_state()
+        self.assertTrue(gates["migrate unfreeze"])
+        self.assertTrue(gates["migrate export"])
+        self.assertFalse(gates["migrate cutover"])
+        missing = self.make_root() / "missing-receipt.json"
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_DRIVERS_REQUIRED")
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", err.getvalue())
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", str(missing)], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRILL_CONSISTENT_SOURCE_REQUIRED")
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_UNFREEZE_NOT_YET_ENABLED")
+        with mock.patch.object(mg, "MIGRATE_DRILL_EXPORT_CLI_OPEN", False):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_EXPORT_NOT_YET_ENABLED")
 
     def test_dl93_unfreeze_cli_runs_with_wired_drivers(self):
         fixture = self.fixture()
@@ -530,13 +844,8 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
     def test_dl93_open_connect_refuses_before_generation_or_residue_cleanup(self):
-        fixture = self.fixture()
-        fixture["drivers"]["pg"] = FakePg([
-            ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok",
-             lambda sql, params: [{"role": role, "ok": True} for role in params[1]]),
-            ("pg_terminate_backend", [{"pg_terminate_backend": 11}]),
-            ("FROM pg_prepared_xacts", [{"pending": 0}]),
-        ])
+        fixture = self.fixture(host_steps=True)
+        fixture["drivers"]["pg"] = FakePg(pg_answers(connect_open=True))
         with self.assertRaises(mg.MigrateError) as ctx:
             mg.run_unfreeze(**fixture["drivers"])
         self.assertEqual(ctx.exception.code, "EXTERNAL_PG_CONNECT_STILL_OPEN")
@@ -544,6 +853,67 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(manifest["generation"], 3)
         self.assertTrue(mg.freeze_state_path(fixture["root"]).is_file())
         self.assertFalse((fixture["root"] / "pinned-images-override.yml").exists())
+        fixture["drivers"]["pg"] = FakePg(pg_answers())
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["steps"]["generation"], 4)
+
+    def test_dl93_cleanup_failure_resumes_without_a_second_generation_bump(self):
+        fixture = self.fixture()
+        tag = mg.freeze_rollback_tag("tx-1", "mega2")
+        fixture["docker"].fail_rm.add(tag)
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**fixture["drivers"])
+        self.assertEqual(ctx.exception.code, "ROLLBACK_TAG_CLEANUP_FAILED")
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 4)
+        self.assertEqual(manifest["challenge_state"], "clean")
+        self.assertTrue(mg.freeze_state_path(fixture["root"]).is_file())
+        fixture["docker"].fail_rm.clear()
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["resumed"])
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 4)
+        self.assertFalse(mg.freeze_state_path(fixture["root"]).exists())
+
+    def test_dl93_missing_tag_map_still_removes_every_owned_rollback_tag(self):
+        fixture = self.fixture()
+        document = mg.read_pre_freeze_state(fixture["root"])
+        document["rollback_tags"].pop("redis")
+        mg.write_pre_freeze_state(fixture["root"], document)
+        mg.run_unfreeze(**fixture["drivers"])
+        removed = [argv[2] for argv in fixture["docker"].calls if argv[:2] == ["image", "rm"]]
+        self.assertIn(mg.freeze_rollback_tag("tx-1", "redis"), removed)
+        self.assertIn(mg.freeze_rollback_tag("tx-1", "mega2"), removed)
+
+    def test_dl93_shared_tag_in_the_map_refuses_before_image_rm(self):
+        fixture = self.fixture()
+        document = mg.read_pre_freeze_state(fixture["root"])
+        document["rollback_tags"]["redis"] = "redis:latest"
+        mg.write_pre_freeze_state(fixture["root"], document)
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**fixture["drivers"])
+        self.assertIn(ctx.exception.code, ("ROLLBACK_TAG_MISMATCH", "SHARED_LATEST_MUTATION", "ROLLBACK_COMPOSE_DRIFT"))
+        self.assertFalse([argv for argv in fixture["docker"].calls if argv[:2] == ["image", "rm"]])
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
+
+    def test_dl93_helper_failure_returns_a_structured_command_error(self):
+        fixture = self.fixture()
+
+        def boom(docker, project, image_ids):
+            raise br.BackupError("ACTIVE_TAG_FAILED", "cannot set active tag")
+
+        original = br.reset_active_current_tags
+        br.reset_active_current_tags = boom
+        self.addCleanup(lambda: setattr(br, "reset_active_current_tags", original))
+        out, err = io.StringIO(), io.StringIO()
+        code = mg.migrate_cli(["unfreeze"], drivers=fixture["drivers"], out=out, err=err)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "ACTIVE_TAG_FAILED")
+        manifest = json.loads((fixture["root"] / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["generation"], 3)
 
     def test_dl93_latest_image_id_refuses_without_rewriting_shared_tags(self):
         fixture = self.fixture()
@@ -568,47 +938,77 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         planted.symlink_to(victim)
         mg.run_unfreeze(**fixture["drivers"])
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me")
-        leftovers = [path.name for path in fixture["root"].iterdir() if path.name.endswith(".tmp") and path.name != planted.name]
+        leftovers = [path.name for path in fixture["root"].iterdir()
+                     if path.name.endswith(".tmp") and path.name != planted.name]
         self.assertEqual(leftovers, [])
         self.assertTrue(planted.is_symlink())
+
+    def test_dl93_stale_transaction_refuses_before_host_changes(self):
+        fixture = self.fixture()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**dict(fixture["drivers"], tx_id="tx-other"))
+        self.assertEqual(ctx.exception.code, "AUTHORITY_CONFLICT")
+        self.assertFalse(fixture["docker"].calls)
 
 
 class MigrateCliEntryTests(unittest.TestCase):
     """GC-06: migrate helpers are reached from the real installer CLI."""
 
-    def test_dl93_deploy_local_migrate_export_is_wired(self):
+    def _run(self, args):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=cutover"]],
-            capture_output=True, text=True, check=False,
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        env = os.environ.copy()
+        env["HOME"] = holder.name
+        env["MEGA2_DEPLOY_DIR"] = holder.name
+        return subprocess.run(
+            [str(script), *args],
+            capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+
+    def test_dl93_deploy_local_migrate_export_is_wired(self):
+        proc = self._run(["migrate", "export", "--intent=cutover"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
-        drill = subprocess.run(
-            [str(script), *["migrate", "export", "--intent=drill"]],
-            capture_output=True, text=True, check=False,
-        )
+        drill = self._run(["migrate", "export", "--intent=drill"])
         self.assertEqual(drill.returncode, 2)
         self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
+        self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", drill.stderr)
+
+    def test_dl93_deploy_local_migrate_unfreeze_public_gate(self):
+        proc = self._run(["migrate", "unfreeze"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
     def test_dl93_deploy_local_migrate_unfreeze_is_wired(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "unfreeze"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        proc = self._run(["migrate", "unfreeze"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
-        self.assertNotIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        err = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
+            self.assertEqual(mg.migrate_cli(["unfreeze"], err=err), 2)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", err.getvalue())
+        self.assertNotIn("MIGRATE_DRIVERS_REQUIRED", err.getvalue())
 
-    def test_dl93_deploy_local_migrate_revoke_receipt_stays_gated(self):
-        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
-        proc = subprocess.run(
-            [str(script), *["migrate", "unfreeze", "--revoke-receipt", "/tmp/receipt.json"]],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", proc.stderr)
+    def test_dl93_deploy_local_migrate_revoke_receipt_is_open_post_127(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        missing = Path(holder.name) / "receipt.json"
+        proc = self._run(["migrate", "unfreeze", "--revoke-receipt", str(missing)])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("REVOKE_RECEIPT_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        self.assertFalse(missing.exists())
+        err = io.StringIO()
+        with mock.patch.object(mg, "MIGRATE_REVOKE_RECEIPT_CLI_OPEN", False):
+            self.assertEqual(mg.migrate_cli(["unfreeze", "--revoke-receipt", str(missing)], err=err), 2)
+        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())

@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_backup_fence_and_isolation import attach_authority
 from deploy_local.py import manifest as mf
 
 PIN_IMAGES = {
@@ -22,8 +23,9 @@ PIN_IMAGES = {
     "rustfs": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 }
 PIN_LOCK = {
+    "maintenance_db": "postgres",
     "apply_order": ["project"],
-    "preimage": {"project": {"public_connect": True}},
+    "preimage": {"project": {"public_connect": True, "role_connect": {"mega2_app": False}}},
 }
 
 
@@ -58,8 +60,11 @@ def container_doc(name, image_id, service=None):
             "Image": "mega2:" + (service or name),
             "Labels": {"com.docker.compose.service": service or name},
         },
+        "RepoDigests": ["mega2@sha256:" + "c" * 64],
+        "rollback_tag": "mega2-rollback/mega2/%s:tx-seed" % name,
+        "rendered_compose_sha256": "d" * 64,
         "State": {"Status": "running", "Running": True, "ExitCode": 0, "StartedAt": "2026-12-17T00:00:00Z"},
-        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
+        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
         "RestartCount": 0,
     }
 
@@ -487,6 +492,10 @@ IDENTITY_DOC = {
         "project": {
             "datname": "project",
             "oid": 16391,
+            "database_oid": 16391,
+            "namespace_database_oid": 16391,
+            "namespace_database_name": "project",
+            "source_fingerprint": "af" * 32,
             "system_identifier": "7300000000000000001",
             "mst2_metadata_namespace": True,
             "mst2_metadata_family_identity": True,
@@ -505,6 +514,10 @@ IDENTITY_TWO_DB = json.loads(json.dumps(IDENTITY_DOC))
 IDENTITY_TWO_DB["databases"]["analytics"] = {
     "datname": "analytics",
     "oid": 16392,
+    "database_oid": 16392,
+    "namespace_database_oid": 16392,
+    "namespace_database_name": "analytics",
+    "source_fingerprint": "bf" * 32,
     "system_identifier": "7300000000000000001",
     "mst2_metadata_namespace": True,
     "mst2_metadata_family_identity": True,
@@ -552,6 +565,10 @@ class FullDocker:
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         command = argv[0]
+        if command in ("inspect", "update", "stop", "start"):
+            argv = list(argv)
+            argv[-1] = next((name for name, doc in self.containers.items()
+                             if doc["Id"] == argv[-1]), argv[-1])
         if command == "inspect" and len(argv) == 2:
             if argv[1] in self.containers:
                 return 0, json.dumps([self.containers[argv[1]]]), ""
@@ -614,6 +631,8 @@ class FullDocker:
                     for name in names:
                         service = {"mega2": "mega2-mega2-1", "rustfs": "mega2-rustfs"}.get(name, name)
                         if service in self.containers:
+                            if "--force-recreate" in argv:
+                                self.containers[service]["Id"] += "-rebuilt"
                             self.containers[service]["State"]["Running"] = False
                             self.containers[service]["State"]["Status"] = "exited"
                             pinned = self.pinned_images.get(name) or self.pinned_images.get(service)
@@ -634,7 +653,7 @@ class FullDocker:
 
 class _ReadonlyClient:
     def query(self, sql, params=()):
-        return [{"ok": True}]
+        return [{"ok": True, "matched": True, "readonly": True}]
 
 
 class FullPg:
@@ -650,6 +669,11 @@ class FullPg:
 
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
+        if sql == br.SQL_CATALOG_CURRENT_DB_SQL:
+            return [{"datname": self.current_db}]
+        if "has_database_privilege" in sql:
+            return [{"role": role, "db": database, "ok": False}
+                    for role in params[0] for database in params[1]]
         if "rolcreaterole" in sql or "pg_signal_backend" in sql:
             return [{"ok": True}]
         if "pg_auth_members" in sql:
@@ -675,10 +699,11 @@ class FullPg:
             if params and params[0] == "mst2_metadata_family_identity":
                 return [{"family_regclass": "mst2_metadata_family_identity"}]
             return [{"namespace_regclass": "mst2_metadata_namespace"}]
-        if "FROM mst2_metadata_namespace LIMIT" in sql or "FROM mst2_metadata_family_identity LIMIT" in sql:
+        if sql in (br.SQL_CATALOG_BINDING_SQL, br.SQL_CATALOG_FAMILY_BINDING_SQL):
             return [{
                 "database_oid": self.oids.get(self.current_db, 16391),
                 "core_schema_oid": 22001,
+                "metadata_schema_oid": 22001,
                 "server_address": self.server_address,
                 "server_port": self.server_port,
             }]
@@ -693,6 +718,18 @@ class FullPg:
     def control_connect(self, maintenance_db):
         return True
 
+    def connect(self, database):
+        from tests.test_restore_fence_drain_and_rollback import _WritableClient
+        return _WritableClient(database)
+
+    def oracle_client(self, database):
+        client = FullPg(self.oids)
+        client.current_db = database
+        client.server_address = self.server_address
+        client.server_port = self.server_port
+        client.queried_databases = self.queried_databases
+        return client
+
     def connect_readonly(self, database):
         return _ReadonlyClient()
 
@@ -703,7 +740,7 @@ class RestoreRunner:
         self.events = []
         self.pg = pg
 
-    def run(self, argv):
+    def run(self, argv, *, stdin=None, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if "--help" in argv:
@@ -828,6 +865,7 @@ def restore_arguments(tmp, **overrides):
         archive = full_archive(archive_path, identity=identity)
     fence = pin_fence("tx-full")
     docker = FullDocker()
+    attach_authority(docker, root)
     pg = FullPg()
     runner = RestoreRunner(pg)
     starts = []
@@ -844,6 +882,10 @@ def restore_arguments(tmp, **overrides):
         starts.append(len(starts) + 1)
         runner.events.append("target-start")
 
+    database_url = tempfile.TemporaryFile()
+    unittest.addModuleCleanup(database_url.close)
+    database_url.write(b"postgresql://fixture.invalid/project")
+    database_url.seek(0)
     arguments = dict(
         manifest_path=manifest,
         authority_root=tmp,
@@ -865,7 +907,7 @@ def restore_arguments(tmp, **overrides):
             "server_address": CLONE_ADDRESS,
             "server_port": CLONE_PORT,
             "database": "project",
-            "database_url_fd": 9,
+            "database_url_fd": database_url.fileno(),
         },
         target_server_address=CLONE_ADDRESS,
         target_server_port=CLONE_PORT,
@@ -889,10 +931,12 @@ def restore_arguments(tmp, **overrides):
         start_target=start_target,
     )
     arguments.update(overrides)
+    arguments.setdefault("pg_factory", arguments["pg"].oracle_client)
     if "pg" in overrides and "runner" not in overrides:
         arguments["runner"] = RestoreRunner(arguments["pg"])
     if "docker" in overrides:
         docker = arguments["docker"]
+        attach_authority(docker, root)
         real_docker_run = docker.run
 
         def observed_override(argv):
@@ -1119,6 +1163,7 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
     def test_dl136_promotion_journal_retry_restores_old_payload_then_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
             real_promote = br._promote_verified_payload
+            arguments, _, _, _ = restore_arguments(tmp)
 
             def promote_then_die(*args, **kwargs):
                 real_promote(*args, **kwargs)
@@ -1129,11 +1174,18 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
                     mock.patch.object(br, "cutover_failure_recovery", return_value={}), \
                     mock.patch.object(br, "_restore_must_roll_forward", return_value=False):
                 with self.assertRaises(br.BackupError):
-                    run_full_restore(tmp)
+                    br.run_restore(**arguments)
             root = Path(tmp)
             self.assertTrue((root / ".restore-previous-var-lib-mega2-tx-full").exists())
             self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
-            result, docker, pg, runner = run_full_restore(tmp)
+            stored = br.read_restore_fence_state(root)
+            self.assertEqual(stored["project"], "mega2")
+            self.assertEqual(stored["authority_root"], str(root))
+            with self.assertRaises(br.BackupError) as mismatch:
+                br.run_restore(**dict(arguments, tx_id="tx-other"))
+            self.assertEqual(mismatch.exception.code, "RESTORE_FENCE_TX_MISMATCH")
+            self.assertTrue((root / ".restore-previous-var-lib-mega2-tx-full").exists())
+            result = br.run_restore(**arguments)
             self.assertTrue(result["ok"])
             self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
             self.assertEqual(result["commit"]["generation"], 4)
@@ -1213,10 +1265,11 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
                         container_doc("mega2-rustfs", PIN_IMAGES["rustfs"], service="rustfs"),
                     ],
                     {
+                        "maintenance_db": "postgres",
                         "apply_order": ["project", "analytics"],
                         "preimage": {
-                            "project": {"public_connect": True},
-                            "analytics": {"public_connect": True},
+                            "project": {"public_connect": True, "role_connect": {"mega2_app": False}},
+                            "analytics": {"public_connect": True, "role_connect": {"mega2_app": False}},
                         },
                     },
                     expected_services=["mega2-mega2-1", "mega2-rustfs"],

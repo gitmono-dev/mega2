@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +70,10 @@ def identity_document(*, databases=("mega2",), bound=True):
         entries[database] = {
             "datname": database,
             "oid": oid,
+            "database_oid": oid,
+            "namespace_database_oid": oid,
+            "namespace_database_name": database,
+            "source_fingerprint": "fp-%s-%d" % (database, oid),
             "system_identifier": SYSTEM_ID,
             "mst2_metadata_namespace": True,
             "mst2_metadata_family_identity": True,
@@ -90,6 +95,24 @@ def identity_document(*, databases=("mega2",), bound=True):
     }
 
 
+def plant_archive_anchor(path):
+    """Write the `.sha256` index anchor a published backup carries beside its archive."""
+    index_sha = None
+    with tarfile.open(str(path), "r:gz") as archive:
+        for member in archive:
+            if member.name == "manifest.json":
+                index_sha = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+                break
+    if index_sha is None:
+        raise AssertionError("archive fixture %s has no manifest.json" % path)
+    body = json.dumps({
+        "schema": br.ARCHIVE_ANCHOR_SCHEMA,
+        "archive_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        "index_sha256": index_sha,
+    }, indent=2, sort_keys=True) + "\n"
+    br.write_private_file(br.archive_anchor_path(path), body)
+
+
 def write_backup(path, *, project="mega2", pg_generation=5, storage_generation=5,
                  prepared_xacts=0, bound=True, dump=b"mega2-dump", omit_storage=False,
                  generation_text=None):
@@ -107,6 +130,7 @@ def write_backup(path, *, project="mega2", pg_generation=5, storage_generation=5
     if dump is not None:
         members.append({"name": "db/mega2.dump", "data": dump})
     br.write_archive(path, members, extra=extra)
+    plant_archive_anchor(path)
     return Path(path)
 
 
@@ -266,6 +290,7 @@ class D114DrillExportTests(unittest.TestCase):
                 [{"name": mg.EXPORT_IDENTITY_MEMBER, "data": json.dumps(identity_document())}],
                 extra={"project": "mega2", "pg_generation": 5, "storage_generation": 5, "prepared_xacts": 0},
             )
+            plant_archive_anchor(manifest_only)
             foreign = write_backup(Path(tmp) / "foreign.tar.gz", project="other-project")
             accepted = 0
             produced = 0
@@ -729,15 +754,23 @@ class D114DrillExportTests(unittest.TestCase):
         err_cutover = io.StringIO()
         code_cutover = mg.migrate_cli(["export", "--intent=cutover"], out=io.StringIO(), err=err_cutover)
         self.assertEqual(code_cutover, 2)
-        self.assertEqual(json.loads(err_cutover.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err_cutover.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err_cutover.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with mock.patch.object(mg, "MIGRATE_CUTOVER_EXPORT_CLI_OPEN", False):
+            closed = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=closed), 2)
+            self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         with tempfile.TemporaryDirectory() as tmp:
             drill = run_public(["migrate", "export", "--intent=drill"], tmp)
             cutover = run_public(["migrate", "export", "--intent=cutover"], tmp)
-        self.assertNotEqual(drill.returncode, 0)
+        self.assertEqual(drill.returncode, 2, combined(drill))
         self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", combined(drill))
         self.assertNotIn("MIGRATE_EXPORT_NOT_YET_ENABLED", combined(drill))
-        self.assertEqual(cutover.returncode, 78)
-        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", combined(cutover))
+        self.assertEqual(cutover.returncode, 2, combined(cutover))
+        self.assertIn("CUTOVER_BUNDLE_REQUIRED", combined(cutover))
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", combined(cutover))
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", combined(drill) + combined(cutover))
 
     def test_dl114_unbound_family_symlink_and_existing_output_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

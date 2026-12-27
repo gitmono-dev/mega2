@@ -2,10 +2,12 @@
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import manifest as mf
@@ -16,8 +18,81 @@ OTHER_FINGERPRINT = "cd" * 32
 TARGET_ID = "target-0001"
 
 
-def target_workspace(root, **overrides):
-    authority = Path(root) / "authority"
+class AnchoredAuthorityDocker:
+    """Label-anchored Docker evidence for the settled R2F write-authority contract.
+
+    Answers the authority container/volume inspects with `mf.expected_labels`,
+    reports empty successful image/container/volume listings, records every
+    call, and delegates anything else to an optional inner fake.
+    """
+
+    def __init__(self, authority_root, deployment_id, project="mega2", inner=None):
+        self.authority_root = str(authority_root)
+        self.deployment_id = str(deployment_id)
+        self.project = str(project)
+        self.inner = inner
+        self.authority_calls = []
+
+    def _labels(self):
+        return mf.expected_labels(self.project, self.deployment_id, self.authority_root)
+
+    def authority_answer(self, args):
+        name = mf.AUTH_NAME_PREFIX + self.project
+        if args[:1] == ("inspect",) and args and args[-1] == name:
+            return 0, json.dumps([{
+                "Id": "a" * 64,
+                "Config": {"Labels": self._labels()},
+                "State": {"Running": True},
+                "HostConfig": {"RestartPolicy": {"Name": "always"}},
+                "Mounts": [{"Type": "volume", "Name": name, "Destination": mf.PIN_MOUNT_TARGET, "RW": False}],
+            }]), ""
+        if args[:2] == ("volume", "inspect") and args[-1] == name:
+            return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
+            return 0, "", ""
+        return None
+
+    def run(self, *args):
+        args = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else tuple(args)
+        answer = self.authority_answer(args)
+        if answer is not None:
+            self.authority_calls.append(args)
+            return answer
+        if self.inner is not None:
+            return self.inner.run(*args)
+        return 1, "", "Error: No such object: %s" % (args[-1] if args else "")
+
+    def __getattr__(self, name):
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+
+def provision_write_authority(testcase, authority_root, deployment_id, project="mega2", inner=None):
+    """Give one test a private local authority record plus anchored Docker evidence."""
+    if Path(str(authority_root)).parent.name == "secrets":
+        # Production layout `<deploy>/secrets/<project>`: the record lives in
+        # `<deploy>/.mega2-local-authority`, so roots never share one record.
+        if not getattr(testcase, "_local_authority_env_cleared", False):
+            testcase.enterContext(mock.patch.dict(os.environ))
+            os.environ.pop("MEGA2_LOCAL_AUTHORITY_DIR", None)
+            testcase._local_authority_env_cleared = True
+        local = None
+    else:
+        local = getattr(testcase, "_local_authority_dir", None)
+    if local is None and Path(str(authority_root)).parent.name != "secrets":
+        local = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        testcase.addCleanup(shutil.rmtree, local, True)
+        testcase.enterContext(mock.patch.dict(os.environ, {"MEGA2_LOCAL_AUTHORITY_DIR": str(local)}))
+        testcase._local_authority_dir = local
+    docker = AnchoredAuthorityDocker(authority_root, deployment_id, project=project, inner=inner)
+    mf.establish_local_authority_record(deployment_id, project, str(authority_root), docker)
+    return docker
+
+
+def target_workspace(testcase, root, **overrides):
+    authority = Path(root) / "secrets" / "mega2"
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = {
         "manifest_version": 1, "project": "mega2", "deployment_id": "dep-tgt",
@@ -27,18 +102,22 @@ def target_workspace(root, **overrides):
     path = authority / mf.MANIFEST_NAME
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID}
+    docker = provision_write_authority(testcase, authority, document["deployment_id"])
+    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID,
+            "docker": docker}
 
 
-def schema_workspace(root, **overrides):
-    authority = Path(root) / "authority"
+def schema_workspace(testcase, root, **overrides):
+    authority = Path(root) / "secrets" / "mega2"
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = mf.new_manifest("dep-tgt", "mega2", str(authority), generation=7)
     document.update(overrides)
     path = authority / mf.MANIFEST_NAME
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID}
+    docker = provision_write_authority(testcase, authority, document["deployment_id"])
+    return {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID,
+            "docker": docker}
 
 
 def fail_manifest_sync(manifest_path):
@@ -59,7 +138,7 @@ def fail_manifest_sync(manifest_path):
     return sync, seen
 
 
-def live_deploy(root, *, project="mega2", schema=False):
+def live_deploy(testcase, root, *, project="mega2", schema=False):
     deploy = Path(root) / "deploy"
     authority = deploy / "secrets" / project
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -73,7 +152,11 @@ def live_deploy(root, *, project="mega2", schema=False):
     path = authority / mf.MANIFEST_NAME
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    return deploy, {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID}
+    docker = provision_write_authority(testcase, authority, document["deployment_id"], project=project)
+    # The public CLI resolves its own Docker client; answer it with the anchored evidence.
+    testcase.enterContext(mock.patch.object(mf, "DockerClient", return_value=docker))
+    return deploy, {"manifest_path": str(path), "authority_root": str(authority), "target_id": TARGET_ID,
+                    "docker": docker}
 
 
 class D112RevokeReissueTests(unittest.TestCase):
@@ -82,7 +165,7 @@ class D112RevokeReissueTests(unittest.TestCase):
     def test_dl112_revoked_reentry_reissues_the_same_receipt_after_a_dir_sync_failure(self):
         for factory in (target_workspace, schema_workspace):
             with tempfile.TemporaryDirectory() as tmp:
-                workspace = factory(tmp)
+                workspace = factory(self, tmp)
                 mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
                 sync, seen = fail_manifest_sync(workspace["manifest_path"])
                 with self.assertRaises(mg.MigrateError) as caught:
@@ -117,7 +200,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_second_reissue_failure_still_recovers_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = schema_workspace(tmp)
+            workspace = schema_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             sync, _seen = fail_manifest_sync(workspace["manifest_path"])
             with self.assertRaises(mg.MigrateError):
@@ -141,7 +224,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_reprepare_issues_a_new_challenge_and_voids_the_old_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             prepared = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             revoked = mg.revoke_cutover({}, drivers=workspace)
             result = mg.reprepare_target({}, drivers=workspace)
@@ -169,7 +252,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_reprepare_recovers_after_a_dir_sync_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = schema_workspace(tmp)
+            workspace = schema_workspace(self, tmp)
             prepared = mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             mg.revoke_cutover({}, drivers=workspace)
             receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
@@ -201,7 +284,7 @@ class D112RevokeReissueTests(unittest.TestCase):
     def test_dl112_committed_target_permanently_refuses_revoke_cutover_and_reprepare(self):
         for state in ("committing", "COMMITTED"):
             with tempfile.TemporaryDirectory() as tmp:
-                workspace = target_workspace(tmp, challenge_state=state)
+                workspace = target_workspace(self, tmp, challenge_state=state)
                 before = Path(workspace["manifest_path"]).read_bytes()
                 with self.assertRaises(mg.MigrateError) as caught:
                     mg.revoke_cutover({}, drivers=workspace)
@@ -213,15 +296,28 @@ class D112RevokeReissueTests(unittest.TestCase):
                 self.assertEqual(mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"], state)
 
     def test_dl112_prepare_target_and_revoke_cutover_clis_open_paired(self):
+        private = Path(self.enter_private_env())
         gates = mg.migrate_gate_state()
         self.assertTrue(gates["migrate prepare-target"])
         self.assertTrue(gates["migrate revoke-cutover"])
         self.assertTrue(mg.MIGRATE_TARGET_CLI_OPEN)
         self.assertTrue(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
-        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        # Post-127 the authorize/import cutover entries are open too; only standalone
+        # `migrate cutover` stays unwired.
+        self.assertTrue(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
+        self.assertTrue(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertTrue(gates["migrate authorize-cutover"])
+        self.assertFalse(gates["migrate cutover"])
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_GRANT_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_ENTRY_UNWIRED")
+        with mock.patch.object(mg, "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN", False):
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(mg.migrate_cli(["authorize-cutover"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["prepare-target", "--source-grant-key-sha256", FINGERPRINT],
@@ -241,10 +337,25 @@ class D112RevokeReissueTests(unittest.TestCase):
         self.assertEqual(mg.migrate_cli(["revoke-cutover"], out=out, err=err), 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_TARGET_REQUIRED")
         self.assertNotIn("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(sorted(path.name for path in private.iterdir()), [])
+
+    def enter_private_env(self):
+        """Run in-process CLI calls against a private HOME / deploy root, never the real one."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {
+            "HOME": str(Path(tmp.name) / "home"),
+            "MEGA2_DEPLOY_DIR": str(Path(tmp.name) / "deploy"),
+            "XDG_CONFIG_HOME": str(Path(tmp.name) / "xdg"),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("MEGA2_PROJECT", None)
+        return tmp.name
 
     def test_dl112_public_cli_resolves_the_live_target_without_injected_drivers(self):
         with tempfile.TemporaryDirectory() as tmp:
-            deploy, workspace = live_deploy(tmp, schema=True)
+            deploy, workspace = live_deploy(self, tmp, schema=True)
             previous = {key: os.environ.get(key) for key in ("MEGA2_DEPLOY_DIR", "MEGA2_PROJECT")}
             os.environ["MEGA2_DEPLOY_DIR"] = str(deploy)
             os.environ.pop("MEGA2_PROJECT", None)
@@ -275,7 +386,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_public_committed_revoke_reads_the_live_state(self):
         with tempfile.TemporaryDirectory() as tmp:
-            deploy, workspace = live_deploy(tmp)
+            deploy, workspace = live_deploy(self, tmp)
             path = Path(workspace["manifest_path"])
             document = json.loads(path.read_text(encoding="utf-8"))
             document["challenge_state"] = "COMMITTED"
@@ -296,7 +407,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_reprepare_refuses_pending_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             before = Path(workspace["manifest_path"]).read_bytes()
             with self.assertRaises(mg.MigrateError) as caught:
@@ -307,7 +418,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_foreign_receipt_refuses_reissue_and_retry_recovers(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             sync, _seen = fail_manifest_sync(workspace["manifest_path"])
             with self.assertRaises(mg.MigrateError):
@@ -331,7 +442,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_reissue_refuses_a_tampered_recorded_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             sync, _seen = fail_manifest_sync(workspace["manifest_path"])
             with self.assertRaises(mg.MigrateError):
@@ -350,7 +461,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_plain_prepare_on_revoked_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             mg.revoke_cutover({}, drivers=workspace)
             before = Path(workspace["manifest_path"]).read_bytes()
@@ -364,7 +475,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_reprepare_refuses_a_mismatched_fingerprint_and_residual_fence(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
             mg.revoke_cutover({}, drivers=workspace)
             before = Path(workspace["manifest_path"]).read_bytes()
@@ -382,7 +493,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = target_workspace(tmp)
+            workspace = target_workspace(self, tmp)
             before = Path(workspace["manifest_path"]).read_bytes()
             names = sorted(Path(workspace["authority_root"]).iterdir())
             out, err = io.StringIO(), io.StringIO()
@@ -403,7 +514,7 @@ class D112RevokeReissueTests(unittest.TestCase):
 
     def test_dl112_preflight_refuses_a_manifest_under_another_project(self):
         with tempfile.TemporaryDirectory() as tmp:
-            deploy, _workspace = live_deploy(tmp, project="acme")
+            deploy, _workspace = live_deploy(self, tmp, project="acme")
             previous_deploy = os.environ.get("MEGA2_DEPLOY_DIR")
             previous_project = os.environ.get("MEGA2_PROJECT")
             os.environ["MEGA2_DEPLOY_DIR"] = str(deploy)

@@ -4,9 +4,7 @@ Only the six resource classes verified against the Mega2 routers may create
 and delete: tag, access token, SSH key, GPG key, webhook and empty OCI upload
 session. Every create HTTP request is preceded by a durable intent entry
 written into a 0700 project directory, and temporary credentials never reach
-standard output in plaintext. The public CLI stays closed with
-REVERSIBLE_WRITE_NOT_YET_ENABLED. DL-128 executes the matrix through the
-in-set adapters `dl_test_reversible` and `dl_test_reversible_keep_data`.
+standard output in plaintext. The public CLI and shell adapters share this matrix.
 """
 from __future__ import annotations
 
@@ -59,8 +57,9 @@ CREATE_STATUS = {
     "webhook": 200,
     "oci_upload": 202,
 }
-CLI_ENABLED = False
-PUBLIC_CLI_OPEN = False
+CLI_ENABLED = True
+PUBLIC_CLI_OPEN = True
+DELIVERED_CLOSURES = frozenset({128})
 ADAPTER_RUN = False
 KEEP_TEST_DATA = False
 KEEP_TEST_DATA_STATE = "KEEP_TEST_DATA_RETAINED"
@@ -78,8 +77,8 @@ class ModeGateError(ValueError):
 
 
 def cli_gate():
-    """Direct runner calls stay closed. The in-set adapter sets ADAPTER_RUN."""
-    if not CLI_ENABLED and not PUBLIC_CLI_OPEN and not ADAPTER_RUN:
+    """Check availability for direct calls and the adapter."""
+    if not (CLI_ENABLED and PUBLIC_CLI_OPEN and 128 in DELIVERED_CLOSURES):
         raise ModeGateError(
             REVERSIBLE_WRITE_NOT_YET_ENABLED,
             "test --mode=reversible-write is not enabled until DL-128 opens the CLI gate",
@@ -388,7 +387,10 @@ def default_intent_root(plan=None):
     root = targets.get("intent_root")
     if root:
         return str(root)
-    return str(Path.cwd() / DEFAULT_INTENT_DIRNAME)
+    state_dir = (plan or {}).get("state_dir")
+    if not state_dir:
+        raise ModeGateError("INTENT_ROOT_REQUIRED", "set state_dir or targets.intent_root")
+    return str(Path(state_dir) / DEFAULT_INTENT_DIRNAME)
 
 
 class IntentLog:
@@ -453,22 +455,49 @@ class IntentLog:
             chunks.append(piece)
         return b"".join(chunks)
 
-    def record(self, intent):
+    def record(self, intent, *, update=False):
         """Validate, append, and fsync the file and directory before any create."""
         if not str(intent.get("asset", "")).startswith(DLTEST_PREFIX):
             raise ModeGateError("INTENT_ASSET_REQUIRED", "intent asset must carry the " + DLTEST_PREFIX + " marker")
+        global _INTENT_CRITICAL
+        _INTENT_CRITICAL += 1
+        try:
+            self._append(intent, update)
+        finally:
+            _INTENT_CRITICAL -= 1
+            _drain_pending_signal()
+        return intent["asset"]
+
+    def _append(self, intent, update):
         handle = self._lock()
         try:
             raw = self._read_locked(handle)
             if raw and not raw.endswith(b"\n"):
                 raise ModeGateError("INTENT_PARTIAL_TAIL", "intent log ends with an unterminated line")
+            rows = (json.loads(line) for line in raw.splitlines() if line.strip())
+            prior = next((row for row in rows if row.get("asset") == intent["asset"]), None)
+            if update:
+                if prior is None or prior.get("resource") != intent.get("resource"):
+                    raise ModeGateError("INTENT_UNKNOWN_ASSET", "update requires a matching intent")
+            elif prior is not None:
+                raise ModeGateError("INTENT_DUPLICATE_ASSET", "asset already recorded")
             stamped = dict(intent)
             if not str(stamped.get("at") or "").strip():
                 stamped["at"] = _utc_now()
             line = json.dumps(stamped, sort_keys=True) + "\n"
             os.lseek(handle, 0, os.SEEK_END)
-            os.write(handle, line.encode("utf-8"))
-            os.fsync(handle)
+            pending = line.encode("utf-8")
+            try:
+                while pending:
+                    written = os.write(handle, pending)
+                    if written <= 0:
+                        raise OSError("intent write made no progress")
+                    pending = pending[written:]
+                os.fsync(handle)
+            except BaseException:
+                os.ftruncate(handle, len(raw))
+                os.fsync(handle)
+                raise
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
             os.close(handle)
@@ -477,7 +506,12 @@ class IntentLog:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-        return intent["asset"]
+
+    def append_update(self, intent):
+        return self.record(intent, update=True)
+
+    def folded_entries(self):
+        return fold_intent_entries(self.entries())
 
     def entries(self):
         self.prepare()
@@ -536,12 +570,13 @@ def _encode_body(body):
 class ReversibleWriter:
     """Client bound to CONTRACTS. Refuses writes that fail the whitelist."""
 
-    def __init__(self, transport, intent_log, *, base_url="", headers=None):
+    def __init__(self, transport, intent_log, *, base_url="", headers=None, plan=None):
         if not callable(transport):
             raise ValueError("transport must be callable")
         self.transport = transport
         self.intent_log = intent_log
         self.base_url = str(base_url or "")
+        self.plan = plan
         self.headers = dict(headers or {})
         self.calls = []
 
@@ -552,7 +587,7 @@ class ReversibleWriter:
         self.calls.append((verb, path))
         if _arity(self.transport) >= 4:
             url = path if str(path).startswith("http") else (self.base_url.rstrip("/") + path)
-            headers = dict(self.headers)
+            headers = auth_headers(self.plan, path=path) if self.plan is not None else dict(self.headers)
             if body is not None and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
             return self.transport(verb, url, headers, _encode_body(body))
@@ -565,6 +600,8 @@ class ReversibleWriter:
                 raise ModeGateError("CREATE_WITHOUT_INTENT", "create request requires an intent entry")
             if not path_allowed(verb, path):
                 raise ModeGateError("WRITE_NOT_WHITELISTED", "request is outside the reversible whitelist: " + verb + " " + str(path))
+            if self.plan is not None:
+                intent = {**_intent_fields(self.plan, intent["resource"], intent["asset"]), **intent}
             self.intent_log.record(intent)
         return self._dispatch(verb, path, body)
 
@@ -647,17 +684,12 @@ def whitelisted(resource):
     return resource in CONTRACTS
 
 
-def _auth_present(plan):
-    auth = plan.get("auth") or {}
-    return bool(auth.get("token") or auth.get("authorization") or auth.get("bearer"))
-
-
 def oci_user_tokens_mounted(plan):
     """storage-only token routes exist only through merge_oci_user_tokens."""
     features = plan.get("features") or {}
     auth = plan.get("auth") or {}
     targets = plan.get("targets") or {}
-    accept = bool(features.get("tokens") or auth.get("accept_user_tokens"))
+    accept = _flag(features.get("tokens")) or _flag(auth.get("accept_user_tokens"))
     website = str(auth.get("website_api_base_url") or targets.get("website_api_base_url") or "").strip()
     return bool(features.get("oci") and accept and website)
 
@@ -674,32 +706,34 @@ def shape_matrix(plan):
                 reason = "ssh-disabled"
             elif mode == "storage-only":
                 reason = "storage-only-no-ssh"
-            elif not _auth_present(plan):
-                reason = "auth-required"
+            elif not _cookie_present(plan):
+                reason = "session-required"
         elif resource == "gpg_key":
             if not features.get("gpg"):
                 reason = "gpg-disabled"
             elif mode == "storage-only":
                 reason = "storage-only-no-gpg"
-            elif not _auth_present(plan):
-                reason = "auth-required"
+            elif not _cookie_present(plan):
+                reason = "session-required"
         elif resource == "webhook":
             if mode == "storage-only":
                 reason = "storage-only-no-webhook"
-            elif not _auth_present(plan):
+            elif not _bearer_present(plan):
                 reason = "auth-required"
+            elif not _flag((plan.get("auth") or {}).get("admin")):
+                reason = "admin-required"
         elif resource == "access_token":
             if mode == "storage-only" and not oci_user_tokens_mounted(plan):
                 reason = "storage-only-no-user-tokens"
-            elif not _auth_present(plan):
-                reason = "auth-required"
+            elif not _cookie_present(plan):
+                reason = "session-required"
         elif resource == "oci_upload":
             if not features.get("oci"):
                 reason = "oci-disabled"
-            elif not _auth_present(plan):
+            elif not _bearer_present(plan):
                 reason = "auth-required"
         elif resource == "tag":
-            if not _auth_present(plan):
+            if not _bearer_present(plan):
                 reason = "auth-required"
         matrix[resource] = reason
     return matrix
@@ -716,8 +750,10 @@ def webhook_payload(url, secret="dltest-webhook-secret"):
 
 
 def resolve_access_token_id(listing, token):
-    """Resolve the exact numeric id from a read-only listing by plaintext token."""
+    """Resolve the exact numeric id from a read-only listing by plaintext or deterministic mask."""
     if isinstance(listing, dict) and "req_result" in listing:
+        if listing["req_result"] is not True:
+            raise AssertionError("token listing failed")
         items = listing.get("data")
     elif isinstance(listing, dict):
         items = listing.get("data", listing.get("items", listing))
@@ -733,7 +769,7 @@ def resolve_access_token_id(listing, token):
         if not isinstance(item, dict):
             raise AssertionError("token listing entry is not an object")
         listed = item.get("token")
-        if isinstance(listed, str) and listed == value:
+        if isinstance(listed, str) and (listed == value or (len(value) >= 32 and listed == mask_listed_token(value))):
             matches.append(item)
     if len(matches) != 1:
         raise AssertionError("expected exactly one token listing match")
@@ -759,8 +795,14 @@ def upload_uuid(response):
     raise AssertionError("upload session response carried no uuid")
 
 
-def auth_headers(plan):
-    token = (plan.get("auth") or {}).get("token")
+def auth_headers(plan, path=""):
+    if _cookie_path(path):
+        cookie = cookie_of(plan)
+        if cookie:
+            remember_secret(cookie)
+            return {"Cookie": cookie}
+        return {}
+    token = bearer_of(plan)
     if token:
         remember_secret(token)
         return {"Authorization": "Bearer " + str(token)}
@@ -774,7 +816,7 @@ def _writer(plan, transport):
     http = transport.get("http") if isinstance(transport, dict) else transport
     if not callable(http):
         raise ModeGateError("TRANSPORT_REQUIRED", "reversible writes require an HTTP transport")
-    return log, ReversibleWriter(http, log, base_url=base, headers=auth_headers(plan))
+    return log, ReversibleWriter(http, log, base_url=base, plan=plan)
 
 
 def _plan_repo(plan):
@@ -786,7 +828,7 @@ def _retain_created(log, asset, resource, extra=None):
     entry = {"asset": asset, "resource": resource, "kept": True}
     if extra:
         entry.update(extra)
-    log.record(entry)
+    log.append_update(entry)
     return {"asset": asset, "kept": True, "state": KEEP_TEST_DATA_STATE, "reason": "keep-test-data",
             "resource": resource}
 
@@ -794,7 +836,7 @@ def _retain_created(log, asset, resource, extra=None):
 def _record_locator(log, asset, resource, extra):
     entry = {"asset": asset, "resource": resource}
     entry.update(extra)
-    log.record(entry)
+    log.append_update(entry)
 
 
 def _case_whitelist(plan, transport):
@@ -864,17 +906,24 @@ def _case_webhook(plan, transport):
 def _case_access_token(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("access_token")
-    create = writer.create(
-        CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
-        {"asset": identifier, "resource": "access_token"},
-    )
-    require_success(create, CREATE_STATUS["access_token"])
-    plaintext = common_data(create)
+    try:
+        create = writer.create(
+            CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
+            {"asset": identifier, "resource": "access_token"},
+        )
+        _remember_token_payload(create)
+        require_success(create, CREATE_STATUS["access_token"])
+        plaintext = common_data(create)
+    except Exception:
+        raise AssertionError(TOKEN_GENERATE_FAILED) from None
     if not isinstance(plaintext, str) or not plaintext:
         raise AssertionError("token create response carried no plaintext token")
     token = SecretHandle(plaintext)
-    body = _listed_items(plan, transport, writer, "access_token")
-    numeric_id = resolve_access_token_id(body, token)
+    try:
+        body = _listed_items(plan, transport, writer, "access_token")
+        numeric_id = resolve_access_token_id(body, token)
+    except Exception:
+        raise AssertionError(TOKEN_LIST_FAILED) from None
     _record_locator(log, identifier, "access_token", {"id": numeric_id})
     proof = _prove_before_delete(plan, transport, "access_token", {"id": numeric_id})
     if KEEP_TEST_DATA:
@@ -1019,6 +1068,9 @@ def _case_intent_log(plan, transport):
         {"asset": identifier, "resource": "tag"},
     )
     require_success(create, CREATE_STATUS["tag"])
+    created = common_data(create)
+    if not isinstance(created, dict) or created.get("name") != identifier:
+        raise AssertionError("tag create did not confirm the intended name")
     entries = log.entries()
     if not entries or entries[-1]["asset"] != identifier:
         raise AssertionError("intent entry missing before the create request")
@@ -1033,6 +1085,7 @@ def _case_intent_log(plan, transport):
         CONTRACTS["tag"].delete_path.format(name=identifier),
         DELETE_STATUS["tag"], resource="tag",
     )
+    _record_locator(log, identifier, "tag", {"done": True})
     return {"asset": identifier, "status": status}
 
 
@@ -1051,10 +1104,7 @@ def _case_token_redaction(plan, transport):
 
 
 def _case_cli_gate(plan, transport):
-    """The public CLI stays closed. An adapter run does not open that public gate."""
-    if CLI_ENABLED or PUBLIC_CLI_OPEN:
-        raise AssertionError("public reversible-write CLI must stay closed")
-    return {"refused": REVERSIBLE_WRITE_NOT_YET_ENABLED}
+    return {"enabled": cli_gate()}
 
 
 def cases(plan):
@@ -1085,7 +1135,7 @@ def cases(plan):
         ReversibleCase("reversible.token_redaction", "reversible.secrets", "access_token",
                        "temporary credentials never print in plaintext", _case_token_redaction),
         ReversibleCase("reversible.cli_gate", "reversible.cli", "tag",
-                       "CLI entry refuses with REVERSIBLE_WRITE_NOT_YET_ENABLED", _case_cli_gate),
+                       "public reversible-write entry is enabled", _case_cli_gate),
         ReversibleCase("reversible.probe_absence", "reversible.probe", "gpg_key",
                        "independent_probe proves zero rows or degrades to manual check", _case_probe_absence),
         ReversibleCase("reversible.probe_visibility", "reversible.probe", "gpg_key",
@@ -1202,7 +1252,9 @@ def independent_probe(resource, target, *, reader, expected_identity, identity=N
     observed, reason = _observed_identity(reader, identity)
     if observed is None:
         return _manual(reason or "identity-unavailable")
-    if expected_identity is None or not identity_matches(observed, expected_identity):
+    if expected_identity is None:
+        return _manual("missing-expected-identity")
+    if not identity_matches(observed, expected_identity):
         why = "wrong-database"
         if expected_identity is not None and observed.database == expected_identity.database:
             why = "same-name-other-instance"
@@ -1237,7 +1289,9 @@ def listing_match(resource, target):
             return item.get("name") == target.get("name")
         if resource in ("access_token", "webhook"):
             identifier = item.get("id")
-            return (not isinstance(identifier, bool)) and isinstance(identifier, int) and identifier == target.get("id")
+            if isinstance(identifier, bool) or not isinstance(identifier, int):
+                raise AssertionError("listing id is not an integer")
+            return identifier == target.get("id")
         if resource == "ssh_key":
             finger = item.get("finger", item.get("fingerprint"))
             return finger == target.get("fingerprint") or finger == target.get("finger")
@@ -1270,6 +1324,8 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
         items.extend(page_items)
         nxt = response.get("next")
         if nxt in (None, ""):
+            if len(page_items) >= LISTING_PAGE_SIZE and response.get("total") is None and not response.get("complete"):
+                raise AssertionError("listing page is truncated without total or cursor")
             break
         if nxt in seen or nxt == cursor:
             raise AssertionError("cursor did not advance")
@@ -1282,14 +1338,7 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
 
 
 def report_entry(resource, asset, state, reason=""):
-    allowed = REPORT_STATES + (RESIDUE_DETECTED, "PRESENT")
-    if state not in allowed and state not in REPORT_STATES:
-        raise ModeGateError("REPORT_STATE_UNKNOWN", "unknown report state: " + str(state))
     if state not in REPORT_STATES:
-        # PRESENT/RESIDUE are probe internals; the cleanup report uses the three public states
-        # plus residue when a deleted asset is still visible.
-        if state == RESIDUE_DETECTED:
-            return {"resource": resource, "asset": asset, "state": RESIDUE_DETECTED, "reason": reason}
         raise ModeGateError("REPORT_STATE_UNKNOWN", "unknown report state: " + str(state))
     return {"resource": resource, "asset": asset, "state": state, "reason": reason}
 
@@ -1461,29 +1510,7 @@ def _listing_fetch(plan, transport, resource):
         response = writer.read(path)
         status = status_of(response)
         body = payload_of(response)
-        items = None
-        nxt = None
-        if isinstance(body, dict) and "req_result" in body:
-            if body.get("req_result") is not True:
-                raise AssertionError("listing req_result is not true")
-            data = body.get("data")
-            if isinstance(data, list):
-                items = data
-                if len(items) >= 20:
-                    nxt = str(page + 1)
-            elif isinstance(data, dict):
-                items = data.get("items")
-                total = data.get("total")
-                if isinstance(items, list) and isinstance(total, int) and page * 20 < total:
-                    nxt = str(page + 1)
-                elif isinstance(items, list) and data.get("next"):
-                    nxt = str(data.get("next"))
-        elif isinstance(body, dict):
-            items = body.get("items")
-            nxt = body.get("next")
-        elif isinstance(body, list):
-            items = body
-        return {"status": status, "items": items, "next": nxt}
+        return _decode_listing_page(resource, status, body, page)
 
     return fetch
 
@@ -1707,40 +1734,17 @@ def _case_report_states(plan, transport):
 class SignalCleanup:
     """Idempotent re-delete of `dltest-` assets recorded in the intent log."""
 
-    def __init__(self, intent_log, deleter, include_kept=True):
+    def __init__(self, intent_log, deleter, include_kept=True, plan=None):
+        self.plan = plan
         self.intent_log = intent_log
         self.deleter = deleter
         self.include_kept = include_kept
 
-    def _done_assets(self, entries):
-        return {entry.get("asset") for entry in entries if entry.get("done") is True}
-
     def pending(self):
-        self.intent_log.prepare()
-        entries = self.intent_log.entries()
-        done = self._done_assets(entries)
-        merged = {}
-        order = []
-        for entry in entries:
-            asset = str(entry.get("asset", ""))
-            if entry.get("done") is True:
-                continue
-            if not asset.startswith(DLTEST_PREFIX):
-                continue
-            if asset in done:
-                continue
-            if asset not in merged:
-                order.append(asset)
-                merged[asset] = dict(entry)
-            else:
-                merged[asset].update(entry)
-        pending = []
-        for asset in order:
-            entry = merged[asset]
-            if entry.get("kept") is True and not self.include_kept:
-                continue
-            pending.append(entry)
-        return pending
+        return [entry for entry in self.intent_log.folded_entries()
+                if str(entry.get("asset", "")).startswith(DLTEST_PREFIX)
+                and entry.get("done") is not True
+                and (self.include_kept or entry.get("kept") is not True)]
 
     def cleanup(self, signal_name="SIGINT"):
         lock_path = self.intent_log.root / "cleanup.lock"
@@ -1757,13 +1761,12 @@ class SignalCleanup:
             unresolved = []
             for entry in list(self.pending()):
                 try:
+                    _owned_entry(entry, self.plan)
                     self.deleter(entry)
-                except Exception as exc:
-                    text = str(exc).lower()
-                    if "404" not in text and "not found" not in text:
-                        unresolved.append(entry["asset"])
-                        continue
-                self.intent_log.record({
+                except Exception:
+                    unresolved.append(entry["asset"])
+                    continue
+                self.intent_log.append_update({
                     "asset": entry["asset"],
                     "resource": entry.get("resource", "tag"),
                     "done": True,
@@ -1787,42 +1790,19 @@ def resource_deleter(plan, transport):
         contract = CONTRACTS.get(resource)
         if contract is None:
             raise ModeGateError("WRITE_NOT_WHITELISTED", "cleanup resource is not whitelisted")
+        _owned_entry(entry, plan)
         log, writer = _writer(plan, http)
-        if resource == "tag":
-            name = entry.get("name") or entry.get("asset")
-            if not name:
-                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-            writer.delete(contract.delete_path.format(name=name), contract.delete_status, resource=resource)
-        elif resource == "access_token":
-            if entry.get("id") in (None, ""):
-                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-            writer.delete(contract.delete_path.format(key_id=entry["id"]), contract.delete_status, resource=resource)
-        elif resource == "webhook":
-            if entry.get("id") in (None, ""):
-                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-            writer.delete(contract.delete_path.format(id=entry["id"]), contract.delete_status, resource=resource)
-        elif resource == "oci_upload":
-            if not entry.get("uuid") or not entry.get("repo_name"):
-                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-            writer.delete(contract.delete_path.format(repo=entry["repo_name"], uuid=entry["uuid"]),
-                          contract.delete_status, resource=resource)
-        elif resource == "ssh_key":
-            key_id = entry.get("key_id")
-            if key_id in (None, ""):
-                fingerprint = entry.get("fingerprint") or entry.get("finger")
-                if not fingerprint:
-                    raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-                listing = writer.read(contract.list_path)
-                require_success(listing, 200)
-                key_id = resolve_ssh_key_id(payload_of(listing), fingerprint)
-            writer.delete(contract.delete_path.format(key_id=key_id), contract.delete_status, resource=resource)
-        elif resource == "gpg_key":
-            key_id = entry.get("key_id")
-            if not key_id:
-                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-            writer.delete(contract.delete_path, contract.delete_status, body={"key_id": key_id}, resource=resource)
-        else:
-            raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+        if resource == "ssh_key" and not (entry.get("id") or entry.get("key_id")):
+            fingerprint = entry.get("fingerprint") or entry.get("finger")
+            if not fingerprint:
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "missing SSH fingerprint")
+            listing = writer.read(contract.list_path)
+            require_success(listing, 200)
+            entry = dict(entry, id=resolve_ssh_key_id(payload_of(listing), fingerprint))
+        path, body = _cleanup_delete_path(entry)
+        status = status_of(writer.send("DELETE", path, body))
+        if status not in (404, contract.delete_status):
+            raise AssertionError("cleanup delete returned " + str(status))
         return log
 
     return delete
@@ -1836,7 +1816,7 @@ def _case_signal_cleanup(plan, transport):
     if ctx.get("deleter"):
         root = Path(ctx["intent_root"] or default_intent_root(plan))
     log = IntentLog(root)
-    log.record({"asset": asset_id("tag"), "resource": "tag", "name": "dltest-signal-tag"})
+    log.record({"asset": asset_id("tag"), "resource": "tag"})
     log.record({"asset": asset_id("webhook"), "resource": "webhook", "id": 11})
     deleted = []
     deleter = ctx["deleter"] or (lambda entry: deleted.append(entry["asset"]))
@@ -1997,12 +1977,8 @@ def _drain_pending_signal():
     callback = _PENDING_SIGNAL.get("callback")
     if not callable(callback):
         return
-    _PENDING_SIGNAL["busy"] = True
-    try:
-        callback(name)
-    finally:
-        _PENDING_SIGNAL["busy"] = False
-        _PENDING_SIGNAL["name"] = None
+    _PENDING_SIGNAL["name"] = None
+    callback(name)
 
 
 def _remember_token_payload(response):

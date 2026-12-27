@@ -405,7 +405,7 @@ fi
 
 ### `T-M2-02`（P0）：Git Smart HTTP（`review` 模式 — 推送生成/更新 CL）
 
-- **前置条件**：已执行**场景 A** 初始化，处于 `megaui` 栈（`MEGA_MONOREPO__PUSH_POLICY=review`），`tester` 已获 `/project` 写权限。注意将 `"${GIT_AUTH_ARGS[@]}"` 放在子命令之前（确保在关闭匿名访问的 LAN HTTPS 下也能鉴权克隆与 `ls-remote`）。
+- **前置条件**：已执行**场景 A** 初始化，处于 `megaui` 栈（`MEGA_MONOREPO__PUSH_POLICY=review`），持有有效 `TEST_TOKEN`，且 `tester` 已获 `/project` 写权限。注意将 `"${GIT_AUTH_ARGS[@]}"` 放在子命令之前（确保在关闭匿名访问的 LAN HTTPS 下也能鉴权克隆与 `ls-remote`）。
 - **测试步骤**：
   ```bash
   git "${GIT_AUTH_ARGS[@]}" ls-remote "$BASE/project" 'refs/cl/*' | sort > "$WORK/cl-before"
@@ -786,7 +786,7 @@ fi
 > **调用 MegaUI BFF 接口的 `curl` 规则（HSG-03 与 CSRF）：**
 > 1. 浏览器登录后 Cookie 名为 `better-auth.session_token`（HTTPS 下为 `__Secure-better-auth.session_token`）。
 > 2. 向 `/api/mega/*` 发送携带 Cookie 的请求时，**禁止**同时携带 `Authorization`、`Proxy-Authorization`、`x-api-key`、`x-mega-grant-id` 或 `x-mega-service-assertion`，否则会被人类会话解析器 `resolveWebActor` 当作未登录请求拦截并返回 `401`。
-> 3. 所有 BFF 变更请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须带上精确匹配的 `Origin` 头（例如 `-H "Origin: http://127.0.0.1:7001"`），否则触发精确同源保护返回 `403 CSRF_ORIGIN_REJECTED`。
+> 3. 所有 BFF 变更请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须带上与 `APP_BASE_URL` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` 精确匹配的 `Origin` 头（例如 `-H "Origin: http://127.0.0.1:7001"`），否则触发精确同源保护返回 `403 CSRF_ORIGIN_REJECTED`。
 
 ---
 
@@ -907,7 +907,7 @@ fi
 - **Sessions（`/{lang}/workspace/sessions/[threadId]`）**：
   - 访问 `/en/workspace/sessions/sess_demo` 验证演示视图可正常打开，访问其他任意 ID 返回 404 `not-found`（**重要**：该页面当前仅为内置 `sess_demo` 演示夹具，**不展示** Mega2 Agent Traces；同时 `/api/mega/agent/**` 未启用返回 404，真实 Agent Traces 通过 Bot API 读取）。
 - **Upload（`POST /api/upload`）**：
-  - 通过 UI 或 `curl -s -b "$COOKIE_JAR" -F file=@sample.png "$WEB/api/upload?purpose=attachment"` 上传 PNG/JPEG/GIF/WebP/SVG/BMP（附件上限 10 MiB、头像上限 1 MiB），返回 `200` 及 `url`（使用 `S3_PUBLIC_URL`）；上传非图片类型或超大文件应分别返回 `415 UPLOAD_INVALID_TYPE` 与 `413 UPLOAD_FILE_TOO_LARGE`。
+  - 通过 UI 或 `curl -s -b "$COOKIE_JAR" -F file=@sample.png "$WEB/api/upload?purpose=attachment"` 上传 PNG/JPEG/GIF/WebP/SVG/BMP（附件上限 10 MiB、头像上限 1 MiB），返回 `200` 及 `data.url`（位于 `S3_PUBLIC_URL` 之下）；上传非图片类型或超大文件应分别返回 `415 UPLOAD_INVALID_TYPE` 与 `413 UPLOAD_FILE_TOO_LARGE`。
 
 ### `T-UI-09`（P0）：用户设置 8 大分区（`/{lang}/workspace/settings`）
 

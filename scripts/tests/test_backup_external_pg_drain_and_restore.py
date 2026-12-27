@@ -41,27 +41,7 @@ def container_doc(service, image_id="sha256:aaa", container_name=None):
     }
 
 
-def external_lock_state(databases=("project",), roles=("mega2_app",)):
-    return {
-        "topology": "external",
-        "mechanism": "revoke_connect",
-        "lock_phase": "unmodified",
-        "apply_order": list(databases),
-        "orig_managed_db_acl": {db: ["admin=CTc/admin", "mega2_app=C/admin"] for db in databases},
-        "orig_managed_db_settings": {db: [] for db in databases},
-        "orig_role_connlimits": {role: 10 for role in set(roles) | {"admin"}},
-        "orig_schema_table_acl": {
-            db: [{
-                "datname": db,
-                "schema_name": "public",
-                "table_name": None,
-                "kind": None,
-                "schema_acl": ["admin=U/admin"],
-                "table_acl": None,
-            }]
-            for db in databases
-        },
-    }
+from tests.test_backup_fence_and_isolation import external_lock_state
 
 
 class FakeDocker:
@@ -337,6 +317,7 @@ class ExternalPgLockTests(unittest.TestCase):
             {"role": "mega2_app", "settings": ["work_mem=4MB"], "setdatabase": 0},
             {"role": "ALL", "settings": ["statement_timeout=5s"], "setdatabase": 16384},
         ]
+        state["acl_only"] = False
         state["orig_role_connlimits"] = {"mega2_app": 4, "admin": 10}
         state["orig_schema_table_acl"]["mega2"] = [{
             "datname": "mega2",
