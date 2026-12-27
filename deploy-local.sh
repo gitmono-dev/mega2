@@ -39175,6 +39175,52 @@ def reject_secrets(node, trail="manifest"):
     return True
 
 
+CUTOVER_BINDING_SECTION = "cutover_binding"
+CUTOVER_BINDING_HISTORY_SECTION = "cutover_binding_history"
+CUTOVER_BINDING_FIELDS = (
+    "grant_tx_id",
+    "issued_at_utc",
+    "expires_at_utc",
+    "receipt_sha256",
+    "promotable_id",
+)
+
+
+def retire_cutover_binding(staged):
+    """Move a persisted binding into `cutover_binding_history` in the same write.
+
+    Shared by `--reprepare` and by the `REVOKED -> clean` exits (`--abandon`,
+    `wipe --confirm-wipe`): a fresh prepare must not inherit the previous
+    challenge's 5-tuple, or the first acceptance of the new grant is judged
+    against a revoked one.
+    """
+    previous = (staged or {}).get(CUTOVER_BINDING_SECTION)
+    if previous:
+        history = list((staged or {}).get(CUTOVER_BINDING_HISTORY_SECTION) or [])
+        history.append(previous)
+        staged[CUTOVER_BINDING_HISTORY_SECTION] = history
+    staged[CUTOVER_BINDING_SECTION] = None
+    return staged
+
+
+def validate_cutover_binding(value, pointer="cutover_binding", *, allow_null=True):
+    """A persisted binding is either explicitly null or a non-empty object.
+
+    The structural check only: an empty object or a non-object is corrupt. Older
+    records carry a smaller shape, so `migrator.stored_cutover_binding()` is the
+    layer that requires the complete five-field tuple before a first acceptance.
+    """
+    if value is None:
+        if allow_null:
+            return None
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must be an object")
+    if not isinstance(value, dict):
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must be an object or null")
+    if not value:
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must not be an empty object")
+    return value
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "manifest must be an object")
@@ -39198,6 +39244,13 @@ def validate_manifest(manifest):
     grant = manifest.get("active_grant")
     if grant is not None and not isinstance(grant, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "active_grant must be an object or null")
+    validate_cutover_binding(manifest.get("cutover_binding"))
+    history = manifest.get("cutover_binding_history")
+    if history is not None:
+        if not isinstance(history, list):
+            raise AuthorityError("MANIFEST_CORRUPT", "cutover_binding_history must be a list")
+        for index, entry in enumerate(history):
+            validate_cutover_binding(entry, f"cutover_binding_history[{index}]", allow_null=False)
     pinned = manifest.get("pinned_images", {})
     if not isinstance(pinned, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "pinned_images must be an object")
@@ -39495,6 +39548,8 @@ def parse_owner_pid(raw_pid):
 
 def process_lost(labels, owner, probe=None):
     """True only when kernel evidence proves the recorded lock owner exited."""
+DL0fbfa81e966d3029
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
     probe = probe or process_state
     recorded_boot = labels.get(LABEL_OWNER_BOOT) or ""
     current_boot = str(owner.get("boot_id") or "")
@@ -39557,8 +39612,6 @@ def lock_owner_is_local(labels, owner):
         return True
     recorded_host = str(labels.get(LABEL_OWNER_HOST) or "")
     current_host = str(owner.get("host_id") or "")
-DL0fbfa81e966d3029
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
     if recorded_host and current_host and recorded_host == current_host:
         return True
     return False
@@ -40260,6 +40313,8 @@ def _project_compose_records(docker, project):
             "--format",
             "{{.Name}}",
         )
+DLc5e0b67c0dd9b7c6
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     except OSError as exc:
         raise AuthorityError("DAEMON_UNREACHABLE", f"legacy volume probe failed: {exc}")
     if rc != 0:
@@ -40307,8 +40362,6 @@ def _assert_business_ownership(docker, project, authority_root):
     if docker is None:
         return
     records = _project_compose_records(docker, project)
-DLc5e0b67c0dd9b7c6
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     if any(_record_is_foreign(record, authority_root) for record in records):
         raise AuthorityError(
             "AUTHORITY_CONFLICT",
@@ -41049,6 +41102,8 @@ class WriteAuthoritySession:
                 self.project,
                 self.docker,
                 deploy_images=self.deploy_images,
+DL9035989534dcc72e
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
                 allow_pull=allow_pull,
             )
             owner = self.owner or current_owner(self.root)
@@ -41092,8 +41147,6 @@ class WriteAuthoritySession:
                 anchor_image=image,
                 deploy_images=self.deploy_images,
                 environ=self.environ,
-DL9035989534dcc72e
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
                 deploy_dir=self.deploy_dir,
                 ownership_guard=self._ownership_guard,
             )
@@ -41849,6 +41902,8 @@ def _live_container_fields(live):
     }
 
 
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
 def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, authority_root=None):
     """Compare live container digests and project tags against the manifest."""
     validate_manifest(manifest_doc)
@@ -41885,8 +41940,6 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
             classification = "current_tag_redirected"
         elif len(running) > 1:
             ids = {_normalize_image_id(container_image_id(item)) for item in running}
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
             if len(ids) != 1 or _normalize_image_id(pinned_id) not in ids:
                 classification = "image_id_drift"
             else:
@@ -42568,6 +42621,8 @@ def pin_services(
             resolved[service] = digest
             continue
         local_image = inspect_image(docker, ref)
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
         if policy in ("missing", "never") and local_image is not None and str(local_image.get("Id") or ""):
             local_digest = _local_repo_digest(local_image, repo)
             if local_digest:
@@ -42610,8 +42665,6 @@ def pin_services(
             for service, dref in sorted(digest_refs.items()):
                 image = inspect_image(docker, dref)
                 if image is None or not image.get("Id"):
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
                     raise AuthorityError("PINNED_PULL_FAILED", f"digest image {dref} is missing after pull")
                 local_pins[service] = {
                     "ref": image_refs[service],
@@ -43361,6 +43414,8 @@ def repin_with_accept(
             kept = {}
             for service, entry in all_pinned.items():
                 if service in config_refs and service not in retired_names:
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
                     kept[service] = entry
                 else:
                     inactive[service] = entry
@@ -43409,8 +43464,6 @@ def repin_with_accept(
                     project,
                     snapshots,
                     written,
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
                     ownership_guard=ownership_guard,
                     unreadable=snapshot_errors,
                 )
@@ -44127,6 +44180,8 @@ def record_test_result(document, summary, *, run_id, mode, at=None):
         "at": at or utc_now(),
     }
     history.append(entry)
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
     history = history[-32:]
     updated["tests"] = {
         "run_id": run_id,
@@ -44183,8 +44238,6 @@ def bind_postdeploy_identity(state_dir, project=None):
 
 
 def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_parent=fsync_dir, expected_identity=None):
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
     """Read-modify-write the authority manifest with identity and concurrency checks."""
     root = Path(state_dir)
     path = manifest_path(root)
@@ -44872,6 +44925,8 @@ def _wave5de_extend_op_state_refusal(previous):
         if op == "migrate_import_cutover":
             if challenge == "REVOKED":
                 return {"code": "TARGET_REVOKED", "message": "the target challenge is REVOKED; reprepare before importing"}
+DLacf47c1a07863681
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
             if challenge in ("clean", "active", "PENDING", "committing", "COMMITTED"):
                 return None
             return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_import_cutover" % challenge}
@@ -44916,8 +44971,6 @@ def commit_revoke_complete(path, document, *, consumed_revoke_commit=None, tx_id
     The generation already advanced once when `revoke_unfreezing` was first
     persisted; converging back to `clean` must never bump it again. Publication
     re-reads the on-disk manifest and refuses a replaced grant, commit,
-DLacf47c1a07863681
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
     generation or transaction.
     """
     path = Path(path)
@@ -45110,6 +45163,7 @@ def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=Non
     staged["source_grant_key_sha256"] = None
     staged["target_exit"] = {"mode": str(mode), "at": at or utc_now()}
     staged[REVOKE_HISTORY_SECTION] = history
+    retire_cutover_binding(staged)
     staged["generation"] = current_generation(on_disk if on_disk else staged)
     sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
     return staged
@@ -45251,6 +45305,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
     staged["active_grant"] = None
     staged[REVOKE_HISTORY_SECTION] = history
     staged[INVALIDATED_RECEIPTS_SECTION] = prior
+    retire_cutover_binding(staged)
     staged["generation"] = current_generation(on_disk if on_disk else staged)
     sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
     return staged
@@ -45259,7 +45314,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
 if __name__ == "__main__":
     raise SystemExit(main())
 DL4edaab64f693668b
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "20da8965a1f9b556ccf806405aaa4c3292c9710a88503cf827d5f9506c6c62d0"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "1ead41b5f49cb46d1ec5eecbbe7e0ba4b32014836731f3a35ebc50b8ff842776"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -63138,10 +63193,192 @@ def _reload_cutover_snapshot(manifest_path, snapshot):
             )
     return current
 
+
+
+OUTBOX_ROW_STATES = ("pending", "leased", "delivered", "dead_letter")
+
+
+VERIFY_CLONE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+BINDING_SYNC_PENDING_CODE = "MANIFEST_SYNC_PENDING"
+
+
+def _binding_sync_code(exc):
+    """One directory-sync code for both manifest schemas at the binding boundary.
+
+    `sync_manifest_durable` reports a failed parent sync as
+    `MANIFEST_DIR_SYNC_PENDING` for a current-schema manifest and as
+    `MANIFEST_SYNC_PENDING` for a legacy fixture manifest; a raw `OSError` has no
+    code at all. The binding contract is `MANIFEST_SYNC_PENDING` either way, and
+    the pending marker stays until reconciliation succeeds.
+    """
+    code = str(getattr(exc, "code", "") or "")
+    if code in ("", "MANIFEST_DIR_SYNC_PENDING", "MANIFEST_DIR_SYNC_REQUIRED"):
+        return BINDING_SYNC_PENDING_CODE
+    return code
+
+
+def _load_manifest_or_refuse(manifest_path):
+    """Load the target manifest, mapping manifest corruption to a `MigrateError`."""
+    try:
+        return mf.load_manifest(Path(manifest_path)) or {}
+    except (mf.AuthorityError, mf.ManifestError) as exc:
+        raise MigrateError(getattr(exc, "code", "MANIFEST_CORRUPT"), str(exc)) from exc
+
+
+def stored_cutover_binding(document):
+    """The persisted 5-tuple; only an absent or explicitly null record means unbound."""
+    value = (document or {}).get(CUTOVER_BINDING_SECTION)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise MigrateError("CUTOVER_BINDING_MALFORMED",
+                           "cutover_binding must be an object with the five bound fields or null")
+    missing = [field for field in BINDING_FIELDS
+               if not isinstance(value.get(field), str) or not value.get(field)]
+    if missing:
+        raise MigrateError("CUTOVER_BINDING_MALFORMED",
+                           "cutover_binding is missing %s" % ", ".join(missing))
+    return value
+
+
+def cutover_verify_clone_network(verify_clone_id):
+    """The isolated subnet name is derived from the shared verify_clone_id.
+
+    The id must already be one canonical Compose-safe token, so the name stays
+    `cutover-<id>` and two different ids can never collapse onto one subnet
+    (`verify.a` and `verify-a` no longer both answer `cutover-verify-a`).
+    """
+    raw = str(verify_clone_id or "")
+    clone = raw.strip()
+    if not clone:
+        raise MigrateError("VERIFY_CLONE_ID_REQUIRED", "stage 1 and stage 2 need a verify_clone_id")
+    if clone != raw or not VERIFY_CLONE_ID_RE.fullmatch(clone):
+        raise MigrateError(
+            "VERIFY_CLONE_ID_INVALID",
+            "verify_clone_id %r must match %s" % (verify_clone_id, VERIFY_CLONE_ID_RE.pattern),
+        )
+    return "cutover-%s" % clone
+
+
+def _promotable_paths_overlap(source, target):
+    source_resolved = Path(source).resolve()
+    target_path = Path(target)
+    target_resolved = target_path.resolve() if target_path.exists() or target_path.is_symlink() else (
+        target_path.parent.resolve() / target_path.name
+    )
+    if source_resolved == target_resolved:
+        return True
+    if source_resolved in target_resolved.parents or target_resolved in source_resolved.parents:
+        return True
+    return False
+
+
+def _promotable_outbox_snapshot(pg):
+    """Read the initial outbox sentinel, mapping a missing snapshot to the promotable code."""
+    try:
+        return outbox_sentinel_snapshot(pg)
+    except MigrateError as exc:
+        if exc.code != "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED":
+            raise
+        raise MigrateError("PROMOTABLE_OUTBOX_FORBIDDEN",
+                           "promotable outbox proof returned no snapshot") from exc
+
+
+def _promotable_staging_dir(parent):
+    """Reserve one exclusive staging directory in the target's parent.
+
+    `tempfile.mkdtemp` creates the directory with `0700` in one step and retries
+    an existing name, so no other attempt's tree is ever reused or removed.
+    """
+    try:
+        return Path(tempfile.mkdtemp(prefix=".promotable-stage-", dir=str(parent)))
+    except OSError as exc:
+        raise MigrateError("PROMOTABLE_STAGE_FAILED",
+                           "promotable staging directory was refused: %s" % exc) from exc
+
+
+def _no_replace_rename(source, target):
+    """Atomically publish `source` at an absent `target` without replacing anything.
+
+    Returns True when the rename happened and False when this libc/filesystem has
+    no no-replace rename. An existing destination raises `PROMOTABLE_TARGET_EXISTS`
+    instead of being overwritten — even an empty directory.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    unsupported = {errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL}
+    if sys.platform == "darwin":
+        function = libc.renamex_np
+        function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        code = function(os.fsencode(str(source)), os.fsencode(str(target)), 0x00000004)
+    else:
+        if not hasattr(libc, "renameat2"):
+            return False
+        function = libc.renameat2
+        function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        code = function(-100, os.fsencode(str(source)), -100, os.fsencode(str(target)), 1)
+    if code == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+        raise MigrateError(
+            "PROMOTABLE_TARGET_EXISTS",
+            "promotable load refuses an existing destination and leaves it untouched",
+        )
+    if error in unsupported:
+        return False
+    raise OSError(error, "promotable publication failed", str(source), str(target))
+
+
+def _publish_promotable_tree(staging, target):
+    """Publish the staged tree atomically, or refuse when that cannot be guaranteed.
+
+    There is no portable fallback that keeps both atomic visibility and
+    ownership: a pre-created destination directory would expose an empty target
+    before the payload exists, and a plain rename would replace a directory a
+    competing writer just created. Such a host fails closed instead.
+    """
+    staging = Path(staging)
+    target = Path(target)
+    if os.path.lexists(str(target)):
+        raise MigrateError(
+            "PROMOTABLE_TARGET_EXISTS",
+            "promotable load refuses an existing destination and leaves it untouched",
+        )
+    if not _no_replace_rename(staging, target):
+        raise MigrateError(
+            "PROMOTABLE_PUBLISH_UNSUPPORTED",
+            "this libc/filesystem cannot publish %s atomically without replacing an existing "
+            "destination (needs renamex_np(RENAME_EXCL) or renameat2(RENAME_NOREPLACE))" % target,
+        )
+    return True
+
+
+def _promotable_outbox_row_idle(row):
+    """A restored outbox row is acceptable unless a worker currently owns it.
+
+    `cl_webhook_outbox.state` is `CHECK (state IN ('pending', 'leased',
+    'delivered', 'dead_letter'))`. `delivered` and `dead_letter` rows with
+    attempts are legitimate restored history; an active lease (`leased`, or a
+    non-null `lease_owner`) or a state outside that constraint refuses the load.
+    """
+    values = _outbox_row_tuple(row)
+    if len(values) < 6:
+        return False
+    state = str(values[1])
+    if state not in OUTBOX_ROW_STATES:
+        return False
+    if state == "leased" or values[2] not in (None, ""):
+        return False
+    return True
+
 if __name__ == "__main__":
     sys.exit(main())
 DL930bac7734ba6f6c
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "9afd6675c5e056ce1b927fbf50c63fe895dabd3c869868af4302ca369ba90107"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "7fd2a25d6f2965683b18a4ac03c3cf42be457d35d3ae3c1c8de671c2b671f1f2"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'

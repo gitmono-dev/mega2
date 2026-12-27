@@ -532,6 +532,52 @@ def reject_secrets(node, trail="manifest"):
     return True
 
 
+CUTOVER_BINDING_SECTION = "cutover_binding"
+CUTOVER_BINDING_HISTORY_SECTION = "cutover_binding_history"
+CUTOVER_BINDING_FIELDS = (
+    "grant_tx_id",
+    "issued_at_utc",
+    "expires_at_utc",
+    "receipt_sha256",
+    "promotable_id",
+)
+
+
+def retire_cutover_binding(staged):
+    """Move a persisted binding into `cutover_binding_history` in the same write.
+
+    Shared by `--reprepare` and by the `REVOKED -> clean` exits (`--abandon`,
+    `wipe --confirm-wipe`): a fresh prepare must not inherit the previous
+    challenge's 5-tuple, or the first acceptance of the new grant is judged
+    against a revoked one.
+    """
+    previous = (staged or {}).get(CUTOVER_BINDING_SECTION)
+    if previous:
+        history = list((staged or {}).get(CUTOVER_BINDING_HISTORY_SECTION) or [])
+        history.append(previous)
+        staged[CUTOVER_BINDING_HISTORY_SECTION] = history
+    staged[CUTOVER_BINDING_SECTION] = None
+    return staged
+
+
+def validate_cutover_binding(value, pointer="cutover_binding", *, allow_null=True):
+    """A persisted binding is either explicitly null or a non-empty object.
+
+    The structural check only: an empty object or a non-object is corrupt. Older
+    records carry a smaller shape, so `migrator.stored_cutover_binding()` is the
+    layer that requires the complete five-field tuple before a first acceptance.
+    """
+    if value is None:
+        if allow_null:
+            return None
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must be an object")
+    if not isinstance(value, dict):
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must be an object or null")
+    if not value:
+        raise AuthorityError("MANIFEST_CORRUPT", f"{pointer} must not be an empty object")
+    return value
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "manifest must be an object")
@@ -555,6 +601,13 @@ def validate_manifest(manifest):
     grant = manifest.get("active_grant")
     if grant is not None and not isinstance(grant, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "active_grant must be an object or null")
+    validate_cutover_binding(manifest.get("cutover_binding"))
+    history = manifest.get("cutover_binding_history")
+    if history is not None:
+        if not isinstance(history, list):
+            raise AuthorityError("MANIFEST_CORRUPT", "cutover_binding_history must be a list")
+        for index, entry in enumerate(history):
+            validate_cutover_binding(entry, f"cutover_binding_history[{index}]", allow_null=False)
     pinned = manifest.get("pinned_images", {})
     if not isinstance(pinned, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "pinned_images must be an object")
@@ -6451,6 +6504,7 @@ def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=Non
     staged["source_grant_key_sha256"] = None
     staged["target_exit"] = {"mode": str(mode), "at": at or utc_now()}
     staged[REVOKE_HISTORY_SECTION] = history
+    retire_cutover_binding(staged)
     staged["generation"] = current_generation(on_disk if on_disk else staged)
     sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
     return staged
@@ -6592,6 +6646,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
     staged["active_grant"] = None
     staged[REVOKE_HISTORY_SECTION] = history
     staged[INVALIDATED_RECEIPTS_SECTION] = prior
+    retire_cutover_binding(staged)
     staged["generation"] = current_generation(on_disk if on_disk else staged)
     sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
     return staged

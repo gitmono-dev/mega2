@@ -17827,5 +17827,187 @@ def _reload_cutover_snapshot(manifest_path, snapshot):
             )
     return current
 
+
+
+OUTBOX_ROW_STATES = ("pending", "leased", "delivered", "dead_letter")
+
+
+VERIFY_CLONE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+BINDING_SYNC_PENDING_CODE = "MANIFEST_SYNC_PENDING"
+
+
+def _binding_sync_code(exc):
+    """One directory-sync code for both manifest schemas at the binding boundary.
+
+    `sync_manifest_durable` reports a failed parent sync as
+    `MANIFEST_DIR_SYNC_PENDING` for a current-schema manifest and as
+    `MANIFEST_SYNC_PENDING` for a legacy fixture manifest; a raw `OSError` has no
+    code at all. The binding contract is `MANIFEST_SYNC_PENDING` either way, and
+    the pending marker stays until reconciliation succeeds.
+    """
+    code = str(getattr(exc, "code", "") or "")
+    if code in ("", "MANIFEST_DIR_SYNC_PENDING", "MANIFEST_DIR_SYNC_REQUIRED"):
+        return BINDING_SYNC_PENDING_CODE
+    return code
+
+
+def _load_manifest_or_refuse(manifest_path):
+    """Load the target manifest, mapping manifest corruption to a `MigrateError`."""
+    try:
+        return mf.load_manifest(Path(manifest_path)) or {}
+    except (mf.AuthorityError, mf.ManifestError) as exc:
+        raise MigrateError(getattr(exc, "code", "MANIFEST_CORRUPT"), str(exc)) from exc
+
+
+def stored_cutover_binding(document):
+    """The persisted 5-tuple; only an absent or explicitly null record means unbound."""
+    value = (document or {}).get(CUTOVER_BINDING_SECTION)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise MigrateError("CUTOVER_BINDING_MALFORMED",
+                           "cutover_binding must be an object with the five bound fields or null")
+    missing = [field for field in BINDING_FIELDS
+               if not isinstance(value.get(field), str) or not value.get(field)]
+    if missing:
+        raise MigrateError("CUTOVER_BINDING_MALFORMED",
+                           "cutover_binding is missing %s" % ", ".join(missing))
+    return value
+
+
+def cutover_verify_clone_network(verify_clone_id):
+    """The isolated subnet name is derived from the shared verify_clone_id.
+
+    The id must already be one canonical Compose-safe token, so the name stays
+    `cutover-<id>` and two different ids can never collapse onto one subnet
+    (`verify.a` and `verify-a` no longer both answer `cutover-verify-a`).
+    """
+    raw = str(verify_clone_id or "")
+    clone = raw.strip()
+    if not clone:
+        raise MigrateError("VERIFY_CLONE_ID_REQUIRED", "stage 1 and stage 2 need a verify_clone_id")
+    if clone != raw or not VERIFY_CLONE_ID_RE.fullmatch(clone):
+        raise MigrateError(
+            "VERIFY_CLONE_ID_INVALID",
+            "verify_clone_id %r must match %s" % (verify_clone_id, VERIFY_CLONE_ID_RE.pattern),
+        )
+    return "cutover-%s" % clone
+
+
+def _promotable_paths_overlap(source, target):
+    source_resolved = Path(source).resolve()
+    target_path = Path(target)
+    target_resolved = target_path.resolve() if target_path.exists() or target_path.is_symlink() else (
+        target_path.parent.resolve() / target_path.name
+    )
+    if source_resolved == target_resolved:
+        return True
+    if source_resolved in target_resolved.parents or target_resolved in source_resolved.parents:
+        return True
+    return False
+
+
+def _promotable_outbox_snapshot(pg):
+    """Read the initial outbox sentinel, mapping a missing snapshot to the promotable code."""
+    try:
+        return outbox_sentinel_snapshot(pg)
+    except MigrateError as exc:
+        if exc.code != "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED":
+            raise
+        raise MigrateError("PROMOTABLE_OUTBOX_FORBIDDEN",
+                           "promotable outbox proof returned no snapshot") from exc
+
+
+def _promotable_staging_dir(parent):
+    """Reserve one exclusive staging directory in the target's parent.
+
+    `tempfile.mkdtemp` creates the directory with `0700` in one step and retries
+    an existing name, so no other attempt's tree is ever reused or removed.
+    """
+    try:
+        return Path(tempfile.mkdtemp(prefix=".promotable-stage-", dir=str(parent)))
+    except OSError as exc:
+        raise MigrateError("PROMOTABLE_STAGE_FAILED",
+                           "promotable staging directory was refused: %s" % exc) from exc
+
+
+def _no_replace_rename(source, target):
+    """Atomically publish `source` at an absent `target` without replacing anything.
+
+    Returns True when the rename happened and False when this libc/filesystem has
+    no no-replace rename. An existing destination raises `PROMOTABLE_TARGET_EXISTS`
+    instead of being overwritten — even an empty directory.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    unsupported = {errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL}
+    if sys.platform == "darwin":
+        function = libc.renamex_np
+        function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        code = function(os.fsencode(str(source)), os.fsencode(str(target)), 0x00000004)
+    else:
+        if not hasattr(libc, "renameat2"):
+            return False
+        function = libc.renameat2
+        function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        function.restype = ctypes.c_int
+        code = function(-100, os.fsencode(str(source)), -100, os.fsencode(str(target)), 1)
+    if code == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+        raise MigrateError(
+            "PROMOTABLE_TARGET_EXISTS",
+            "promotable load refuses an existing destination and leaves it untouched",
+        )
+    if error in unsupported:
+        return False
+    raise OSError(error, "promotable publication failed", str(source), str(target))
+
+
+def _publish_promotable_tree(staging, target):
+    """Publish the staged tree atomically, or refuse when that cannot be guaranteed.
+
+    There is no portable fallback that keeps both atomic visibility and
+    ownership: a pre-created destination directory would expose an empty target
+    before the payload exists, and a plain rename would replace a directory a
+    competing writer just created. Such a host fails closed instead.
+    """
+    staging = Path(staging)
+    target = Path(target)
+    if os.path.lexists(str(target)):
+        raise MigrateError(
+            "PROMOTABLE_TARGET_EXISTS",
+            "promotable load refuses an existing destination and leaves it untouched",
+        )
+    if not _no_replace_rename(staging, target):
+        raise MigrateError(
+            "PROMOTABLE_PUBLISH_UNSUPPORTED",
+            "this libc/filesystem cannot publish %s atomically without replacing an existing "
+            "destination (needs renamex_np(RENAME_EXCL) or renameat2(RENAME_NOREPLACE))" % target,
+        )
+    return True
+
+
+def _promotable_outbox_row_idle(row):
+    """A restored outbox row is acceptable unless a worker currently owns it.
+
+    `cl_webhook_outbox.state` is `CHECK (state IN ('pending', 'leased',
+    'delivered', 'dead_letter'))`. `delivered` and `dead_letter` rows with
+    attempts are legitimate restored history; an active lease (`leased`, or a
+    non-null `lease_owner`) or a state outside that constraint refuses the load.
+    """
+    values = _outbox_row_tuple(row)
+    if len(values) < 6:
+        return False
+    state = str(values[1])
+    if state not in OUTBOX_ROW_STATES:
+        return False
+    if state == "leased" or values[2] not in (None, ""):
+        return False
+    return True
+
 if __name__ == "__main__":
     sys.exit(main())
