@@ -1,6 +1,10 @@
 """Export checks. Each database's schema, lock, and RLS check runs in one read-only transaction."""
 import json
+import os
+import re
 import subprocess
+import tempfile
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from . import secrets_mgr as sm
 
@@ -767,3 +771,625 @@ def precheck(values, mode, read, *, dump_args=(), absent_dbs=(), expected_acls=N
         raise
     except (json.JSONDecodeError, OSError, subprocess.SubprocessError, UnicodeError, RuntimeError):
         raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
+
+
+class PgPrecheckError(sm.Refusal):
+    """DL-107 refusal. Subclasses the shared Refusal so precheck() callers catch it."""
+
+    def __init__(self, code, message=""):
+        super().__init__(code, message or code)
+        self.message = message or code
+
+
+_COMPOSE_RE = re.compile(
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-desktop(?:\.\d+)*)?$"
+)
+_ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.$-]*$")
+_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PG_QUERY_KEYS = frozenset({
+    "sslmode", "application_name", "connect_timeout", "channel_binding",
+})
+_SSLMODES = frozenset({
+    "disable", "allow", "prefer", "require", "verify-ca", "verify-full",
+})
+_OVERRIDE_BASE = """services:
+  probe:
+    image: busybox
+    env_file: [/dev/null]
+    environment: {BAD: bad}
+    pull_policy: always
+"""
+_OVERRIDE_FILE = """services:
+  probe:
+    env_file: !override []
+    environment: !override {}
+    pull_policy: never
+"""
+
+
+def compose_version_ok(version, minimum=(2, 24, 4)):
+    """Accept a final MAJOR.MINOR.PATCH, optional v prefix, and -desktop builds."""
+    text = str(version or "").strip().split()
+    if not text:
+        return False
+    match = _COMPOSE_RE.fullmatch(text[0])
+    if not match:
+        return False
+    parsed = tuple(int(match.group(name)) for name in ("major", "minor", "patch"))
+    return parsed >= tuple(minimum)
+
+
+def require_compose(version):
+    if not compose_version_ok(version):
+        raise PgPrecheckError(
+            "COMPOSE_OVERRIDE_UNSUPPORTED",
+            "Docker Compose %s does not support !override (need >= 2.24.4)" % version,
+        )
+    return True
+
+
+def parse_pg_url(url):
+    """Return role/database/host for a usable PostgreSQL URL, else None."""
+    if not isinstance(url, str) or not url or any(char.isspace() for char in url):
+        return None
+    try:
+        uri = urlsplit(url)
+        port = uri.port
+    except ValueError:
+        return None
+    if uri.scheme not in ("postgresql", "postgres") or uri.fragment:
+        return None
+    role = unquote(uri.username or "")
+    if not uri.hostname or not role or not _ROLE_RE.fullmatch(role):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if not uri.path.startswith("/") or uri.path in ("/", ""):
+        return None
+    database = unquote(uri.path[1:])
+    if not database or "/" in database or not _ROLE_RE.fullmatch(database):
+        return None
+    if uri.query:
+        try:
+            pairs = parse_qsl(uri.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return None
+        seen = set()
+        for key, value in pairs:
+            if key in seen or key not in _PG_QUERY_KEYS or not value:
+                return None
+            seen.add(key)
+        sslmode = dict(pairs).get("sslmode")
+        if sslmode is not None and sslmode not in _SSLMODES:
+            return None
+    return {
+        "role": role,
+        "database": database,
+        "host": uri.hostname,
+        "port": port or 5432,
+        "url": url,
+    }
+
+
+def require_admin_urls(by_shape, export_urls=None):
+    """Every deployment shape must carry a usable external admin URL."""
+    required = ("storage-only", "megaui")
+    missing = [shape for shape in required if parse_pg_url((by_shape or {}).get(shape)) is None]
+    if missing:
+        raise PgPrecheckError(
+            "EXTERNAL_ADMIN_URL_INCOMPLETE",
+            "external_admin_url missing for %s" % ",".join(missing),
+        )
+    for shape, url in (export_urls or {}).items():
+        if url and parse_pg_url(url) is None:
+            raise PgPrecheckError(
+                "EXTERNAL_EXPORT_URL_INVALID",
+                "external_export_url invalid for %s" % shape,
+            )
+    return True
+
+
+def managed_databases(spec):
+    """Reconcile the managed set with the active mode and any retained inventory."""
+    mode = spec.get("mode") or "megaui"
+    required = ["mega"] if mode == "storage-only" else ["mega", "megaui"]
+    listed = list(spec.get("managed_dbs") or [])
+    if not listed or any(not isinstance(db, str) or not db for db in listed):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
+    missing = [db for db in required if db not in listed]
+    if missing:
+        raise PgPrecheckError(
+            "UPDATE_PRECHECK_FAILED",
+            "managed database set omits %s" % ",".join(missing),
+        )
+    for inventory in (spec.get("tables") or {}, spec.get("sequences") or {}):
+        extra = [db for db in inventory if db not in listed]
+        if extra:
+            raise PgPrecheckError(
+                "UPDATE_PRECHECK_FAILED",
+                "inventory names unmanaged database %s" % ",".join(sorted(extra)),
+            )
+    return listed
+
+
+def _docker_run(docker, *args):
+    if docker is None or not hasattr(docker, "run"):
+        raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "docker client is required")
+    try:
+        return docker.run(*args)
+    except TypeError:
+        return docker.run(list(args))
+
+
+def _inspect_payload(out):
+    try:
+        payload = json.loads(out)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if isinstance(payload, list):
+        payload = payload[0] if len(payload) == 1 else None
+    return payload if isinstance(payload, dict) else None
+
+
+def require_old_images(docker, services, project="mega2"):
+    """Every current controlled service has a readable live image id."""
+    listed = []
+    names = set()
+    for service in services or []:
+        if not isinstance(service, dict):
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "service inventory entry is not an object")
+        if service.get("existed", True) is False:
+            continue
+        listed.append(service)
+        if service.get("name"):
+            names.add(service["name"])
+    rc, out, err = _docker_run(
+        docker,
+        "ps", "-a", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project"}}',
+    )
+    if rc != 0:
+        raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "cannot list current containers (%s)" % (err or out))
+    live_names = []
+    labeled = False
+    for line in str(out or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if "\t" in text:
+            labeled = True
+            name, _, project_label = text.partition("\t")
+            name = name.strip()
+            project_label = project_label.strip()
+            if not name:
+                continue
+            if project_label and project_label != project and name not in names:
+                continue
+            live_names.append(name)
+        else:
+            live_names.append(text)
+    if not listed or not live_names:
+        raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "current controlled services are not readable")
+    for name in live_names:
+        if name in names:
+            continue
+        if str(name).startswith("mega2-auth-") or str(name).startswith("mega2-lock-"):
+            continue
+        if labeled:
+            raise PgPrecheckError(
+                "OLD_IMAGE_UNREADABLE",
+                "controlled service %s is missing from the inventory" % name,
+            )
+        raise PgPrecheckError(
+            "OLD_IMAGE_UNREADABLE",
+            "controlled service %s is missing from the inventory" % name,
+        )
+    found = {}
+    for service in listed:
+        name = service.get("name")
+        image_id = service.get("old_image_id")
+        if not isinstance(name, str) or not name:
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "service name is missing")
+        if not isinstance(image_id, str) or not _IMAGE_ID_RE.fullmatch(image_id):
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "missing old_image_id for %s" % name)
+        if name not in live_names:
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "container %s is not running or present" % name)
+        rc, inspected, err = _docker_run(docker, "inspect", name)
+        payload = _inspect_payload(inspected) if rc == 0 else None
+        live_id = None
+        if isinstance(payload, dict):
+            live_id = payload.get("Image") or payload.get("image_id")
+        if not isinstance(live_id, str) or not live_id:
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "live image id for %s is unreadable" % name)
+        if live_id != image_id:
+            raise PgPrecheckError(
+                "OLD_IMAGE_UNREADABLE",
+                "container %s still references %s, not old_image_id %s" % (name, live_id, image_id),
+            )
+        rc, image_out, err = _docker_run(docker, "image", "inspect", image_id)
+        image_payload = _inspect_payload(image_out) if rc == 0 else None
+        inspected_id = image_payload.get("Id") if isinstance(image_payload, dict) else None
+        if inspected_id != image_id:
+            raise PgPrecheckError("OLD_IMAGE_UNREADABLE", "inspect Id for %s is not %s" % (name, image_id))
+        found[name] = image_id
+    return found
+
+
+def probe_compose(docker):
+    """Read the installed Compose version and render a real !override model."""
+    rc, out, err = _docker_run(docker, "compose", "version", "--short")
+    version = str(out or "").strip().splitlines()
+    if rc != 0 or not version:
+        raise PgPrecheckError(
+            "COMPOSE_OVERRIDE_UNSUPPORTED",
+            "Docker Compose version evidence is unavailable",
+        )
+    require_compose(version[0])
+    directory = tempfile.mkdtemp(prefix="dl107-override-")
+    try:
+        os.chmod(directory, 0o700)
+        base = os.path.join(directory, "base.yml")
+        override = os.path.join(directory, "override.yml")
+        with open(base, "w", encoding="utf-8") as handle:
+            handle.write(_OVERRIDE_BASE)
+        with open(override, "w", encoding="utf-8") as handle:
+            handle.write(_OVERRIDE_FILE)
+        rc_cfg, out_cfg, err_cfg = _docker_run(
+            docker,
+            "compose", "-p", "dl107probe", "-f", base, "-f", override,
+            "config", "--format", "json",
+        )
+    finally:
+        for name in ("base.yml", "override.yml"):
+            try:
+                os.remove(os.path.join(directory, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+    if rc_cfg != 0:
+        raise PgPrecheckError(
+            "COMPOSE_OVERRIDE_UNSUPPORTED",
+            "Docker Compose !override render failed",
+        )
+    try:
+        rendered = json.loads(out_cfg)["services"]["probe"]
+    except (TypeError, ValueError, KeyError):
+        raise PgPrecheckError(
+            "COMPOSE_OVERRIDE_UNSUPPORTED",
+            "Docker Compose !override render was not confirmed",
+        )
+    if rendered.get("pull_policy") != "never" or rendered.get("env_file") or rendered.get("environment"):
+        raise PgPrecheckError(
+            "COMPOSE_OVERRIDE_UNSUPPORTED",
+            "Docker Compose !override render did not replace the base service",
+        )
+    return version[0]
+
+
+def _quote_ident(name):
+    if not isinstance(name, str) or not _ROLE_RE.fullmatch(name):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "unsafe SQL identifier")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _use(pg, db, role):
+    if hasattr(pg, "use"):
+        pg.use(db, role)
+    else:
+        pg.current_db = db
+        pg.query_database = db
+        if role:
+            pg.current_role = role
+
+
+def _selected_db(pg):
+    return getattr(pg, "query_database", None) or getattr(pg, "current_db", None)
+
+
+def _query(pg, sql, params=None):
+    try:
+        database = _selected_db(pg)
+        query_in = getattr(pg, "query_in", None)
+        if database and callable(query_in):
+            rows = query_in(database, sql, params or [])
+        else:
+            rows = pg.query(sql, params or [])
+    except PgPrecheckError:
+        raise
+    except Exception as exc:
+        raise PgPrecheckError("BACKUP_CONSISTENCY_UNPROVABLE", str(exc)) from exc
+    if rows is None or not isinstance(rows, (list, tuple)):
+        raise PgPrecheckError("BACKUP_CONSISTENCY_UNPROVABLE", "catalog query returned no usable rows")
+    return list(rows)
+
+
+def _execute(pg, sql, params=None):
+    try:
+        database = _selected_db(pg)
+        execute_in = getattr(pg, "execute_in", None)
+        if database and callable(execute_in):
+            execute_in(database, sql, params or [])
+            return
+        execute = getattr(pg, "execute", None)
+        if callable(execute):
+            execute(sql, params or [])
+            return
+        pg.query(sql, params or [])
+    except PgPrecheckError:
+        raise
+    except Exception as exc:
+        raise PgPrecheckError("BACKUP_CONSISTENCY_UNPROVABLE", str(exc)) from exc
+
+
+def _snapshot(rows):
+    if not isinstance(rows, list):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table catalog evidence is missing")
+    snapshot = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table catalog row is malformed")
+        schema = row.get("schema")
+        name = row.get("name")
+        kind = row.get("kind")
+        oid = row.get("oid")
+        if isinstance(oid, str) and oid.isdigit():
+            oid = int(oid)
+        if (
+            not isinstance(schema, str) or not isinstance(name, str)
+            or kind not in ELIGIBLE_KINDS
+            or not isinstance(oid, int) or isinstance(oid, bool)
+        ):
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table catalog row is malformed")
+        ident = (schema, name, oid, kind)
+        if ident in seen:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table catalog identity is duplicated")
+        seen.add(ident)
+        snapshot.append(ident)
+    return snapshot
+
+
+def _caller_idents(expected):
+    found = set()
+    for item in expected or []:
+        if isinstance(item, str):
+            found.add(("public", item))
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            found.add((item.get("schema") or "public", item["name"]))
+        else:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table inventory entry is malformed")
+    return found
+
+
+def read_all_tables(pg, tables_by_db, managed_dbs=None, role=None):
+    """Catalog-backed ACCESS SHARE read inside a rolled-back read-only transaction."""
+    tables_by_db = dict(tables_by_db or {})
+    databases = list(managed_dbs) if managed_dbs is not None else list(tables_by_db)
+    if not databases:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
+    role = role or getattr(pg, "current_role", None)
+    reads = 0
+    for db in databases:
+        _use(pg, db, role)
+        began = False
+        try:
+            _query(pg, "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", [])
+            began = True
+            _execute(pg, "SET LOCAL lock_timeout = '2s'", [])
+            before = _snapshot(_query(pg, TABLES, []))
+            expected = tables_by_db.get(db)
+            if expected:
+                catalog_names = {(schema, name) for schema, name, _oid, _kind in before}
+                if _caller_idents(expected) != catalog_names:
+                    raise PgPrecheckError(
+                        "UPDATE_PRECHECK_FAILED",
+                        "table catalog for %s does not cover the inventory" % db,
+                    )
+            for schema, name, _oid, kind in before:
+                ident = "%s.%s" % (_quote_ident(schema), _quote_ident(name))
+                if kind in ("r", "p"):
+                    _execute(pg, "LOCK TABLE %s IN ACCESS SHARE MODE NOWAIT" % ident, [])
+                _query(pg, "SELECT 1 FROM %s" % ident, [])
+                reads += 1
+            after = _snapshot(_query(pg, TABLES, []))
+            if after != before:
+                raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "table catalog for %s changed during the read" % db)
+        finally:
+            if began:
+                try:
+                    _query(pg, "ROLLBACK", [])
+                except PgPrecheckError:
+                    pass
+    return reads
+
+
+def require_sequences(pg, sequences, managed_dbs=None, role=None):
+    """Catalog sequences must grant USAGE and SELECT. Missing counts sum to 0."""
+    sequences = dict(sequences or {})
+    databases = list(managed_dbs) if managed_dbs is not None else list(sequences)
+    if not databases:
+        raise PgPrecheckError("SEQUENCE_PRIVILEGE_MISSING", "managed database set is incomplete")
+    role = role or getattr(pg, "current_role", None) or "mega_admin"
+    missing_usage = 0
+    missing_select = 0
+    for db in databases:
+        _use(pg, db, role)
+        rows = _query(pg, SEQUENCES, [])
+        catalog = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not isinstance(row.get("schema"), str):
+                raise PgPrecheckError("SEQUENCE_PRIVILEGE_MISSING", "sequence catalog for %s is malformed" % db)
+            catalog.append(row)
+        expected = sequences.get(db)
+        if expected:
+            catalog_names = {(row["schema"], row["name"]) for row in catalog}
+            wanted = set()
+            for item in expected:
+                if isinstance(item, str):
+                    wanted.add(("public", item))
+                elif isinstance(item, dict):
+                    wanted.add((item.get("schema") or "public", item.get("name")))
+                else:
+                    raise PgPrecheckError("SEQUENCE_PRIVILEGE_MISSING", "sequence inventory entry is malformed")
+            if wanted != catalog_names:
+                raise PgPrecheckError(
+                    "SEQUENCE_PRIVILEGE_MISSING",
+                    "sequence catalog for %s does not cover the inventory" % db,
+                )
+        for row in catalog:
+            ident = "%s.%s" % (_quote_ident(row["schema"]), _quote_ident(row["name"]))
+            for privilege in ("USAGE", "SELECT"):
+                granted_rows = _query(
+                    pg,
+                    "SELECT has_sequence_privilege(%s, %s::regclass, %s)",
+                    [role, ident, privilege],
+                )
+                granted = bool(granted_rows and granted_rows[0] and (
+                    granted_rows[0][0] is True if not isinstance(granted_rows[0], dict)
+                    else granted_rows[0].get("has_sequence_privilege") is True
+                    or list(granted_rows[0].values())[0] is True
+                ))
+                if row.get("usage" if privilege == "USAGE" else "selectable") is not True:
+                    granted = False
+                if not granted and privilege == "USAGE":
+                    missing_usage += 1
+                if not granted and privilege == "SELECT":
+                    missing_select += 1
+    if missing_usage + missing_select != 0:
+        raise PgPrecheckError(
+            "SEQUENCE_PRIVILEGE_MISSING",
+            "missing USAGE count %s plus missing SELECT count %s" % (missing_usage, missing_select),
+        )
+    return True
+
+
+def require_create(pg, databases, business_dsn=None, schemas=None, spec=None):
+    """CREATE is has_schema_privilege for the business role of each managed database."""
+    parsed = parse_pg_url(business_dsn) if business_dsn else None
+    if parsed is None:
+        raise PgPrecheckError("CREATE_PRIVILEGE_MISSING", "business DSN is absent or not usable")
+    schemas = list(schemas or ["public"])
+    roles = {}
+    if isinstance(spec, dict):
+        roles = dict(spec.get("business_roles") or {})
+    for db in databases:
+        role = roles.get(db) or parsed["role"]
+        _use(pg, db, role)
+        for schema in schemas:
+            rows = _query(
+                pg,
+                "SELECT has_schema_privilege(%s, %s, 'CREATE')",
+                [role, schema],
+            )
+            value = None
+            if rows and rows[0] is not None:
+                value = rows[0].get("create_priv") if isinstance(rows[0], dict) else rows[0][0]
+            if value is not True:
+                raise PgPrecheckError(
+                    "CREATE_PRIVILEGE_MISSING",
+                    "business role lacks CREATE on %s.%s" % (db, schema),
+                )
+    return True
+
+
+def _rls_visible(row):
+    if not isinstance(row, dict):
+        return False
+    if row.get("selectable") is not True:
+        return False
+    if row.get("rls") is True and row.get("bypass") is not True and not (
+        row.get("owner") is True and row.get("force") is False
+    ):
+        return False
+    return isinstance(row.get("schema"), str) and isinstance(row.get("name"), str)
+
+
+def require_rls(pg, databases, role=None):
+    """Two catalog reads must agree and each eligible relation must be fully visible."""
+    role = role or getattr(pg, "current_role", None)
+    for db in databases:
+        _use(pg, db, role)
+        first = _query(pg, TABLES, [])
+        second = _query(pg, TABLES, [])
+        if _snapshot(first) != _snapshot(second):
+            raise PgPrecheckError("RLS_READ_MISMATCH", "RLS read changed for %s" % db)
+        for row in first:
+            if not _rls_visible(row):
+                raise PgPrecheckError(
+                    "RLS_READ_MISMATCH",
+                    "RLS read for %s is not fully visible" % db,
+                )
+    return True
+
+
+def prepared_count(pg, databases):
+    if not isinstance(databases, (list, tuple)) or not databases:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
+    rows = _query(
+        pg,
+        "SELECT count(*)::int FROM pg_prepared_xacts WHERE database = ANY(%s)",
+        [list(databases)],
+    )
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "prepared transaction count is missing or ambiguous")
+    row = rows[0]
+    if isinstance(row, dict):
+        value = next(iter(row.values()), None) if len(row) == 1 else None
+    elif isinstance(row, (list, tuple)) and len(row) == 1:
+        value = row[0]
+    else:
+        value = None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "prepared transaction count is missing or ambiguous")
+    return value
+
+
+def require_no_prepared(pg, databases):
+    count = prepared_count(pg, databases)
+    if count != 0:
+        raise PgPrecheckError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "pg_prepared_xacts count is %s" % count,
+        )
+    return 0
+
+
+def prove_connected_identities(pg, spec):
+    """Admin, exporter and business DSNs must each answer as the configured role."""
+    mode = spec.get("mode") or "megaui"
+    urls = spec.get("external_admin_urls") or {}
+    admin = parse_pg_url(urls.get(mode) or "")
+    if admin is None:
+        raise PgPrecheckError("EXTERNAL_ADMIN_URL_INCOMPLETE", "effective external_admin_url is not usable")
+    export_urls = spec.get("external_export_urls") or {}
+    export = parse_pg_url(export_urls.get(mode)) if export_urls.get(mode) else admin
+    if export is None:
+        raise PgPrecheckError("EXTERNAL_EXPORT_URL_INVALID", "effective external_export_url is not usable")
+    if (export["host"], export["port"]) != (admin["host"], admin["port"]):
+        raise PgPrecheckError("EXTERNAL_EXPORT_URL_INVALID", "export URL is not on the admin cluster")
+    business = parse_pg_url(spec.get("business_dsn"))
+    if business is None:
+        raise PgPrecheckError("CREATE_PRIVILEGE_MISSING", "business DSN is absent or not usable")
+    for parsed, database in (
+        (admin, admin["database"]),
+        (export, export["database"]),
+        (business, business["database"]),
+    ):
+        _use(pg, database, parsed["role"])
+        rows = _query(pg, "SELECT current_user, current_database()", [])
+        if not rows or len(rows) != 1:
+            raise PgPrecheckError(
+                "EXTERNAL_ADMIN_URL_INCOMPLETE",
+                "connected identity does not match the configured DSN",
+            )
+        row = rows[0]
+        observed = [row.get("role"), row.get("db")] if isinstance(row, dict) else list(row)
+        if observed != [parsed["role"], database]:
+            raise PgPrecheckError(
+                "EXTERNAL_ADMIN_URL_INCOMPLETE",
+                "connected identity does not match the configured DSN",
+            )
+    return {"admin": admin["role"], "export": export["role"], "business": business["role"]}
+

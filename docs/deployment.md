@@ -3543,3 +3543,93 @@ shared, and schema `CREATE`. A dry run leaves the manifest bytes unchanged
 and takes no write lock. Canonical `(4)`–`(5)` and Stage A remain DL-90. The
 non-check `update` command stays closed with `UPDATE_NOT_YET_ENABLED`.
 `update --check` continues to print the DL-32 read-only report.
+
+#### Compose, old images, and external PostgreSQL precheck (DL-107)
+
+These proofs run inside `precheck_foundations` after the DL-21 and DL-137
+read-only checks, before adoption and before any `REVOKE CONNECT`, including
+on a dry run. A refusal leaves the manifest bytes unchanged, commits nothing,
+and issues no revoke. The DL-21 skip-pre-backup, migrator, lock, and
+authority proofs, and the DL-137 `CREATEROLE` proof, stay in force. The
+non-check `update` command stays closed with `UPDATE_NOT_YET_ENABLED` until
+`DL-77`.
+
+`update` Precheck reads the installed Docker Compose version with
+`docker compose version --short`. The version must be a final `>= 2.24.4`
+(`v2.24.4` and `2.24.4-desktop.N` count). A prerelease such as `2.24.4-rc.1`
+or garbage such as `3garbage` refuses with `COMPOSE_OVERRIDE_UNSUPPORTED`.
+The value stored on the spec is not the probe. Capability is then proven by
+rendering a two-file model whose override replaces `env_file`, `environment`,
+and `pull_policy` with the YAML `!override` tag. Help text is not evidence.
+The rendered service must show `pull_policy=never` and empty environment
+fields. A failed or unreplaced render refuses with
+`COMPOSE_OVERRIDE_UNSUPPORTED`.
+
+Every current controlled service needs a full `old_image_id`
+(`sha256:` + 64 hex). The precheck lists live containers through
+`docker ps`, reads the live image id from `docker inspect`, and then
+requires `docker image inspect` `Id` to equal that `old_image_id`. A missing
+live image id refuses even when the local image object still exists. An
+empty inventory, a missing container, a mismatched live image, or a live
+service omitted from the inventory refuses with `OLD_IMAGE_UNREADABLE`.
+`existed: false` is not a current service. Authority and lock containers
+named `mega2-auth-*` and `mega2-lock-*` are not application services.
+
+`external_admin_url` must be a usable `postgresql://` or `postgres://` URL
+for both `storage-only` and `megaui`. Role and database are percent-decoded.
+Hyphenated roles and `channel_binding` are accepted. A bad port or a missing
+shape refuses with `EXTERNAL_ADMIN_URL_INCOMPLETE`. Optional
+`external_export_url` defaults to the admin URL for that mode and must sit
+on the same host and port as the admin URL. A present but unusable exporter,
+or an exporter on another cluster, refuses with `EXTERNAL_EXPORT_URL_INVALID`.
+Admin, exporter, and business identities are proven separately: the connected
+`current_user` and `current_database()` must match the URL that was selected.
+Table, sequence, and RLS reads then run as the exporter role.
+
+The managed database set is reconciled with the active mode. `megaui`
+requires `mega` and `megaui`. An inventory that names an unmanaged database
+refuses with `UPDATE_PRECHECK_FAILED`.
+
+Before any revoke, each managed database runs in its own
+`BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` transaction that ends in
+`ROLLBACK`, including when a later statement fails. The catalog, not the
+caller's list alone, names the relations, and each snapshot keeps schema,
+OID, and kind. Each table or partitioned table is locked with
+`LOCK TABLE "schema"."name" IN ACCESS SHARE MODE NOWAIT` under
+`lock_timeout='2s'`, then read. A materialized view is selected and is not
+locked. Two relations that share a name in different schemas are distinct.
+The catalog is read again after the locks; a changed snapshot refuses with
+`UPDATE_PRECHECK_FAILED`. An empty caller map still reads the catalog. Missing
+or malformed catalog evidence refuses; a catalog that itself proves the
+database empty is a verified empty read.
+
+Sequences come from the `SEQUENCES` catalog for each managed database, not
+only from the caller list. Each sequence is checked with
+`has_sequence_privilege(role, sequence, 'USAGE'|'SELECT')` as the exporter.
+The count of missing `USAGE` plus the count of missing `SELECT` must be 0.
+Any gap refuses with `SEQUENCE_PRIVILEGE_MISSING` and states both counts.
+
+Before anything is written, the business DSN role must have
+`has_schema_privilege(role, 'public', 'CREATE')` on each managed database.
+A per-database `business_roles` override is honored when present.
+Database-level `CREATE` on the admin session does not satisfy this. A missing
+or unusable business DSN, or a role that lacks schema `CREATE`, refuses with
+`CREATE_PRIVILEGE_MISSING`.
+
+RLS uses two catalog reads of every eligible relation as the exporter. The
+two snapshots must be identical, and each row must be fully visible. A
+disagreement or an invisible RLS row refuses with `RLS_READ_MISMATCH`.
+
+`pg_prepared_xacts` is
+`SELECT count(*)::int FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`.
+The managed list must be the reconciled set, and the result must be exactly
+one integer row whose value is 0. A positive count refuses with
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT`. A missing, empty, or ambiguous row
+refuses with `UPDATE_PRECHECK_FAILED` and is not treated as zero.
+
+Other refusal codes from this card: `OLD_IMAGE_UNREADABLE`,
+`COMPOSE_OVERRIDE_UNSUPPORTED`, `EXTERNAL_ADMIN_URL_INCOMPLETE`,
+`EXTERNAL_EXPORT_URL_INVALID`, `SEQUENCE_PRIVILEGE_MISSING`,
+`CREATE_PRIVILEGE_MISSING`, `RLS_READ_MISMATCH`,
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT`, `UPDATE_PRECHECK_FAILED`.
+`update` itself remains `UPDATE_NOT_YET_ENABLED`.

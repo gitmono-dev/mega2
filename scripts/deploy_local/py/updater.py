@@ -2890,5 +2890,74 @@ def prove_createrole(pg, role):
         raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks CREATEROLE")
     return True
 
+
+
+def _pgmod():
+    from deploy_local.py import pg_precheck as pre
+    return pre
+
+
+def _wrap_pg(fn, *args, **kwargs):
+    from deploy_local.py.pg_precheck import PgPrecheckError
+    try:
+        return fn(*args, **kwargs)
+    except PgPrecheckError as exc:
+        raise UpdateError(exc.code, exc.message) from exc
+
+
+def precheck_runtime(spec, docker, pg):
+    """DL-107 proofs. Callers must run this before adoption and before any revoke."""
+    if docker is None or pg is None:
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "runtime precheck requires docker and postgresql")
+    pre = _pgmod()
+    if getattr(pg, "revokes", None):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACCESS SHARE cannot follow REVOKE CONNECT")
+    databases = _wrap_pg(pre.managed_databases, spec)
+    images = _wrap_pg(pre.require_old_images, docker, spec.get("services") or [], spec.get("project") or "mega2")
+    version = _wrap_pg(pre.probe_compose, docker)
+    _wrap_pg(pre.require_compose, version)
+    _wrap_pg(
+        pre.require_admin_urls,
+        spec.get("external_admin_urls"),
+        export_urls=spec.get("external_export_urls"),
+    )
+    identities = _wrap_pg(pre.prove_connected_identities, pg, spec)
+    if not spec.get("business_dsn"):
+        raise UpdateError("CREATE_PRIVILEGE_MISSING", "business DSN is absent")
+    reads = _wrap_pg(
+        pre.read_all_tables,
+        pg,
+        spec.get("tables") or {},
+        managed_dbs=databases,
+        role=identities["export"],
+    )
+    _wrap_pg(
+        pre.require_sequences,
+        pg,
+        spec.get("sequences") or {},
+        managed_dbs=databases,
+        role=identities["export"],
+    )
+    _wrap_pg(pre.require_create, pg, databases, spec.get("business_dsn"), spec=spec)
+    _wrap_pg(pre.require_rls, pg, databases, role=identities["export"])
+    _wrap_pg(pre.require_no_prepared, pg, databases)
+    _assert_reads_before_revoke(pg)
+    if getattr(pg, "revokes", None):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "read-only precheck issued REVOKE CONNECT")
+    return {"images": images, "table_reads": reads, "compose_version": version}
+
+
+def _assert_reads_before_revoke(pg):
+    revoke_at = None
+    read_at = []
+    for index, item in enumerate(getattr(pg, "queries", []) or []):
+        sql = item[0] if item else ""
+        if "REVOKE CONNECT" in sql and revoke_at is None:
+            revoke_at = index
+        if "ACCESS SHARE" in sql or "has_sequence_privilege" in sql or "has_schema_privilege" in sql:
+            read_at.append(index)
+    if revoke_at is not None and any(index > revoke_at for index in read_at):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "a managed read ran after REVOKE CONNECT")
+
 if __name__ == "__main__":
     raise SystemExit(main())

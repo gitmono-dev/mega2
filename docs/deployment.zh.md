@@ -2817,3 +2817,72 @@ Stage A 矩阵属于 DL-90。非检查形态的 `update` CLI 仍以 `UPDATE_NOT_
 
 在只读写权检查与非超户证明之后，更新预检为已解析的当前管理身份查询
 `pg_catalog.pg_roles.rolcreaterole`，而不是沿用过期的 `control_role` 标签。连接身份必须已经与该管理身份一致。`external_admin_urls` 为空时，在接受任何能力位之前以 `UPDATE_PRECHECK_FAILED` 拒行。该值必须是布尔 `true`。适配器缺失、权限错误、空行或畸形行、字符串 `'f'` 或拒绝位，都在演练成功与纳管之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。同一证明会在 `root/.lock` 与 Docker 权威锁内再执行一次。同一套 Canonical `(1)`–`(3)` 顺序仍然适用：迁库 URL 无循环检验、`$managed_roles ∩ $control_and_migrator_roles == ∅`、控制/迁库角色直接显式 `CONNECT`、`pg_signal_backend`、`pg_auth_members` 加上 SQL 与活跃会话证明库 `B` 非共享，以及 schema `CREATE`。演练不改变清单字节、不取写锁。Canonical `(4)`–`(5)` 与 Stage A 仍属 DL-90。非检查形态的 `update` 仍以 `UPDATE_NOT_YET_ENABLED` 关闭。`update --check` 继续打印 DL-32 只读报告。
+
+#### Compose、旧镜像与外置 PostgreSQL 预检（DL-107）
+
+这些证明在 `precheck_foundations` 里、DL-21 与 DL-137 只读检查之后、纳管之前、任何
+`REVOKE CONNECT` 之前执行，演练同样执行。拒行时清单字节不变、不提交、不回收连接。
+DL-21 的跳过预备份、迁库、锁与写权证明，以及 DL-137 的 `CREATEROLE` 证明，全部保留。
+非检查形态的 `update` 在 `DL-77` 之前仍以 `UPDATE_NOT_YET_ENABLED` 关闭。
+
+`update` Precheck 用 `docker compose version --short` 读取已安装的 Docker Compose
+版本。版本必须是最终版 `>= 2.24.4`（`v2.24.4` 与 `2.24.4-desktop.N` 算通过）。
+`2.24.4-rc.1` 这类预发布、`3garbage` 这类非法文本，都以
+`COMPOSE_OVERRIDE_UNSUPPORTED` 拒行。规格里自带的版本字符串不是这次探测。能力随后
+通过渲染一份两文件模型来证明：覆盖文件用 YAML `!override` 标签替换 `env_file`、
+`environment` 与 `pull_policy`。帮助文本不是证据。渲染结果必须显示
+`pull_policy=never` 且环境字段为空。渲染失败或未被替换时以
+`COMPOSE_OVERRIDE_UNSUPPORTED` 拒行。
+
+每个当前受控服务都需要完整的 `old_image_id`（`sha256:` 加 64 位十六进制）。预检通过
+`docker ps` 列出实时容器，从 `docker inspect` 读取实时镜像 id，再要求
+`docker image inspect` 的 `Id` 等于该 `old_image_id`。实时镜像 id 缺失时，即使本地
+仍有该镜像对象也拒行。清单为空、容器缺失、实时镜像不一致，或实时服务未列入清单，
+都以 `OLD_IMAGE_UNREADABLE` 拒行。`existed: false` 不是当前服务。名为
+`mega2-auth-*` 与 `mega2-lock-*` 的权威/锁容器不是应用服务。
+
+`storage-only` 与 `megaui` 的 `external_admin_url` 都必须是可用的
+`postgresql://` 或 `postgres://`。角色与库名会做百分号解码。带连字符的角色名和
+`channel_binding` 可以接受。非法端口或缺少某一形态时以
+`EXTERNAL_ADMIN_URL_INCOMPLETE` 拒行。可选的 `external_export_url` 默认等于该形态
+的管理 URL，并且必须与管理 URL 位于同一主机和端口。给出了但不可用，或位于另一集群，
+以 `EXTERNAL_EXPORT_URL_INVALID` 拒行。管理、导出与业务身份分别证明：连接上的
+`current_user` 与 `current_database()` 必须等于被选中的 URL。随后的全表、序列与
+RLS 读取以导出角色执行。
+
+受管库集合与当前模式核对。`megaui` 要求同时包含 `mega` 与 `megaui`。清单若点名
+非受管库，以 `UPDATE_PRECHECK_FAILED` 拒行。
+
+任何回收之前，每个受管库各自执行
+`BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`，并以 `ROLLBACK` 结束，后续语句
+失败时同样回滚。关系名来自目录，而不是只信调用方的列表；每次快照保留 schema、OID
+与 kind。每张表或分区表在 `lock_timeout='2s'` 下执行
+`LOCK TABLE "schema"."name" IN ACCESS SHARE MODE NOWAIT`，然后再读。物化视图只做
+选择，不加锁。不同 schema 下的同名关系视为不同对象。加锁后再读一次目录，快照变化
+以 `UPDATE_PRECHECK_FAILED` 拒行。调用方给出空表时仍读取目录。目录证据缺失或畸形
+则拒行；目录本身证明该库为空时，才算已核实的空读。
+
+序列来自每个受管库的 `SEQUENCES` 目录，而不是只信调用方列表。每个序列以导出角色
+检查 `has_sequence_privilege(role, sequence, 'USAGE'|'SELECT')`。缺少 `USAGE` 的
+次数与缺少 `SELECT` 的次数之和必须为 0。任一缺口以 `SEQUENCE_PRIVILEGE_MISSING`
+拒行，并同时写出两个次数。
+
+碰盘之前，业务 DSN 的角色必须在每个受管库上具备
+`has_schema_privilege(role, 'public', 'CREATE')`。若给出按库的 `business_roles`
+覆盖，则按该覆盖核验。管理会话上的数据库级 `CREATE` 不算。业务 DSN 缺失、不可用，
+或角色缺少 schema `CREATE`，都以 `CREATE_PRIVILEGE_MISSING` 拒行。
+
+RLS 以导出角色对每个合格关系做两次目录读取。两次快照必须相同，且每一行都全量可见。
+不一致或 RLS 行不可全见时以 `RLS_READ_MISMATCH` 拒行。
+
+`pg_prepared_xacts` 的查询是
+`SELECT count(*)::int FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`。
+受管库列表必须是核对后的完整集合，结果必须恰好一行整数且值为 0。正数以
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。缺行、空结果或含糊结果以
+`UPDATE_PRECHECK_FAILED` 拒行，不得当成零。
+
+本卡还会给出这些拒绝码：`OLD_IMAGE_UNREADABLE`、`COMPOSE_OVERRIDE_UNSUPPORTED`、
+`EXTERNAL_ADMIN_URL_INCOMPLETE`、`EXTERNAL_EXPORT_URL_INVALID`、
+`SEQUENCE_PRIVILEGE_MISSING`、`CREATE_PRIVILEGE_MISSING`、`RLS_READ_MISMATCH`、
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT`、`UPDATE_PRECHECK_FAILED`。
+`update` 本身仍是 `UPDATE_NOT_YET_ENABLED`。

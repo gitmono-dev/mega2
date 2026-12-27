@@ -1,0 +1,486 @@
+"""DL-107: compose, image and PostgreSQL prechecks on the verified DL-137 tree."""
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import pg_precheck
+from deploy_local.py import updater
+
+
+def write_manifest(root):
+    document = {
+        "schema_version": 1,
+        "deployment_id": "dep-fixture",
+        "project": "mega2",
+        "authority_root": str(Path(root)),
+        "manifest_version": 1,
+        "generation": 3,
+        "authority_tx_id": 0,
+        "challenge_state": "clean",
+        "active_grant": None,
+        "pinned_images": {},
+    }
+    path = Path(root) / "deployment-manifest.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def ready_world(root):
+    path = write_manifest(root)
+    spec, docker, pg = updater.open_world()
+    docker.seed_v1_anchors(spec["project"], "dep-fixture", str(Path(root)))
+    return path, spec, docker, pg
+
+
+class VarargsDocker:
+    """Production-shaped client: ``run(*args)`` and no ``containers`` attribute."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = inner.calls
+
+    def run(self, *args):
+        return self._inner.run(*args)
+
+
+class Dl107Tests(unittest.TestCase):
+    def test_dl107_old_image_must_be_locally_readable(self):
+        spec = updater.base_spec()
+        docker = updater.InMemoryDocker()
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_old_images(docker, spec["services"])
+        self.assertEqual(caught.exception.code, "OLD_IMAGE_UNREADABLE")
+        docker.seed(spec)
+        found = pg_precheck.require_old_images(docker, spec["services"])
+        self.assertEqual(found["mega2"], spec["old_image_id"])
+        self.assertTrue(any(call and call[0] == "ps" for call in docker.calls))
+        self.assertTrue(any(call[:2] == ["image", "inspect"] for call in docker.calls))
+
+    def test_dl107_live_image_id_is_required_even_when_the_local_image_exists(self):
+        spec, docker, pg = updater.open_world()
+        docker.containers["mega2"].pop("image_id", None)
+        self.assertIn(spec["old_image_id"], docker.images)
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "OLD_IMAGE_UNREADABLE")
+        spec, docker, pg = updater.open_world()
+        docker.containers.clear()
+        with self.assertRaises(updater.UpdateError) as empty:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(empty.exception.code, "OLD_IMAGE_UNREADABLE")
+
+    def test_dl107_old_image_covers_every_service_and_live_id(self):
+        spec, docker, _pg = updater.open_world()
+        second = updater.make_container("megaui", image_id=spec["old_image_id"])
+        spec["services"].append(second)
+        docker.seed(spec)
+        docker.images.discard(second["old_image_id"])
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_old_images(docker, spec["services"])
+        self.assertEqual(caught.exception.code, "OLD_IMAGE_UNREADABLE")
+        docker.images.add(second["old_image_id"])
+        spec["services"][0]["old_image_id"] = spec["candidate_image_id"]
+        with self.assertRaises(pg_precheck.PgPrecheckError) as mismatched:
+            pg_precheck.require_old_images(docker, spec["services"])
+        self.assertEqual(mismatched.exception.code, "OLD_IMAGE_UNREADABLE")
+        docker.containers["redis"] = updater.make_container("redis")
+        spec["services"][0]["old_image_id"] = spec["old_image_id"]
+        with self.assertRaises(pg_precheck.PgPrecheckError) as extra:
+            pg_precheck.require_old_images(docker, spec["services"])
+        self.assertEqual(extra.exception.code, "OLD_IMAGE_UNREADABLE")
+
+    def test_dl107_varargs_docker_client_can_prove_images_and_compose(self):
+        spec, docker, pg = updater.open_world()
+        adapter = VarargsDocker(docker)
+        self.assertFalse(hasattr(adapter, "containers"))
+        report = updater.precheck_runtime(spec, adapter, pg)
+        self.assertEqual(report["images"]["mega2"], spec["old_image_id"])
+        self.assertEqual(report["compose_version"], "2.29.0")
+        self.assertTrue(any(call and call[0] == "ps" for call in docker.calls))
+        self.assertTrue(any(call[:3] == ["compose", "version", "--short"] for call in docker.calls))
+
+    def test_dl107_compose_override_requires_minimum_version(self):
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_compose("2.24.3")
+        self.assertEqual(caught.exception.code, "COMPOSE_OVERRIDE_UNSUPPORTED")
+        self.assertTrue(pg_precheck.require_compose("2.24.4"))
+        self.assertTrue(pg_precheck.require_compose("2.29.0"))
+        self.assertFalse(pg_precheck.compose_version_ok("2.24.4-rc.1"))
+        self.assertFalse(pg_precheck.compose_version_ok("3garbage"))
+        self.assertTrue(pg_precheck.compose_version_ok("v2.24.4"))
+        self.assertTrue(pg_precheck.compose_version_ok("2.24.4-desktop.1"))
+
+    def test_dl107_compose_probe_renders_override_and_ignores_spec_version(self):
+        spec, docker, pg = updater.open_world()
+        spec["compose_version"] = "2.24.3"
+        report = updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(report["compose_version"], "2.29.0")
+        self.assertIn(["compose", "version", "--short"], docker.calls)
+        rendered = [
+            call for call in docker.calls
+            if call and call[0] == "compose" and "config" in call and "--format" in call
+        ]
+        self.assertTrue(rendered)
+        self.assertNotIn(["compose", "config", "--help"], docker.calls)
+        docker.compose_version = "2.24.4-rc.1"
+        with self.assertRaises(updater.UpdateError) as prerelease:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(prerelease.exception.code, "COMPOSE_OVERRIDE_UNSUPPORTED")
+        docker.compose_version = "2.29.0"
+        docker.compose_override = False
+        with self.assertRaises(updater.UpdateError) as unsupported:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(unsupported.exception.code, "COMPOSE_OVERRIDE_UNSUPPORTED")
+
+    def test_dl107_admin_url_required_for_both_shapes(self):
+        urls = {
+            "storage-only": "postgresql://mega_admin@db.internal:5432/postgres",
+            "megaui": "postgresql://mega_admin@db.internal:5432/postgres",
+        }
+        self.assertTrue(pg_precheck.require_admin_urls(urls))
+        for shape in ("storage-only", "megaui"):
+            broken = dict(urls)
+            broken[shape] = ""
+            with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+                pg_precheck.require_admin_urls(broken)
+            self.assertEqual(caught.exception.code, "EXTERNAL_ADMIN_URL_INCOMPLETE")
+        self.assertEqual(
+            pg_precheck.parse_pg_url("postgresql://mega-admin@db.internal:5432/postgres")["role"],
+            "mega-admin",
+        )
+        self.assertEqual(
+            pg_precheck.parse_pg_url("postgresql://mega%5Fadmin@db.internal:5432/postgres")["role"],
+            "mega_admin",
+        )
+        self.assertIsNotNone(
+            pg_precheck.parse_pg_url(
+                "postgresql://mega_admin@db.internal:5432/postgres?channel_binding=require"
+            )
+        )
+
+    def test_dl107_admin_url_rejects_bad_port_and_export_url(self):
+        urls = {
+            "storage-only": "postgresql://mega_admin@db.internal:5432/postgres",
+            "megaui": "postgresql://admin@db:bad/postgres",
+        }
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_admin_urls(urls)
+        self.assertEqual(caught.exception.code, "EXTERNAL_ADMIN_URL_INCOMPLETE")
+        good = {
+            "storage-only": "postgresql://mega_admin@db.internal:5432/postgres",
+            "megaui": "postgresql://mega_admin@db.internal:5432/postgres",
+        }
+        with self.assertRaises(pg_precheck.PgPrecheckError) as export_caught:
+            pg_precheck.require_admin_urls(good, export_urls={"megaui": "http://not-a-dsn"})
+        self.assertEqual(export_caught.exception.code, "EXTERNAL_EXPORT_URL_INVALID")
+        spec, docker, pg = updater.open_world()
+        spec["external_export_urls"] = {
+            "megaui": "postgresql://reader@other.internal:5432/postgres",
+        }
+        with self.assertRaises(updater.UpdateError) as cluster:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(cluster.exception.code, "EXTERNAL_EXPORT_URL_INVALID")
+
+    def test_dl107_megaui_mode_requires_both_managed_databases(self):
+        spec, docker, pg = updater.open_world(mode="megaui", managed_dbs=["mega"])
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        spec, docker, pg = updater.open_world()
+        spec["tables"]["warehouse"] = ["items"]
+        with self.assertRaises(updater.UpdateError) as extra:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(extra.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl107_access_share_uses_exporter_and_schema_qualified_locks(self):
+        spec, _docker, pg = updater.open_world()
+        spec["external_export_urls"] = {
+            "megaui": "postgresql://reader@db.internal:5432/postgres",
+        }
+        identities = pg_precheck.prove_connected_identities(pg, spec)
+        self.assertEqual(identities["export"], "reader")
+        self.assertEqual(identities["business"], "mega_app")
+        reads = pg_precheck.read_all_tables(
+            pg, spec["tables"], managed_dbs=spec["managed_dbs"], role=identities["export"],
+        )
+        self.assertEqual(reads, 2)
+        self.assertTrue(pg.access_share)
+        self.assertEqual(pg.revokes, [])
+        locks = [sql for sql, _params in pg.queries if "ACCESS SHARE" in sql]
+        self.assertIn('LOCK TABLE "public"."items" IN ACCESS SHARE MODE NOWAIT', locks)
+        self.assertIn('LOCK TABLE "public"."pages" IN ACCESS SHARE MODE NOWAIT', locks)
+        lock_roles = {
+            role for role, _db, sql in pg.sessions if "ACCESS SHARE" in sql
+        }
+        self.assertEqual(lock_roles, {"reader"})
+        self.assertTrue(any(sql == "ROLLBACK" for sql, _params in pg.queries))
+
+    def test_dl107_same_table_name_in_two_schemas_is_locked_separately(self):
+        spec, docker, pg = updater.open_world()
+        pg.catalog_by_db["mega"] = [
+            pg._table_row("mega", "items", 101, schema="app"),
+            pg._table_row("mega", "items", 102, schema="public"),
+        ]
+        spec["tables"]["mega"] = [
+            {"schema": "app", "name": "items"},
+            {"schema": "public", "name": "items"},
+        ]
+        report = updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(report["table_reads"], 3)
+        locks = [sql for sql, _params in pg.queries if sql.startswith("LOCK TABLE")]
+        self.assertIn('LOCK TABLE "app"."items" IN ACCESS SHARE MODE NOWAIT', locks)
+        self.assertIn('LOCK TABLE "public"."items" IN ACCESS SHARE MODE NOWAIT', locks)
+
+    def test_dl107_materialized_view_is_read_without_lock_table(self):
+        spec, docker, pg = updater.open_world()
+        pg.catalog_by_db["mega"] = [pg._table_row("mega", "items", 101, kind="m")]
+        report = updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(report["table_reads"], 2)
+        locks = [sql for sql, _params in pg.queries if sql.startswith("LOCK TABLE")]
+        self.assertEqual(locks, ['LOCK TABLE "public"."pages" IN ACCESS SHARE MODE NOWAIT'])
+        self.assertTrue(any(sql == 'SELECT 1 FROM "public"."items"' for sql, _params in pg.queries))
+
+    def test_dl107_failed_table_read_rolls_back_the_transaction(self):
+        spec, _docker, pg = updater.open_world()
+        pg.catalog_by_db["mega"] = [pg._table_row("mega", "other", 303)]
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.read_all_tables(pg, spec["tables"], managed_dbs=spec["managed_dbs"], role="mega_admin")
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        statements = [sql for sql, _params in pg.queries]
+        self.assertIn("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", statements)
+        self.assertEqual(statements[-1], "ROLLBACK")
+
+    def test_dl107_catalog_not_an_empty_caller_map_proves_the_read(self):
+        spec, _docker, pg = updater.open_world()
+        reads = pg_precheck.read_all_tables(pg, {}, managed_dbs=spec["managed_dbs"], role="mega_admin")
+        self.assertEqual(reads, 2)
+        self.assertTrue(any("AS selectable" in sql for sql, _params in pg.queries))
+        pg.catalog_by_db["mega"] = [{"name": "items"}]
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.read_all_tables(pg, spec["tables"], managed_dbs=["mega"], role="mega_admin")
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl107_every_sequence_needs_usage_and_select(self):
+        spec, _docker, pg = updater.open_world()
+        self.assertTrue(
+            pg_precheck.require_sequences(
+                pg, spec["sequences"], managed_dbs=spec["managed_dbs"], role="reader",
+            )
+        )
+        privileges = [params[2] for sql, params in pg.queries if sql.startswith("SELECT has_sequence_privilege")]
+        self.assertIn("USAGE", privileges)
+        self.assertIn("SELECT", privileges)
+        roles = {params[0] for sql, params in pg.queries if sql.startswith("SELECT has_sequence_privilege")}
+        self.assertEqual(roles, {"reader"})
+        pg.sequence_priv = False
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_sequences(pg, spec["sequences"], managed_dbs=spec["managed_dbs"], role="reader")
+        self.assertEqual(caught.exception.code, "SEQUENCE_PRIVILEGE_MISSING")
+        self.assertIn("missing USAGE count", caught.exception.message)
+        self.assertIn("missing SELECT count", caught.exception.message)
+
+    def test_dl107_empty_sequence_list_still_reads_the_catalog(self):
+        spec, docker, pg = updater.open_world()
+        spec["sequences"] = {"mega": [], "megaui": []}
+        pg.sequence_priv = False
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "SEQUENCE_PRIVILEGE_MISSING")
+        self.assertTrue(any("relkind = 'S'" in sql for sql, _params in pg.queries))
+
+    def test_dl107_sequence_privileges_are_independent_per_database(self):
+        spec, _docker, pg = updater.open_world()
+        pg.sequence_priv = {
+            ("mega", "USAGE"): True,
+            ("mega", "SELECT"): True,
+            ("megaui", "USAGE"): True,
+            ("megaui", "SELECT"): False,
+        }
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_sequences(pg, spec["sequences"], managed_dbs=spec["managed_dbs"], role="mega_admin")
+        self.assertEqual(caught.exception.code, "SEQUENCE_PRIVILEGE_MISSING")
+        self.assertIn("missing SELECT count 1", caught.exception.message)
+        self.assertIn("missing USAGE count 0", caught.exception.message)
+
+    def test_dl107_business_dsn_needs_create(self):
+        spec, _docker, pg = updater.open_world()
+        self.assertTrue(pg_precheck.require_create(pg, spec["managed_dbs"], spec["business_dsn"], spec=spec))
+        pg.schema_create = False
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_create(pg, spec["managed_dbs"], spec["business_dsn"], spec=spec)
+        self.assertEqual(caught.exception.code, "CREATE_PRIVILEGE_MISSING")
+        pg.schema_create = True
+        with self.assertRaises(pg_precheck.PgPrecheckError) as missing:
+            pg_precheck.require_create(pg, spec["managed_dbs"], None, spec=spec)
+        self.assertEqual(missing.exception.code, "CREATE_PRIVILEGE_MISSING")
+        spec["business_roles"] = {"mega": "mega_app", "megaui": "web_app"}
+        pg.schema_deny.add(("megaui", "web_app"))
+        with self.assertRaises(pg_precheck.PgPrecheckError) as per_db:
+            pg_precheck.require_create(pg, spec["managed_dbs"], spec["business_dsn"], spec=spec)
+        self.assertEqual(per_db.exception.code, "CREATE_PRIVILEGE_MISSING")
+
+    def test_dl107_rls_reads_must_agree(self):
+        spec, _docker, pg = updater.open_world()
+        self.assertTrue(pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader"))
+        roles = {role for role, _db, sql in pg.sessions if "AS selectable" in sql}
+        self.assertEqual(roles, {"reader"})
+        pg.rls_flip = True
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader")
+        self.assertEqual(caught.exception.code, "RLS_READ_MISMATCH")
+
+    def test_dl107_prepared_count_requires_one_row_for_the_managed_set(self):
+        spec, _docker, pg = updater.open_world()
+        self.assertEqual(pg_precheck.require_no_prepared(pg, spec["managed_dbs"]), 0)
+        sql, params = [item for item in pg.queries if "pg_prepared_xacts" in item[0]][-1]
+        self.assertIn("ANY(%s)", sql)
+        self.assertEqual(list(params[0]), spec["managed_dbs"])
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_no_prepared(pg, [])
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        pg.query = lambda sql, params=None: []
+        with self.assertRaises(pg_precheck.PgPrecheckError) as missing:
+            pg_precheck.require_no_prepared(pg, spec["managed_dbs"])
+        self.assertEqual(missing.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl107_prepared_transactions_must_be_zero(self):
+        spec, _docker, pg = updater.open_world()
+        self.assertEqual(pg_precheck.require_no_prepared(pg, spec["managed_dbs"]), 0)
+        pg.prepared = 2
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_no_prepared(pg, spec["managed_dbs"])
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+
+    def test_dl107_runtime_runs_before_adoption_and_revoke(self):
+        spec, docker, pg = updater.open_world()
+        spec["external_export_urls"] = {
+            "megaui": "postgresql://reader@db.internal:5432/postgres",
+        }
+        report = updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(report["table_reads"], 2)
+        self.assertEqual(pg.revokes, [])
+        statements = [sql for sql, _params in pg.queries]
+        first_lock = next(index for index, sql in enumerate(statements) if "ACCESS SHARE" in sql)
+        first_sequence = next(
+            index for index, sql in enumerate(statements) if sql.startswith("SELECT has_sequence_privilege")
+        )
+        prepared_at = next(index for index, sql in enumerate(statements) if "pg_prepared_xacts" in sql)
+        self.assertLess(first_lock, prepared_at)
+        self.assertLess(first_sequence, prepared_at)
+        self.assertFalse(any("REVOKE CONNECT" in sql for sql in statements))
+        read_roles = {
+            role for role, db, sql in pg.sessions
+            if db in spec["managed_dbs"] and ("ACCESS SHARE" in sql or "has_sequence_privilege" in sql or "AS selectable" in sql)
+        }
+        self.assertEqual(read_roles, {"reader"})
+        pg.revokes.append("mega")
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.precheck_runtime(spec, docker, pg)
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl107_foundations_keep_dl21_and_dl137_and_refuse_runtime_faults_alone(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path, spec, docker, pg = ready_world(root)
+            before = path.read_bytes()
+            result = updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
+            self.assertTrue(result["dry_run"])
+            self.assertEqual(result["write_locks"], 0)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertTrue(any("rolcreaterole" in sql for sql, _params in pg.queries))
+            self.assertTrue(any("ACCESS SHARE" in sql for sql, _params in pg.queries))
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path, spec, docker, pg = ready_world(root)
+            before = path.read_bytes()
+            pg.prepared = 1
+            with self.assertRaises(updater.UpdateError) as prepared:
+                updater.precheck_foundations(spec, root, docker, pg)
+            self.assertEqual(prepared.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(pg.revokes, [])
+            self.assertEqual(updater.mutating_docker_calls(docker), [])
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path, spec, docker, pg = ready_world(root)
+            before = path.read_bytes()
+            spec["business_dsn"] = "postgresql://web_app@db.internal:5432/mega"
+            pg.schema_deny.add(("mega", "web_app"))
+            pg.schema_deny.add(("megaui", "web_app"))
+            with self.assertRaises(updater.UpdateError) as create:
+                updater.precheck_foundations(spec, root, docker, pg)
+            self.assertEqual(create.exception.code, "CREATE_PRIVILEGE_MISSING")
+            self.assertEqual(path.read_bytes(), before)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path, spec, docker, pg = ready_world(root)
+            before = path.read_bytes()
+            pg.rolcreaterole = False
+            with self.assertRaises(updater.UpdateError) as createrole:
+                updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
+            self.assertEqual(createrole.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
+            self.assertEqual(path.read_bytes(), before)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path, spec, docker, pg = ready_world(root)
+            before = path.read_bytes()
+            with self.assertRaises(updater.UpdateError) as skipped:
+                updater.precheck_foundations(spec, root, docker, pg, argv=["--skip-pre-backup=true"])
+            self.assertEqual(skipped.exception.code, "UPDATE_PRECHECK_FAILED")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(docker.calls, [])
+
+
+class ShellEntryPointTests(unittest.TestCase):
+    """`sh_40_ops.sh` keeps `update` wired into the updater module."""
+
+    def test_dl107_update_entry_point_dispatches(self):
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
+        self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
+        plain = subprocess.run(["bash", str(sh), "update", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 2, plain.stderr)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stderr)
+        bundle = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        closed = subprocess.run(
+            [str(bundle), "--non-interactive", "update"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(closed.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+
+
+class GuardTests(unittest.TestCase):
+    def test_dl107_card_tests_have_no_skip_and_every_method_asserts(self):
+        source = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        banned = {"skip", "skipIf", "skipUnless", "SkipTest"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                self.assertNotIn(node.id, banned)
+            if isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, banned)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
+                        asserts = [
+                            child for child in ast.walk(item)
+                            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                            and child.func.attr.startswith("assert")
+                        ]
+                        self.assertTrue(asserts, item.name)
+
+
+if __name__ == "__main__":
+    unittest.main()
