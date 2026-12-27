@@ -565,3 +565,155 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(ctx.exception.code, "STOP_BARRIER_OPEN")
         self.assertEqual(pg.executed, [])
         self.assertFalse([sql for sql, _params in pg.queries if "pg_terminate_backend" in sql])
+
+
+class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
+    """DL-144: pg-physical-identity.json binding field and the chmod -R a-w seal."""
+
+    def identity_pg(self):
+        return FakePg([
+            ("FROM pg_control_system()", [{"system_identifier": "7300000000000000001"}]),
+            ("FROM pg_trigger", lambda sql, params: [{
+                "datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1,
+            }]),
+        ])
+
+    def test_dl144_identity_carries_the_qualified_metadata_family_binding(self):
+        document = mg.collect_freeze_pg_identity(self.identity_pg(), list(MANAGED_DBS))
+        self.assertEqual(document["schema"], br.PG_IDENTITY_SCHEMA)
+        self.assertTrue(document["has_mst2_physical_identity_binding"])
+        for database in MANAGED_DBS:
+            family = document["databases"][database]["qualified_metadata_family"]
+            self.assertEqual(family["database"], database)
+            self.assertEqual(family["database_oid"], 16391)
+            self.assertEqual(family["table"], "mst2_metadata_family_identity")
+            self.assertEqual(family["trigger"], "mst2_metadata_identity_immutable")
+            self.assertTrue(family["bound"])
+        broken = json.loads(json.dumps(document))
+        del broken["databases"]["views"]["qualified_metadata_family"]
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.validate_freeze_pg_identity(broken)
+        self.assertEqual(ctx.exception.code, "PG_IDENTITY_QUALIFIED_FAMILY_MISSING")
+
+    def test_dl144_identity_is_written_0600(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        path = Path(holder.name) / br.PG_IDENTITY_FILE
+        written = mg.write_freeze_pg_identity(path, mg.collect_freeze_pg_identity(self.identity_pg(), list(MANAGED_DBS)))
+        self.assertTrue(written.is_file())
+        self.assertEqual(stat.S_IMODE(os.stat(written).st_mode), 0o600)
+        document = br.read_pg_physical_identity(written)
+        self.assertIn("qualified_metadata_family", document["databases"]["mega2"])
+        self.assertEqual([item.name for item in Path(holder.name).iterdir() if item.name.endswith(".tmp")], [])
+
+    def test_dl144_post_dump_seal_removes_every_write_bit(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name) / "mp"
+        frozen = root / ".mega2-frozen-tx-1-data"
+        (frozen / "nested").mkdir(parents=True)
+        payload = frozen / "nested" / "file.txt"
+        payload.write_text("data\n", encoding="utf-8")
+        marker = frozen / ".mega2-owner-mega2"
+        marker.write_text("owner\n", encoding="utf-8")
+        original_dir = stat.S_IMODE(os.stat(frozen).st_mode)
+        result = mg.seal_frozen_groups([{"frozen": str(frozen)}])
+        self.assertEqual(result["writable"], 0)
+        for path in (frozen, frozen / "nested", payload, marker):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(mode & 0o222, 0, str(path))
+        self.assertEqual(result["modes"][str(frozen)]["."], original_dir)
+        self.assertEqual(stat.S_IMODE(os.stat(marker).st_mode) & 0o222, 0)
+        with self.assertRaises(PermissionError):
+            (frozen / "new-file").write_text("nope\n", encoding="utf-8")
+
+    def test_dl144_seal_never_follows_a_symlink_outside_the_group(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name)
+        outside = root / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        os.chmod(outside, 0o600)
+        frozen = root / "mp" / ".mega2-frozen-tx-1-data"
+        frozen.mkdir(parents=True)
+        (frozen / "real.txt").write_text("payload\n", encoding="utf-8")
+        os.symlink(str(outside), str(frozen / "link.txt"))
+        os.symlink(str(root / "dangling"), str(frozen / "dangling.txt"))
+        result = mg.seal_frozen_groups([{"frozen": str(frozen)}])
+        self.assertEqual(result["writable"], 0)
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(frozen / "real.txt").st_mode) & 0o222, 0)
+        with self.assertRaises(PermissionError):
+            (frozen / "new-file").write_text("nope\n", encoding="utf-8")
+
+    def test_dl144_export_identity_then_seals_the_group(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name)
+        frozen = root / "mp" / ".mega2-frozen-tx-1-data"
+        frozen.mkdir(parents=True)
+        (frozen / "payload.bin").write_bytes(b"payload")
+        result = mg.export_identity_and_seal(
+            pg=self.identity_pg(),
+            managed_dbs=list(MANAGED_DBS),
+            renamed=[{"frozen": str(frozen)}],
+            identity_path=root / br.PG_IDENTITY_FILE,
+        )
+        self.assertEqual(result["identity"]["path"], str(root / br.PG_IDENTITY_FILE))
+        self.assertEqual(result["seal"]["sealed"], [str(frozen)])
+        self.assertEqual(stat.S_IMODE(os.stat(frozen / "payload.bin").st_mode) & 0o222, 0)
+
+
+class MigrateCliEntryTests(unittest.TestCase):
+    """GC-06: migrate helpers are reached from the real installer CLI."""
+
+    def test_dl74_deploy_local_migrate_export_is_wired(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), *["migrate", "export", "--intent=cutover"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+        drill = subprocess.run(
+            [str(script), *["migrate", "export", "--intent=drill"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(drill.returncode, 78)
+        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+
+    def test_dl74_deploy_local_migrate_unfreeze_is_wired(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), *["migrate", "unfreeze"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+
+    def test_dl144_deploy_local_migrate_export_is_wired(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), *["migrate", "export", "--intent=cutover"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        drill = subprocess.run(
+            [str(script), *["migrate", "export", "--intent=drill"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(drill.returncode, 78)
+        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+
+    def test_dl144_deploy_local_migrate_unfreeze_is_wired(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), *["migrate", "unfreeze"]],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertNotIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)

@@ -2630,5 +2630,160 @@ def phase1_disable_and_dump(*, pg, lock_state, managed_dbs, managed_roles, docke
         "unrelated": unrelated,
     }
 
+
+
+QUALIFIED_FAMILY_TABLE = "mst2_metadata_family_identity"
+
+
+QUALIFIED_FAMILY_TRIGGER = "mst2_metadata_identity_immutable"
+
+
+def qualified_metadata_family_entry(database, oid, binding):
+    """The `qualified_metadata_family` binding block of one database entry."""
+    return {
+        "database": database,
+        "database_oid": int(oid),
+        "table": QUALIFIED_FAMILY_TABLE,
+        "trigger": QUALIFIED_FAMILY_TRIGGER,
+        "bound": bool(binding),
+    }
+
+
+def collect_freeze_pg_identity(pg, managed_dbs):
+    """AC1: one connection per database; the binding is never the connection's DB."""
+    control = pg.query(br.PG_CONTROL_SQL, ())
+    system_identifier = control[0].get("system_identifier") if control else None
+    databases = {}
+    for database in managed_dbs:
+        if hasattr(pg, "use"):
+            pg.use(database, None)
+        rows = pg.query(br.PHYSICAL_IDENTITY_SQL, (database,))
+        if not rows:
+            raise MigrateError("PG_IDENTITY_METADATA_MISSING", "no catalog row for database %s" % database)
+        row = rows[0]
+        binding = int(row.get("binding_triggers") or 0) > 0
+        entry = {
+            "datname": database,
+            "oid": int(row["oid"]),
+            "system_identifier": row.get("system_identifier") or system_identifier,
+            "mst2_metadata_namespace": int(row.get("metadata_namespaces") or 0) > 0,
+            "mst2_metadata_family_identity": binding,
+            "has_mst2_physical_identity_binding": binding,
+            "qualified_metadata_family": qualified_metadata_family_entry(database, row["oid"], binding),
+        }
+        databases[database] = entry
+    document = {
+        "schema": br.PG_IDENTITY_SCHEMA,
+        "captured_at": br.utc_now(),
+        "system_identifier": system_identifier,
+        "has_mst2_physical_identity_binding": any(
+            entry["has_mst2_physical_identity_binding"] for entry in databases.values()
+        ),
+        "databases": databases,
+    }
+    validate_freeze_pg_identity(document)
+    return document
+
+
+def validate_freeze_pg_identity(document):
+    """The frozen identity must carry a consistent `qualified_metadata_family` per database."""
+    br.validate_pg_identity(document)
+    for database, entry in (document.get("databases") or {}).items():
+        family = entry.get("qualified_metadata_family")
+        if not isinstance(family, dict) or not family:
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "database %s carries no qualified_metadata_family binding" % database,
+            )
+        for key in ("database", "database_oid", "table", "trigger", "bound"):
+            if key not in family:
+                raise MigrateError(
+                    "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                    "database %s qualified_metadata_family lacks %s" % (database, key),
+                )
+        if family["database"] != database:
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "qualified_metadata_family names %s, not %s" % (family["database"], database),
+            )
+        if not isinstance(family["database_oid"], int) or isinstance(family["database_oid"], bool):
+            raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "database_oid must be an integer")
+        if family["table"] != QUALIFIED_FAMILY_TABLE or family["trigger"] != QUALIFIED_FAMILY_TRIGGER:
+            raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "unexpected qualified binding names")
+        if family["bound"] is not bool(entry.get("has_mst2_physical_identity_binding")):
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "qualified bound flag contradicts has_mst2_physical_identity_binding for %s" % database,
+            )
+    return document
+
+
+def write_freeze_pg_identity(path, document):
+    """Write the frozen identity as `0600` through the shared atomic writer."""
+    validate_freeze_pg_identity(document)
+    return br.write_pg_physical_identity(path, document)
+
+
+def _walk_no_follow(root):
+    """Yield every entry under root without following symlinks."""
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        for name in sorted(dirnames + filenames):
+            yield Path(dirpath) / name
+
+
+def seal_frozen_groups(renamed, *, chmod=os.chmod, authority_root=None, document=None):
+    """AC2: after the dump lands, remove every write bit without following links.
+
+    Original modes are recorded before the first chmod. When `authority_root`
+    and `document` are supplied, they are persisted into the freeze state so a
+    retry never mistakes sealed modes for originals.
+    """
+    sealed = []
+    modes = {}
+    for entry in renamed:
+        root = entry["frozen"] if isinstance(entry, dict) else str(entry)
+        root = str(root)
+        if os.path.islink(root):
+            raise MigrateError("FREEZE_SEAL_SYMLINK", "frozen group root is a symlink: %s" % root)
+        modes[root] = capture_tree_modes(root)
+        paths = [Path(root)] + list(_walk_no_follow(root))
+        for path in paths:
+            info = os.lstat(str(path))
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            chmod(str(path), stat.S_IMODE(info.st_mode) & ~0o222)
+        sealed.append(root)
+    writable = 0
+    for root in sealed:
+        for path in [Path(root)] + list(_walk_no_follow(root)):
+            info = os.lstat(str(path))
+            if not stat.S_ISLNK(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o222:
+                writable += 1
+    if authority_root is not None and document is not None:
+        updated = dict(document)
+        updated["seal_modes"] = modes
+        updated["sealed_groups"] = sealed
+        write_pre_freeze_state(authority_root, updated)
+    return {"sealed": sealed, "modes": modes, "writable": writable}
+
+
+def export_identity_and_seal(*, pg, managed_dbs, renamed, identity_path, chmod=os.chmod,
+                             dump_result=None, authority_root=None, document=None):
+    """DL-144: require completed dumps, write the identity, then seal every group."""
+    if not renamed:
+        raise MigrateError("FREEZE_SEAL_EMPTY", "no frozen group was recorded to seal")
+    if dump_result is not None:
+        for item in dump_result.get("dumps") or []:
+            dump = Path(str(item.get("dump")))
+            if not dump.is_file() or dump.stat().st_size == 0:
+                raise MigrateError(
+                    "PG_EXPORT_FAILED",
+                    "dump for %s is missing or empty" % item.get("database"),
+                )
+    document_id = collect_freeze_pg_identity(pg, managed_dbs)
+    path = write_freeze_pg_identity(identity_path, document_id)
+    seal = seal_frozen_groups(renamed, chmod=chmod, authority_root=authority_root, document=document)
+    return {"identity": {"path": str(path), "document": document_id}, "seal": seal}
+
 if __name__ == "__main__":
     sys.exit(main())

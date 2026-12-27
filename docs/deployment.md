@@ -4460,3 +4460,25 @@ card completes, the frozen trees stay writable. Both CLI gates stay closed:
 `migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
 `--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
 is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+
+#### Freeze identity binding and the post-dump seal (DL-144)
+
+`collect_freeze_pg_identity()` opens one connection per managed database and
+reads `pg_control_system()` plus the binding catalogs of that database, never
+the catalogs of the connection's own database. `pg-physical-identity.json`
+(mode `0600`) carries `qualified_metadata_family` with the database name, its
+OID, the real table `mst2_metadata_family_identity`, the immutability trigger
+`mst2_metadata_identity_immutable`, and a `bound` flag that must agree with
+`has_mst2_physical_identity_binding`. A missing block, a wrong database name, a
+non-integer OID or a contradictory flag is
+`PG_IDENTITY_QUALIFIED_FAMILY_MISSING`.
+
+`export_identity_and_seal()` runs only after every dump completed; a missing or
+empty dump refuses with `PG_EXPORT_FAILED` and the trees stay writable. It
+writes the identity first and then `seal_frozen_groups()` applies
+`chmod -R a-w` to every renamed group. The seal uses `os.lstat` and never
+follows a symlink, so a link to an outside file or a dangling link cannot
+change anything outside the frozen tree. Original modes are captured before
+the first chmod and can be persisted into `pre_freeze_state.json`, and the
+returned `writable` count is recomputed from disk rather than asserted as zero.
+`migrate unfreeze` and both export intents stay closed with exit 78.

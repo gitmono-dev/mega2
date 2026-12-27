@@ -21791,6 +21791,70 @@ DLe112091cb46206ac
             raise original from recovery_error
         raise original
 
+
+
+ARCHIVE_MAX_MEMBER_BYTES = 32 * 1024 * 1024
+
+
+ARCHIVE_MAX_RATIO = 200
+
+
+CONTROL_CONNECT_SQL = "SELECT 1 AS control_connect"
+
+
+UNSAFE_MEMBER_RULES = (
+    ("absolute", "absolute paths and `..` traversal"),
+    ("link", "symlink and hardlink members pointing out of the archive root"),
+    ("duplicate", "duplicate member names"),
+    ("bomb", "compression bombs past the declared size or the expansion ratio"),
+    ("tamper", "members whose SHA-256 does not match the archive index"),
+)
+
+
+RESTORE_INSTALLER_ROLE = "postgres"
+
+
+STAGING_DIR_MODE = 0o700
+
+
+CUTOVER_RECOVERY_PREFIX = "cutover-recovery-"
+
+
+def webhook_outbox_statuses(pg):
+    """`cl_webhook_outbox` statuses of the promotable database, in row order."""
+    rows = pg.query(CLONE_OUTBOX_SQL, ())
+    return [(row.get("id"), row.get("status")) for row in rows]
+
+
+def render_cutover_recovery_compose(fence_state, tx_id):
+    """Recovery compose pinned to the locally recorded `image_id` of every service."""
+    lines = [
+        "# %s%s.yml" % (CUTOVER_RECOVERY_PREFIX, tx_id),
+        "# pre-cutover recovery; every image is the locally recorded image id",
+        "services:",
+    ]
+    for name in _present_services(fence_state):
+        image_id = fence_state["services"][name]["image_id"]
+        if not image_id or ":latest" in str(image_id):
+            raise BackupError(
+                "SHARED_LATEST_MUTATION",
+                "%s has no fixed local image id: %r" % (name, image_id),
+            )
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % image_id)
+        lines.append("    network_mode: none")
+    return "\n".join(lines) + "\n"
+
+
+SQL_CATALOG_ORACLE_TRIGGER = "mst2_metadata_family_identity_binding"
+
+
+SQL_CATALOG_ORACLE_SQL = (
+    "SELECT c.relname AS relation, t.tgname AS trigger_name "
+    "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+    "WHERE t.tgname = ANY(%s)"
+)
+
 if __name__ == "__main__":
     sys.exit(main())
 
@@ -22121,6 +22185,8 @@ def load_persisted_restore_fence(authority_root, tx_id, fence_state=None):
     return stored
 
 
+DL8da233ca32083a69
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe5b26e859a313d6e'
 def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, project="mega2"):
     path = rollback_compose_path(authority_root, tx_id)
     if path.is_symlink() or not path.is_file():
@@ -22157,8 +22223,6 @@ def _inspect_restore_container(docker, name):
         payload = json.loads(out)
     except json.JSONDecodeError:
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
-DL8da233ca32083a69
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe5b26e859a313d6e'
     raw = payload[0] if isinstance(payload, list) and payload else payload
     if not isinstance(raw, dict):
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
@@ -22465,7 +22529,7 @@ def stage_promotable(
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
 DLe5b26e859a313d6e
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "1baf37c114b579a639928da639a1f6b0030c192ae0ba29ac7fe9553642c33b19"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "d82e584c6d20fc8020344e726ca66bfe79f9cc6c009f5d0b05a193522286d654"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -46597,10 +46661,165 @@ def phase1_disable_and_dump(*, pg, lock_state, managed_dbs, managed_roles, docke
         "unrelated": unrelated,
     }
 
+
+
+QUALIFIED_FAMILY_TABLE = "mst2_metadata_family_identity"
+
+
+QUALIFIED_FAMILY_TRIGGER = "mst2_metadata_identity_immutable"
+
+
+def qualified_metadata_family_entry(database, oid, binding):
+    """The `qualified_metadata_family` binding block of one database entry."""
+    return {
+        "database": database,
+        "database_oid": int(oid),
+        "table": QUALIFIED_FAMILY_TABLE,
+        "trigger": QUALIFIED_FAMILY_TRIGGER,
+        "bound": bool(binding),
+    }
+
+
+def collect_freeze_pg_identity(pg, managed_dbs):
+    """AC1: one connection per database; the binding is never the connection's DB."""
+    control = pg.query(br.PG_CONTROL_SQL, ())
+    system_identifier = control[0].get("system_identifier") if control else None
+    databases = {}
+    for database in managed_dbs:
+        if hasattr(pg, "use"):
+            pg.use(database, None)
+        rows = pg.query(br.PHYSICAL_IDENTITY_SQL, (database,))
+        if not rows:
+            raise MigrateError("PG_IDENTITY_METADATA_MISSING", "no catalog row for database %s" % database)
+        row = rows[0]
+        binding = int(row.get("binding_triggers") or 0) > 0
+        entry = {
+            "datname": database,
+            "oid": int(row["oid"]),
+            "system_identifier": row.get("system_identifier") or system_identifier,
+            "mst2_metadata_namespace": int(row.get("metadata_namespaces") or 0) > 0,
+            "mst2_metadata_family_identity": binding,
+            "has_mst2_physical_identity_binding": binding,
+            "qualified_metadata_family": qualified_metadata_family_entry(database, row["oid"], binding),
+        }
+        databases[database] = entry
+    document = {
+        "schema": br.PG_IDENTITY_SCHEMA,
+        "captured_at": br.utc_now(),
+        "system_identifier": system_identifier,
+        "has_mst2_physical_identity_binding": any(
+            entry["has_mst2_physical_identity_binding"] for entry in databases.values()
+        ),
+        "databases": databases,
+    }
+    validate_freeze_pg_identity(document)
+    return document
+
+
+def validate_freeze_pg_identity(document):
+    """The frozen identity must carry a consistent `qualified_metadata_family` per database."""
+    br.validate_pg_identity(document)
+    for database, entry in (document.get("databases") or {}).items():
+        family = entry.get("qualified_metadata_family")
+        if not isinstance(family, dict) or not family:
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "database %s carries no qualified_metadata_family binding" % database,
+            )
+        for key in ("database", "database_oid", "table", "trigger", "bound"):
+            if key not in family:
+                raise MigrateError(
+                    "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                    "database %s qualified_metadata_family lacks %s" % (database, key),
+                )
+        if family["database"] != database:
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "qualified_metadata_family names %s, not %s" % (family["database"], database),
+            )
+        if not isinstance(family["database_oid"], int) or isinstance(family["database_oid"], bool):
+            raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "database_oid must be an integer")
+        if family["table"] != QUALIFIED_FAMILY_TABLE or family["trigger"] != QUALIFIED_FAMILY_TRIGGER:
+            raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "unexpected qualified binding names")
+        if family["bound"] is not bool(entry.get("has_mst2_physical_identity_binding")):
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "qualified bound flag contradicts has_mst2_physical_identity_binding for %s" % database,
+            )
+    return document
+
+
+def write_freeze_pg_identity(path, document):
+    """Write the frozen identity as `0600` through the shared atomic writer."""
+    validate_freeze_pg_identity(document)
+    return br.write_pg_physical_identity(path, document)
+
+
+def _walk_no_follow(root):
+    """Yield every entry under root without following symlinks."""
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        for name in sorted(dirnames + filenames):
+            yield Path(dirpath) / name
+
+
+def seal_frozen_groups(renamed, *, chmod=os.chmod, authority_root=None, document=None):
+    """AC2: after the dump lands, remove every write bit without following links.
+
+    Original modes are recorded before the first chmod. When `authority_root`
+    and `document` are supplied, they are persisted into the freeze state so a
+    retry never mistakes sealed modes for originals.
+    """
+    sealed = []
+    modes = {}
+    for entry in renamed:
+        root = entry["frozen"] if isinstance(entry, dict) else str(entry)
+        root = str(root)
+        if os.path.islink(root):
+            raise MigrateError("FREEZE_SEAL_SYMLINK", "frozen group root is a symlink: %s" % root)
+        modes[root] = capture_tree_modes(root)
+        paths = [Path(root)] + list(_walk_no_follow(root))
+        for path in paths:
+            info = os.lstat(str(path))
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            chmod(str(path), stat.S_IMODE(info.st_mode) & ~0o222)
+        sealed.append(root)
+    writable = 0
+    for root in sealed:
+        for path in [Path(root)] + list(_walk_no_follow(root)):
+            info = os.lstat(str(path))
+            if not stat.S_ISLNK(info.st_mode) and stat.S_IMODE(info.st_mode) & 0o222:
+                writable += 1
+    if authority_root is not None and document is not None:
+        updated = dict(document)
+        updated["seal_modes"] = modes
+        updated["sealed_groups"] = sealed
+        write_pre_freeze_state(authority_root, updated)
+    return {"sealed": sealed, "modes": modes, "writable": writable}
+
+
+def export_identity_and_seal(*, pg, managed_dbs, renamed, identity_path, chmod=os.chmod,
+                             dump_result=None, authority_root=None, document=None):
+    """DL-144: require completed dumps, write the identity, then seal every group."""
+    if not renamed:
+        raise MigrateError("FREEZE_SEAL_EMPTY", "no frozen group was recorded to seal")
+    if dump_result is not None:
+        for item in dump_result.get("dumps") or []:
+            dump = Path(str(item.get("dump")))
+            if not dump.is_file() or dump.stat().st_size == 0:
+                raise MigrateError(
+                    "PG_EXPORT_FAILED",
+                    "dump for %s is missing or empty" % item.get("database"),
+                )
+    document_id = collect_freeze_pg_identity(pg, managed_dbs)
+    path = write_freeze_pg_identity(identity_path, document_id)
+    seal = seal_frozen_groups(renamed, chmod=chmod, authority_root=authority_root, document=document)
+    return {"identity": {"path": str(path), "document": document_id}, "seal": seal}
+
 if __name__ == "__main__":
     sys.exit(main())
 DL27d305cb41e4bee9
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "23b49598df75c9c1beb37b4998482a2bc7102d3ec03b29dd94f499354372dc5b"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "d4a62618e9c5eb8158b89555182946b096effa4de2424e6972ca25e61d2e90d3"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'

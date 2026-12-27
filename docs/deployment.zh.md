@@ -3594,3 +3594,19 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。
+
+#### 冻结身份绑定与导后封写（DL-144）
+
+`collect_freeze_pg_identity()` 对每个受管库各开一条连接，读取 `pg_control_system()` 以及
+该数据库自己的绑定目录，而不是连接所在库的目录。`pg-physical-identity.json`（`0600`）
+携带 `qualified_metadata_family`：数据库名、其 OID、真实表
+`mst2_metadata_family_identity`、不可变触发器 `mst2_metadata_identity_immutable`，以及与
+`has_mst2_physical_identity_binding` 必须一致的 `bound` 标志。缺块、数据库名不符、非整数
+OID 或标志矛盾，均为 `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。
+
+`export_identity_and_seal()` 只在全部导出完成之后执行；缺失或为空的导出以
+`PG_EXPORT_FAILED` 拒行，冻结树保持可写。它先写身份文件，再由 `seal_frozen_groups()`
+对每个重命名组执行 `chmod -R a-w`。封写使用 `os.lstat`，绝不跟随符号链接，因此指向组外
+文件或悬空的链接都不会改动组外内容。原始模式在第一次 chmod 之前采集，并可写入
+`pre_freeze_state.json`；返回的 `writable` 计数是重新读盘算出的，而不是写死为零。
+`migrate unfreeze` 与两种导出门控保持关闭，退出码均为 78。

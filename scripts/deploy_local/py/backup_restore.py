@@ -16607,6 +16607,70 @@ def run_restore(
             raise original from recovery_error
         raise original
 
+
+
+ARCHIVE_MAX_MEMBER_BYTES = 32 * 1024 * 1024
+
+
+ARCHIVE_MAX_RATIO = 200
+
+
+CONTROL_CONNECT_SQL = "SELECT 1 AS control_connect"
+
+
+UNSAFE_MEMBER_RULES = (
+    ("absolute", "absolute paths and `..` traversal"),
+    ("link", "symlink and hardlink members pointing out of the archive root"),
+    ("duplicate", "duplicate member names"),
+    ("bomb", "compression bombs past the declared size or the expansion ratio"),
+    ("tamper", "members whose SHA-256 does not match the archive index"),
+)
+
+
+RESTORE_INSTALLER_ROLE = "postgres"
+
+
+STAGING_DIR_MODE = 0o700
+
+
+CUTOVER_RECOVERY_PREFIX = "cutover-recovery-"
+
+
+def webhook_outbox_statuses(pg):
+    """`cl_webhook_outbox` statuses of the promotable database, in row order."""
+    rows = pg.query(CLONE_OUTBOX_SQL, ())
+    return [(row.get("id"), row.get("status")) for row in rows]
+
+
+def render_cutover_recovery_compose(fence_state, tx_id):
+    """Recovery compose pinned to the locally recorded `image_id` of every service."""
+    lines = [
+        "# %s%s.yml" % (CUTOVER_RECOVERY_PREFIX, tx_id),
+        "# pre-cutover recovery; every image is the locally recorded image id",
+        "services:",
+    ]
+    for name in _present_services(fence_state):
+        image_id = fence_state["services"][name]["image_id"]
+        if not image_id or ":latest" in str(image_id):
+            raise BackupError(
+                "SHARED_LATEST_MUTATION",
+                "%s has no fixed local image id: %r" % (name, image_id),
+            )
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % image_id)
+        lines.append("    network_mode: none")
+    return "\n".join(lines) + "\n"
+
+
+SQL_CATALOG_ORACLE_TRIGGER = "mst2_metadata_family_identity_binding"
+
+
+SQL_CATALOG_ORACLE_SQL = (
+    "SELECT c.relname AS relation, t.tgname AS trigger_name "
+    "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+    "WHERE t.tgname = ANY(%s)"
+)
+
 if __name__ == "__main__":
     sys.exit(main())
 
