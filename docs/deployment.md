@@ -4641,3 +4641,29 @@ A foreign comment prevents the unlink. `migrate unfreeze` stays
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`; `migrate export --intent=cutover` stays
 `MIGRATE_CUTOVER_NOT_YET_ENABLED` and `--intent=drill` stays
 `MIGRATE_EXPORT_NOT_YET_ENABLED`, each with exit 78.
+
+#### The five-state drop-in removal, remount,rw and reverse restore (DL-92)
+
+`cleanup_freeze_dropin()` walks `frozen → unlinking → unlinked → dir_synced → reloaded`
+for each unit and drop-in path. Before any phase is trusted, a pending freeze
+journal directory sync is completed; a still-failing sync refuses with
+`STORAGE_FENCE_UNPROVABLE` and does not unlink. The next phase is written to a
+candidate copy and committed through `sync_manifest_durable`. An unseen unit
+starts at `frozen` and does not inherit another unit's `reloaded` phase or
+freeze digest. A caller SHA that disagrees with the durable digest for the
+matching identity refuses with `UNIT_DROPIN_CONFLICT` and leaves the file in
+place. In `frozen` and `unlinking`, an existing `99-mega2-freeze.conf` must
+still hash to the recorded 64-hex SHA. The directory `fsync` target is the
+parent of the validated drop-in path. After unlink, that parent is `fsync`ed
+unconditionally. A reappearing drop-in, including a resume that already
+reached `reloaded`, refuses with `UNIT_DROPIN_CONFLICT`. `daemon-reload` and
+`systemctl show -p DropInPaths` must both succeed; a failed reload, a failed
+show, or a path that is still listed refuses and does not commit `reloaded`.
+
+`restore_unfrozen_mount_group()` runs drop-in cleanup, proven `remount,rw`
+with `ST_RDONLY == 0`, POSIX restore and reverse rename. A completed rename
+whose frozen path is gone and whose source is present is treated as already
+restored: modes are applied on the live source, and the parent directory is
+`fsync`ed again on retry. The canonical `.mega2-owner-*` marker beside the
+bind stays in the mount root. `migrate unfreeze` stays
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`, as do both export intents.

@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import secrets
+import copy
 
 try:
     from . import backup_restore as br
@@ -4591,6 +4592,449 @@ def restore_fstab_host(path, owned_entries, *, created_by_mega2=False, lstat=os.
         if staged_fd is not None:
             _close_quietly(staged_fd)
         release_darwin_fstab_lock(handle)
+
+
+
+FREEZE_DROPIN_BODY = "[Mount]\nOptions=ro\n"
+
+
+DROPIN_UNFREEZE_PHASES = ("frozen", "unlinking", "unlinked", "dir_synced", "reloaded")
+
+
+_SHA256_HEX = frozenset("0123456789abcdef")
+
+
+def _require_dropin_phase(phase):
+    if phase not in DROPIN_UNFREEZE_PHASES:
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "unknown dropin_unfreeze_phase %r" % phase)
+    return phase
+
+
+def _valid_dropin_sha(value):
+    text = str(value or "")
+    return len(text) == 64 and all(char in _SHA256_HEX for char in text)
+
+
+def _dropin_unit_key(unit_name, dropin_path):
+    return "%s\n%s" % (unit_name or "", dropin_path)
+
+
+def _legacy_dropin_identity(systemd, unit_name, dropin_path):
+    """True only when the top-level journal names this exact unit and path."""
+    legacy_path = (systemd or {}).get("dropin_path")
+    if not legacy_path or str(legacy_path) != str(dropin_path):
+        return False
+    legacy_unit = (systemd or {}).get("unit_name")
+    if unit_name and legacy_unit and str(legacy_unit) != str(unit_name):
+        return False
+    return True
+
+
+def _reconcile_freeze_durability(authority_root, *, dir_sync=None):
+    """Finish a pending freeze-journal directory sync before any phase is trusted."""
+    path = freeze_state_path(authority_root)
+    if not path.is_file():
+        return False
+    try:
+        return bool(mf.complete_pending_sync(path, dir_sync=dir_sync))
+    except mf.ManifestSyncError as exc:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "freeze journal directory sync is still pending: %s" % exc,
+        ) from exc
+
+
+def _reload_freeze_document(authority_root, document, *, dir_sync=None):
+    """Reconcile pending durability, then reload the durable freeze state."""
+    path = freeze_state_path(authority_root)
+    if not path.is_file():
+        return document
+    _reconcile_freeze_durability(authority_root, dir_sync=dir_sync)
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    document.clear()
+    document.update(disk)
+    return document
+
+
+def _dropin_record(document, *, unit_name, dropin_path, dropin_dir, frozen_unit_sha256):
+    """Journal one drop-in by stable unit and path identity."""
+    systemd = document.setdefault("systemd", {})
+    units = systemd.setdefault("dropin_units", {})
+    key = _dropin_unit_key(unit_name, dropin_path)
+    record = units.get(key)
+    legacy = _legacy_dropin_identity(systemd, unit_name, dropin_path)
+    if record is None:
+        if legacy:
+            record = {
+                "dropin_unfreeze_phase": systemd.get("dropin_unfreeze_phase") or "frozen",
+                "dropin_dir_fsynced": systemd.get("dropin_dir_fsynced"),
+                "systemd_dir_fsynced": systemd.get("systemd_dir_fsynced"),
+            }
+            if systemd.get("frozen_unit_sha256"):
+                record["frozen_unit_sha256"] = systemd.get("frozen_unit_sha256")
+        else:
+            record = {"dropin_unfreeze_phase": "frozen"}
+        units[key] = record
+    recorded_path = record.get("dropin_path")
+    if recorded_path and str(recorded_path) != str(dropin_path):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "drop-in journal path %s does not match %s" % (recorded_path, dropin_path))
+    recorded_unit = record.get("unit_name")
+    if recorded_unit and unit_name and str(recorded_unit) != str(unit_name):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "drop-in journal unit %s does not match %s" % (recorded_unit, unit_name))
+    recorded_sha = record.get("frozen_unit_sha256")
+    if not recorded_sha and legacy and systemd.get("frozen_unit_sha256"):
+        recorded_sha = systemd.get("frozen_unit_sha256")
+    if recorded_sha and frozen_unit_sha256 and str(recorded_sha) != str(frozen_unit_sha256):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "drop-in journal SHA does not match the recorded freeze SHA")
+    record["unit_name"] = unit_name or recorded_unit or ""
+    record["dropin_path"] = str(dropin_path)
+    record["dropin_dir"] = str(dropin_dir)
+    if recorded_sha:
+        record["frozen_unit_sha256"] = str(recorded_sha)
+    elif frozen_unit_sha256:
+        record["frozen_unit_sha256"] = str(frozen_unit_sha256)
+    _require_dropin_phase(record.get("dropin_unfreeze_phase") or "frozen")
+    return record
+
+
+def _publish_dropin_record(document, record):
+    systemd = document.setdefault("systemd", {})
+    if not _legacy_dropin_identity(systemd, record.get("unit_name"), record.get("dropin_path")):
+        if systemd.get("dropin_path") and str(systemd.get("dropin_path")) != str(record.get("dropin_path")):
+            return
+        if not systemd.get("dropin_path"):
+            systemd["dropin_path"] = record.get("dropin_path")
+            if record.get("unit_name"):
+                systemd["unit_name"] = record.get("unit_name")
+    systemd["dropin_unfreeze_phase"] = record.get("dropin_unfreeze_phase")
+    if "dropin_dir_fsynced" in record:
+        systemd["dropin_dir_fsynced"] = record.get("dropin_dir_fsynced")
+    if "systemd_dir_fsynced" in record:
+        systemd["systemd_dir_fsynced"] = record.get("systemd_dir_fsynced")
+    if record.get("frozen_unit_sha256") and _legacy_dropin_identity(
+        systemd, record.get("unit_name"), record.get("dropin_path")
+    ):
+        systemd["frozen_unit_sha256"] = record.get("frozen_unit_sha256")
+
+
+def advance_dropin_phase(authority_root, document, phase, *, dir_sync=None, record=None):
+    """AC1: persist the next `dropin_unfreeze_phase` before the transition acts."""
+    _require_dropin_phase(phase)
+    _reconcile_freeze_durability(authority_root, dir_sync=dir_sync)
+    systemd = document.setdefault("systemd", {})
+    current = (record or {}).get("dropin_unfreeze_phase") or systemd.get("dropin_unfreeze_phase") or "frozen"
+    _require_dropin_phase(current)
+    if DROPIN_UNFREEZE_PHASES.index(phase) < DROPIN_UNFREEZE_PHASES.index(current):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "dropin_unfreeze_phase cannot move back to %s" % phase)
+    candidate = copy.deepcopy(document)
+    if record is not None:
+        key = _dropin_unit_key(record.get("unit_name"), record.get("dropin_path"))
+        candidate_record = candidate.setdefault("systemd", {}).setdefault("dropin_units", {}).setdefault(key, {})
+        candidate_record.update(record)
+        candidate_record["dropin_unfreeze_phase"] = phase
+        _publish_dropin_record(candidate, candidate_record)
+    else:
+        candidate.setdefault("systemd", {})["dropin_unfreeze_phase"] = phase
+    try:
+        mf.sync_manifest_durable(freeze_state_path(authority_root), candidate, dir_sync=dir_sync)
+    except mf.ManifestSyncError as exc:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "drop-in journal directory sync failed: %s" % exc,
+        ) from exc
+    document.clear()
+    document.update(candidate)
+    if record is not None:
+        key = _dropin_unit_key(record.get("unit_name"), record.get("dropin_path"))
+        record.clear()
+        record.update(document["systemd"]["dropin_units"][key])
+    return phase
+
+
+def safe_fsync_dir(directory, *, fsync_dir=mf.fsync_dir):
+    """An unconditional directory `fsync`; a failure refuses the unfreeze."""
+    try:
+        fsync_dir(directory)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "directory fsync failed for %s: %s" % (directory, exc)) from exc
+    return str(directory)
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            digest.update(block)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def check_dropin_sha(dropin_path, expected_sha):
+    """AC3: `99-mega2-freeze.conf` must still hash to `frozen_unit_sha256`."""
+    target = Path(str(dropin_path))
+    if target.is_symlink():
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "%s is a symlink" % target)
+    if not _valid_dropin_sha(expected_sha):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "%s has no recorded freeze SHA" % target.name)
+    actual = file_digest(target)
+    if actual != str(expected_sha):
+        raise MigrateError(
+            "UNIT_DROPIN_CONFLICT", "%s changed since the freeze (sha %s)" % (target.name, actual),
+        )
+    return actual
+
+
+def _parse_dropin_paths(show_output):
+    try:
+        return probe.parse_dropin_paths(show_output)
+    except ValueError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "DropInPaths output is ambiguous: %s" % exc) from exc
+
+
+def cleanup_freeze_dropin(authority_root, document, *, dropin_path, dropin_dir, frozen_unit_sha256=None,
+                          dropin_written_by_mega2=True, dropin_dir_created_by_mega2=False,
+                          systemd_dir="/etc/systemd/system", host=None, dir_sync=None, fsync_dir=mf.fsync_dir,
+                          unit_name=None):
+    """AC2-AC8: drive the five persisted states of the cold-start drop-in removal."""
+    _reload_freeze_document(authority_root, document, dir_sync=dir_sync)
+    dropin = Path(str(dropin_path))
+    parent = dropin.parent
+    directory = Path(str(dropin_dir))
+    if directory.resolve() != parent.resolve():
+        raise MigrateError(
+            "UNIT_DROPIN_CONFLICT",
+            "drop-in directory %s is not the parent of %s" % (directory, dropin),
+        )
+    systemd = document.get("systemd") or {}
+    unit = unit_name or systemd.get("unit_name") or ""
+    record = _dropin_record(
+        document, unit_name=unit, dropin_path=str(dropin), dropin_dir=str(parent),
+        frozen_unit_sha256=frozen_unit_sha256,
+    )
+    expected_sha = record.get("frozen_unit_sha256")
+    phase = record.get("dropin_unfreeze_phase") or "frozen"
+    _require_dropin_phase(phase)
+    if phase == "frozen":
+        if not dropin.exists():
+            if dropin_written_by_mega2:
+                raise MigrateError("UNIT_DROPIN_CONFLICT", "the freeze drop-in %s disappeared" % dropin)
+            advance_dropin_phase(authority_root, document, "unlinked", dir_sync=dir_sync, record=record)
+            phase = "unlinked"
+        else:
+            check_dropin_sha(dropin_path, expected_sha)
+            advance_dropin_phase(authority_root, document, "unlinking", dir_sync=dir_sync, record=record)
+            phase = "unlinking"
+    if phase == "unlinking":
+        _reconcile_freeze_durability(authority_root, dir_sync=dir_sync)
+        if dropin.exists():
+            check_dropin_sha(dropin_path, expected_sha or record.get("frozen_unit_sha256"))
+            os.unlink(str(dropin))
+        if parent.is_dir():
+            safe_fsync_dir(parent, fsync_dir=fsync_dir)
+            record["dropin_dir_fsynced"] = True
+        advance_dropin_phase(authority_root, document, "unlinked", dir_sync=dir_sync, record=record)
+        phase = "unlinked"
+    if phase == "unlinked":
+        if dropin.exists():
+            raise MigrateError("UNIT_DROPIN_CONFLICT", "the freeze drop-in %s reappeared" % dropin)
+        if dropin_dir_created_by_mega2 and parent.is_dir() and not any(parent.iterdir()):
+            os.rmdir(str(parent))
+        safe_fsync_dir(systemd_dir, fsync_dir=fsync_dir)
+        record["systemd_dir_fsynced"] = True
+        advance_dropin_phase(authority_root, document, "dir_synced", dir_sync=dir_sync, record=record)
+        phase = "dir_synced"
+    if phase == "dir_synced":
+        if host is None:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "drop-in reload needs a host driver")
+        rc, out, err = host.run(["systemctl", "daemon-reload"])
+        if rc != 0:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl daemon-reload failed: %s" % err.strip())
+        rc, out, err = host.run(["systemctl", "show", "-p", "DropInPaths", unit])
+        if rc != 0 or "DropInPaths=" not in str(out or ""):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "systemctl show DropInPaths failed for %s: %s" % (unit, (err or out or "").strip()),
+            )
+        paths = _parse_dropin_paths(out)
+        if str(dropin_path) in paths:
+            raise MigrateError("UNIT_DROPIN_CONFLICT", "DropInPaths still lists %s" % dropin_path)
+        record["dropin_paths_on_host"] = list(paths)
+        advance_dropin_phase(authority_root, document, "reloaded", dir_sync=dir_sync, record=record)
+        phase = "reloaded"
+    if phase == "reloaded" and dropin.exists():
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "the freeze drop-in %s reappeared" % dropin)
+    return {"dropin_path": str(dropin_path), "dropin_dir": str(parent), "phase": phase,
+            "removed": not dropin.exists(), "dir_removed": not parent.exists(), "unit_name": unit}
+
+
+def remount_group_rw(mp, *, system="Linux", host, statvfs=os.statvfs):
+    """AC4/AC5: remount the group `rw` and prove kernel `ST_RDONLY` is zero."""
+    if system == "Darwin":
+        argv = ["/sbin/mount", "-u", "-o", "rw", str(mp)]
+    else:
+        argv = ["mount", "-o", "remount,rw", str(mp)]
+    rc, out, err = host.run(argv)
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "remount rw failed for %s: %s" % (mp, err.strip()))
+    if mount_is_readonly(mp, statvfs=statvfs):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is still ST_RDONLY after the remount" % mp)
+    return {"mount_point": str(mp), "st_rdonly": False, "argv": argv}
+
+
+def _lstat_mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def restore_posix_modes(root, modes, *, chmod=os.chmod):
+    """AC6: restore recorded POSIX bits without following symlinks."""
+    root = Path(str(root))
+    planned = []
+    for rel, mode in sorted((modes or {}).items()):
+        path = root if rel == "." else root / rel
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "recorded POSIX path is missing: %s" % path,
+            ) from exc
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        planned.append((path, int(mode)))
+    applied = 0
+    for path, mode in planned:
+        chmod(str(path), mode)
+        if _lstat_mode(path) != mode:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "POSIX mode of %s is %o, expected %o" % (path, _lstat_mode(path), mode),
+            )
+        applied += 1
+    return {"root": str(root), "applied": applied}
+
+
+def _owner_markers(path):
+    root = Path(str(path))
+    names = []
+    if root.is_dir():
+        names.extend(item.name for item in root.glob(".mega2-owner-*"))
+    parent = root.parent
+    if parent.is_dir():
+        names.extend(item.name for item in parent.glob(".mega2-owner-*"))
+    return sorted(set(names))
+
+
+def _rename_completed(entry):
+    frozen = Path(str(entry["frozen"]))
+    src = Path(str(entry["src"]))
+    return (not frozen.exists() and not frozen.is_symlink()) and (src.exists() or src.is_symlink())
+
+
+def _rename_already_restored(entry):
+    if not _rename_completed(entry):
+        return False
+    src = Path(str(entry["src"]))
+    expected = entry.get("owner_markers")
+    if expected is not None and sorted(expected) != _owner_markers(src):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "restored tree %s does not keep the recorded .mega2-owner-* markers" % src,
+        )
+    return True
+
+
+def _live_posix_root(root, renamed):
+    root = str(root)
+    for entry in renamed or ():
+        frozen = str(entry.get("frozen") or "")
+        src = str(entry.get("src") or "")
+        if root == frozen and _rename_completed(entry):
+            return src
+        if root == src and (Path(src).exists() or Path(src).is_symlink()):
+            return src
+    return root
+
+
+def restore_frozen_renames(renamed, *, fsync_dir=mf.fsync_dir):
+    """AC7/AC8: reverse rename, resume completed entries, and keep owner markers."""
+    entries = list(renamed)
+    for entry in entries:
+        frozen = Path(str(entry["frozen"]))
+        src = Path(str(entry["src"]))
+        if _rename_already_restored(entry):
+            continue
+        if not frozen.exists():
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the frozen path is missing: %s" % frozen)
+        if os.path.lexists(src):
+            raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
+        expected = entry.get("owner_markers")
+        if expected is not None and sorted(expected) != _owner_markers(frozen):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "frozen tree %s does not keep the recorded .mega2-owner-* markers" % frozen,
+            )
+    restored = []
+    for entry in reversed(entries):
+        frozen = str(entry["frozen"])
+        src = str(entry["src"])
+        if _rename_already_restored(entry):
+            safe_fsync_dir(Path(src).parent, fsync_dir=fsync_dir)
+            markers = _owner_markers(src)
+            restored.append({"src": src, "frozen": frozen, "owner_markers": markers, "resumed": True})
+            continue
+        if os.path.lexists(src):
+            raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
+        markers = _owner_markers(frozen)
+        os.rename(frozen, src)
+        safe_fsync_dir(Path(src).parent, fsync_dir=fsync_dir)
+        expected = entry.get("owner_markers")
+        if expected is not None and sorted(expected) != _owner_markers(src):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "restored tree %s lost a recorded .mega2-owner-* marker" % src,
+            )
+        restored.append({"src": src, "frozen": frozen, "owner_markers": markers, "resumed": False})
+    return {"restored": restored, "reverse": True}
+
+
+def restore_unfrozen_mount_group(authority_root, document, group, *, host, system="Linux",
+                                 statvfs=os.statvfs, dir_sync=None, fsync_dir=mf.fsync_dir):
+    """Run drop-in cleanup, proven remount, POSIX restore and reverse rename for one group."""
+    steps = {}
+    dropin_path = group.get("dropin_path")
+    if dropin_path:
+        steps["dropin"] = cleanup_freeze_dropin(
+            authority_root,
+            document,
+            dropin_path=dropin_path,
+            dropin_dir=group.get("dropin_dir") or str(Path(str(dropin_path)).parent),
+            frozen_unit_sha256=group.get("frozen_unit_sha256"),
+            dropin_written_by_mega2=group.get("dropin_written_by_mega2", True),
+            dropin_dir_created_by_mega2=group.get("dropin_dir_created_by_mega2", False),
+            systemd_dir=group.get("systemd_dir", "/etc/systemd/system"),
+            host=host,
+            dir_sync=dir_sync,
+            fsync_dir=fsync_dir,
+            unit_name=group.get("unit_name"),
+        )
+        if steps["dropin"]["phase"] != "reloaded":
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "drop-in cleanup did not reach reloaded")
+        if Path(str(dropin_path)).exists():
+            raise MigrateError("UNIT_DROPIN_CONFLICT", "the freeze drop-in %s is still present" % dropin_path)
+    steps["remount"] = remount_group_rw(group["mount_point"], system=system, host=host, statvfs=statvfs)
+    if steps["remount"]["st_rdonly"]:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is still read-only" % group["mount_point"])
+    renamed = group.get("renamed") or []
+    modes = group.get("modes") or {}
+    steps["posix"] = []
+    for root, recorded in modes.items():
+        steps["posix"].append(restore_posix_modes(_live_posix_root(root, renamed), recorded))
+    steps["rename"] = restore_frozen_renames(renamed, fsync_dir=fsync_dir)
+    return steps
 
 if __name__ == "__main__":
     sys.exit(main())

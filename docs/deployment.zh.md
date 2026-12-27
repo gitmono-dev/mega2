@@ -3724,3 +3724,23 @@ Class B `freezing_failed` 记录只在 grant 为 null、authority root 与 proje
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`；`migrate export --intent=cutover` 为
 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
 `MIGRATE_EXPORT_NOT_YET_ENABLED`，退出码均为 78。
+
+#### 五态 drop-in 卸除、remount,rw 与逆序复原（DL-92）
+
+`cleanup_freeze_dropin()` 按每个 unit 与 drop-in 路径推进
+`frozen → unlinking → unlinked → dir_synced → reloaded`。信任任何阶段之前，先完成
+尚未落稳的冻结日志目录同步；同步仍失败则以 `STORAGE_FENCE_UNPROVABLE` 拒行，并且不
+执行 `unlink`。下一阶段先写入候选副本，再经 `sync_manifest_durable` 提交。未见过的
+unit 从 `frozen` 开始，不继承其他 unit 的 `reloaded` 阶段或冻结摘要。调用方 SHA 与
+匹配身份上的持久摘要不一致时，以 `UNIT_DROPIN_CONFLICT` 拒行并保留文件。`frozen` 与
+`unlinking` 态中，仍存在的 `99-mega2-freeze.conf` 必须仍哈希到已记录的 64 位十六进制
+SHA。目录 `fsync` 的目标是已校验 drop-in 路径的父目录。`unlink` 之后无条件 `fsync`
+该父目录。drop-in 再现，包括已经到达 `reloaded` 的续跑，都以 `UNIT_DROPIN_CONFLICT`
+拒行。`daemon-reload` 与 `systemctl show -p DropInPaths` 都必须成功；reload 失败、
+show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
+
+`restore_unfrozen_mount_group()` 依次执行 drop-in 清理、证明 `ST_RDONLY == 0` 的
+`remount,rw`、POSIX 复原与逆序重命名。冻结路径已消失且源路径已存在的完成项视为已经
+复原：模式写回实时源路径，续跑时再次 `fsync` 父目录。bind 旁边的规范
+`.mega2-owner-*` 标记留在挂载根。`migrate unfreeze` 保持
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，两种导出意图同样关闭。
