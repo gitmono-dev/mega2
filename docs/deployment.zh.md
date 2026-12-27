@@ -4123,23 +4123,56 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - `cleanup_dropin_after_revoke` 获取 `/var/run/mega2-fstab.lock` 后才重读
   持久化的 `dropin_unfreeze_phase`，随后推进
   `frozen -> unlinking -> unlinked -> dir_synced -> reloaded`。每次跃迁都
-  先落盘再执行动作。冻结记录若仍有未完成的父目录同步，必须在该锁内先
-  完成对账，再信任任何阶段；对账失败即拒行，且不触碰 drop-in。只要
-  `frozen` 或 `unlinking` 时 `99-mega2-freeze.conf` 仍在，就必须提供有效且
-  匹配的 `frozen_unit_sha256`；摘要缺失或不匹配时报
-  `UNIT_DROPIN_CONFLICT`，并保留该文件。非本项目写出的文件不要求存在；
-  自建空 `.d` 目录被删除；事先存在的 `.d` 目录予以保留；每个父目录都
-  执行 `fsync`。阶段写入的父目录同步失败时抛出 `MigrateError`
-  `MANIFEST_SYNC_PENDING`，而不是原始 `ManifestSyncError`。
+  先落盘再执行动作。unlink 前核对 `99-mega2-freeze.conf` 的 SHA-256；
+  非本项目写出的文件不要求存在；自建空 `.d` 目录被删除；每个父目录都
+  执行 `fsync`。
 - `dir_synced` 执行 `systemctl daemon-reload`，并只进行一次权威
-  `systemctl show -p DropInPaths <unit>` 探测。应答必须包含
-  `DropInPaths` 属性，空值也合法。缺少该属性的输出报
-  `STORAGE_FENCE_UNPROVABLE`，持久阶段保持 `dir_synced`。仍列出冻结文件
-  时报 `UNIT_DROPIN_CONFLICT`；探测失败时报 `STORAGE_FENCE_UNPROVABLE`，
-  且持久阶段保持 `dir_synced`，绝不进入 `reloaded`。从 `dir_synced` 或
-  `reloaded` 重入时，冻结文件必须保持缺失；文件再现时报
-  `UNIT_DROPIN_CONFLICT`，不得报告成功。目录同步失败后的重试会收敛并
-  卸除 drop-in，不会再次递增 generation。
+  `systemctl show -p DropInPaths <unit>` 探测。仍列出冻结文件时报
+  `UNIT_DROPIN_CONFLICT`；探测失败时报 `STORAGE_FENCE_UNPROVABLE`，且
+  持久阶段保持 `dir_synced`，绝不进入 `reloaded`。目录同步失败后的重试
+  会收敛并卸除 drop-in，不会再次递增 generation。
 - revoke 提交编码保持不变：
   `SHA256("revoke:" || target_id || challenge || revoke_secret)`，字段间
   无分隔符。公共 CLI 仍返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+## 撤销解冻存储复原与逆序 PG 归还（DL-111）
+
+- 冷启动只读 drop-in 卸除后，逐挂载组执行 `remount,rw`，并实测该组内核
+  `ST_RDONLY`。重挂失败或仍为只读即报 `STORAGE_FENCE_UNPROVABLE`。
+  `mount_groups` 证据缺失或为空即拒行，且每条记录的 `src` 与 `frozen` 路径
+  都必须落在某个已记录的挂载组之内。
+- `seal_frozen_groups` 在第一次 `chmod a-w` 之前采集每棵冻结树的 POSIX 权限，
+  `export_identity_and_seal` 在第一次 `chmod` 之前把该映射以 `sealed_modes`
+  写入 `pre_freeze_state.json`。该路径上冻结文档与 authority root 均为必填；
+  盘上已有映射时重跑会复用它，而不会重新采集已封存的树。符号链接从不采集、
+  封存或恢复，因此链接自身的权限绝不会被写到其目标上。
+- 复原要求记录映射覆盖每个改名组的根条目以及被采集树的全部条目；缺失、为空
+  或多余的条目在任何副作用之前即报 `FREEZE_STATE_MODES`。先恢复并回读记录的
+  权限，再按逆序把冻结路径 rename 回原路径。冻结时记录的 `.mega2-owner-*`
+  清单在每次 rename 前后核对（否则报 `UNFREEZE_OWNER_MARKER_MISSING`）。目标
+  路径冲突在第一次 rename 之前拒行。
+- 外置 PostgreSQL 归还读取已持久化的 `roles`，要求 `apply_order` 覆盖每一个
+  已记录数据库，并且只通过限定的 `pg_terminate_backend`（`datname =
+  ANY($managed_dbs)` 且 `usename = ANY($managed_roles)`）踢除受管会话。
+  terminate 返回假时，在任何 ACL 语句之前停止归还。由于单参数
+  `pg_terminate_backend` 只表示信号已发出，残留会话查询会在有界期限内轮询，
+  始终不消失的会话报 `EXTERNAL_PG_DRAIN_INCOMPLETE`。
+- 前像按逆 `apply_order` 从记录的直接 `datacl` 归还。grant option 按权限字母
+  逐项读取：`C*c` 归还不带 grant option 的 CONNECT，只有 `c*` 才归还 grant
+  option；`None`、`{...}` 文本数组与 `aclitem` 字符串列表按同一方式解析。
+  仅通过 `PUBLIC` 继承的访问不会被重放成角色的直接授权。归还后逐库回读
+  `datacl`，并与前像做语义比较，包含默认 ACL 以及 PostgreSQL 在首次
+  `GRANT`/`REVOKE` 时物化的 owner 条目。缺少数据库前像即拒行。单条语句失败、
+  单次回读失败或单次 `B` 探测失败都不会掩盖其后的数据库：每个数据库仍会被
+  校验，随后以 `EXTERNAL_PG_RESTORE_INCOMPLETE` 汇总失败。
+- 无关库 `B` 及其独立连接为必填；`B` 必须与每个受管数据库以及维护库不同，
+  且在第一次副作用之前以 `pg_control_system()` 证明两个会话位于同一实例。
+  随后在踢除之前、踢除轮询之间、踢除之后、各库归还之间以及全部完成之后，
+  以全新且唯一的临时表写入 token 探测 `B`。token 未回读、token 被复用或采样
+  次数不足，即报 `EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED`。
+- 固定 `rollback-compose-<tx_id>.yml` 重建、`.Image` 相等、
+  `ROLLBACK_IMAGE_MISSING`、不改共享 `:latest`，以及
+  `mega2-active/...:current` 与 `pinned-images-override.yml` 刷新，属于 DL-148
+  交接。本卡不重建容器。
+- `migrate unfreeze --revoke-receipt` 维持
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。

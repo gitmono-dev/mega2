@@ -10996,5 +10996,742 @@ def cleanup_dropin_after_revoke(authority_root, document, *, host, host_lock_pat
     finally:
         release_host_lock(lock)
 
+
+
+def _unquote_acl_name(name):
+    """One `aclitem` name without its optional double quotes."""
+    text = str(name).strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1].replace('""', '"')
+    return text
+
+
+def parse_datacl_item(entry):
+    """One `grantee=privs/grantor` `aclitem` -> `(grantee, {priv: grant_option}, grantor)`.
+
+    A `*` grants the option to the privilege letter immediately before it, so
+    `C*c` means CREATE with a grant option and CONNECT without one. Every
+    other representation is refused instead of being read letter by letter.
+    """
+    text = str(entry).strip()
+    grantee, sep, rest = text.partition("=")
+    if not sep:
+        raise ValueError("unparsable datacl item %r" % entry)
+    privileges, _, grantor = rest.partition("/")
+    grants = {}
+    pending = None
+    for char in privileges:
+        if char == "*":
+            if pending is None:
+                raise ValueError("grant option without a privilege in %r" % entry)
+            grants[pending] = True
+            pending = None
+            continue
+        pending = char
+        grants.setdefault(char, False)
+    return _unquote_acl_name(grantee), grants, _unquote_acl_name(grantor)
+
+
+def parse_datacl(datacl):
+    """Every supported `datacl` representation -> parsed items, or `None` for the default ACL.
+
+    `None`, a `{...}` text array and a sequence of `aclitem` strings are all
+    accepted; a `None` result means PostgreSQL's default database ACL.
+    """
+    if datacl is None:
+        return None
+    if isinstance(datacl, str):
+        text = datacl.strip()
+        if text.startswith("{") and text.endswith("}"):
+            text = text[1:-1]
+        items = [part for part in text.split(",") if part.strip()]
+    else:
+        items = [str(part) for part in datacl]
+    try:
+        return tuple(parse_datacl_item(item) for item in items)
+    except ValueError as exc:
+        raise MigrateError("EXTERNAL_PG_ACL_UNSUPPORTED", str(exc)) from exc
+
+
+def _tree_relative_paths(root):
+    """Every path below `root`, root included, without following a symlink."""
+    root = Path(str(root))
+    found = ["."]
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        for entry in sorted(current.iterdir(), key=lambda item: item.name):
+            found.append(entry.relative_to(root).as_posix())
+            if entry.is_dir() and not entry.is_symlink():
+                pending.append(entry)
+    return sorted(found)
+
+
+def _renamed_root(entry):
+    return str(entry["frozen"] if isinstance(entry, dict) else entry)
+
+
+def capture_sealed_modes(renamed):
+    """Every frozen group's POSIX mode map, captured before the first `chmod`."""
+    return {_renamed_root(entry): capture_tree_modes(_renamed_root(entry)) for entry in renamed}
+
+
+def bind_sealed_modes(document, seal):
+    """Persist the `seal_frozen_groups` mode map onto the freeze document."""
+    modes = (seal or {}).get("modes")
+    if not isinstance(modes, dict) or not modes:
+        raise MigrateError("FREEZE_STATE_MODES", "seal_frozen_groups returned no mode map")
+    bound = {}
+    for root, entry in modes.items():
+        if not isinstance(entry, dict) or "." not in entry:
+            raise MigrateError(
+                "FREEZE_STATE_MODES", "the mode map for %s does not cover its root" % root,
+            )
+        bound[str(root)] = dict(entry)
+    document["sealed_modes"] = bound
+    return document["sealed_modes"]
+
+
+def _recorded_sealed_modes(document):
+    """The mode map already recorded on a freeze document, else `{}`."""
+    if not isinstance(document, dict):
+        return {}
+    sealed = document.get("sealed_modes")
+    if isinstance(sealed, dict) and sealed:
+        return {str(root): dict(entry) for root, entry in sealed.items()}
+    return {}
+
+
+def _persisted_sealed_modes(authority_root):
+    """The mode map already on disk, else `{}` when no freeze state exists yet."""
+    try:
+        return _recorded_sealed_modes(read_pre_freeze_state(authority_root))
+    except MigrateError:
+        return {}
+
+
+UNRELATED_LIVE_DDL_REPEAT_SQL = "CREATE TEMP TABLE IF NOT EXISTS mega2_freeze_live (token text)"
+
+
+UNRELATED_CURRENT_DB_SQL = UNRELATED_CURRENT_SQL
+
+
+ST_RDONLY_DEFAULT = 1
+
+
+REVOKE_SESSION_SQL = (
+    "SELECT pid FROM pg_stat_activity "
+    "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)"
+)
+
+
+REVOKE_DATACL_SQL = "SELECT datname, datacl FROM pg_database WHERE datname = %s"
+
+
+UNRELATED_INSTANCE_SQL = "SELECT system_identifier FROM pg_control_system()"
+
+
+REVOKE_SESSION_POLL_ATTEMPTS = 20
+
+
+REVOKE_SESSION_POLL_DELAY = 0.25
+
+
+MIN_UNRELATED_PROBES = 4
+
+
+UNRELATED_BOUNDARY_PROBES = 3
+
+
+MAX_UNRELATED_PROBES = 8
+
+
+OWNER_DEFAULT_GRANTS = {"C": True, "T": True, "c": True}
+
+
+def measure_st_rdonly(mount_point, *, statvfs=os.statvfs):
+    """The measured `ST_RDONLY` flag of one mount group (0 when writable)."""
+    info = statvfs(str(mount_point))
+    flags = int(getattr(info, "f_flag", 0))
+    marker = int(getattr(os, "ST_RDONLY", ST_RDONLY_DEFAULT))
+    return int(bool(flags & marker))
+
+
+def _mount_covering(mounts, path):
+    """The recorded mount group that contains `path`, else `None`."""
+    text = str(Path(str(path)))
+    for mount in mounts:
+        base = str(Path(str(mount)))
+        if text == base or text.startswith(base.rstrip("/") + "/"):
+            return mount
+    return None
+
+
+def remount_groups_after_revoke(document, *, system="Linux", host, statvfs=os.statvfs):
+    """AC1/AC2: remount every mount group `rw` and measure `ST_RDONLY == 0` on each."""
+    groups = (document or {}).get("mount_groups")
+    if not isinstance(groups, dict) or not groups:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "mount_groups evidence is missing or empty",
+        )
+    mounts = sorted(str(key) for key in groups)
+    for entry in (document or {}).get("renamed") or ():
+        for field in ("src", "frozen"):
+            value = (entry or {}).get(field)
+            if not value:
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE", "a renamed group lacks its %s path" % field,
+                )
+            if _mount_covering(mounts, value) is None:
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE",
+                    "mount_groups does not cover the %s path %s" % (field, value),
+                )
+    results = []
+    for mount in mounts:
+        remounted = remount_group_rw(mount, system=system, host=host, statvfs=statvfs)
+        measured = measure_st_rdonly(mount, statvfs=statvfs)
+        if measured != 0:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "%s still reports ST_RDONLY after remount,rw" % mount,
+            )
+        remounted["st_rdonly"] = measured
+        results.append(remounted)
+    return {
+        "mounts": results,
+        "count": len(results),
+        "st_rdonly_total": sum(int(item["st_rdonly"]) for item in results),
+    }
+
+
+def owner_marker_names(root):
+    """The `.mega2-owner-*` markers still present under one restored path."""
+    return sorted(path.name for path in Path(str(root)).glob(".mega2-owner-*"))
+
+
+def _sealed_mode_map(document):
+    """Only the persisted `sealed_modes` map counts as recorded evidence."""
+    sealed = (document or {}).get("sealed_modes")
+    if isinstance(sealed, dict) and sealed:
+        return sealed
+    return {}
+
+
+def _require_tree_coverage(frozen, modes):
+    """The recorded map must name the root and exactly the captured tree."""
+    root = Path(str(frozen))
+    if not isinstance(modes, dict) or not modes:
+        raise MigrateError("FREEZE_STATE_MODES", "no recorded modes for %s" % frozen)
+    if "." not in modes:
+        raise MigrateError("FREEZE_STATE_MODES", "the recorded modes for %s lack the root" % frozen)
+    expected = set()
+    for rel in _tree_relative_paths(root):
+        path = root if rel == "." else root / rel
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            continue
+        expected.add(rel)
+    recorded = {str(rel) for rel in modes}
+    missing = sorted(expected - recorded)
+    extra = sorted(recorded - expected)
+    if missing or extra:
+        raise MigrateError(
+            "FREEZE_STATE_MODES",
+            "the recorded modes for %s do not cover the frozen tree: missing=%s extra=%s"
+            % (frozen, ",".join(missing) or "0", ",".join(extra) or "0"),
+        )
+
+
+def restore_posix_and_renames_after_revoke(document, *, chmod=os.chmod, rename=os.rename):
+    """AC3-AC5: restore recorded modes, then reverse-rename, keeping freeze-time markers."""
+    renamed = list(document.get("renamed") or [])
+    sealed_modes = _sealed_mode_map(document)
+    missing_modes = [str(entry.get("frozen")) for entry in renamed if str(entry.get("frozen")) not in sealed_modes]
+    if missing_modes:
+        raise MigrateError(
+            "FREEZE_STATE_MODES",
+            "sealed_modes missing for frozen groups: %s" % ",".join(missing_modes),
+        )
+    for entry in renamed:
+        frozen = str(entry["frozen"])
+        src = str(entry["src"])
+        _require_tree_coverage(frozen, sealed_modes[frozen])
+        if "owner_markers" not in entry:
+            raise MigrateError("UNFREEZE_OWNER_MARKER_MISSING", "freeze-time owner_markers missing for %s" % frozen)
+        if not Path(frozen).exists():
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the frozen path is missing: %s" % frozen)
+        if os.path.lexists(src):
+            raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
+        present = owner_marker_names(frozen)
+        missing = [name for name in entry.get("owner_markers") or () if name not in present]
+        if missing:
+            raise MigrateError(
+                "UNFREEZE_OWNER_MARKER_MISSING",
+                "%s lost owner markers before the reverse rename: %s" % (frozen, ",".join(missing)),
+            )
+    events = []
+    posix = []
+    for entry in renamed:
+        frozen = str(entry["frozen"])
+        restored = restore_posix_modes(frozen, sealed_modes[frozen], chmod=chmod)
+        for rel, mode in sorted(sealed_modes[frozen].items()):
+            path = Path(frozen) if rel == "." else Path(frozen) / rel
+            actual = stat.S_IMODE(os.lstat(path).st_mode)
+            if actual != int(mode):
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE",
+                    "%s mode %o does not match the recorded %o" % (path, actual, int(mode)),
+                )
+        posix.append(restored)
+        events.append(("posix", frozen))
+    restored = []
+    for entry in reversed(renamed):
+        frozen = str(entry["frozen"])
+        src = str(entry["src"])
+        rename(frozen, src)
+        present = owner_marker_names(src)
+        missing = [name for name in entry.get("owner_markers") or () if name not in present]
+        if missing:
+            raise MigrateError(
+                "UNFREEZE_OWNER_MARKER_MISSING",
+                "%s lost owner markers after the reverse rename: %s" % (src, ",".join(missing)),
+            )
+        restored.append({"src": src, "frozen": frozen, "owner_markers": list(entry.get("owner_markers") or ())})
+        events.append(("rename", src))
+    markers = {item["src"]: owner_marker_names(item["src"]) for item in restored}
+    return {
+        "posix": posix,
+        "rename": {"restored": restored, "reverse": True},
+        "owner_markers": markers,
+        "owner_marker_count": sum(len(names) for names in markers.values()),
+        "reverse": True,
+        "events": events,
+    }
+
+
+def _persisted_managed_roles(lock_state, managed_roles):
+    persisted = lock_state.get("roles")
+    if persisted is None:
+        persisted = lock_state.get("managed_roles")
+    if managed_roles:
+        explicit = managed_role_names(managed_roles)
+        if persisted is not None and sorted(str(role) for role in persisted) != sorted(explicit):
+            raise MigrateError(
+                "EXTERNAL_PG_ROLES_MISSING",
+                "explicit managed roles do not match the persisted freeze roles",
+            )
+        return explicit
+    return managed_role_names(persisted or ())
+
+
+def _require_apply_order_coverage(lock_state):
+    order = [str(db) for db in (lock_state.get("apply_order") or ())]
+    databases = lock_state.get("databases") or {}
+    if not order or not isinstance(databases, dict) or not databases:
+        raise MigrateError("EXTERNAL_PG_LOCK_STATE", "external_pg_lock_state lacks apply_order coverage")
+    missing = [db for db in databases if str(db) not in set(order)]
+    unknown = [db for db in order if db not in databases]
+    if missing or unknown:
+        raise MigrateError(
+            "EXTERNAL_PG_LOCK_STATE",
+            "apply_order does not cover the recorded databases: missing=%s unknown=%s"
+            % (",".join(missing) or "0", ",".join(unknown) or "0"),
+        )
+    for db in order:
+        entry = databases.get(db)
+        if not isinstance(entry, dict) or "orig_managed_db_acl" not in entry:
+            raise MigrateError("EXTERNAL_PG_LOCK_STATE", "database %s lacks orig_managed_db_acl" % db)
+    return order
+
+
+def effective_datacl_grants(datacl, grantee):
+    """The PostgreSQL default-aware privileges one grantee holds on a database."""
+    wanted = str(grantee)
+    entries = parse_datacl(datacl)
+    if entries is None:
+        # The default ACL: PUBLIC may connect, no other non-owner role holds
+        # anything, and the owner holds everything with a grant option.
+        return {"c": False} if wanted == "" else {}
+    for name, grants, _grantor in entries:
+        if name == wanted:
+            return dict(grants)
+    return {}
+
+
+def _direct_connect_grant(datacl, role):
+    """`(holds CONNECT, CONNECT grant option)` for one grantee of a `datacl`."""
+    grants = effective_datacl_grants(datacl, role)
+    return "c" in grants, bool(grants.get("c"))
+
+
+def datacl_restore_mismatch(preimage, actual, managed_roles):
+    """Semantic difference between the recorded preimage and the read-back ACL."""
+    recorded = parse_datacl(preimage)
+    observed = parse_datacl(actual)
+    if observed is None:
+        return "the restored datacl read back as the default ACL"
+    recorded_map = {} if recorded is None else {name: dict(grants) for name, grants, _ in recorded}
+    observed_map = {name: dict(grants) for name, grants, _ in observed}
+    protected = {""} | {str(role) for role in managed_roles}
+    owner_defaults = {
+        name for name, grants, grantor in observed
+        if name == grantor and grants == dict(OWNER_DEFAULT_GRANTS)
+    }
+    grantees = set(recorded_map) | set(observed_map) | protected
+    for grantee in sorted(grantees):
+        if recorded is None:
+            want = effective_datacl_grants(None, grantee)
+        else:
+            want = dict(recorded_map.get(grantee) or {})
+        have = dict(observed_map.get(grantee) or {})
+        if want == have:
+            continue
+        if grantee in owner_defaults and grantee not in recorded_map and grantee not in protected:
+            # PostgreSQL materialises the owner default entry on the first
+            # GRANT or REVOKE; it is not a restored difference.
+            continue
+        return "grantee %s holds %s after the return, the preimage recorded %s" % (
+            grantee or "PUBLIC", sorted(have.items()), sorted(want.items()),
+        )
+    return None
+
+
+def _remaining_managed_sessions(pg, databases, roles):
+    return list(pg.query(REVOKE_SESSION_SQL, (databases, roles)) or ())
+
+
+def terminate_managed_pg_sessions(pg, managed_dbs, managed_roles, *, maintenance_db=None,
+                                  poll_attempts=None, poll_delay=None, sleep=time.sleep,
+                                  probe=None):
+    """AC6: only the scoped `pg_terminate_backend` evicts managed database sessions.
+
+    One-argument `pg_terminate_backend` only reports that the signal was sent,
+    so the remaining-session query is polled to a bounded deadline before the
+    return is refused. `B` is sampled between polls, so a drain that blocks
+    still carries concurrent evidence.
+    """
+    limit = max(1, int(REVOKE_SESSION_POLL_ATTEMPTS if poll_attempts is None else poll_attempts))
+    delay = REVOKE_SESSION_POLL_DELAY if poll_delay is None else poll_delay
+    databases = [str(db) for db in managed_dbs]
+    roles = managed_role_names(managed_roles)
+    try:
+        drained = br.drain_external_pg_sessions(
+            pg, databases, roles, maintenance_db=maintenance_db,
+        )
+    except br.BackupError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    sql = str(drained.get("sql") or "")
+    if sql != br.DRAIN_SQL or "pg_terminate_backend" not in sql or "datname = ANY(%s)" not in sql or "usename = ANY(%s)" not in sql:
+        raise MigrateError(
+            "EXTERNAL_PG_DRAIN_SCOPE",
+            "managed session eviction must stay on the scoped pg_terminate_backend",
+        )
+    terminated = list(drained.get("terminated") or ())
+    if any(flag is not True for flag in terminated):
+        raise MigrateError(
+            "EXTERNAL_PG_DRAIN_INCOMPLETE",
+            "pg_terminate_backend did not evict every managed session",
+        )
+    remaining = _remaining_managed_sessions(pg, databases, roles)
+    polls = 1
+    while remaining and polls < limit:
+        if probe is not None:
+            probe()
+        sleep(delay)
+        remaining = _remaining_managed_sessions(pg, databases, roles)
+        polls += 1
+    if remaining:
+        raise MigrateError(
+            "EXTERNAL_PG_DRAIN_INCOMPLETE",
+            "managed sessions remain after pg_terminate_backend",
+        )
+    return {
+        "sql": drained["sql"],
+        "terminated": terminated,
+        "count": drained["count"],
+        "databases": databases,
+        "roles": roles,
+        "remaining": 0,
+        "polls": polls,
+    }
+
+
+def _instance_identity(pg):
+    """The `pg_control_system()` identifier that names one PostgreSQL cluster."""
+    rows = pg.query(UNRELATED_INSTANCE_SQL, ())
+    if not rows or not isinstance(rows[0], dict):
+        raise MigrateError("EXTERNAL_PG_INSTANCE_UNKNOWN", "the instance identity is unavailable")
+    for key in ("system_identifier", "pg_control_system"):
+        value = rows[0].get(key)
+        if value not in (None, ""):
+            return str(value)
+    raise MigrateError("EXTERNAL_PG_INSTANCE_UNKNOWN", "the instance identity is unavailable")
+
+
+def _fresh_unrelated_token(index):
+    """A write token that no earlier probe on this session can satisfy."""
+    return "%s-%d-%s" % (UNRELATED_LIVE_TOKEN, int(index), os.urandom(8).hex())
+
+
+def probe_unrelated_database_b(unrelated_pg, unrelated_db, *, token=None, instance=None):
+    """AC8: a connection to `B` on this instance can still read and write."""
+    if unrelated_pg is None:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database connection is required")
+    marker = str(unrelated_db)
+    current = unrelated_pg.query(UNRELATED_CURRENT_DB_SQL, ())
+    current_name = ""
+    if current and isinstance(current[0], dict):
+        current_name = str(current[0].get("db") or current[0].get("current_database") or "")
+    if current_name != marker:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated probe is connected to %s, not %s" % (current_name or "?", marker),
+        )
+    observed_instance = _instance_identity(unrelated_pg)
+    if instance is not None and str(instance) != observed_instance:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated database %s is on instance %s, not %s" % (marker, observed_instance, instance),
+        )
+    exists = unrelated_pg.query(UNRELATED_DB_EXISTS_SQL, (marker,))
+    if not exists:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database %s is not visible" % marker)
+    live = unrelated_pg.query(UNRELATED_LIVE_READ_SQL, ())
+    if not live:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_READ_FAILED", "unrelated database %s did not answer" % marker)
+    write_token = token or _fresh_unrelated_token(1)
+    unrelated_pg.execute(UNRELATED_LIVE_DDL_REPEAT_SQL, ())
+    unrelated_pg.execute(UNRELATED_LIVE_WRITE_SQL, (write_token,))
+    rows = unrelated_pg.query(UNRELATED_LIVE_SELECT_SQL, ())
+    tokens = [str(row.get("token")) for row in rows if isinstance(row, dict)]
+    if write_token not in tokens:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED",
+            "unrelated database %s did not return the fresh temp write %s" % (marker, write_token),
+        )
+    return {
+        "database": marker,
+        "read": True,
+        "write": True,
+        "rows": len(tokens),
+        "token": write_token,
+        "instance": observed_instance,
+    }
+
+
+class _UnrelatedSampler:
+    """Bounded sampling of unrelated database `B` with a fresh write token each time.
+
+    Without an explicit `limit` the sampling is bounded by the operation
+    itself: one probe per boundary phase and one probe per restored database.
+    """
+
+    def __init__(self, unrelated_pg, unrelated_db, *, instance, limit=None):
+        self.pg = unrelated_pg
+        self.database = str(unrelated_db)
+        self.instance = instance
+        self.limit = None if limit is None else max(1, int(limit))
+        self.samples = []
+        self.errors = []
+
+    def __call__(self):
+        if self.limit is not None and len(self.samples) >= self.limit:
+            return self.samples[-1] if self.samples else None
+        token = _fresh_unrelated_token(len(self.samples) + 1)
+        try:
+            result = probe_unrelated_database_b(
+                self.pg, self.database, token=token, instance=self.instance,
+            )
+        except MigrateError as exc:
+            self.errors.append(exc)
+            return None
+        self.samples.append(result)
+        return result
+
+
+def restore_external_pg_preimages_continuing(pg, state, *, managed_roles, maintenance_db=None,
+                                             unrelated_db=None, unrelated_pg=None, probe=None):
+    """Return every reverse-order direct ACL preimage, continuing after one failure.
+
+    Every database is read back independently, so one failed statement, one
+    failed readback or one failed `B` probe never hides the databases behind it.
+    """
+    if getattr(pg, "autocommit", True) is False:
+        raise MigrateError(
+            "EXTERNAL_PG_RESTORE_INCOMPLETE",
+            "reverse ACL restoration continues after a failure only in autocommit",
+        )
+    order = _require_apply_order_coverage(state)
+    maintenance = maintenance_db or state.get("maintenance_db")
+    databases = state.get("databases") or {}
+    roles = managed_role_names(managed_roles)
+    statements = []
+    restored = []
+    failures = []
+    probes = []
+    seen_probe_errors = len(getattr(probe, "errors", None) or ())
+    for db in reversed(order):
+        if maintenance and db == maintenance:
+            continue
+        entry = databases[db]
+        datacl = entry.get("orig_managed_db_acl")
+        public, public_grant = _direct_connect_grant(datacl, "")
+        if public:
+            statement = "GRANT CONNECT ON DATABASE %s TO PUBLIC" % sql_identifier(db)
+            if public_grant:
+                statement += " WITH GRANT OPTION"
+        else:
+            statement = "REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % sql_identifier(db)
+        try:
+            pg.execute(statement, ())
+            statements.append(statement)
+        except Exception as exc:
+            failures.append("%s/PUBLIC: %s" % (db, exc))
+        for role in sorted(roles):
+            allowed, grant_option = _direct_connect_grant(datacl, role)
+            if allowed:
+                role_statement = "GRANT CONNECT ON DATABASE %s TO %s" % (sql_identifier(db), sql_identifier(role))
+                if grant_option:
+                    role_statement += " WITH GRANT OPTION"
+            else:
+                role_statement = "REVOKE CONNECT ON DATABASE %s FROM %s" % (sql_identifier(db), sql_identifier(role))
+            try:
+                pg.execute(role_statement, ())
+                statements.append(role_statement)
+            except Exception as exc:
+                failures.append("%s/%s: %s" % (db, role, exc))
+        try:
+            rows = pg.query(REVOKE_DATACL_SQL, (db,))
+        except Exception as exc:
+            failures.append("%s: datacl readback failed: %s" % (db, exc))
+        else:
+            if not rows:
+                failures.append("%s: datacl readback returned no row" % db)
+            else:
+                mismatch = datacl_restore_mismatch(datacl, rows[0].get("datacl"), roles)
+                if mismatch:
+                    failures.append("%s: %s" % (db, mismatch))
+        restored.append(db)
+        if probe is not None:
+            probes.append(probe())
+    for statement in statements:
+        if maintenance and br.statements_touch_database([statement], maintenance):
+            raise MigrateError("EXTERNAL_PG_MAINTENANCE_SCOPE", "the PG restore touched the maintenance database")
+    probe_errors = list((getattr(probe, "errors", None) or ())[seen_probe_errors:])
+    try:
+        usable = pg.query(UNRELATED_LIVE_SQL, ())
+    except Exception as exc:
+        usable = []
+        failures.append("session: the autocommit connection is no longer usable: %s" % exc)
+    if not usable:
+        failures.append("session: the autocommit connection did not answer after the return")
+    if failures:
+        raise MigrateError(
+            "EXTERNAL_PG_RESTORE_INCOMPLETE",
+            "reverse ACL restoration continued after failures: %s" % "; ".join(failures),
+        )
+    if probe_errors:
+        first = probe_errors[0]
+        raise MigrateError(
+            first.code,
+            "unrelated database %s was not continuously writable: %s" % (
+                unrelated_db, "; ".join("%s: %s" % (item.code, item.message) for item in probe_errors),
+            ),
+        )
+    live = None
+    if unrelated_db:
+        live = assert_unrelated_database_untouched(pg, unrelated_db, statements)
+    return {
+        "restored": restored,
+        "order": restored,
+        "statements": statements,
+        "maintenance_untouched": maintenance,
+        "unrelated": live,
+        "failures": failures,
+        "probes": probes,
+    }
+
+
+def return_external_pg_after_revoke(pg, document, *, managed_roles=(), maintenance_db=None,
+                                    unrelated_db=None, unrelated_pg=None,
+                                    poll_attempts=None, poll_delay=None, sleep=time.sleep,
+                                    unrelated_probe_limit=None):
+    """AC7/AC8: reverse `apply_order` preimage return keeping unrelated database `B` live."""
+    lock_state = document.get("external_pg_lock_state") or {}
+    order = _require_apply_order_coverage(lock_state)
+    roles = _persisted_managed_roles(lock_state, managed_roles)
+    maintenance = maintenance_db or lock_state.get("maintenance_db")
+    if not unrelated_db or unrelated_pg is None:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated database B and its own connection are required",
+        )
+    marker = str(unrelated_db)
+    managed = {str(db) for db in order} | {str(db) for db in (lock_state.get("databases") or {})}
+    if marker in managed:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated database %s is one of the managed databases" % marker,
+        )
+    if maintenance and marker == str(maintenance):
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated database %s is the maintenance database" % marker,
+        )
+    managed_instance = _instance_identity(pg)
+    unrelated_instance = _instance_identity(unrelated_pg)
+    if managed_instance != unrelated_instance:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_MISSING",
+            "unrelated database %s is on instance %s, not %s"
+            % (marker, unrelated_instance, managed_instance),
+        )
+    sampler = _UnrelatedSampler(
+        unrelated_pg, marker, instance=unrelated_instance, limit=unrelated_probe_limit,
+    )
+    if sampler() is None:
+        first = sampler.errors[0]
+        raise MigrateError(first.code, first.message)
+    terminated = terminate_managed_pg_sessions(
+        pg, order, roles, maintenance_db=maintenance, probe=sampler,
+        poll_attempts=poll_attempts, poll_delay=poll_delay, sleep=sleep,
+    )
+    sampler()
+    restored = restore_external_pg_preimages_continuing(
+        pg, lock_state, managed_roles=roles, maintenance_db=maintenance,
+        unrelated_db=marker, unrelated_pg=unrelated_pg, probe=sampler,
+    )
+    sampler()
+    if sampler.errors:
+        first = sampler.errors[0]
+        raise MigrateError(
+            first.code,
+            "unrelated database %s was not continuously writable: %s" % (
+                marker, "; ".join("%s: %s" % (item.code, item.message) for item in sampler.errors),
+            ),
+        )
+    expected = [db for db in reversed(order) if not (maintenance and db == maintenance)]
+    required = max(MIN_UNRELATED_PROBES, UNRELATED_BOUNDARY_PROBES + len(expected))
+    if len(sampler.samples) < required:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED",
+            "unrelated database %s was sampled %d times, %d are required"
+            % (marker, len(sampler.samples), required),
+        )
+    tokens = [sample["token"] for sample in sampler.samples]
+    if len(set(tokens)) != len(tokens):
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED",
+            "unrelated database %s was sampled with a reused write token" % marker,
+        )
+    return {
+        "terminated": terminated,
+        "restored": restored,
+        "unrelated_before": sampler.samples[0] if sampler.samples else None,
+        "unrelated_after": sampler.samples[-1] if sampler.samples else None,
+        "unrelated_samples": sampler.samples,
+        "unrelated_tokens": tokens,
+        "instance": unrelated_instance,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())

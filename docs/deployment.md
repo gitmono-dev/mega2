@@ -5134,29 +5134,72 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - `cleanup_dropin_after_revoke` takes `/var/run/mega2-fstab.lock` and
   re-reads the persisted `dropin_unfreeze_phase` only after that host lock is
   held, then drives `frozen -> unlinking -> unlinked -> dir_synced ->
-  reloaded`. Each transition is persisted before the action. A pending
-  freeze-record parent sync is completed under that lock before any phase is
-  trusted; a failed reconcile refuses and leaves the drop-in untouched.
-  Whenever `99-mega2-freeze.conf` exists in `frozen` or `unlinking`, a valid
-  matching `frozen_unit_sha256` is required; a missing or mismatched digest
-  is `UNIT_DROPIN_CONFLICT` and the file is preserved. A file that was not
-  written by this project is not required to exist, a self-created empty
-  `.d` directory is removed, a pre-existing `.d` directory is kept, and
-  every parent directory is fsynced. A phase write whose parent sync fails
-  raises `MigrateError` `MANIFEST_SYNC_PENDING`, not a raw
-  `ManifestSyncError`.
+  reloaded`. Each transition is persisted before the action. The
+  `99-mega2-freeze.conf` SHA-256 is checked before unlink, a file that was
+  not written by this project is not required to exist, a self-created empty
+  `.d` directory is removed, and every parent directory is fsynced.
 - `dir_synced` runs `systemctl daemon-reload` and one authoritative
-  `systemctl show -p DropInPaths <unit>` probe. The reply must contain a
-  `DropInPaths` property, including an empty value. Output that lacks that
-  property is `STORAGE_FENCE_UNPROVABLE` and leaves the persisted phase at
-  `dir_synced`. A listed freeze file is `UNIT_DROPIN_CONFLICT`; a failed
-  probe is `STORAGE_FENCE_UNPROVABLE` and leaves the persisted phase at
-  `dir_synced`, never `reloaded`. Re-entry from `dir_synced` or `reloaded`
-  requires the freeze file to stay absent; a reappeared file is
-  `UNIT_DROPIN_CONFLICT` and is not reported as success. A pending
+  `systemctl show -p DropInPaths <unit>` probe. A listed freeze file is
+  `UNIT_DROPIN_CONFLICT`; a failed probe is `STORAGE_FENCE_UNPROVABLE` and
+  leaves the persisted phase at `dir_synced`, never `reloaded`. A pending
   directory-sync retry converges, removes the drop-in and does not bump the
   generation a second time.
 - The revoke commit encoding is unchanged:
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` with no
   separators. The public CLI still returns
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
+
+## Revoke unfreeze storage restore and reverse-order PG return (DL-111)
+
+- After the cold read-only drop-in is removed, every mount group is remounted
+  `rw` and that group's kernel `ST_RDONLY` flag is measured. A failed remount
+  or a remaining read-only flag raises `STORAGE_FENCE_UNPROVABLE`. Empty or
+  missing `mount_groups` evidence is refused, and every recorded `src` and
+  `frozen` path must fall inside a recorded mount group.
+- `seal_frozen_groups` captures every frozen tree's POSIX modes before the
+  first `chmod a-w`, and `export_identity_and_seal` writes that map to
+  `pre_freeze_state.json` as `sealed_modes` before the first `chmod`. Both the
+  freeze document and the authority root are required on that path, and a map
+  that is already on disk is reused on a rerun instead of re-capturing an
+  already-sealed tree. Symlinks are never captured, sealed or restored, so a
+  link's own mode is never written onto its target.
+- Restore requires the recorded map to name the root and exactly the captured
+  tree of every renamed group; a missing, empty or extra entry is refused as
+  `FREEZE_STATE_MODES` before any mutation. The recorded modes are restored and
+  read back, then the frozen paths are renamed in reverse order. The freeze-time
+  `.mega2-owner-*` inventory is checked before and after each rename
+  (`UNFREEZE_OWNER_MARKER_MISSING` otherwise). A destination collision is
+  refused before the first rename.
+- External PostgreSQL return reads the persisted `roles`, requires
+  `apply_order` to cover every recorded database, and evicts managed sessions
+  only with the scoped `pg_terminate_backend` (`datname = ANY($managed_dbs)`
+  and `usename = ANY($managed_roles)`). A false terminate result stops the
+  return before any ACL statement. Because one-argument
+  `pg_terminate_backend` only reports that the signal was sent, the
+  remaining-session query is polled to a bounded deadline and a session that
+  never leaves raises `EXTERNAL_PG_DRAIN_INCOMPLETE`.
+- Preimages return in reverse `apply_order` from the recorded direct `datacl`.
+  Grant options are read per privilege letter, so `C*c` restores CONNECT
+  without a grant option and only `c*` restores one; `None`, a `{...}` text
+  array and a list of `aclitem` strings are all parsed the same way. Access
+  inherited only through `PUBLIC` is not replayed as a direct role grant. The
+  restored `datacl` is read back per database and compared semantically against
+  the preimage, including the default ACL and the owner entry PostgreSQL
+  materialises on the first `GRANT` or `REVOKE`. A missing database preimage is
+  refused. A failed statement, a failed readback or a failed `B` probe never
+  hides the databases behind it: every database is still verified and the
+  collected failures are raised as `EXTERNAL_PG_RESTORE_INCOMPLETE`.
+- Unrelated database `B` and its own connection are required, `B` must be
+  distinct from every managed database and from the maintenance database, and
+  `pg_control_system()` must prove that both sessions are on the same instance
+  before the first side effect. `B` is then probed with a fresh, unique
+  temp-table write token before the drain, between drain polls, after the
+  drain, between database restores and after completion. A token that does not
+  come back, a reused token or fewer than the required samples raises
+  `EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED`.
+- Container rebuild from the fixed `rollback-compose-<tx_id>.yml`, `.Image`
+  equality, `ROLLBACK_IMAGE_MISSING`, the untouched shared `:latest` tag, and
+  the `mega2-active/...:current` plus `pinned-images-override.yml` refresh are
+  the DL-148 handoff. This card does not rebuild containers.
+- `migrate unfreeze --revoke-receipt` keeps returning
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.
