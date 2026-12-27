@@ -4194,5 +4194,849 @@ def export_formal_backup(
             primary.cleanup = {"restored": restored}
         raise
 
+
+
+def _retry_limit(raw):
+    """Bounded `on-failure` retry count from a raw inspect document, else None."""
+    if not isinstance(raw, dict):
+        return None
+    host = raw.get("HostConfig") or {}
+    policy = host.get("RestartPolicy") or {}
+    if policy.get("Name") != "on-failure":
+        return None
+    limit = policy.get("MaximumRetryCount")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return None
+    return limit
+
+
+def _yaml_quote(value):
+    text = str(value)
+    if any(char in text for char in "\n\r\0"):
+        raise BackupError("ROLLBACK_COMPOSE_DRIFT", "rollback compose value is not a single line")
+    return json.dumps(text.replace("$", "$$"))
+
+
+def _compose_labels(raw):
+    cfg = raw.get("Config") if isinstance(raw, dict) and isinstance(raw.get("Config"), dict) else {}
+    labels = cfg.get("Labels") if isinstance(cfg.get("Labels"), dict) else {}
+    return labels
+
+
+def _compose_service_name(raw, container_name):
+    """Compose service key, kept separate from the container name."""
+    service = _compose_labels(raw).get("com.docker.compose.service")
+    if isinstance(service, str) and service.strip():
+        return service.strip()
+    return container_name
+
+
+def _bind_source(spec):
+    text = str(spec or "")
+    if not text:
+        return ""
+    if text.startswith("/"):
+        rest = text[1:]
+        slash = rest.find(":/")
+        return text[: slash + 1] if slash >= 0 else text.split(":", 1)[0]
+    return text.split(":", 1)[0]
+
+
+def _bind_target(spec):
+    text = str(spec or "")
+    source = _bind_source(text)
+    if not source or not text.startswith(source + ":"):
+        return ""
+    rest = text[len(source) + 1 :]
+    return rest.split(":", 1)[0]
+
+
+def _is_named_volume(source):
+    text = str(source or "")
+    return bool(text) and not text.startswith("/") and not text.startswith(".") and not text.startswith("~")
+
+
+def _mount_spec(source, target, read_only):
+    spec = "%s:%s" % (source, target)
+    if read_only:
+        spec += ":ro"
+    return spec
+
+
+def _captured_mounts(raw):
+    """Merge Binds and Mounts, keeping read-only mode and named volumes."""
+    host = raw.get("HostConfig") if isinstance(raw.get("HostConfig"), dict) else {}
+    binds = []
+    seen = set()
+    raw_binds = host.get("Binds")
+    if isinstance(raw_binds, list):
+        for item in raw_binds:
+            if not item:
+                continue
+            spec = str(item)
+            binds.append(spec)
+            target = _bind_target(spec)
+            if target:
+                seen.add(target)
+    mounts = raw.get("Mounts")
+    if isinstance(mounts, list):
+        for mount in mounts:
+            if not isinstance(mount, dict):
+                continue
+            target = mount.get("Destination")
+            if not target or target in seen:
+                continue
+            kind = mount.get("Type")
+            if kind == "volume" and mount.get("Name"):
+                source = mount.get("Name")
+            else:
+                source = mount.get("Source") or mount.get("Name")
+            if not source:
+                continue
+            binds.append(_mount_spec(source, target, mount.get("RW") is False))
+            seen.add(target)
+    return binds
+
+
+def _network_aliases(raw):
+    settings = raw.get("NetworkSettings") if isinstance(raw.get("NetworkSettings"), dict) else {}
+    networks = settings.get("Networks") if isinstance(settings.get("Networks"), dict) else {}
+    aliases = []
+    for info in networks.values():
+        if not isinstance(info, dict):
+            continue
+        for alias in info.get("Aliases") or ():
+            text = str(alias)
+            if text and text not in aliases:
+                aliases.append(text)
+    return aliases
+
+
+def _runtime_config(raw, name):
+    """Container name plus the runtime shape required to rebuild the old generation."""
+    config = {"container_name": name, "compose_service": name}
+    if not isinstance(raw, dict):
+        return config
+    host = raw.get("HostConfig") if isinstance(raw.get("HostConfig"), dict) else {}
+    cfg = raw.get("Config") if isinstance(raw.get("Config"), dict) else {}
+    config["compose_service"] = _compose_service_name(raw, name)
+    project = _compose_labels(raw).get("com.docker.compose.project")
+    if isinstance(project, str) and project.strip():
+        config["compose_project"] = project.strip()
+    mode = host.get("NetworkMode")
+    if isinstance(mode, str) and mode:
+        config["network_mode"] = mode
+    aliases = _network_aliases(raw)
+    if aliases:
+        config["aliases"] = aliases
+    binds = _captured_mounts(raw)
+    if binds:
+        config["binds"] = binds
+    if isinstance(cfg.get("Env"), list):
+        config["env"] = [str(item) for item in cfg["Env"]]
+    if isinstance(cfg.get("Cmd"), list) and cfg.get("Cmd"):
+        config["command"] = [str(item) for item in cfg["Cmd"]]
+    if isinstance(cfg.get("Entrypoint"), list) and cfg.get("Entrypoint"):
+        config["entrypoint"] = [str(item) for item in cfg["Entrypoint"]]
+    if isinstance(cfg.get("User"), str) and cfg.get("User"):
+        config["user"] = cfg["User"]
+    if isinstance(cfg.get("WorkingDir"), str) and cfg.get("WorkingDir"):
+        config["working_dir"] = cfg["WorkingDir"]
+    if isinstance(cfg.get("Healthcheck"), dict) and cfg.get("Healthcheck"):
+        config["healthcheck"] = cfg["Healthcheck"]
+    if isinstance(cfg.get("Labels"), dict) and cfg.get("Labels"):
+        config["labels"] = {str(key): str(value) for key, value in cfg["Labels"].items()}
+    ports = host.get("PortBindings")
+    if isinstance(ports, dict) and ports:
+        config["ports"] = ports
+    return config
+
+
+def _service_config(fence_state, name):
+    configs = fence_state.get("service_config") or {}
+    config = configs.get(name) or {}
+    return config if isinstance(config, dict) else {}
+
+
+def _compose_key(fence_state, name):
+    config = _service_config(fence_state, name)
+    service = config.get("compose_service") or name
+    return str(service)
+
+
+def _healthcheck_lines(health):
+    lines = ["    healthcheck:"]
+    test = health.get("Test")
+    if isinstance(test, list) and test:
+        lines.append("      test:")
+        for item in test:
+            lines.append("        - %s" % _yaml_quote(item))
+    for source, dest in (("Interval", "interval"), ("Timeout", "timeout"), ("StartPeriod", "start_period")):
+        value = health.get(source)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            seconds = value // 1000000000 if value >= 1000000000 else value
+            lines.append("      %s: %ss" % (dest, seconds))
+    retries = health.get("Retries")
+    if isinstance(retries, int) and not isinstance(retries, bool) and retries > 0:
+        lines.append("      retries: %d" % retries)
+    return lines if len(lines) > 1 else []
+
+
+def rollback_image_is_latest(image):
+    text = str(image or "").strip().strip("\"'")
+    return text == "latest" or text.endswith(":latest")
+
+
+def _identifier(name):
+    text = str(name)
+    if not text or text[0].isdigit() or not all(char.isalnum() or char == "_" for char in text):
+        raise BackupError("UNSAFE_IDENTIFIER", "refusing to quote identifier %r" % name)
+    return text
+
+
+def _acl_has_public_connect(datacl):
+    """`datacl` NULL means the default ACL, where PUBLIC may connect."""
+    if datacl is None:
+        return True
+    for entry in datacl:
+        grantee, _, privileges = str(entry).partition("=")
+        if grantee == "" and "c" in privileges.split("/")[0]:
+            return True
+    return False
+
+
+PG_REMAINING_SQL = (
+    "SELECT count(*) AS remaining FROM pg_stat_activity "
+    "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)"
+)
+
+
+def confirm_scoped_quiescence(pg, managed_dbs, managed_roles, drain_result):
+    """Refuse the drain unless every scoped backend died and none remain."""
+    terminated = list((drain_result or {}).get("terminated") or ())
+    if any(flag is not True for flag in terminated):
+        raise BackupError(
+            "EXTERNAL_PG_DRAIN_INCOMPLETE",
+            "drain left a scoped backend alive: %s" % terminated,
+        )
+    rows = pg.query(PG_REMAINING_SQL, (list(managed_dbs), list(managed_roles)))
+    if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise BackupError("EXTERNAL_PG_DRAIN_INCOMPLETE", "remaining-session evidence is missing")
+    remaining = rows[0].get("remaining")
+    if remaining is None or isinstance(remaining, bool) or not isinstance(remaining, int) or remaining != 0:
+        raise BackupError(
+            "EXTERNAL_PG_DRAIN_INCOMPLETE",
+            "scoped writers remain after drain: %r" % (remaining,),
+        )
+    return remaining
+
+
+def recheck_fenced_barrier(docker, fence_state):
+    """Re-read each fenced container id and the three barrier fields.
+
+    A container that is running, restarted or replaced is refused even when
+    two later samples happen to agree with each other.
+    """
+    fields = {}
+    for name in _present_services(fence_state):
+        recorded = fence_state["services"][name]
+        try:
+            raw = inspect_container(docker, name)
+        except BackupError:
+            raw = inspect_container(docker, recorded.get("id") or name)
+        snapshot = service_snapshot(raw)
+        if snapshot["id"] != recorded.get("id"):
+            raise BackupError(
+                "BACKUP_BARRIER_OPEN",
+                "%s was replaced: recorded %s, live %s" % (name, recorded.get("id"), snapshot["id"]),
+            )
+        if snapshot["running"] is not False or snapshot["restart_policy"] != "no" or snapshot["status"] != "exited":
+            raise BackupError(
+                "BACKUP_BARRIER_OPEN",
+                "%s is not stopped and locked: running=%r policy=%r status=%r"
+                % (name, snapshot["running"], snapshot["restart_policy"], snapshot["status"]),
+            )
+        fields[name] = {field: snapshot[field] for field in BARRIER_FIELDS}
+        fields[name]["id"] = snapshot["id"]
+    return fields
+
+
+def require_closed_barrier(barrier, fence_state, docker=None):
+    """Export may start only when the barrier closed every present service."""
+    present = _present_services(fence_state)
+    if not isinstance(barrier, dict):
+        raise BackupError("BACKUP_BARRIER_OPEN", "export requires a closed stop barrier")
+    locked = barrier.get("locked")
+    if not isinstance(locked, dict) or set(locked) != set(present):
+        raise BackupError(
+            "BACKUP_BARRIER_OPEN",
+            "stop barrier evidence does not cover exactly %s" % ",".join(present),
+        )
+    if barrier.get("open") or not all(locked.get(name) is True for name in present):
+        raise BackupError("BACKUP_BARRIER_OPEN", "export requires a closed stop barrier")
+    if docker is not None:
+        recheck_fenced_barrier(docker, fence_state)
+    return barrier
+
+
+def freeze_backup_scope(managed_dbs, managed_roles, fence_state, *, maintenance_db=None):
+    """Freeze the managed database list once, against the lock evidence."""
+    lock = fence_state.get("external_pg_lock_state")
+    if not isinstance(lock, dict) or not lock:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no external_pg_lock_state")
+    order = list(lock.get("apply_order") or ())
+    preimage = lock.get("preimage") if isinstance(lock.get("preimage"), dict) else {}
+    roles = list(managed_roles or ())
+    databases = list(managed_dbs or ())
+    if not roles:
+        raise BackupError("EXTERNAL_PG_ROLE_SCOPE_EMPTY", "managed roles must be a non-empty writer scope")
+    if not databases or not order or set(databases) != set(order) or set(preimage) != set(order):
+        raise BackupError(
+            "EXTERNAL_PG_LOCK_STATE_INCOMPLETE",
+            "lock evidence does not cover the managed database scope",
+        )
+    maintenance = maintenance_db or lock.get("maintenance_db")
+    if maintenance and (maintenance in databases or maintenance in order):
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "managed databases include the maintenance database")
+    frozen = [db for db in order if db in set(databases)]
+    if set(frozen) != set(databases):
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "frozen scope dropped a managed database")
+    return frozen, roles
+
+
+def lock_preimage_complete(state, managed_dbs):
+    if not isinstance(state, dict):
+        return False
+    order = list(state.get("apply_order") or ())
+    preimage = state.get("preimage") if isinstance(state.get("preimage"), dict) else {}
+    expected = set(managed_dbs or ())
+    return bool(order) and set(order) == expected and set(preimage) == expected
+
+
+def _docker_json(docker, argv, code, label):
+    rc, out, err = docker.run(argv)
+    if rc != 0:
+        raise BackupError(code, "docker %s failed for %s: %s" % (argv[0], label, (err or "").strip()))
+    return out
+
+
+def inspect_container(docker, ref):
+    out = _docker_json(docker, ["inspect", ref], "ROLLBACK_IMAGE_INSPECT_FAILED", ref)
+    payload = json.loads(out)
+    raw = payload[0] if isinstance(payload, list) else payload
+    if not isinstance(raw, dict):
+        raise BackupError("ROLLBACK_IMAGE_INSPECT_FAILED", "inspect of %s returned no container" % ref)
+    return raw
+
+
+def resolve_recreated_container(docker, project, service):
+    """Return the container id Compose reports for `project`/`service`."""
+    rc, out, err = docker.run(["compose", "-p", project, "ps", "-q", service])
+    ident = (out or "").strip().splitlines()
+    if rc == 0 and len(ident) == 1 and ident[0]:
+        return ident[0]
+    raw = inspect_container(docker, service)
+    found = raw.get("Id") or ""
+    if not found:
+        raise BackupError("ROLLBACK_REBUILD_FAILED", "no recreated container for %s: %s" % (service, (err or "").strip()))
+    return found
+
+
+def validate_rollback_pins(docker, authority_root, fence_state, tx_id):
+    """Check every pin and image before the first container mutation."""
+    path = rollback_compose_path(authority_root, tx_id)
+    if not path.is_file():
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
+    text = path.read_text(encoding="utf-8")
+    expected = render_rollback_compose(tx_id, fence_state)
+    if text != expected:
+        raise BackupError(
+            "ROLLBACK_COMPOSE_DRIFT",
+            "rollback compose does not match the deterministic fence render",
+        )
+    pinned = parse_rollback_compose(text)
+    present = {_compose_key(fence_state, name): name for name in _present_services(fence_state)}
+    if not pinned or set(pinned) != set(present):
+        raise BackupError(
+            "ROLLBACK_COMPOSE_DRIFT",
+            "rollback compose services %s do not match the fence %s" % (sorted(pinned), sorted(present)),
+        )
+    for service in sorted(pinned):
+        name = present[service]
+        recorded = fence_state["services"][name]["image_id"]
+        image = pinned[service]
+        if rollback_image_is_latest(image) or rollback_image_is_latest(recorded):
+            raise BackupError(
+                "SHARED_LATEST_MUTATION",
+                "rollback compose must pin recorded image ids, never the shared :latest tag",
+            )
+        if image != recorded:
+            raise BackupError(
+                "ROLLBACK_COMPOSE_DRIFT",
+                "%s pins %s but the fence state recorded %s" % (service, image, recorded),
+            )
+    for service in sorted(pinned):
+        name = present[service]
+        recorded = fence_state["services"][name]["image_id"]
+        rc, out, err = docker.run(["image", "inspect", recorded])
+        if rc != 0:
+            raise BackupError("ROLLBACK_IMAGE_MISSING", "missing rollback image for %s: %s" % (name, recorded))
+    return {"path": path, "pinned": pinned, "text": text, "present": present}
+
+
+def rustfs_copy_argv(container_id, copy_dir, out_dir, index):
+    """Copy the isolated RustFS tree inside the object store's network namespace."""
+    return [
+        "run", "--rm", "--network", "container:%s" % container_id,
+        "-v", "%s:/source:ro" % copy_dir,
+        "-v", "%s:/export:rw" % out_dir,
+        "--entrypoint", "/usr/bin/mc", "mega2-rustfs-exporter",
+        "mirror", "--preserve", "/source", "/export",
+        "--object-index", ",".join(sorted(index)),
+    ]
+
+
+PG_CONTROL_SQL = "SELECT system_identifier::text AS system_identifier FROM pg_control_system()"
+
+
+PG_CURRENT_DATABASE_SQL = "SELECT current_database() AS datname"
+
+
+PG_DATABASE_OID_SQL = "SELECT oid FROM pg_database WHERE datname = %s"
+
+
+PG_RELATION_SCHEMA_SQL = (
+    "SELECT n.nspname AS schema_name FROM pg_class c "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE c.relname = %s AND c.relkind = 'r' AND n.nspname <> 'pg_catalog'"
+)
+
+
+PG_NAMESPACE_SQL = (
+    "SELECT database_name, database_oid, core_schema_oid, storage_uuid, "
+    "metadata_schema, graph_domain, namespace_uuid::text AS namespace_uuid "
+    "FROM %s.mst2_metadata_namespace"
+)
+
+
+PG_FAMILY_SQL = (
+    "SELECT namespace_uuid::text AS namespace_uuid, storage_uuid, core_schema_oid, metadata_schema_oid "
+    "FROM %s.mst2_metadata_family_identity"
+)
+
+
+PREPARED_XACTS_SQL = "SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)"
+
+
+PG_IDENTITY_DATABASE_FIELDS = (
+    "datname",
+    "oid",
+    "system_identifier",
+    "mst2_metadata_namespace",
+    "mst2_metadata_family_identity",
+    "has_mst2_physical_identity_binding",
+    "source_fingerprint",
+    "database_oid",
+    "namespace_database_oid",
+    "namespace_database_name",
+)
+
+
+def _quote_relation_schema(name):
+    """Quote a schema name that may contain a UUID hyphen."""
+    text = str(name or "")
+    if not text or '"' in text or "\x00" in text or not all(char.isalnum() or char in "_-" for char in text):
+        raise BackupError("UNSAFE_IDENTIFIER", "refusing to quote schema %r" % name)
+    return '"%s"' % text
+
+
+def _nonempty_identifier(value):
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _cluster_identifier(handle):
+    rows = handle.query(PG_CONTROL_SQL, ())
+    if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise BackupError("PG_IDENTITY_CLUSTER_MISSING", "pg_control_system returned no cluster identity")
+    ident = _nonempty_identifier(rows[0].get("system_identifier"))
+    if ident is None:
+        raise BackupError("PG_IDENTITY_CLUSTER_MISSING", "system_identifier is empty")
+    return ident
+
+
+def _relation_schemas(handle, relname):
+    rows = handle.query(PG_RELATION_SCHEMA_SQL, (relname,)) or []
+    schemas = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("schema_name"):
+            schemas.append(str(row["schema_name"]))
+    return schemas
+
+
+def _as_oid(value):
+    """Normalize a catalog OID that a text driver may return as a string."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text or not (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
+        return None
+    return int(text)
+
+
+def validate_pg_identity(document):
+    """Refuse a `pg-physical-identity.json` that lacks the documented contract."""
+    if not isinstance(document, dict) or document.get("schema") != PG_IDENTITY_SCHEMA:
+        raise BackupError("PG_IDENTITY_SCHEMA", "unexpected pg-physical-identity schema")
+    if not isinstance(document.get("captured_at"), str) or not document["captured_at"]:
+        raise BackupError("PG_IDENTITY_FIELD_MISSING", "missing captured_at")
+    databases = document.get("databases")
+    if not isinstance(databases, dict) or not databases:
+        raise BackupError("PG_IDENTITY_EMPTY", "pg-physical-identity.json names no database")
+    cluster = _nonempty_identifier(document.get("system_identifier"))
+    if cluster is None:
+        raise BackupError("PG_IDENTITY_CLUSTER_MISSING", "document system_identifier is empty")
+    for database, entry in databases.items():
+        if not isinstance(entry, dict):
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s is not an object" % database)
+        missing = [field for field in PG_IDENTITY_DATABASE_FIELDS if field not in entry]
+        if missing:
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s lacks %s" % (database, ",".join(missing)))
+        if entry["datname"] != database:
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s is recorded under another name" % database)
+        for flag in ("mst2_metadata_namespace", "mst2_metadata_family_identity", "has_mst2_physical_identity_binding"):
+            if not isinstance(entry[flag], bool):
+                raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s.%s must be a boolean" % (database, flag))
+        oid = _as_oid(entry["oid"])
+        database_oid = _as_oid(entry["database_oid"])
+        if oid is None or database_oid is None:
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s.oid must be an integer" % database)
+        entry["oid"] = oid
+        entry["database_oid"] = database_oid
+        if database_oid != oid:
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s.database_oid disagrees with oid" % database)
+        if entry.get("namespace_database_oid") is not None:
+            namespace_oid = _as_oid(entry.get("namespace_database_oid"))
+            if namespace_oid is None:
+                raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s.namespace_database_oid must be an integer" % database)
+            entry["namespace_database_oid"] = namespace_oid
+        if _nonempty_identifier(entry.get("system_identifier")) != cluster:
+            raise BackupError("PG_IDENTITY_CLUSTER_MISSING", "%s.system_identifier disagrees with the cluster" % database)
+        if not isinstance(entry["source_fingerprint"], str) or not entry["source_fingerprint"]:
+            raise BackupError("PG_IDENTITY_FIELD_MISSING", "%s.source_fingerprint is empty" % database)
+        if entry["has_mst2_physical_identity_binding"]:
+            if not entry["mst2_metadata_namespace"] or not entry["mst2_metadata_family_identity"]:
+                raise BackupError(
+                    "PG_IDENTITY_BINDING_MISMATCH",
+                    "%s binding disagrees with the namespace or family table flags" % database,
+                )
+            if entry.get("namespace_database_oid") != entry["oid"] or entry.get("namespace_database_name") != database:
+                raise BackupError(
+                    "PG_IDENTITY_BINDING_MISMATCH",
+                    "%s binding does not match the live database oid and name" % database,
+                )
+    aggregate = document.get("has_mst2_physical_identity_binding")
+    if not isinstance(aggregate, bool):
+        raise BackupError("PG_IDENTITY_FIELD_MISSING", "document binding flag must be a boolean")
+    expected = any(entry["has_mst2_physical_identity_binding"] for entry in databases.values())
+    if aggregate != expected:
+        raise BackupError("PG_IDENTITY_FIELD_MISSING", "document binding flag disagrees with the databases")
+    return document
+
+
+def collect_pg_physical_identity(pg, managed_dbs, *, connect=None):
+    """Collect per-database binding evidence from the real metadata tables.
+
+    Each managed database is read through its own handle. The namespace table
+    lives in the core schema and the family table lives in `metadata_schema`,
+    so both reads are schema-qualified. A missing table is recorded unbound.
+    """
+    if connect is None:
+        raise BackupError("PG_IDENTITY_CONNECT_REQUIRED", "each managed database needs its own connection")
+    cluster = _cluster_identifier(pg)
+    databases = {}
+    for database in managed_dbs:
+        handle = connect(database)
+        current = handle.query(PG_CURRENT_DATABASE_SQL, ())
+        if not current or current[0].get("datname") != database:
+            raise BackupError(
+                "PG_IDENTITY_DATABASE_MISMATCH",
+                "connection for %s is attached to %r" % (database, None if not current else current[0].get("datname")),
+            )
+        if _cluster_identifier(handle) != cluster:
+            raise BackupError("PG_IDENTITY_DATABASE_MISMATCH", "%s is not on the recorded cluster" % database)
+        rows = handle.query(PG_DATABASE_OID_SQL, (database,))
+        if not rows or rows[0].get("oid") is None:
+            raise BackupError("PG_IDENTITY_METADATA_MISSING", "no catalog row for database %s" % database)
+        live_oid = _as_oid(rows[0]["oid"])
+        if live_oid is None:
+            raise BackupError("PG_IDENTITY_METADATA_MISSING", "catalog oid for %s is not an integer" % database)
+        namespace_schemas = _relation_schemas(handle, "mst2_metadata_namespace")
+        namespace_rows = []
+        observed_namespace_rows = []
+        if len(namespace_schemas) > 1:
+            raise BackupError("PG_IDENTITY_METADATA_MISSING", "mst2_metadata_namespace is ambiguous in %s" % database)
+        if len(namespace_schemas) == 1:
+            sql = PG_NAMESPACE_SQL % _quote_relation_schema(namespace_schemas[0])
+            observed_namespace_rows = [row for row in (handle.query(sql, ()) or []) if isinstance(row, dict)]
+            namespace_rows = [
+                row for row in observed_namespace_rows
+                if row.get("graph_domain") == "qualified-v1"
+            ]
+            if len(namespace_rows) > 1:
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISSING",
+                    "qualified namespace row is ambiguous in %s" % database,
+                )
+        family_rows = []
+        metadata_schema = None
+        if namespace_rows:
+            metadata_schema = namespace_rows[0].get("metadata_schema")
+        family_schemas = _relation_schemas(handle, "mst2_metadata_family_identity")
+        if metadata_schema and metadata_schema in family_schemas:
+            sql = PG_FAMILY_SQL % _quote_relation_schema(metadata_schema)
+            family_rows = handle.query(sql, ()) or []
+        elif family_schemas and not namespace_rows:
+            family_rows = []
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {"namespace": observed_namespace_rows, "family": family_rows},
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        namespace_row = namespace_rows[0] if namespace_rows else {}
+        namespace_oid = _as_oid(namespace_row.get("database_oid")) if namespace_rows else None
+        namespace_name = namespace_row.get("database_name")
+        namespace_bound = bool(namespace_rows) and namespace_oid == live_oid and namespace_name == database
+        if namespace_rows and family_rows:
+            namespace_storage = namespace_row.get("storage_uuid")
+            namespace_schema_oid = _as_oid(namespace_row.get("core_schema_oid"))
+            for row in family_rows:
+                if not isinstance(row, dict):
+                    raise BackupError("PG_IDENTITY_BINDING_MISMATCH", "%s family evidence is not an object" % database)
+                if row.get("storage_uuid") != namespace_storage or _as_oid(row.get("core_schema_oid")) != namespace_schema_oid:
+                    raise BackupError(
+                        "PG_IDENTITY_BINDING_MISMATCH",
+                        "%s namespace and family identity fields disagree" % database,
+                    )
+                if row.get("namespace_uuid") != namespace_row.get("namespace_uuid"):
+                    raise BackupError(
+                        "PG_IDENTITY_BINDING_MISMATCH",
+                        "%s family namespace_uuid disagrees with the namespace row" % database,
+                    )
+        family_bound = any(
+            row.get("namespace_uuid") is not None and row.get("storage_uuid") is not None
+            for row in family_rows
+        )
+        databases[database] = {
+            "datname": database,
+            "oid": live_oid,
+            "database_oid": live_oid,
+            "namespace_database_oid": namespace_oid,
+            "namespace_database_name": namespace_name,
+            "system_identifier": cluster,
+            "mst2_metadata_namespace": bool(observed_namespace_rows),
+            "mst2_metadata_family_identity": bool(family_rows),
+            "has_mst2_physical_identity_binding": bool(namespace_bound and family_bound),
+            "source_fingerprint": fingerprint,
+        }
+    document = {
+        "schema": PG_IDENTITY_SCHEMA,
+        "captured_at": utc_now(),
+        "system_identifier": cluster,
+        "has_mst2_physical_identity_binding": any(
+            entry["has_mst2_physical_identity_binding"] for entry in databases.values()
+        ),
+        "databases": databases,
+    }
+    return validate_pg_identity(document)
+
+
+def write_pg_physical_identity(path, document):
+    validate_pg_identity(document)
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    return write_private_file(path, payload, mode=ARCHIVE_MODE)
+
+
+def read_pg_physical_identity(path):
+    path = Path(path)
+    if not path.is_file():
+        raise BackupError("PG_IDENTITY_MISSING", "no %s in the archive" % PG_IDENTITY_FILE)
+    return validate_pg_identity(json.loads(path.read_text(encoding="utf-8")))
+
+
+def prepared_xacts_count(pg, managed_dbs):
+    """Exactly one nonnegative integral count is required as evidence."""
+    rows = pg.query(PREPARED_XACTS_SQL, (list(managed_dbs),))
+    if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise BackupError("EXTERNAL_PG_PREPARED_XACTS_UNKNOWN", "prepared-xact count evidence is missing")
+    pending = rows[0].get("pending")
+    if pending is None or isinstance(pending, bool) or not isinstance(pending, int) or pending < 0:
+        raise BackupError("EXTERNAL_PG_PREPARED_XACTS_UNKNOWN", "prepared-xact count is null or malformed")
+    return pending
+
+
+def assert_no_prepared_xacts(pg, managed_dbs, *, phase):
+    """A prepared 2PC transaction outlives its connection, so check twice."""
+    pending = prepared_xacts_count(pg, managed_dbs)
+    if pending:
+        raise BackupError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "phase=%s still holds %d prepared transaction(s)" % (phase, pending),
+        )
+    return pending
+
+
+def restart_policy_value(fence_state, name):
+    """Recorded restart policy, including a bounded on-failure retry count."""
+    snapshot = fence_state["services"][name]
+    policy = snapshot.get("restart_policy") or "no"
+    limit = (fence_state.get("restart_limits") or {}).get(name)
+    if policy == "on-failure" and isinstance(limit, int) and limit > 0:
+        return "on-failure:%d" % limit
+    return policy
+
+
+class _RecordingDocker:
+    """Forward `run` and keep the call log locally. The driver may expose only `run`."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = []
+
+    def run(self, argv):
+        recorded = [str(part) for part in argv]
+        self.calls.append(recorded)
+        return self.inner.run(argv)
+
+
+def _restore_rebuilt_policies(recorder, fence_state, rebuilt, resolved):
+    """Restore each rebuilt service independently and collect every failure."""
+    policies = {}
+    failures = []
+    for name in rebuilt:
+        value = restart_policy_value(fence_state, name)
+        target = resolved[name]
+        rc, out, err = recorder.run(["update", "--restart=%s" % value, target])
+        if rc != 0:
+            failures.append("restart policy restore failed for %s: %s" % (name, (err or "").strip()))
+            continue
+        policies[name] = value
+    return policies, failures
+
+
+def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, project="mega2"):
+    """Rebuild the old generation; validate the whole compose before mutating."""
+    recorder = _RecordingDocker(docker)
+    checked = validate_rollback_pins(recorder, authority_root, fence_state, tx_id)
+    rebuilt = []
+    resolved = {}
+    rebuild_error = None
+    try:
+        result = rebuild_from_rollback_compose(recorder, authority_root, fence_state, tx_id, project=project)
+        rebuilt = list(result["rebuilt"])
+        resolved = dict(result["resolved"])
+    except BackupError as exc:
+        rebuild_error = exc
+        rebuilt = list(getattr(exc, "rebuilt", ()) or ())
+        resolved = dict(getattr(exc, "resolved", {}) or {})
+    policies, policy_failures = _restore_rebuilt_policies(recorder, fence_state, rebuilt, resolved)
+    if rebuild_error is not None or policy_failures:
+        details = []
+        if rebuild_error is not None:
+            details.append(str(rebuild_error))
+        details.extend(policy_failures)
+        code = "ROLLBACK_RESTART_POLICY_FAILED" if rebuild_error is None else rebuild_error.code
+        raise BackupError(code, "; ".join(details))
+    touched = any(
+        call[0] in ("tag", "pull") or any(rollback_image_is_latest(part) for part in call)
+        for call in recorder.calls
+    )
+    return {
+        "rebuilt": rebuilt,
+        "restart_policies": policies,
+        "compose": checked["path"].name,
+        "resolved": resolved,
+        "shared_latest_touched": touched,
+    }
+
+
+def _recover_guarded_failure(pg, fence_state, recovery, exc, managed_dbs):
+    """Attempt PG restore and service recovery independently, then re-raise."""
+    outcome = {"pg_restored": False, "services_recovered": False, "errors": []}
+    state = fence_state.get("external_pg_lock_state")
+    try:
+        if not lock_preimage_complete(state, managed_dbs):
+            raise BackupError(
+                "EXTERNAL_PG_LOCK_STATE_INCOMPLETE",
+                "recovery requires a complete preimage for every managed database",
+            )
+        restored = restore_external_pg_lock_state(pg, state)
+        covered = {item["db"] for item in restored.get("restored") or ()}
+        if covered != set(managed_dbs):
+            raise BackupError(
+                "EXTERNAL_PG_LOCK_STATE_INCOMPLETE",
+                "PG restore covered %s, expected %s" % (sorted(covered), sorted(managed_dbs)),
+            )
+        outcome["pg_restored"] = True
+    except Exception as restore_exc:
+        outcome["errors"].append(str(restore_exc))
+    if not callable(recovery):
+        outcome["errors"].append("service recovery action is missing")
+    else:
+        try:
+            recovery()
+            outcome["services_recovered"] = True
+        except Exception as recovery_exc:
+            outcome["errors"].append(str(recovery_exc))
+    try:
+        exc.recovery = outcome
+    except Exception:
+        pass
+    raise exc
+
+
+def run_guarded_export(docker, fence_state, *, pg, managed_dbs, managed_roles, bind_root, mega2_root,
+                       identity_path, export_phase, barrier, connect=None, recovery=None,
+                       maintenance_db=None):
+    """Internal backup sequence: drain, 2PC recheck, identity, t0/export/t1.
+
+    The drain-phase and tail-phase prepared-transaction checks are part of the
+    sequence, not labels. Every failure after the caller has fenced services
+    attempts the PG preimage restore and the service recovery independently.
+    """
+    if not callable(recovery):
+        missing = BackupError("BACKUP_RECOVERY_REQUIRED", "service recovery is required after the fence")
+        _recover_guarded_failure(pg, fence_state, recovery, missing, list(managed_dbs or ()))
+    frozen_dbs, frozen_roles = freeze_backup_scope(
+        managed_dbs, managed_roles, fence_state, maintenance_db=maintenance_db
+    )
+    try:
+        require_closed_barrier(barrier, fence_state, docker=docker)
+        drained = drain_external_pg_sessions(pg, frozen_dbs, frozen_roles, maintenance_db=maintenance_db)
+        confirm_scoped_quiescence(pg, frozen_dbs, frozen_roles, drained)
+        assert_no_prepared_xacts(pg, frozen_dbs, phase="drain")
+        identity = collect_pg_physical_identity(pg, frozen_dbs, connect=connect)
+        write_pg_physical_identity(identity_path, identity)
+        recheck_fenced_barrier(docker, fence_state)
+        before = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=frozen_dbs
+        )
+        exported = export_phase()
+        assert_no_prepared_xacts(pg, frozen_dbs, phase="tail")
+        recheck_fenced_barrier(docker, fence_state)
+        after = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=frozen_dbs
+        )
+        tail = tail_verification(before, after)
+    except BaseException as exc:
+        _recover_guarded_failure(pg, fence_state, recovery, exc, frozen_dbs)
+    return {"identity": identity, "identity_path": str(identity_path), "export": exported, "tail": tail}
+
 if __name__ == "__main__":
     sys.exit(main())

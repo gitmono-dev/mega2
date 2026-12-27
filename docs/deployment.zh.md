@@ -2082,3 +2082,84 @@ SQL。
 
 本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131 开放。
 `backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+
+#### 停服前的回滚文件与三字段屏障（DL-129）
+
+遗留的 `backup-fence-state.json` 绝不被覆写：围栏状态以独占方式打开，文件已存在时以
+`BACKUP_FENCE_STATE_PRESENT` 拒行。
+
+停服窗口开始前，每个存在容器都会为其镜像打上回滚标签
+（`mega2-rollback:<tx_id>-<service>`）并记入围栏状态，同时写出固定的
+`rollback-compose-<tx_id>.yml`（`0600`）。该文件在停服前一次性生成，把每个服务钉在
+记录的镜像 ID 上，而不是可变的标签。
+
+停服窗口本身对每个容器执行三字段屏障：`docker update --restart=no`、`docker stop`、
+`docker inspect`。只有三个字段全部一致时容器才算锁闭：未在运行、重启策略为 `no`、
+状态为 `exited`。任一容器留下未闭字段即以 `BACKUP_BARRIER_OPEN` 拒行。
+
+本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`）。
+
+#### 外置 PostgreSQL 封锁、限定作用域踢除与固定重建（DL-73）
+
+对受管库新连接的封锁只使用单一机制：`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`，
+每个受管库一条语句，按 `apply_order` 顺序执行。不使用其它任何手段——既不设
+`ALLOW_CONNECTIONS false`，也不做角色级回收——因此复原需要归还的就是首次回收前捕获的
+ACL 全前像。
+
+容器停止后，用一条限定作用域的语句踢除残留会话：
+
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
+
+作用域始终是这两个 `= ANY(...)` 谓词。`IN (...)` 列表或裸库名筛选会误伤同实例无关库
+`B` 的会话，而 `B` 在整个封锁期间必须保持可连接、可写入。
+
+退出复原严格按 `apply_order` 逆序归还全量前像，且每条语句只指向受管库，维护库 ACL 全程
+零触碰。重建路径依 `rollback-compose-<tx_id>.yml` 重建受管容器：缺镜报
+`ROLLBACK_IMAGE_MISSING`，组合文件与围栏状态漂移报 `ROLLBACK_COMPOSE_DRIFT`，重建后
+容器 `.Image` 必须等于 `recorded_image_id`，否则报 `BACKUP_IMAGE_DRIFT`。
+
+#### 两阶段提交复核与 PG 物理身份（DL-105）
+
+本卡不开放 `backup`；CLI 在 DL-131 开放，`backup verify` 在 DL-115 之前保持关闭。
+
+`run_guarded_export` 是内部序列：按作用域排空会话，随后复核 `pg_prepared_xacts`
+（`phase=drain`），把物理身份采集进 `pg-physical-identity.json`（`0600`），再执行
+`t0 -> export -> t1` 并做第二次预备事务复核（`phase=tail`）。任一点存在未决的预备事务
+即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。计数必须是恰好一个非负整数：空结果、
+`NULL`、字符串或缺列都是 `EXTERNAL_PG_PREPARED_XACTS_UNKNOWN`，绝不当作零。
+
+身份文档含 `schema = "mega2.pg-physical-identity.v1"`、`captured_at`、非空的文档级
+`system_identifier` 与 `has_mst2_physical_identity_binding`。每个数据库条目记录
+`datname`、`oid`、`database_oid`、`system_identifier`，布尔字段
+`mst2_metadata_namespace`、`mst2_metadata_family_identity`、
+`has_mst2_physical_identity_binding`，以及 `source_fingerprint`、
+`namespace_database_oid` 和 `namespace_database_name`。每个受管库都通过各自的连接读取，
+该连接必须报告 `current_database()` 等于请求的库名，并且集群 `system_identifier` 相同。
+采集器先定位 `mst2_metadata_namespace`，从 `qualified-v1` 命名空间行读取 `metadata_schema`，再从该 schema 读取
+`mst2_metadata_family_identity`。两次读取都带 schema 限定。表不存在，或命名空间行的
+`database_oid`/`database_name` 与当前库不一致时，记为未绑定。绝不使用 `pg_trigger`。
+文档级标志是逐库 `any()` 聚合；校验器拒绝缺失的集群标识，以及与自身数据库不一致的文档。
+
+`run_guarded_export` 要求提供可调用的服务恢复动作，并且停服屏障恰好覆盖全部现存服务。
+排空之前以及每次尾检基线都会重新 inspect 每个已围栏容器 id，并要求三个屏障字段表明容器已停止、
+以 `restart=no` 锁定且未被替换。仍在运行、已重启或已被替换的容器会被拒绝，即使之后两次采样彼此一致。
+受管库列表只冻结一次，对照 `apply_order`、锁前像和非空角色作用域，两次预备事务复核都使用这份冻结列表。
+恢复用的 `try` 从排空之前开始，因此排空阶段的预备事务、身份文件写入失败或之后的任何异常，
+都会先独立归还完整 PG 前像并执行服务恢复，再重新抛出原始错误。缺少恢复动作时仍归还前像；
+空前像绝不会被报告为已归还。
+
+`recover_backup_failure` 在任何 Docker 调用之前，把固定组合文件与围栏的确定性渲染结果对照：
+文件漂移、空的 `services:`，或解析后的 `image:` 为 `:latest`，都会在零容器变更下拒行。
+仅仅在环境变量值里出现 `:latest` 不会被当成镜像钉。compose 成功后必须替换已记录的容器 id，
+并且服务处于运行状态；重启策略随后施加到这个新 id。某一个重建或策略归还失败时，其余服务仍会尝试，
+并汇总全部失败。固定回滚文件以 `com.docker.compose.service` 标签作为服务键，`container_name` 单独保留，
+并写回记录的 command、entrypoint、user、工作目录、healthcheck、标签、网络别名和挂载，
+包括只读挂载，以及声明为 `external: true` 的命名卷。字面量 `$` 会转义为 `$$`。
+Docker 驱动只需提供 `run`。重启策略按记录精确归还，包括 `fence_state_document` 从
+`MaximumRetryCount` 写入 `restart_limits` 的有界 `on-failure:<n>` 重试次数。
+`shared_latest_touched` 由记录下来的 Docker 调用推导，而不是常量。服务恢复与 PG 前像归还
+是两个独立步骤：`run_guarded_export` 在其中一个失败时仍会尝试另一个。
+
+身份采集把目录 OID 规范成整数。命名空间行与其 family 行必须在 `storage_uuid`、`core_schema_oid`
+和 `namespace_uuid` 上一致；互相矛盾的证据会被拒绝。命名空间表只要有行，包括合格行之前写入的
+`generic-v1` 行，`mst2_metadata_namespace` 即为真。绑定仍要求合格行以及一致的表标志。

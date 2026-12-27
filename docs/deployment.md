@@ -2570,3 +2570,99 @@ refused with `EXTERNAL_PG_LOCK_STATE_MISSING` and issues no SQL.
 
 The `backup` CLI stays closed in this card (`BACKUP_NOT_YET_ENABLED`) and
 opens in DL-131. `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
+
+#### External PostgreSQL lock, scoped drain and fixed rebuild (DL-73)
+
+New connections to the managed databases are blocked with one mechanism only:
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`, one statement per
+managed database, in `apply_order`. Nothing else is used — no
+`ALLOW_CONNECTIONS false`, no role-level revoke — so the ACL preimage captured
+before the first statement is the only thing a restore has to put back.
+
+After the containers stop, one scoped statement evicts the residue:
+
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
+
+The scope is always the two `= ANY(...)` predicates. An `IN (...)` list or a
+bare database filter would reach sessions of an unrelated database `B` on the
+same instance, which must stay connectable and writable for the whole lock.
+
+On exit the preimage is returned in reverse `apply_order` and every statement
+addresses only the managed databases. The maintenance database ACL is never
+touched. The rebuild path recreates the managed containers from
+`rollback-compose-<tx_id>.yml`: a missing recorded image refuses with
+`ROLLBACK_IMAGE_MISSING`, a compose file that drifted from the fence state
+refuses with `ROLLBACK_COMPOSE_DRIFT`, and after the rebuild the container
+`.Image` must equal the `recorded_image_id` or `BACKUP_IMAGE_DRIFT` is raised.
+
+#### Two-phase commit checks and PG physical identity (DL-105)
+
+This card does not open `backup`; the CLI opens in DL-131 and `backup verify`
+stays closed until DL-115.
+
+`run_guarded_export` is the internal sequence: drain the scoped sessions, then
+re-check `pg_prepared_xacts` (`phase=drain`), collect the physical identity into
+`pg-physical-identity.json` (`0600`), then `t0 -> export -> t1` with a second
+prepared-transaction check (`phase=tail`). A pending prepared transaction at
+either point refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. The count must
+be exactly one nonnegative integer: an empty result, a `NULL`, a string or a
+missing column is `EXTERNAL_PG_PREPARED_XACTS_UNKNOWN`, never a silent zero.
+
+The identity document has `schema = "mega2.pg-physical-identity.v1"`,
+`captured_at`, a nonempty document-level `system_identifier` and
+`has_mst2_physical_identity_binding`. Each database entry records `datname`,
+`oid`, `database_oid`, `system_identifier`, the booleans
+`mst2_metadata_namespace`, `mst2_metadata_family_identity` and
+`has_mst2_physical_identity_binding`, `source_fingerprint`,
+`namespace_database_oid` and `namespace_database_name`. Each managed database
+is read through its own connection, and that connection must report
+`current_database()` equal to the requested name and the same cluster
+`system_identifier`. The collector first locates `mst2_metadata_namespace`,
+reads `metadata_schema` from the `qualified-v1` namespace row, and then reads
+`mst2_metadata_family_identity` from that schema. Both reads are
+schema-qualified. A missing table, or a namespace row whose
+`database_oid`/`database_name` does not match the live database, is recorded
+unbound. `pg_trigger` is never used. The document flag is the `any()`
+aggregate, and the validator rejects a missing cluster identity or a document
+that disagrees with its own databases.
+
+`run_guarded_export` requires a callable service recovery action and a closed
+stop barrier covering exactly the present services. Before the drain, and again
+at each tail baseline, it re-inspects every fenced container id and requires
+the three barrier fields to show the container stopped, locked with
+`restart=no`, and not replaced. A running, restarted or replaced container is
+refused even when two later samples agree. The managed database list is frozen
+once against `apply_order`, the lock preimage and a non-empty role scope, and
+that frozen list is reused for both prepared-transaction checks. The recovery
+`try` starts before the drain, so a drain-phase prepared transaction, an
+identity write error, or any later exception restores the complete PG preimage
+and runs service recovery independently before the original error is re-raised.
+A missing recovery action still restores the preimage; an empty preimage is
+never reported as restored.
+
+`recover_backup_failure` validates the fixed compose against a deterministic
+render of the fence before any Docker call: a drifted file, an empty
+`services:` map, or a parsed `image:` value of `:latest` is refused with zero
+container changes. An unrelated environment value that merely contains
+`:latest` is not treated as an image pin. A successful compose step must
+replace the recorded container id and leave the service running; the restart
+policy is then applied to that new id. If one rebuild or policy restore fails,
+the remaining services are still attempted and every failure is reported. The
+fixed rollback file keys each service by its `com.docker.compose.service`
+label, keeps `container_name` separate, and writes back the recorded command,
+entrypoint, user, working directory, healthcheck, labels, network aliases and
+mounts, including read-only mounts and named volumes declared `external: true`.
+Literal `$` is escaped as `$$`. The Docker driver only has to provide `run`.
+Restart policies are restored exactly as recorded, including a bounded
+`on-failure:<n>` retry count that `fence_state_document` stores in
+`restart_limits` from `MaximumRetryCount`. `shared_latest_touched` is derived
+from the recorded Docker calls rather than being a constant. Service recovery
+and the PG preimage restore are separate steps: `run_guarded_export` attempts
+each one even when the other fails.
+
+Identity collection normalizes catalog OIDs to integers. A namespace row and
+its family rows must agree on `storage_uuid`, `core_schema_oid` and
+`namespace_uuid`; contradictory evidence is refused. `mst2_metadata_namespace`
+is true when the namespace table holds a row, including a `generic-v1` row
+recorded before the qualified row. A binding still requires the qualified row
+and matching table flags.
