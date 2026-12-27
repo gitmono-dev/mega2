@@ -304,6 +304,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
   platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
+  platform-preflight       Check RAM, disk, Compose and optional image digests
   --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
@@ -337,6 +338,7 @@ EN_HELP
   ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
   ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
+  ./deploy-local.sh platform-preflight  检查内存、磁盘、Compose 与可选镜像摘要
   ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
   ./deploy-local.sh -h                   显示帮助
 
@@ -1792,7 +1794,7 @@ PY
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
-    platform)
+    platform|platform-preflight)
       if ! command -v python3 >/dev/null 2>&1; then
         printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
         exit 2

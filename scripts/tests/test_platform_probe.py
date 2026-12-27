@@ -518,7 +518,10 @@ check_host
             proc = subprocess.run(["bash", "-c", sh_test], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
             self.assertIn("ENGINE_DRIFT", proc.stderr)
-            recorded = "\n".join(log_file.read_text(encoding="utf-8").split("compose version --short\n", 1)[1:])
+            recorded = "\n".join(
+                line for line in log_file.read_text(encoding="utf-8").split("compose version --short\n", 1)[1].splitlines()
+                if "--help" not in line and "--dry-run" not in line
+            )
             self.assertNotIn("down -v", recorded)
             self.assertNotIn(" up ", recorded)
             self.assertNotIn("rm -f", recorded)
@@ -535,7 +538,10 @@ check_host
             proc_ctx = subprocess.run(["bash", "-c", sh_ctx], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             self.assertEqual(proc_ctx.returncode, 2, proc_ctx.stdout + proc_ctx.stderr)
             self.assertIn("ENGINE_DRIFT", proc_ctx.stderr)
-            recorded_ctx = "\n".join(log_file.read_text(encoding="utf-8").split("compose version --short\n", 1)[1:])
+            recorded_ctx = "\n".join(
+                line for line in log_file.read_text(encoding="utf-8").split("compose version --short\n", 1)[1].splitlines()
+                if "--help" not in line and "--dry-run" not in line
+            )
             self.assertNotIn("down -v", recorded_ctx)
             self.assertNotIn(" up ", recorded_ctx)
             self.assertNotIn("rm -f", recorded_ctx)
@@ -569,7 +575,7 @@ check_host
             ("before host file publication", "mkdir -p \"$GATEWAY_DIR\""),
             ("before each legacy container removal", "dl_docker rm -f \"$legacy_id\""),
             ("before compose up", "docker_compose \"${up_args[@]}\""),
-            ("before the cedar restart", "docker_compose up -d --no-deps --wait --force-recreate"),
+            ("before the cedar restart", "_dl_restart_mega2_with_cedar"),
         )
         cursor = 0
         for label, marker in ordered:
@@ -578,6 +584,8 @@ check_host
             window = apply[cursor:at]
             self.assertIn("dl_assert_engine_pin", window, label)
             cursor = at
+        cedar = wizard[wizard.index("_dl_restart_mega2_with_cedar() {"):wizard.index("\n_dl_activate_pull_never() {")]
+        self.assertLess(cedar.index("dl_assert_engine_pin"), cedar.index("docker_compose \"${cedar_up[@]}\""))
         # The removal loop re-verifies inside the loop, before every iteration.
         loop = removal[removal.index("for id in $ids"):]
         self.assertLess(loop.index("dl_assert_engine_pin"), loop.index("dl_docker rm -f"))
@@ -615,7 +623,10 @@ elif "version" in args:
 elif "compose" in args and "version" in args:
     print("2.24.4")
 elif "compose" in args and "config" in args and "--format" in args:
-    print(json.dumps({{"services": {{"mega2": {{"image": "genedna/mega2:latest", "environment": {{}}}}}}}}))
+    if "--no-env-resolution" in args or "-" in args:
+        print(json.dumps({{"services": {{"probe": {{"pull_policy": "never"}}}}}}))
+    else:
+        print(json.dumps({{"services": {{"mega2": {{"image": "genedna/mega2:latest", "environment": {{}}}}}}}}))
 elif "compose" in args and "--help" in args:
     print("--pull string always missing never --policy --no-deps --no-start")
 elif "ps" in args:
@@ -661,11 +672,15 @@ dl06_verify_final_labels() {{ return 0; }}
 dl_audit_bindings() {{ return 0; }}
 dl06_orb_dns_probe() {{ return 0; }}
 dl06_write_scope_evidence() {{ :; }}
-dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\\n' > "$DLWB_OVERRIDE_FILE"; }}
+dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\n' > "$DLWB_OVERRIDE_FILE"; }}
 dl07_backup_publication() {{ :; }}
 dl07_restore_publication() {{ :; }}
 dl07_verify_compose_stage() {{ return 0; }}
 prepare_host_volume_dirs() {{ :; }}
+dl_resources() {{
+  cat >/dev/null
+  printf '%s\\n' '{{"warnings":[],"compose":{{"up":{{"pull":true}},"run":{{"pull":true}}}},"digests":{{}}}}'
+}}
 dl_credentials() {{
   local dest=""
   if [[ "${{1:-}}" == wizard || "${{1:-}}" == stage || "${{1:-}}" == stage-candidate || "${{1:-}}" == commit-staged ]]; then
@@ -688,7 +703,10 @@ apply_stack
                 proc = subprocess.run(["bash", "-c", sh_script], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertIn("ENGINE_DRIFT", proc.stderr)
-                recorded = log_file.read_text(encoding="utf-8")
+                recorded = "\n".join(
+                    line for line in log_file.read_text(encoding="utf-8").splitlines()
+                    if "--help" not in line and "--dry-run" not in line
+                )
                 self.assertNotIn("rm -f", recorded)
                 self.assertNotIn("down -v", recorded)
                 self.assertNotIn(" up ", recorded)
@@ -714,16 +732,14 @@ apply_stack
             payload = json.loads(proc.stderr)
             self.assertEqual(payload["error"]["code"], "PLATFORM_PREFLIGHT")
             self.assertTrue(payload["error"]["message"])
-        # The excluded cards' alias and actions are no longer dispatched.
-        for cmd in (
-            [str(installer), "platform-preflight"],
+        # DL-10 volume probes stay undispatched. DL-59 resource and compose actions are wired.
+        proc = subprocess.run(
             [str(installer), "platform", "volumes"],
-            [str(installer), "platform", "resources"],
-            [str(installer), "platform", "compose"],
-        ):
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=str(ROOT), timeout=15)
-            self.assertNotEqual(proc.returncode, 0, cmd)
-            self.assertNotIn("VOLUME_DENIED", proc.stderr)
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=str(ROOT), timeout=15,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unknown platform action", proc.stderr)
+        self.assertNotIn("VOLUME_DENIED", proc.stderr)
         rendered = runpy.run_path(str(ROOT / "scripts" / "deploy_local" / "build.py"))["render"]()
         text = installer.read_text(encoding="utf-8")
         self.assertEqual(text, rendered)

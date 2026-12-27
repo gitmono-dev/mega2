@@ -308,6 +308,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
   platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
+  platform-preflight       Check RAM, disk, Compose and optional image digests
   --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
@@ -341,6 +342,7 @@ EN_HELP
   ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
   ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
+  ./deploy-local.sh platform-preflight  检查内存、磁盘、Compose 与可选镜像摘要
   ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
   ./deploy-local.sh -h                   显示帮助
 
@@ -3272,13 +3274,39 @@ def resolve_saved_compose_json(src_path, dst_path):
     return 0
 
 
+OPERATOR_IMAGE_LABEL = "ai.gitmega.deploy-local.operator-image"
+
+
+def _service_labels(service):
+    labels = service.get("labels") or {}
+    if isinstance(labels, dict):
+        return labels
+    parsed = {}
+    if isinstance(labels, list):
+        for item in labels:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                parsed[key] = value
+    return parsed
+
+
+def operator_image_ref(service):
+    """Return the operator reference, restoring a tag that this installer pinned."""
+    image = service.get("image") or ""
+    saved = _service_labels(service).get(OPERATOR_IMAGE_LABEL)
+    if isinstance(saved, str) and saved and "@sha256:" not in saved and image.startswith(saved + "@sha256:"):
+        return saved
+    return image
+
+
 def load_choices(config, mode):
     config = json.loads(Path(config).read_text())
     services = config["services"]
     values = gateway_defaults(config)
     mega = services.get("mega2") or {}
-    if mega.get("image"):
-        values["IMAGE_MEGA2"] = mega["image"]
+    mega_img = operator_image_ref(mega)
+    if mega_img:
+        values["IMAGE_MEGA2"] = mega_img
     mega_env = _unescape_compose_env(env_of(mega))
     for feature in ("OCI", "ARTIFACTS"):
         values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
@@ -3307,7 +3335,7 @@ def load_choices(config, mode):
         values.update({k: web[v] for k, v in fields.items() if web.get(v)})
         for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
                              ("IMAGE_COLLAB", "megaui-collab")):
-            svc_img = (services.get(service) or {}).get("image")
+            svc_img = operator_image_ref(services.get(service) or {})
             if svc_img:
                 values[key] = svc_img
     else:
@@ -3331,6 +3359,13 @@ def main(argv):
     command = argv[0]
     if command == "cli":
         return cli_main(argv[1:])
+    if command == "platform-preflight":
+        rest = argv[1:]
+        if not rest or rest[0] == "--dry-run":
+            argv = ["platform", "resources", *rest]
+        else:
+            argv = ["platform", *rest]
+        command = "platform"
     if command == "platform":
         from deploy_local.py import platform_probe
         return platform_probe.cli(argv[1:])
@@ -3845,6 +3880,8 @@ def _parse_cli_flags(args, err, environment):
     config_path = None
     cli_ops = []
     seen_secret_fds = set()
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
     has_override_input = False
     accept_drift = False
     confirm_wipe = False
@@ -3869,8 +3906,6 @@ def _parse_cli_flags(args, err, environment):
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
             inline = value.split("=", 1)[1]
             if inline == "" or inline.startswith("-"):
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                 return None, _write_error(err, "UNKNOWN_ARGUMENT", "--config requires a non-empty path.")
             config_path = inline
             has_override_input = True
@@ -4094,7 +4129,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
     try:
         if legacy_wizard_arguments(args):
             return 13
-        if args and args[0] == "platform":
+        if args and args[0] in ("platform", "platform-preflight"):
             return 13
         if args and args[0] in LIFECYCLE_COMMANDS:
             lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
@@ -4314,7 +4349,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     environment = os.environ if environ is None else environ
-    if args and args[0] == "platform":
+    if args and args[0] in ("platform", "platform-preflight"):
         return main(args)
     try:
         if legacy_wizard_arguments(args):
@@ -4475,6 +4510,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 from deploy_local.py import secrets_mgr
                 sec_root = Path(state["values"]["paths.secrets_dir"])
                 if sec_root.exists() or sec_root.is_symlink():
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     try:
                         gen_doc = secrets_mgr._read_generation(sec_root)
                     except secrets_mgr.Refusal:
@@ -4495,8 +4532,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     needs_mig = secrets_mgr._compose_has_mega2_migrator(state["values"])
                     secrets_mgr.external_plan(
                         state["values"],
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                         state["values"]["deployment.mode"],
                         needs_mega2_migration=needs_mig,
                     )
@@ -4711,7 +4746,7 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "e072489d461b5f3ef97677dfc41321facef53ffbca4dde714cd9e429484b5ec4"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "ea3564b6fc6663c1642ffd29908f10e9be6400a5d0b04262ef1ad3b6c0d6112e"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -25499,16 +25534,23 @@ DL7b9dd857f3cc045e
   if [[ -e "$root/deploy_local/py/platform_probe.py" || -L "$root/deploy_local/py/platform_probe.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/platform_probe.py" <<'DL3c980decc2610315'
 """Local deployment preflight. Docker commands are argv arrays bound to one socket."""
+import base64
+import concurrent.futures
+import errno
+import hashlib
 import http.client
 import json
 import os
 import platform
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import time
+import urllib.parse
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 
 class Refusal(ValueError):
@@ -25522,7 +25564,7 @@ def require(ok, message, code="PLATFORM_PREFLIGHT"):
         raise Refusal(code, message)
 
 
-def command(args, timeout=2, data=None):
+def command(args, timeout=2, data=None, merge_stderr=False):
     env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_API_VERSION")}
     try:
         result = subprocess.run(args, input=data, text=True, capture_output=True,
@@ -25536,7 +25578,10 @@ def command(args, timeout=2, data=None):
             raise Refusal("PLATFORM_PREFLIGHT", "Docker socket or engine permission denied: " + args[0])
         suffix = (": " + detail_raw) if detail_raw else ""
         raise Refusal("PLATFORM_PREFLIGHT", "probe failed: " + args[0] + suffix)
-    return result.stdout.strip()
+    out = result.stdout.strip()
+    if merge_stderr and (result.stderr or "").strip():
+        out = (out + "\n" + result.stderr.strip()).strip()
+    return out
 
 
 @dataclass(frozen=True)
@@ -25742,13 +25787,501 @@ class Engine:
         return snap
 
 
+COMPOSE_SAMPLE = """services:
+  probe:
+    image: busybox
+    env_file: [/dev/null]
+    environment: {BAD: bad}
+    pull_policy: always
+---
+services:
+  probe:
+    env_file: !override []
+    environment: !override {}
+    pull_policy: never
+"""
+
+# Separate from COMPOSE_SAMPLE: this file is only used to ask Compose what it
+# would pull. It is never started.
+PULL_OVERRIDE_SAMPLE = """services:
+  probe:
+    image: busybox:1.36
+    pull_policy: never
+"""
+
+
+def _resolved_compose_pull_policy(pull_policy=None):
+    if pull_policy in ("always", "missing", "never"):
+        return pull_policy
+    for key in ("DEPLOY_PULL_POLICY", "MEGA2_DEPLOY_PULL_POLICY"):
+        value = os.environ.get(key)
+        if value in ("always", "missing", "never"):
+            return value
+    return "always"
+
+
+def _planned_pull_overrides_never(probe):
+    """Non-destructive check that CLI `--pull always` beats service `pull_policy: never`.
+
+    `docker compose --dry-run up --no-start` prints the planned actions and does not
+    create containers. A planned `Pulling` line is the evidence the CLI flag wins.
+    Callers invoke this only after `up --help` advertises `--dry-run`.
+    A timeout is unconfirmed rather than an install abort: the probe may contact a
+    registry, and a hung registry must not block a local-only install.
+    """
+    try:
+        text = probe(
+            "--dry-run", "-p", "dl59pullprobe", "-f", "-", "up", "--no-start", "--pull", "always",
+            data=PULL_OVERRIDE_SAMPLE,
+            merge_stderr=True,
+            timeout_cap=8.0,
+        )
+    except Refusal as exc:
+        if "timed out" in str(exc) or "timeout" in str(exc).lower():
+            return False
+        return False
+    return bool(re.search(r"(?i)\bpulling\b", text or ""))
+
+
+def compose_caps(run=command, prefix=("docker", "compose"), pull_policy=None):
+    end = time.monotonic() + 12.0
+
+    def probe(*args, data=None, merge_stderr=False, timeout_cap=None):
+        remaining = end - time.monotonic()
+        require(remaining > 0, "Compose timeout")
+        timeout = remaining if timeout_cap is None else min(remaining, timeout_cap)
+        try:
+            return run([*prefix, *args], timeout=timeout, data=data, merge_stderr=merge_stderr)
+        except TypeError:
+            return run([*prefix, *args], timeout=timeout, data=data)
+
+    try:
+        version = probe("version", "--short").strip().lstrip("v")
+    except Refusal as exc:
+        if exc.code == "PLATFORM_PREFLIGHT" and "timed out" not in str(exc) and "unavailable" not in str(exc):
+            raise Refusal("COMPOSE_UNSUPPORTED", f"Compose version check failed: {exc}") from exc
+        raise
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+]desktop[.\d-]+|\+\S+)?", version)
+    require(match and tuple(map(int, match.groups())) >= (2, 24, 4), "Compose >= 2.24.4 required", "COMPOSE_UNSUPPORTED")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = {name: pool.submit(probe, name, "--help") for name in ("pull", "up", "run")}
+        try:
+            rendered = json.loads(
+                probe("-p", "dlprobe", "-f", "-", "config", "--format", "json",
+                      "--no-env-resolution", data=COMPOSE_SAMPLE)
+            )["services"]["probe"]
+        except Refusal as exc:
+            if exc.code == "PLATFORM_PREFLIGHT" and "timed out" not in str(exc) and "unavailable" not in str(exc):
+                raise Refusal("COMPOSE_UNSUPPORTED", f"Compose override probe failed: {exc}") from exc
+            raise
+        require(
+            rendered.get("pull_policy") == "never" and not rendered.get("env_file")
+            and not rendered.get("environment"),
+            "Compose override failed",
+            "COMPOSE_UNSUPPORTED",
+        )
+        help_text = {name: job.result() for name, job in jobs.items()}
+    require(time.monotonic() < end, "Compose timeout")
+    caps = {
+        "version": version,
+        "override": True,
+        "pull_policy": "never",
+        "policy": "--policy" in help_text["pull"],
+    }
+    for action in ("up", "run"):
+        text = help_text[action]
+        caps[action] = {
+            "pull": bool(re.search(r"--pull\b(?:(?!--).)*\bnever\b", text, re.S)),
+            "no_start": "--no-start" in text,
+            "no_deps": "--no-deps" in text,
+        }
+    # Help text only proves the flag exists. When dry-run is advertised, confirm
+    # that `--pull always` actually schedules a pull over `pull_policy: never`.
+    # `never` must not contact a registry, so the dry-run pull probe is skipped.
+    caps["pull_override"] = False
+    policy = _resolved_compose_pull_policy(pull_policy)
+    if policy != "never" and caps["up"]["pull"] and "--dry-run" in help_text["up"]:
+        caps["pull_override"] = _planned_pull_overrides_never(probe)
+    return caps
+
+
+def local_args(caps, action, args):
+    require(caps["pull_policy"] == "never" and action in ("up", "run"), "unsafe local pull policy")
+    result = ["--pull", "never"] if caps[action]["pull"] else []
+    it = iter(args)
+    for arg in it:
+        if arg == "--pull":
+            require(next(it, "") in ("always", "missing", "never"), "invalid pull flag")
+        elif not arg.startswith("--pull="):
+            result.append(arg)
+    return result
+
+
+def warnings(access, which=shutil.which):
+    require(access in ("external", "local"), "invalid access scope")
+    return ["diagnostics degraded: " + name for name in ("ip", "ifconfig", "ss", "lsof")
+            if access == "external" and not which(name)]
+
+
+def budget(chunk, working, generation, available, free):
+    require(
+        available
+        and all(type(n) is int and n > 0 for n in (chunk, working, generation))
+        and all(type(n) is int for n in available)
+        and type(free) is int and free >= 0,
+        "missing or invalid resource measurement",
+    )
+    ram, disk = 2 * (chunk + working), 2 * generation
+    require(min(available) >= ram, "insufficient RAM for simultaneous generations", "RESOURCE_EXHAUSTED")
+    require(free >= disk, "insufficient disk for simultaneous generations", "RESOURCE_EXHAUSTED")
+    return ram, disk
+
+
+def _missing_path(exc):
+    return isinstance(exc, FileNotFoundError) or getattr(exc, "errno", None) in (errno.ENOENT, errno.ENOTDIR)
+
+
+def storage_free_bytes(paths, stat=None, usage=None):
+    """Free bytes on each distinct backing filesystem of the active storage paths.
+
+    Production always measures the real disk. Simulated measurements belong in
+    injected `stat` and `usage` callables used by tests. Ascend to a parent only
+    when a path component is genuinely absent. An existing target whose stat or
+    usage fails is refused before install.lock.
+    """
+    stat = os.stat if stat is None else stat
+    usage = shutil.disk_usage if usage is None else usage
+    require(isinstance(paths, list) and paths, "missing storage")
+    groups = {}
+    for raw in paths:
+        require(isinstance(raw, str) and raw.strip(), "missing storage")
+        cursor = Path(raw)
+        if not cursor.is_absolute():
+            cursor = Path(os.path.abspath(raw))
+        matched = None
+        while True:
+            try:
+                st = stat(cursor)
+            except OSError as exc:
+                if _missing_path(exc) and cursor != cursor.parent:
+                    cursor = cursor.parent
+                    continue
+                raise Refusal("PLATFORM_PREFLIGHT", "storage filesystem measurement unavailable") from exc
+            try:
+                free = usage(cursor).free
+            except OSError as exc:
+                raise Refusal("PLATFORM_PREFLIGHT", "storage filesystem measurement unavailable") from exc
+            matched = (int(st.st_dev), int(free))
+            break
+        require(matched is not None, "unresolved storage filesystem")
+        dev, free = matched
+        if dev in groups:
+            groups[dev] = min(groups[dev], free)
+        else:
+            groups[dev] = free
+    require(groups, "missing storage filesystem")
+    return list(groups.values())
+
+
+def _storage_paths(request):
+    paths = request.get("storages")
+    if not paths:
+        one = request.get("storage")
+        paths = [one] if isinstance(one, str) and one else []
+    require(isinstance(paths, list) and paths and all(isinstance(item, str) and item for item in paths), "missing storage")
+    return paths
+
+
+def cgroup_remaining(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+    limits = []
+    try:
+        lines = membership.read_text().splitlines()
+    except OSError as exc:
+        raise Refusal("PLATFORM_PREFLIGHT", "cgroup membership unavailable") from exc
+    saw_memory = False
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            _, controllers, directory = line.split(":", 2)
+        except ValueError as exc:
+            raise Refusal("PLATFORM_PREFLIGHT", "unknown cgroup membership") from exc
+        if controllers and "memory" not in controllers.split(","):
+            continue
+        saw_memory = True
+        base = root / "memory" if controllers else root
+        cap, usage = ("memory.limit_in_bytes", "memory.usage_in_bytes") if controllers else ("memory.max", "memory.current")
+        require(".." not in Path(directory).parts, "unknown cgroup path")
+        current = base / directory.lstrip("/")
+        require(current.exists() and current.is_dir(), "unresolved cgroup membership")
+        measured = False
+        while True:
+            cap_path = current / cap
+            usage_path = current / usage
+            if cap_path.exists():
+                try:
+                    limit = cap_path.read_text().strip()
+                except OSError as exc:
+                    raise Refusal("PLATFORM_PREFLIGHT", "cgroup memory measurement unavailable") from exc
+                measured = True
+                if limit != "max":
+                    try:
+                        used = usage_path.read_text().strip()
+                    except OSError as exc:
+                        raise Refusal("PLATFORM_PREFLIGHT", "cgroup memory measurement unavailable") from exc
+                    limits.append(int(limit) - int(used))
+            elif current == base / directory.lstrip("/"):
+                # The unified hierarchy root may omit memory.max. That is an
+                # unconstrained root, not a missing nested counter.
+                membership = directory.strip("/")
+                if not membership and current == base:
+                    measured = True
+                else:
+                    raise Refusal("PLATFORM_PREFLIGHT", "unresolved cgroup memory measurement")
+            if current == base:
+                break
+            current = current.parent
+        require(measured or not (base / directory.lstrip("/")).exists(), "unresolved cgroup memory measurement")
+    if lines and not saw_memory:
+        # Confirmed inactive memory controller: no remaining-memory constraint.
+        return []
+    return limits
+
+
+def host_memory(engine):
+    if engine.system == "Darwin":
+        stats = engine.run(["vm_stat"], timeout=2)
+        page = int(re.search(r"page size of (\d+)", stats)[1])
+        pages = re.findall(r"Pages (?:free|inactive|speculative):\s+(\d+)", stats)
+        return [page * sum(map(int, pages))]
+    mem = Path("/proc/meminfo").read_text()
+    return [1024 * int(re.search(r"MemAvailable:\s+(\d+)", mem)[1]), *cgroup_remaining()]
+
+
+def digests(top, body, target):
+    digest = r"sha256:[a-f0-9]{64}"
+    require(isinstance(top, str) and re.fullmatch(digest, top), "invalid manifest digest")
+    if "manifests" not in body:
+        require("config" in body and "layers" in body, "unknown manifest")
+        return {"index": None, "platform": top}
+    parts = target.split("/")
+    choices = []
+    for item in body["manifests"]:
+        spec = item.get("platform", {})
+        if [spec.get("os"), spec.get("architecture")] == parts[:2] and (len(parts) == 2 or spec.get("variant") == parts[2]):
+            choices.append(item["digest"])
+    require(len(choices) == 1 and re.fullmatch(digest, choices[0]), "missing or ambiguous platform digest")
+    return {"index": top, "platform": choices[0]}
+
+
+def _fetch_bearer_token(challenge, basic_auth):
+    params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+    realm = params.get("realm", "")
+    parsed = urllib.parse.urlsplit(realm)
+    require(parsed.scheme == "https" and parsed.netloc, "insecure auth realm")
+    query = urllib.parse.urlencode({k: params[k] for k in ("service", "scope") if k in params})
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}" + (f"&{query}" if query else "")
+    elif query:
+        path = f"{path}?{query}"
+    headers = {}
+    if basic_auth:
+        headers["Authorization"] = basic_auth
+    conn = http.client.HTTPSConnection(parsed.netloc, timeout=5)
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        require(resp.status == 200, "bearer token unavailable")
+        payload = json.loads(resp.read(1048576))
+        token = payload.get("token") or payload.get("access_token")
+        require(isinstance(token, str) and token, "missing bearer token")
+        return token
+    finally:
+        conn.close()
+
+
+def registry_manifest(image):
+    # HTTPS only. Never forward credentials on redirects or print response headers.
+    host, _, name = image.partition("/")
+    if not name or not ("." in host or ":" in host or host == "localhost"):
+        host, name = "docker.io", image
+    require(re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", host), "invalid registry")
+    hub = host in ("docker.io", "registry-1.docker.io")
+    if hub and "/" not in name:
+        name = "library/" + name
+    if "@" in name:
+        repo, tag = name.split("@", 1)
+    else:
+        repo, _, tag = name.partition(":")
+    require(re.fullmatch(r"[a-z0-9_/-][a-z0-9._/-]*", repo) and ".." not in repo and
+            re.fullmatch(r"[\w.:-]*", tag), "invalid reference")
+    cfg = Path(os.environ.get("DOCKER_CONFIG", Path.home() / ".docker")) / "config.json"
+    headers = {"Accept": ", ".join("application/" + part for part in (
+        "vnd.oci.image.index.v1+json", "vnd.oci.image.manifest.v1+json",
+        "vnd.docker.distribution.manifest.list.v2+json", "vnd.docker.distribution.manifest.v2+json"))}
+    basic_auth = None
+    if cfg.is_file():
+        auths = json.loads(cfg.read_text()).get("auths", {})
+        for key in ([host, "https://index.docker.io/v1/"] if hub else [host, "https://" + host]):
+            token = auths.get(key, {}).get("auth")
+            if token:
+                base64.b64decode(token, validate=True)
+                basic_auth = "Basic " + token
+                headers["Authorization"] = basic_auth
+                break
+    reg_host = "registry-1.docker.io" if hub else host
+    conn = http.client.HTTPSConnection(reg_host, timeout=5)
+    try:
+        conn.request("GET", f"/v2/{repo}/manifests/{tag or 'latest'}", headers=headers)
+        response = conn.getresponse()
+        if response.status == 401 and (response.getheader("WWW-Authenticate") or "").startswith("Bearer "):
+            challenge = response.getheader("WWW-Authenticate")
+            response.read()
+            conn.close()
+            bearer = _fetch_bearer_token(challenge, basic_auth)
+            conn = http.client.HTTPSConnection(reg_host, timeout=5)
+            req_headers = dict(headers)
+            req_headers["Authorization"] = "Bearer " + bearer
+            conn.request("GET", f"/v2/{repo}/manifests/{tag or 'latest'}", headers=req_headers)
+            response = conn.getresponse()
+        require(response.status == 200, "registry manifest unavailable")
+        raw = response.read(8388609)
+        actual = "sha256:" + hashlib.sha256(raw).hexdigest()
+        require(len(raw) <= 8388608 and response.getheader("Docker-Content-Digest", actual) == actual,
+                "manifest integrity failure")
+        return actual, json.loads(raw)
+    finally:
+        conn.close()
+
+
+def resolve_image(image, target, run=command, registry=registry_manifest):
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]*", image), "invalid image")
+    for source in ("buildx", "manifest", "registry"):
+        try:
+            if source == "buildx":
+                prefix = ["docker", "buildx", "imagetools", "inspect"]
+                text = run(prefix + [image], timeout=5)
+                match = re.search(r"(?m)^Digest:\s+(sha256:[0-9a-f]{64})$", text)
+                require(match, "no digest")
+                top = match[1]
+                pinned = image.split("@")[0] + "@" + top
+                body = json.loads(run(prefix + ["--raw", pinned], timeout=5))
+            elif source == "manifest":
+                detail = json.loads(run(["docker", "manifest", "inspect", "--verbose", image], timeout=5))
+                if isinstance(detail, list):
+                    # CLI omits the parent descriptor for an index. Never hash reformatted JSON.
+                    require("@sha256:" in image, "need authoritative index digest")
+                    top = image.split("@")[1]
+                    body = {"manifests": [item["Descriptor"] for item in detail]}
+                else:
+                    top = detail["Descriptor"]["digest"]
+                    body = detail.get("SchemaV2Manifest") or detail["OCIManifest"]
+            else:
+                top, body = registry(image)
+            require("@" not in image or image.split("@")[1] == top, "image digest mismatch")
+            return dict(digests(top, body, target), resolver=source)
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+            continue
+    raise Refusal("PLATFORM_PREFLIGHT", "online pull blocked: no immutable digest resolver")
+
+
+def _image_present(engine, snap, image):
+    """True when the engine already has this exact reference. Never pulls."""
+    try:
+        engine.mutate(snap, ["image", "inspect", image], timeout=5)
+        return True
+    except Refusal as exc:
+        if exc.code == "ENGINE_DRIFT":
+            raise
+        if engine._missing_image(exc):
+            return False
+        raise
+
+
+def _images_to_resolve(engine, snap, images, policy):
+    """`always` resolves every image. `missing` resolves only images absent locally.
+
+    A tag that exists locally — unpublished `dev-local` or a locally rebuilt
+    remote tag — is never sent to a registry and therefore cannot be repinned.
+    """
+    require(policy in ("always", "missing", "never"), "invalid pull policy")
+    if policy == "never":
+        return []
+    if policy == "always":
+        return list(images)
+    absent = []
+    for image in images:
+        if not _image_present(engine, snap, image):
+            absent.append(image)
+    return absent
+
+
+def resources(engine, request):
+    if engine.dry:
+        return {"engine": asdict(engine.snapshot()), "deferred": ["compose", "resources", "containers"]}
+    snap = engine.snapshot()
+    policy = request.get("pull_policy") or ("always" if request.get("online") else "never")
+    caps = compose_caps(engine.run, ["docker", "--host", snap.endpoint, "compose"], pull_policy=policy)
+    limits = host_memory(engine)
+    if engine.system == "Darwin":
+        status = engine.run(["orbctl", "status"], timeout=2)
+        require(re.fullmatch(r"(?:OrbStack is |Status:\s*)?running\.?", status.strip(), re.I), "OrbStack not running")
+        # MemTotal alone overstates remaining VM RAM. Read the VM's own procfs.
+        vm = engine.run(["orbctl", "run", "cat", "/proc/meminfo"], timeout=2)
+        limits.append(1024 * int(re.search(r"MemAvailable:\s+(\d+)", vm)[1]))
+    require("MemTotal" in engine.info, "missing engine memory")
+    limits.append(engine.info["MemTotal"])
+    paths = _storage_paths(request)
+    # Enforce the two-generation disk budget on every distinct filesystem before
+    # any caller creates install.lock. One spacious disk must not hide another.
+    for free in storage_free_bytes(paths):
+        ram, disk = budget(request["oci.max_upload_chunk_bytes"], request["working_bytes"],
+                           request["generation_bytes"], limits, free)
+    result = {
+        "engine": asdict(snap),
+        "ram_bytes": ram,
+        "disk_bytes": disk,
+        "storage_filesystems": len(storage_free_bytes(paths)),
+        "warnings": warnings(request.get("access.scope", "local")),
+        "compose": caps,
+    }
+    if request.get("online"):
+        require(request.get("images"), "no images to resolve")
+        selected = _images_to_resolve(engine, snap, request["images"], policy)
+        if selected:
+            result["digests"] = {image: resolve_image(image, request["platform"], engine.run) for image in selected}
+        else:
+            result["digests"] = {}
+        result["local_images"] = [image for image in request["images"] if image not in result["digests"]]
+    if request.get("online") and policy == "always":
+        engine.preflight(expected=snap)
+    return result
+
+
 def dispatch(action, request, dry=False):
+    if action == "warnings":
+        scope = "local"
+        if isinstance(request, dict):
+            scope = request.get("access.scope") or request.get("access") or "local"
+        return {"warnings": warnings(scope)}
     engine = Engine(dry=dry)
     if action == "snapshot":
         return asdict(engine.preflight())
     if action == "check":
         engine.check(Snapshot(**request))
         return {"verified": True}
+    if action == "compose":
+        snap = engine.snapshot()
+        if engine.dry:
+            return {"engine": asdict(snap), "deferred": ["compose", "resources", "containers"]}
+DL3c980decc2610315
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DLfade259801b5bf62'
+        policy = request.get("pull_policy") if isinstance(request, dict) else None
+        caps = compose_caps(engine.run, ["docker", "--host", snap.endpoint, "compose"], pull_policy=policy)
+        return {"engine": asdict(snap), "compose": caps}
+    if action == "resources":
+        return resources(engine, request or {})
     raise Refusal("PLATFORM_PREFLIGHT", "unknown platform action")
 
 
@@ -25756,9 +26289,15 @@ def cli(args):
     import sys
     try:
         require(len(args) in (1, 2) and (len(args) == 1 or args[1] == "--dry-run"), "invalid probe arguments")
-        require(args[0] in ("snapshot", "check"), "unknown platform action")
-        if args[0] == "snapshot":
+        require(args[0] in ("snapshot", "check", "compose", "resources", "warnings"), "unknown platform action")
+        if args[0] in ("snapshot", "compose"):
             request = {}
+        elif args[0] == "warnings":
+            if sys.stdin.isatty():
+                request = {}
+            else:
+                raw = sys.stdin.read()
+                request = json.loads(raw) if raw.strip() else {}
         else:
             require(not sys.stdin.isatty(), "expected JSON input on stdin")
             request = json.load(sys.stdin)
@@ -25776,8 +26315,8 @@ def cli(args):
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
-DL3c980decc2610315
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "e0076a733c9eadca01ffd041a2c719dbae44a2f827d89b0a5efe0b49c44fd362"
+DLfade259801b5bf62
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "ed517b7b0d35ba606da907b9504858f922c2f3fb19dff2b37de3a1a095ed8e33"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -48769,7 +49308,7 @@ PY
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
-    platform)
+    platform|platform-preflight)
       if ! command -v python3 >/dev/null 2>&1; then
         printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
         exit 2
@@ -48813,6 +49352,8 @@ dl_platform() {
 
 dl_engine_snapshot() { run_py platform snapshot "$@"; }
 dl_engine_check() { run_py platform check "$@"; }
+dl_resources() { run_py platform resources "$@"; }
+dl_compose_caps() { run_py platform compose "$@"; }
 
 dl_json_error_summary() {
   local raw="${1:-}"
@@ -48904,6 +49445,293 @@ dl_assert_engine_pin() {
 }
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
 ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
+COMPOSE_CAPS_JSON="${COMPOSE_CAPS_JSON:-}"
+COMPOSE_UP_PULL="${COMPOSE_UP_PULL:-1}"
+COMPOSE_RUN_PULL="${COMPOSE_RUN_PULL:-1}"
+DL59_PULL_NEVER_FILE="${DL59_PULL_NEVER_FILE:-}"
+
+_dl_compose_pull_flags() {
+  local action="$1" policy="$2" supported=1
+  if [[ "$action" == up ]]; then
+    supported="${COMPOSE_UP_PULL:-1}"
+  else
+    supported="${COMPOSE_RUN_PULL:-1}"
+  fi
+  if [[ "$supported" == 1 ]]; then
+    printf '%s\n%s\n' "--pull" "$policy"
+  fi
+}
+
+_dl_load_compose_pull_caps() {
+  local payload="$1" parsed line
+  [[ -n "${payload//[[:space:]]/}" ]] || return 0
+  if ! parsed=$(run_python_code 'import json, sys
+payload = json.loads(sys.argv[1]) or {}
+c = payload.get("compose") or payload
+print("UP_PULL:" + ("1" if (c.get("up") or {}).get("pull") else "0"))
+print("RUN_PULL:" + ("1" if (c.get("run") or {}).get("pull") else "0"))
+' "$payload" 2>/dev/null); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      UP_PULL:*) COMPOSE_UP_PULL="${line#UP_PULL:}" ;;
+      RUN_PULL:*) COMPOSE_RUN_PULL="${line#RUN_PULL:}" ;;
+    esac
+  done <<< "$parsed"
+}
+
+_dl_storage_list() {
+  local path
+  for path in "${VOL_DIR_RUSTFS:-}" "${VOL_DIR_MEGA2:-}" "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_REDIS:-}" "${STATE_DIR:-}"; do
+    [[ -n "$path" ]] && printf '%s\n' "$path"
+  done
+}
+
+_dl_write_resource_request() {
+  local dest="$1" online="$2" final="$3" policy="$4"
+  local -a paths=()
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] && paths+=("$path")
+  done < <(_dl_storage_list)
+  [[ ${#paths[@]} -gt 0 ]] || paths+=("${COMPOSE_DIR:-.}")
+  run_python_code 'import json, os, platform, sys
+dest, online, final, policy, chunk, working, generation, access = sys.argv[1:9]
+paths = sys.argv[9:]
+images = []
+if final:
+    doc = json.load(open(final, encoding="utf-8"))
+    images = sorted({svc["image"] for svc in (doc.get("services") or {}).values() if isinstance(svc, dict) and svc.get("image")})
+mach = platform.machine().lower()
+arch = "arm64" if mach in ("arm64", "aarch64") else "amd64"
+req = {
+    "oci.max_upload_chunk_bytes": int(chunk or 1073741824),
+    "working_bytes": int(working or 268435456),
+    "generation_bytes": int(generation or 536870912),
+    "storage": paths[0],
+    "storages": paths,
+    "access.scope": access or "local",
+    "online": online == "1" and bool(images),
+    "images": images,
+    "platform": "linux/%s" % arch,
+    "pull_policy": policy or "never",
+}
+json.dump(req, open(dest, "w", encoding="utf-8"))
+' "$dest" "$online" "$final" "$policy" \
+    "${OCI_MAX_UPLOAD:-1073741824}" "${DL_WORKING_BYTES:-268435456}" "${DL_GENERATION_BYTES:-536870912}" "${ACCESS:-local}" \
+    "${paths[@]}"
+}
+
+_dl_consume_resource_output() {
+  local raw="$1" final="${2:-}" parsed line
+  [[ -n "$raw" ]] || return 0
+  printf '%s\n' "$raw" >>"${TUI_LOG:-/dev/stderr}"
+  if ! parsed=$(run_python_code 'import json, sys
+res = json.loads(sys.argv[1])
+final_path = sys.argv[2] if len(sys.argv) > 2 else ""
+for w in res.get("warnings") or []:
+    print("WARN:" + str(w))
+caps = res.get("compose") or {}
+if caps:
+    print("UP_PULL:" + ("1" if (caps.get("up") or {}).get("pull") else "0"))
+    print("RUN_PULL:" + ("1" if (caps.get("run") or {}).get("pull") else "0"))
+digests = res.get("digests") or {}
+label = "ai.gitmega.deploy-local.operator-image"
+if final_path:
+    final = json.load(open(final_path, encoding="utf-8"))
+    approved = {}
+    for name, svc in (final.get("services") or {}).items():
+        if not isinstance(svc, dict):
+            continue
+        img = svc.get("image")
+        if not img:
+            continue
+        labels = svc.get("labels")
+        if not isinstance(labels, dict):
+            labels = {}
+            svc["labels"] = labels
+        operator = img
+        if img in digests and "@" not in img:
+            d = digests[img].get("index") or digests[img].get("platform")
+            if d:
+                labels[label] = img
+                svc["image"] = "%s@%s" % (img, d)
+        elif "@" in img:
+            labels.setdefault(label, img)
+        approved[name] = {"image": svc.get("image"), "operator": labels.get(label) or operator}
+    with open(final_path, "w", encoding="utf-8") as fh:
+        json.dump(final, fh, indent=2)
+    map_path = final_path + ".dl59-images.json"
+    with open(map_path, "w", encoding="utf-8") as fh:
+        json.dump(approved, fh, indent=2)
+' "$raw" "$final"); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      WARN:*) ui_warn "${line#WARN:}" "${line#WARN:}" ;;
+      UP_PULL:*) COMPOSE_UP_PULL="${line#UP_PULL:}" ;;
+      RUN_PULL:*) COMPOSE_RUN_PULL="${line#RUN_PULL:}" ;;
+    esac
+  done <<< "$parsed"
+}
+
+_dl_read_compose_caps() {
+  local errf="${TMP_DIR:-}/dl59-compose-caps.err" owned=0
+  if [[ -z "${TMP_DIR:-}" ]]; then
+    errf="$(mktemp)"
+    owned=1
+  fi
+  platform_compose=""
+  if ! platform_compose=$(dl_compose_caps 2>"$errf"); then
+    platform_compose="${platform_compose}"$'\n'"$(cat "$errf" 2>/dev/null || true)"
+    [[ "$owned" == 1 ]] && rm -f "$errf"
+    return 1
+  fi
+  [[ "$owned" == 1 ]] && rm -f "$errf"
+  return 0
+}
+
+_dl_apply_compose_and_budget() {
+  local platform_compose resources_out policy
+  if ! _dl_read_compose_caps; then
+    printf '%s\n' "$platform_compose" >>"${TUI_LOG:-/dev/stderr}"
+    die "$(ui_text "Compose 能力预检失败，已在任何变更前停止。" "Compose capability preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_compose"))"
+  fi
+  printf '%s\n' "$platform_compose" >>"${TUI_LOG:-/dev/stderr}"
+  COMPOSE_CAPS_JSON=$platform_compose
+  _dl_load_compose_pull_caps "$COMPOSE_CAPS_JSON" \
+    || die "$(ui_text "Compose 能力快照解析失败，已在任何变更前停止。" "Failed to parse Compose capability snapshot; stopped before any change.")"
+  policy="${DEPLOY_PULL_POLICY:-always}"
+  _dl_write_resource_request "$TMP_DIR/resources-budget.json" 0 "" "$policy" \
+    || die "$(ui_text "无法准备宿主资源预算输入。未启动，也未删除数据卷。" "Could not prepare host resource budget inputs. Services were not started and volumes were preserved.")"
+  if ! resources_out=$(dl_resources <"$TMP_DIR/resources-budget.json" 2>&1); then
+    printf '%s\n' "$resources_out" >>"${TUI_LOG:-/dev/stderr}"
+    die "$(ui_text "宿主资源预检失败，已在任何变更前停止。" "Host resource preflight failed and stopped before any change.") ($(dl_json_error_summary "$resources_out"))"
+  fi
+  _dl_consume_resource_output "$resources_out" \
+    || die "$(ui_text "无法解析宿主资源预检结果。未启动，也未删除数据卷。" "Could not parse host resource preflight output. Services were not started and volumes were preserved.")"
+}
+
+_dl_pin_rendered_digests() {
+  local resources_out="" policy online=0
+  policy="${DEPLOY_PULL_POLICY:-always}"
+  if [[ "$policy" == always || "$policy" == missing ]]; then
+    online=1
+  fi
+  _dl_write_resource_request "$TMP_DIR/resources-req.json" "$online" "$TMP_DIR/final.json" "$policy" \
+    || return 1
+  if ! resources_out=$(dl_resources <"$TMP_DIR/resources-req.json" 2>&1); then
+    printf '%s\n' "$resources_out" >>"${TUI_LOG:-/dev/stderr}"
+    DL59_RESOURCE_ERROR="$resources_out"
+    return 2
+  fi
+  _dl_consume_resource_output "$resources_out" "$TMP_DIR/final.json" || return 1
+}
+
+_dl_reapply_approved_images() {
+  local final="${1:-$TMP_DIR/final.json}" map="${1:-$TMP_DIR/final.json}.dl59-images.json"
+  [[ -f "$final" && -f "$map" ]] || return 0
+  run_python_code 'import json, sys
+final_path, map_path = sys.argv[1], sys.argv[2]
+final = json.load(open(final_path, encoding="utf-8"))
+approved = json.load(open(map_path, encoding="utf-8"))
+services = final.get("services") or {}
+if set(services) != set(approved):
+    raise SystemExit(2)
+label = "ai.gitmega.deploy-local.operator-image"
+for name, row in approved.items():
+    svc = services.get(name)
+    if not isinstance(svc, dict) or not isinstance(row, dict) or not row.get("image"):
+        raise SystemExit(2)
+    svc["image"] = row["image"]
+    labels = svc.get("labels")
+    if not isinstance(labels, dict):
+        labels = {}
+        svc["labels"] = labels
+    if row.get("operator"):
+        labels[label] = row["operator"]
+with open(final_path, "w", encoding="utf-8") as fh:
+    json.dump(final, fh, indent=2)
+for name, row in approved.items():
+    if (services.get(name) or {}).get("image") != row.get("image"):
+        raise SystemExit(2)
+' "$final" "$map"
+}
+
+_dl_restart_mega2_with_cedar() {
+  EXTRA_BOOTSTRAP_COMPOSE=""
+  dl_assert_engine_pin
+  tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
+  local -a cedar_up=(up -d --no-deps --wait --force-recreate)
+  local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  if [[ "${COMPOSE_UP_PULL:-1}" != 1 ]]; then
+    _dl_activate_pull_never mega2 \
+      || die "$(ui_text "无法强制 Cedar 重启使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Cedar restart.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && cedar_up+=("$flag")
+  done < <(_dl_compose_pull_flags up never)
+  cedar_up+=(mega2)
+  dl_assert_engine_pin
+  if ! tui_run docker_compose "${cedar_up[@]}"; then
+    DL59_PULL_NEVER_FILE="$saved_never"
+    tui_task_end fail
+    tui_logs_hint mega2
+    die "$(ui_text "重启 Mega2 启用 Cedar 强制策略失败。" "Failed to restart Mega2 with Cedar enforcement enabled.")"
+  fi
+  DL59_PULL_NEVER_FILE="$saved_never"
+  check_health "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" mega2
+  tui_task_end ok
+}
+
+_dl_activate_pull_never() {
+  local file="$TMP_DIR/dl59-pull-never.yml" svc rendered
+  [[ $# -gt 0 && -n "${TMP_DIR:-}" ]] || return 1
+  {
+    printf 'services:\n'
+    for svc in "$@"; do
+      printf '  %s:\n    pull_policy: never\n' "$svc"
+    done
+  } >"$file"
+  dl_assert_engine_pin
+  if ! rendered=$(DL59_PULL_NEVER_FILE="$file" docker_compose config --format json 2>>"${TUI_LOG:-/dev/stderr}"); then
+    return 1
+  fi
+  run_python_code 'import json, sys
+doc = json.loads(sys.argv[1])
+found = doc.get("services") or {}
+for name in sys.argv[2:]:
+    if (found.get(name) or {}).get("pull_policy") != "never":
+        raise SystemExit(1)
+' "$rendered" "$@" || return 1
+  DL59_PULL_NEVER_FILE="$file"
+}
+
+_dl_surface_listener_warnings() {
+  local raw line errf="${TMP_DIR:-}/dl59-listener-warn.err"
+  [[ -n "${TMP_DIR:-}" ]] || errf=""
+  if [[ -n "$errf" ]]; then
+    raw=$(printf '%s' "{\"access.scope\":\"${ACCESS:-local}\"}" | dl_platform warnings 2>"$errf") || {
+      [[ -z "${TUI_LOG:-}" ]] || cat "$errf" >>"$TUI_LOG" 2>/dev/null || true
+      return 0
+    }
+  else
+    raw=$(printf '%s' "{\"access.scope\":\"${ACCESS:-local}\"}" | dl_platform warnings 2>/dev/null) || return 0
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    ui_warn "$line" "$line"
+  done < <(run_python_code 'import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    data = {}
+for item in data.get("warnings") or []:
+    print(item)
+' "$raw")
+}
 
 if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
   DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
@@ -49863,6 +50691,22 @@ apply_volume_env_overrides() {
   done
 }
 
+_dl_redis_chown() {
+  local -a args=(run --rm --no-deps)
+  local flag saved="${DL59_PULL_NEVER_FILE:-}" rc=0
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+    _dl_activate_pull_never redis || return 2
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && args+=("$flag")
+  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  args+=(-T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target)
+  dl_assert_engine_pin
+  tui_run docker_compose "${args[@]}" || rc=$?
+  DL59_PULL_NEVER_FILE="$saved"
+  return "$rc"
+}
+
 prepare_host_volume_dirs() {
   local dir owner="" warning=0
   has_custom_volume_dirs || return 0
@@ -49876,8 +50720,15 @@ prepare_host_volume_dirs() {
     if [[ "$owner" != "10001:10001" ]]; then
       if [[ "$(id -u)" == 0 ]]; then
         chown 10001:10001 "$VOL_DIR_RUSTFS" || die "$(ui_text "无法设置 RustFS 目录权限（10001:10001）：${VOL_DIR_RUSTFS}" "Could not set RustFS directory ownership (10001:10001): ${VOL_DIR_RUSTFS}")"
-      elif ! tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target; then
-        warning=1
+      else
+        redis_rc=0
+        _dl_redis_chown || redis_rc=$?
+        if [[ "$redis_rc" == 2 ]]; then
+          die "$(ui_text "无法强制本地 Redis 准备命令使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Redis volume preparation command.")"
+        fi
+        if [[ "$redis_rc" != 0 ]]; then
+          warning=1
+        fi
       fi
     fi
   fi
@@ -50471,6 +51322,7 @@ docker_compose() {
   if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
   if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
+  if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -52891,6 +53743,7 @@ apply_stack() {
       "作用域或宿主机目录预检失败。未创建锁，未启动，也未删除数据卷。" \
       "Scope or host volume preflight failed. Lock was not created, services were not started and volumes were preserved."
   fi
+  _dl_apply_compose_and_budget
   DL_IN_INSTALL_LOCK=0
   local dl29_lock_json="" dl29_canon_gw=""
   dl29_lock_json=$(dl28_run_stderr_to_log dl29_run_tls_gateway init-install-lock --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock") \
@@ -53278,6 +54131,14 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
   dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json" || dl07_restore_and_die "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped."
+  _dl_pin_rendered_digests || dl59_rc=$?
+  if [[ "${dl59_rc:-0}" != 0 ]]; then
+    dl07_restore_publication || true
+    if [[ "$dl59_rc" == 2 ]]; then
+      die "$(ui_text "宿主资源或在线镜像摘要预检失败，已在任何变更前停止。" "Host resource or online digest preflight failed and stopped before any change.") ($(dl_json_error_summary "${DL59_RESOURCE_ERROR:-}"))"
+    fi
+    die "$(ui_text "无法准备宿主资源与镜像预算输入。未启动，也未删除数据卷。" "Could not prepare host resource and image budget inputs. Services were not started and volumes were preserved.")"
+  fi
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
@@ -53403,7 +54264,18 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
         dl07_restore_publication || true
         exit 1
       fi
+      if ! _dl_reapply_approved_images "$TMP_DIR/final.json"; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "Traces 重渲染后镜像集合与已批准摘要不一致，已回滚发布文件。未启动，也未删除数据卷。" \
+          "Image set after the Traces re-render did not match the approved digests; rolled back published files. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，Traces 重渲染后的镜像集合与已批准摘要不一致；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Image set after the Traces re-render did not match the approved digests after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
     fi
+  fi
+  if ! _dl_reapply_approved_images "$TMP_DIR/final.json"; then
+    dl07_restore_publication || true
+    die "$(ui_text "发布前镜像集合与已批准摘要不一致。未启动，也未删除数据卷。" "Image set before publication did not match the approved digests. Services were not started and volumes were preserved.")"
   fi
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
@@ -54136,7 +55008,10 @@ YAML
     )
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
-  up_args=(up -d --wait --pull "$DEPLOY_PULL_POLICY")
+  up_args=(up -d --wait)
+  while IFS= read -r _pull_flag; do
+    [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
+  done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
       ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
@@ -54235,16 +55110,8 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
   fi
 
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
-    EXTRA_BOOTSTRAP_COMPOSE=""
     dl_assert_engine_pin
-    tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
-    if ! tui_run docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
-      tui_task_end fail
-      tui_logs_hint mega2
-      die "$(ui_text "重启 Mega2 启用 Cedar 强制策略失败。" "Failed to restart Mega2 with Cedar enforcement enabled.")"
-    fi
-    check_health "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" mega2
-    tui_task_end ok
+    _dl_restart_mega2_with_cedar
   fi
 
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
@@ -54376,9 +55243,16 @@ check_host() {
   if ! command -v curl >/dev/null 2>&1; then
     die "$(ui_text "需要 curl 来下载 Compose 文件和做启动后的健康检查。" "curl is required to download Compose files and run health checks.")"
   fi
+  _dl_surface_listener_warnings
   if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
     die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
   fi
+  if ! _dl_read_compose_caps; then
+    dl28_append_log "$platform_compose"
+    die "$(ui_text "Compose 能力预检失败，已在任何变更前停止。" "Compose capability preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_compose"))"
+  fi
+  dl28_append_log "$platform_compose"
+  _dl_load_compose_pull_caps "$platform_compose" || die "$(ui_text "Compose 能力快照解析失败，已在任何变更前停止。" "Failed to parse Compose capability snapshot; stopped before any change.")"
   if ! platform_snap=$(dl_engine_snapshot 2>&1); then
     dl28_append_log "$platform_snap"
     die "$(ui_text "Docker 引擎预检失败，已在任何变更前停止。" "Docker engine preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_snap"))"
@@ -54588,13 +55462,37 @@ start_gateway() {
   fi
   tui_task_start "$(ui_text "启动 Nginx HTTPS 入口" "Starting the Nginx HTTPS gateway")"
   dl_assert_engine_pin
-  tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
-    || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  local -a nginx_run=(run --rm --no-deps)
+  local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx configuration check.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_run+=("$flag")
+  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
-  if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
+  tui_run docker_compose "${nginx_run[@]}" \
+    || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  DL59_PULL_NEVER_FILE="$saved_never"
+  dl_assert_engine_pin
+  local -a nginx_up=(up -d --no-deps --wait)
+  if [[ "${COMPOSE_UP_PULL:-1}" != 1 ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 启动使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx start.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_up+=("$flag")
+  done < <(_dl_compose_pull_flags up never)
+  nginx_up+=(nginx)
+  dl_assert_engine_pin
+  if ! tui_run docker_compose "${nginx_up[@]}"; then
+    DL59_PULL_NEVER_FILE="$saved_never"
     dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
+  DL59_PULL_NEVER_FILE="$saved_never"
   local tls_mode="${DL29_TLS_MODE:-}" tls_ca_file="${DL29_TLS_CA_FILE:-}"
   if [[ -z "$tls_mode" ]]; then
     dl29_resolve_tls || return 1

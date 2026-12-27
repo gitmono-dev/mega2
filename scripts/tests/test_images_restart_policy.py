@@ -75,6 +75,110 @@ def _free_ports():
     return ports
 
 
+def _plant_private(path, payload):
+    path.write_bytes(payload)
+    path.chmod(0o600)
+
+
+def _write_dl_volumes_stub(bin_dir):
+    stub = Path(bin_dir) / "dl-volumes-stub"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "req = json.load(sys.stdin)\n"
+        "rows = []\n"
+        "services = req.get(\"services\") or {}\n"
+        "if isinstance(services, dict):\n"
+        "    for role, svc in services.items():\n"
+        "        if not isinstance(svc, dict):\n"
+        "            continue\n"
+        "        for mount in svc.get(\"volumes\") or []:\n"
+        "            if not isinstance(mount, dict) or mount.get(\"type\") != \"bind\":\n"
+        "                continue\n"
+        "            target = mount.get(\"target\")\n"
+        "            source = mount.get(\"source\")\n"
+        "            if not isinstance(target, str) or not target.startswith(\"/\") or not isinstance(source, str):\n"
+        "                continue\n"
+        "            suffix = \":ro\" if mount.get(\"read_only\") is True else \"\"\n"
+        "            path = str(Path(source).resolve())\n"
+        "            rows.append({\n"
+        "                \"role\": role,\n"
+        "                \"target\": target,\n"
+        "                \"suffix\": suffix,\n"
+        "                \"mount\": path + \":\" + target + suffix,\n"
+        "            })\n"
+        "print(json.dumps(rows))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o700)
+
+
+def _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, project):
+    bin_dir = Path(bin_dir)
+    tmp_path = Path(tmp_path)
+    merger = bin_dir / "dl-config-json"
+    merger.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "import sys\n"
+        "\n"
+        f"doc = json.load(open({str(tmp_path / 'base.json')!r}, encoding='utf-8'))\n"
+        "if sys.argv[1] == '1':\n"
+        "    lbl = {\n"
+        f"        'com.mega2.project': {project!r},\n"
+        f"        'com.mega2.authority_root': {str(tmp_path / 'state' / 'secrets' / project)!r},\n"
+        "    }\n"
+        "    for sec in ('services', 'networks', 'volumes'):\n"
+        "        for value in doc.get(sec, {}).values():\n"
+        "            value.setdefault('labels', {}).update(lbl)\n"
+        "for fpath in sys.argv[2:]:\n"
+        "    try:\n"
+        "        with open(fpath, encoding='utf-8') as handle:\n"
+        "            extra = json.load(handle)\n"
+        "    except (OSError, ValueError, UnicodeDecodeError):\n"
+        "        continue\n"
+        "    if not isinstance(extra, dict):\n"
+        "        continue\n"
+        "    nginx = (extra.get('services') or {}).get('nginx')\n"
+        "    if not isinstance(nginx, dict):\n"
+        "        continue\n"
+        "    volumes = nginx.get('volumes')\n"
+        "    if isinstance(volumes, list):\n"
+        "        doc.setdefault('services', {}).setdefault('nginx', {})['volumes'] = volumes\n"
+        "print(json.dumps(doc))\n",
+        encoding="utf-8",
+    )
+    merger.chmod(0o700)
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> "{docker_log}"\n'
+        "has_fmt=0; has_config=0; has_labels=0\n"
+        "f_files=()\n"
+        'prev=""\n'
+        'for a in "$@"; do\n'
+        '  if [[ "$prev" == "-f" ]]; then f_files+=("$a"); prev=""; fi\n'
+        '  [[ "$a" == "-f" ]] && prev="-f"\n'
+        '  [[ "$a" == "config" ]] && has_config=1\n'
+        '  [[ "$a" == "--format" ]] && has_fmt=1\n'
+        '  [[ "$a" == *scope-labels.yml || "$a" == *dl06-labels.yml ]] && has_labels=1\n'
+        "done\n"
+        'if [[ "$has_fmt" == 1 && "$has_config" == 1 ]]; then\n'
+        f'  "{merger}" "$has_labels" "${{f_files[@]}}"\n'
+        "  exit $?\n"
+        "fi\n"
+        'if [[ "${1:-}" == "volume" && "${2:-}" == "ls" ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == "ps" ]]; then exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o700)
+    _write_dl_volumes_stub(bin_dir)
+
+
 class ImageTests(unittest.TestCase):
     def test_dl26_schema_images_match_templates(self):
         fresh = options_schema.load_root_images()
@@ -505,34 +609,7 @@ class ImageTests(unittest.TestCase):
                             }
                         )
                         (tmp_path / "base.json").write_text(base_json, encoding="utf-8")
-                        fake_docker = bin_dir / "docker"
-                        fake_docker.write_text(
-                            "#!/usr/bin/env bash\n"
-                            f'printf "%s\\n" "$*" >> "{docker_log}"\n'
-                            'has_fmt=0; has_labels=0\n'
-                            'for a in "$@"; do\n'
-                            '  [[ "$a" == "--format" ]] && has_fmt=1\n'
-                            '  [[ "$a" == *scope-labels.yml || "$a" == *dl06-labels.yml ]] && has_labels=1\n'
-                            'done\n'
-                            'if [[ "$has_fmt" == 1 ]]; then\n'
-                            '  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c \'\n'
-                            'import json, sys\n'
-                            f'doc = json.load(open("{tmp_path / "base.json"}", encoding="utf-8"))\n'
-                            'if sys.argv[1] == "1":\n'
-                            f'    lbl = {{"com.mega2.project": "pcheck", "com.mega2.authority_root": "{tmp_path / "state" / "secrets" / "pcheck"}"}}\n'
-                            '    for sec in ("services", "networks", "volumes"):\n'
-                            '        for k, v in doc.get(sec, {}).items():\n'
-                            '            v.setdefault("labels", {}).update(lbl)\n'
-                            'print(json.dumps(doc))\n'
-                            '\' "$has_labels"\n'
-                            '  exit 0\n'
-                            'fi\n'
-                            'if [[ "${1:-}" == "volume" && "${2:-}" == "ls" ]]; then exit 0; fi\n'
-                            'if [[ "${1:-}" == "ps" ]]; then exit 0; fi\n'
-                            'exit 0\n',
-                            encoding="utf-8",
-                        )
-                        fake_docker.chmod(0o700)
+                        _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, "pcheck")
                         fake_curl = bin_dir / "curl"
                         fake_curl.write_text(
                             "#!/usr/bin/env bash\n"
@@ -594,7 +671,7 @@ class ImageTests(unittest.TestCase):
                                 'DL26_WIZARD_IMAGE_DBINIT_EDITED=0; DL26_WIZARD_IMAGE_COLLAB_EDITED=0; '
                                 'DL26_WIZARD_PULL_EDITED=0; '
                                 'cp "$TMP_DIR/../base.json" "$TMP_DIR/config.json" 2>/dev/null || cp "$2/base.json" "$TMP_DIR/config.json"; '
-                                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
                                 "bash",
                                 str(SCRIPT),
                                 tmp,
@@ -1616,34 +1693,7 @@ class ImageTests(unittest.TestCase):
             }
         )
         (tmp_path / "base.json").write_text(base_json, encoding="utf-8")
-        fake_docker = bin_dir / "docker"
-        fake_docker.write_text(
-            "#!/usr/bin/env bash\n"
-            f'printf "%s\\n" "$*" >> "{docker_log}"\n'
-            'has_fmt=0; has_labels=0\n'
-            'for a in "$@"; do\n'
-            '  [[ "$a" == "--format" ]] && has_fmt=1\n'
-            '  [[ "$a" == *scope-labels.yml || "$a" == *dl06-labels.yml ]] && has_labels=1\n'
-            'done\n'
-            'if [[ "$has_fmt" == 1 ]]; then\n'
-            '  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c \'\n'
-            'import json, sys\n'
-            f'doc = json.load(open("{tmp_path / "base.json"}", encoding="utf-8"))\n'
-            'if sys.argv[1] == "1":\n'
-            f'    lbl = {{"com.mega2.project": "pcheck", "com.mega2.authority_root": "{tmp_path / "state" / "secrets" / "pcheck"}"}}\n'
-            '    for sec in ("services", "networks", "volumes"):\n'
-            '        for k, v in doc.get(sec, {}).items():\n'
-            '            v.setdefault("labels", {}).update(lbl)\n'
-            'print(json.dumps(doc))\n'
-            '\' "$has_labels"\n'
-            '  exit 0\n'
-            'fi\n'
-            'if [[ "${1:-}" == "volume" && "${2:-}" == "ls" ]]; then exit 0; fi\n'
-            'if [[ "${1:-}" == "ps" ]]; then exit 0; fi\n'
-            'exit 0\n',
-            encoding="utf-8",
-        )
-        fake_docker.chmod(0o700)
+        _write_apply_stack_fake_docker(bin_dir, tmp_path, docker_log, "pcheck")
         fake_curl = bin_dir / "curl"
         fake_curl.write_text(
             "#!/usr/bin/env bash\n"
@@ -1670,6 +1720,13 @@ class ImageTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_mv.chmod(0o700)
+            # Current apply_stack publishes dlwb-override.yml through
+            # dl08-publish-override, which does not call mv. Keep the mv hook
+            # for the legacy publish branch and fail the live publish command.
+            (bin_dir / "fail-dlwb-publish").write_text(
+                remove_meta_before_dlwb_fail or "",
+                encoding="utf-8",
+            )
         if fail_gateway_rm:
             fake_rm = bin_dir / "rm"
             fake_rm.write_text(
@@ -1735,7 +1792,22 @@ class ImageTests(unittest.TestCase):
                 'DL26_WIZARD_PULL_EDITED=0; '
                 'cp "$2/base.json" "$TMP_DIR/config.json"; '
                 'export TMP_DIR; '
-                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; '
+                'if [[ -f "$2/bin/fail-dlwb-publish" ]]; then '
+                'DL59_FAIL_DLWB_MARKER="$2/bin/fail-dlwb-publish"; '
+                'declare -f dl06_run_compose_gen >/dev/null || exit 97; '
+                'eval "$(declare -f dl06_run_compose_gen | sed "1s/^dl06_run_compose_gen/dl06_run_compose_gen_unwrapped/")"; '
+                'dl06_run_compose_gen() { '
+                'if [[ "${1:-}" == "dl08-publish-override" ]]; then '
+                'meta=$(cat "$DL59_FAIL_DLWB_MARKER"); '
+                'if [[ -n "$meta" && -n "${TMP_DIR:-}" ]]; then /bin/rm -f "$TMP_DIR/dl26-override-snap/$meta"; fi; '
+                'printf "%s\\n" "simulated dlwb publish failure" >&2; '
+                'return 1; '
+                'fi; '
+                'dl06_run_compose_gen_unwrapped "$@"; '
+                '}; '
+                'fi; '
+                'apply_stack',
                 "bash",
                 str(SCRIPT),
                 str(tmp_path),
@@ -1826,7 +1898,7 @@ class ImageTests(unittest.TestCase):
                     if has_prior_gw:
                         previous[gw_path] = b'{"services":{"nginx":{"image":"old-gw"}}}\n'
                     for path, payload in previous.items():
-                        path.write_bytes(payload)
+                        _plant_private(path, payload)
                     env = self._apply_stack_storage_fixture(
                         tmp_path,
                         extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
@@ -1856,7 +1928,7 @@ class ImageTests(unittest.TestCase):
                 authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
             }
             for path, payload in previous.items():
-                path.write_bytes(payload)
+                _plant_private(path, payload)
             env = self._apply_stack_storage_fixture(
                 tmp_path,
                 extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
@@ -1922,7 +1994,7 @@ class ImageTests(unittest.TestCase):
                 authority / "gateway.json": b'{"services":{"nginx":{"image":"prior"}}}\n',
             }
             for path, payload in previous.items():
-                path.write_bytes(payload)
+                _plant_private(path, payload)
             env = self._apply_stack_storage_fixture(
                 tmp_path,
                 extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
@@ -2258,6 +2330,7 @@ class ImageTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_docker.chmod(0o700)
+            _write_dl_volumes_stub(bin_dir)
             fake_curl = bin_dir / "curl"
             fake_curl.write_text(
                 "#!/usr/bin/env bash\n"
@@ -2309,7 +2382,7 @@ class ImageTests(unittest.TestCase):
                     'DL26_WIZARD_PULL_EDITED=0; '
                     'cp "$2/base.json" "$TMP_DIR/config.json"; '
                     'export TMP_DIR; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack && cp "$TMP_DIR/final.json" "$3"',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack && cp "$TMP_DIR/final.json" "$3"',
                     "bash",
                     str(SCRIPT),
                     str(tmp_path),
@@ -2349,7 +2422,7 @@ class ImageTests(unittest.TestCase):
                         authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
                     }
                     for path, payload in previous.items():
-                        path.write_bytes(payload)
+                        _plant_private(path, payload)
                     env = self._apply_stack_storage_fixture(
                         tmp_path,
                         extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
@@ -2413,7 +2486,7 @@ class ImageTests(unittest.TestCase):
                             'DL26_WIZARD_PULL_EDITED=0; '
                             'cp "$2/base.json" "$TMP_DIR/config.json"; '
                             'export TMP_DIR; '
-                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { dl-volumes-stub; }; apply_stack',
                             "bash",
                             str(SCRIPT),
                             str(tmp_path),

@@ -2562,13 +2562,39 @@ def resolve_saved_compose_json(src_path, dst_path):
     return 0
 
 
+OPERATOR_IMAGE_LABEL = "ai.gitmega.deploy-local.operator-image"
+
+
+def _service_labels(service):
+    labels = service.get("labels") or {}
+    if isinstance(labels, dict):
+        return labels
+    parsed = {}
+    if isinstance(labels, list):
+        for item in labels:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                parsed[key] = value
+    return parsed
+
+
+def operator_image_ref(service):
+    """Return the operator reference, restoring a tag that this installer pinned."""
+    image = service.get("image") or ""
+    saved = _service_labels(service).get(OPERATOR_IMAGE_LABEL)
+    if isinstance(saved, str) and saved and "@sha256:" not in saved and image.startswith(saved + "@sha256:"):
+        return saved
+    return image
+
+
 def load_choices(config, mode):
     config = json.loads(Path(config).read_text())
     services = config["services"]
     values = gateway_defaults(config)
     mega = services.get("mega2") or {}
-    if mega.get("image"):
-        values["IMAGE_MEGA2"] = mega["image"]
+    mega_img = operator_image_ref(mega)
+    if mega_img:
+        values["IMAGE_MEGA2"] = mega_img
     mega_env = _unescape_compose_env(env_of(mega))
     for feature in ("OCI", "ARTIFACTS"):
         values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
@@ -2597,7 +2623,7 @@ def load_choices(config, mode):
         values.update({k: web[v] for k, v in fields.items() if web.get(v)})
         for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
                              ("IMAGE_COLLAB", "megaui-collab")):
-            svc_img = (services.get(service) or {}).get("image")
+            svc_img = operator_image_ref(services.get(service) or {})
             if svc_img:
                 values[key] = svc_img
     else:
@@ -2621,6 +2647,13 @@ def main(argv):
     command = argv[0]
     if command == "cli":
         return cli_main(argv[1:])
+    if command == "platform-preflight":
+        rest = argv[1:]
+        if not rest or rest[0] == "--dry-run":
+            argv = ["platform", "resources", *rest]
+        else:
+            argv = ["platform", *rest]
+        command = "platform"
     if command == "platform":
         from deploy_local.py import platform_probe
         return platform_probe.cli(argv[1:])
@@ -3382,7 +3415,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
     try:
         if legacy_wizard_arguments(args):
             return 13
-        if args and args[0] == "platform":
+        if args and args[0] in ("platform", "platform-preflight"):
             return 13
         if args and args[0] in LIFECYCLE_COMMANDS:
             lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
@@ -3602,7 +3635,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     environment = os.environ if environ is None else environ
-    if args and args[0] == "platform":
+    if args and args[0] in ("platform", "platform-preflight"):
         return main(args)
     try:
         if legacy_wizard_arguments(args):

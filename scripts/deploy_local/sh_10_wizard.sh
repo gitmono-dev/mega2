@@ -1,5 +1,292 @@
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
 ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
+COMPOSE_CAPS_JSON="${COMPOSE_CAPS_JSON:-}"
+COMPOSE_UP_PULL="${COMPOSE_UP_PULL:-1}"
+COMPOSE_RUN_PULL="${COMPOSE_RUN_PULL:-1}"
+DL59_PULL_NEVER_FILE="${DL59_PULL_NEVER_FILE:-}"
+
+_dl_compose_pull_flags() {
+  local action="$1" policy="$2" supported=1
+  if [[ "$action" == up ]]; then
+    supported="${COMPOSE_UP_PULL:-1}"
+  else
+    supported="${COMPOSE_RUN_PULL:-1}"
+  fi
+  if [[ "$supported" == 1 ]]; then
+    printf '%s\n%s\n' "--pull" "$policy"
+  fi
+}
+
+_dl_load_compose_pull_caps() {
+  local payload="$1" parsed line
+  [[ -n "${payload//[[:space:]]/}" ]] || return 0
+  if ! parsed=$(run_python_code 'import json, sys
+payload = json.loads(sys.argv[1]) or {}
+c = payload.get("compose") or payload
+print("UP_PULL:" + ("1" if (c.get("up") or {}).get("pull") else "0"))
+print("RUN_PULL:" + ("1" if (c.get("run") or {}).get("pull") else "0"))
+' "$payload" 2>/dev/null); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      UP_PULL:*) COMPOSE_UP_PULL="${line#UP_PULL:}" ;;
+      RUN_PULL:*) COMPOSE_RUN_PULL="${line#RUN_PULL:}" ;;
+    esac
+  done <<< "$parsed"
+}
+
+_dl_storage_list() {
+  local path
+  for path in "${VOL_DIR_RUSTFS:-}" "${VOL_DIR_MEGA2:-}" "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_REDIS:-}" "${STATE_DIR:-}"; do
+    [[ -n "$path" ]] && printf '%s\n' "$path"
+  done
+}
+
+_dl_write_resource_request() {
+  local dest="$1" online="$2" final="$3" policy="$4"
+  local -a paths=()
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] && paths+=("$path")
+  done < <(_dl_storage_list)
+  [[ ${#paths[@]} -gt 0 ]] || paths+=("${COMPOSE_DIR:-.}")
+  run_python_code 'import json, os, platform, sys
+dest, online, final, policy, chunk, working, generation, access = sys.argv[1:9]
+paths = sys.argv[9:]
+images = []
+if final:
+    doc = json.load(open(final, encoding="utf-8"))
+    images = sorted({svc["image"] for svc in (doc.get("services") or {}).values() if isinstance(svc, dict) and svc.get("image")})
+mach = platform.machine().lower()
+arch = "arm64" if mach in ("arm64", "aarch64") else "amd64"
+req = {
+    "oci.max_upload_chunk_bytes": int(chunk or 1073741824),
+    "working_bytes": int(working or 268435456),
+    "generation_bytes": int(generation or 536870912),
+    "storage": paths[0],
+    "storages": paths,
+    "access.scope": access or "local",
+    "online": online == "1" and bool(images),
+    "images": images,
+    "platform": "linux/%s" % arch,
+    "pull_policy": policy or "never",
+}
+json.dump(req, open(dest, "w", encoding="utf-8"))
+' "$dest" "$online" "$final" "$policy" \
+    "${OCI_MAX_UPLOAD:-1073741824}" "${DL_WORKING_BYTES:-268435456}" "${DL_GENERATION_BYTES:-536870912}" "${ACCESS:-local}" \
+    "${paths[@]}"
+}
+
+_dl_consume_resource_output() {
+  local raw="$1" final="${2:-}" parsed line
+  [[ -n "$raw" ]] || return 0
+  printf '%s\n' "$raw" >>"${TUI_LOG:-/dev/stderr}"
+  if ! parsed=$(run_python_code 'import json, sys
+res = json.loads(sys.argv[1])
+final_path = sys.argv[2] if len(sys.argv) > 2 else ""
+for w in res.get("warnings") or []:
+    print("WARN:" + str(w))
+caps = res.get("compose") or {}
+if caps:
+    print("UP_PULL:" + ("1" if (caps.get("up") or {}).get("pull") else "0"))
+    print("RUN_PULL:" + ("1" if (caps.get("run") or {}).get("pull") else "0"))
+digests = res.get("digests") or {}
+label = "ai.gitmega.deploy-local.operator-image"
+if final_path:
+    final = json.load(open(final_path, encoding="utf-8"))
+    approved = {}
+    for name, svc in (final.get("services") or {}).items():
+        if not isinstance(svc, dict):
+            continue
+        img = svc.get("image")
+        if not img:
+            continue
+        labels = svc.get("labels")
+        if not isinstance(labels, dict):
+            labels = {}
+            svc["labels"] = labels
+        operator = img
+        if img in digests and "@" not in img:
+            d = digests[img].get("index") or digests[img].get("platform")
+            if d:
+                labels[label] = img
+                svc["image"] = "%s@%s" % (img, d)
+        elif "@" in img:
+            labels.setdefault(label, img)
+        approved[name] = {"image": svc.get("image"), "operator": labels.get(label) or operator}
+    with open(final_path, "w", encoding="utf-8") as fh:
+        json.dump(final, fh, indent=2)
+    map_path = final_path + ".dl59-images.json"
+    with open(map_path, "w", encoding="utf-8") as fh:
+        json.dump(approved, fh, indent=2)
+' "$raw" "$final"); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      WARN:*) ui_warn "${line#WARN:}" "${line#WARN:}" ;;
+      UP_PULL:*) COMPOSE_UP_PULL="${line#UP_PULL:}" ;;
+      RUN_PULL:*) COMPOSE_RUN_PULL="${line#RUN_PULL:}" ;;
+    esac
+  done <<< "$parsed"
+}
+
+_dl_read_compose_caps() {
+  local errf="${TMP_DIR:-}/dl59-compose-caps.err" owned=0
+  if [[ -z "${TMP_DIR:-}" ]]; then
+    errf="$(mktemp)"
+    owned=1
+  fi
+  platform_compose=""
+  if ! platform_compose=$(dl_compose_caps 2>"$errf"); then
+    platform_compose="${platform_compose}"$'\n'"$(cat "$errf" 2>/dev/null || true)"
+    [[ "$owned" == 1 ]] && rm -f "$errf"
+    return 1
+  fi
+  [[ "$owned" == 1 ]] && rm -f "$errf"
+  return 0
+}
+
+_dl_apply_compose_and_budget() {
+  local platform_compose resources_out policy
+  if ! _dl_read_compose_caps; then
+    printf '%s\n' "$platform_compose" >>"${TUI_LOG:-/dev/stderr}"
+    die "$(ui_text "Compose 能力预检失败，已在任何变更前停止。" "Compose capability preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_compose"))"
+  fi
+  printf '%s\n' "$platform_compose" >>"${TUI_LOG:-/dev/stderr}"
+  COMPOSE_CAPS_JSON=$platform_compose
+  _dl_load_compose_pull_caps "$COMPOSE_CAPS_JSON" \
+    || die "$(ui_text "Compose 能力快照解析失败，已在任何变更前停止。" "Failed to parse Compose capability snapshot; stopped before any change.")"
+  policy="${DEPLOY_PULL_POLICY:-always}"
+  _dl_write_resource_request "$TMP_DIR/resources-budget.json" 0 "" "$policy" \
+    || die "$(ui_text "无法准备宿主资源预算输入。未启动，也未删除数据卷。" "Could not prepare host resource budget inputs. Services were not started and volumes were preserved.")"
+  if ! resources_out=$(dl_resources <"$TMP_DIR/resources-budget.json" 2>&1); then
+    printf '%s\n' "$resources_out" >>"${TUI_LOG:-/dev/stderr}"
+    die "$(ui_text "宿主资源预检失败，已在任何变更前停止。" "Host resource preflight failed and stopped before any change.") ($(dl_json_error_summary "$resources_out"))"
+  fi
+  _dl_consume_resource_output "$resources_out" \
+    || die "$(ui_text "无法解析宿主资源预检结果。未启动，也未删除数据卷。" "Could not parse host resource preflight output. Services were not started and volumes were preserved.")"
+}
+
+_dl_pin_rendered_digests() {
+  local resources_out="" policy online=0
+  policy="${DEPLOY_PULL_POLICY:-always}"
+  if [[ "$policy" == always || "$policy" == missing ]]; then
+    online=1
+  fi
+  _dl_write_resource_request "$TMP_DIR/resources-req.json" "$online" "$TMP_DIR/final.json" "$policy" \
+    || return 1
+  if ! resources_out=$(dl_resources <"$TMP_DIR/resources-req.json" 2>&1); then
+    printf '%s\n' "$resources_out" >>"${TUI_LOG:-/dev/stderr}"
+    DL59_RESOURCE_ERROR="$resources_out"
+    return 2
+  fi
+  _dl_consume_resource_output "$resources_out" "$TMP_DIR/final.json" || return 1
+}
+
+_dl_reapply_approved_images() {
+  local final="${1:-$TMP_DIR/final.json}" map="${1:-$TMP_DIR/final.json}.dl59-images.json"
+  [[ -f "$final" && -f "$map" ]] || return 0
+  run_python_code 'import json, sys
+final_path, map_path = sys.argv[1], sys.argv[2]
+final = json.load(open(final_path, encoding="utf-8"))
+approved = json.load(open(map_path, encoding="utf-8"))
+services = final.get("services") or {}
+if set(services) != set(approved):
+    raise SystemExit(2)
+label = "ai.gitmega.deploy-local.operator-image"
+for name, row in approved.items():
+    svc = services.get(name)
+    if not isinstance(svc, dict) or not isinstance(row, dict) or not row.get("image"):
+        raise SystemExit(2)
+    svc["image"] = row["image"]
+    labels = svc.get("labels")
+    if not isinstance(labels, dict):
+        labels = {}
+        svc["labels"] = labels
+    if row.get("operator"):
+        labels[label] = row["operator"]
+with open(final_path, "w", encoding="utf-8") as fh:
+    json.dump(final, fh, indent=2)
+for name, row in approved.items():
+    if (services.get(name) or {}).get("image") != row.get("image"):
+        raise SystemExit(2)
+' "$final" "$map"
+}
+
+_dl_restart_mega2_with_cedar() {
+  EXTRA_BOOTSTRAP_COMPOSE=""
+  dl_assert_engine_pin
+  tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
+  local -a cedar_up=(up -d --no-deps --wait --force-recreate)
+  local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  if [[ "${COMPOSE_UP_PULL:-1}" != 1 ]]; then
+    _dl_activate_pull_never mega2 \
+      || die "$(ui_text "无法强制 Cedar 重启使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Cedar restart.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && cedar_up+=("$flag")
+  done < <(_dl_compose_pull_flags up never)
+  cedar_up+=(mega2)
+  dl_assert_engine_pin
+  if ! tui_run docker_compose "${cedar_up[@]}"; then
+    DL59_PULL_NEVER_FILE="$saved_never"
+    tui_task_end fail
+    tui_logs_hint mega2
+    die "$(ui_text "重启 Mega2 启用 Cedar 强制策略失败。" "Failed to restart Mega2 with Cedar enforcement enabled.")"
+  fi
+  DL59_PULL_NEVER_FILE="$saved_never"
+  check_health "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" mega2
+  tui_task_end ok
+}
+
+_dl_activate_pull_never() {
+  local file="$TMP_DIR/dl59-pull-never.yml" svc rendered
+  [[ $# -gt 0 && -n "${TMP_DIR:-}" ]] || return 1
+  {
+    printf 'services:\n'
+    for svc in "$@"; do
+      printf '  %s:\n    pull_policy: never\n' "$svc"
+    done
+  } >"$file"
+  dl_assert_engine_pin
+  if ! rendered=$(DL59_PULL_NEVER_FILE="$file" docker_compose config --format json 2>>"${TUI_LOG:-/dev/stderr}"); then
+    return 1
+  fi
+  run_python_code 'import json, sys
+doc = json.loads(sys.argv[1])
+found = doc.get("services") or {}
+for name in sys.argv[2:]:
+    if (found.get(name) or {}).get("pull_policy") != "never":
+        raise SystemExit(1)
+' "$rendered" "$@" || return 1
+  DL59_PULL_NEVER_FILE="$file"
+}
+
+_dl_surface_listener_warnings() {
+  local raw line errf="${TMP_DIR:-}/dl59-listener-warn.err"
+  [[ -n "${TMP_DIR:-}" ]] || errf=""
+  if [[ -n "$errf" ]]; then
+    raw=$(printf '%s' "{\"access.scope\":\"${ACCESS:-local}\"}" | dl_platform warnings 2>"$errf") || {
+      [[ -z "${TUI_LOG:-}" ]] || cat "$errf" >>"$TUI_LOG" 2>/dev/null || true
+      return 0
+    }
+  else
+    raw=$(printf '%s' "{\"access.scope\":\"${ACCESS:-local}\"}" | dl_platform warnings 2>/dev/null) || return 0
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    ui_warn "$line" "$line"
+  done < <(run_python_code 'import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    data = {}
+for item in data.get("warnings") or []:
+    print(item)
+' "$raw")
+}
 
 if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
   DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
@@ -959,6 +1246,22 @@ apply_volume_env_overrides() {
   done
 }
 
+_dl_redis_chown() {
+  local -a args=(run --rm --no-deps)
+  local flag saved="${DL59_PULL_NEVER_FILE:-}" rc=0
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+    _dl_activate_pull_never redis || return 2
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && args+=("$flag")
+  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  args+=(-T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target)
+  dl_assert_engine_pin
+  tui_run docker_compose "${args[@]}" || rc=$?
+  DL59_PULL_NEVER_FILE="$saved"
+  return "$rc"
+}
+
 prepare_host_volume_dirs() {
   local dir owner="" warning=0
   has_custom_volume_dirs || return 0
@@ -972,8 +1275,15 @@ prepare_host_volume_dirs() {
     if [[ "$owner" != "10001:10001" ]]; then
       if [[ "$(id -u)" == 0 ]]; then
         chown 10001:10001 "$VOL_DIR_RUSTFS" || die "$(ui_text "无法设置 RustFS 目录权限（10001:10001）：${VOL_DIR_RUSTFS}" "Could not set RustFS directory ownership (10001:10001): ${VOL_DIR_RUSTFS}")"
-      elif ! tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target; then
-        warning=1
+      else
+        redis_rc=0
+        _dl_redis_chown || redis_rc=$?
+        if [[ "$redis_rc" == 2 ]]; then
+          die "$(ui_text "无法强制本地 Redis 准备命令使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Redis volume preparation command.")"
+        fi
+        if [[ "$redis_rc" != 0 ]]; then
+          warning=1
+        fi
       fi
     fi
   fi
@@ -1567,6 +1877,7 @@ docker_compose() {
   if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
   if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
+  if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -3987,6 +4298,7 @@ apply_stack() {
       "作用域或宿主机目录预检失败。未创建锁，未启动，也未删除数据卷。" \
       "Scope or host volume preflight failed. Lock was not created, services were not started and volumes were preserved."
   fi
+  _dl_apply_compose_and_budget
   DL_IN_INSTALL_LOCK=0
   local dl29_lock_json="" dl29_canon_gw=""
   dl29_lock_json=$(dl28_run_stderr_to_log dl29_run_tls_gateway init-install-lock --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock") \
@@ -4374,6 +4686,14 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
   dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json" || dl07_restore_and_die "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped."
+  _dl_pin_rendered_digests || dl59_rc=$?
+  if [[ "${dl59_rc:-0}" != 0 ]]; then
+    dl07_restore_publication || true
+    if [[ "$dl59_rc" == 2 ]]; then
+      die "$(ui_text "宿主资源或在线镜像摘要预检失败，已在任何变更前停止。" "Host resource or online digest preflight failed and stopped before any change.") ($(dl_json_error_summary "${DL59_RESOURCE_ERROR:-}"))"
+    fi
+    die "$(ui_text "无法准备宿主资源与镜像预算输入。未启动，也未删除数据卷。" "Could not prepare host resource and image budget inputs. Services were not started and volumes were preserved.")"
+  fi
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
@@ -4499,7 +4819,18 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
         dl07_restore_publication || true
         exit 1
       fi
+      if ! _dl_reapply_approved_images "$TMP_DIR/final.json"; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "Traces 重渲染后镜像集合与已批准摘要不一致，已回滚发布文件。未启动，也未删除数据卷。" \
+          "Image set after the Traces re-render did not match the approved digests; rolled back published files. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，Traces 重渲染后的镜像集合与已批准摘要不一致；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Image set after the Traces re-render did not match the approved digests after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
     fi
+  fi
+  if ! _dl_reapply_approved_images "$TMP_DIR/final.json"; then
+    dl07_restore_publication || true
+    die "$(ui_text "发布前镜像集合与已批准摘要不一致。未启动，也未删除数据卷。" "Image set before publication did not match the approved digests. Services were not started and volumes were preserved.")"
   fi
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
@@ -5232,7 +5563,10 @@ YAML
     )
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
-  up_args=(up -d --wait --pull "$DEPLOY_PULL_POLICY")
+  up_args=(up -d --wait)
+  while IFS= read -r _pull_flag; do
+    [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
+  done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
       ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
@@ -5331,16 +5665,8 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
   fi
 
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
-    EXTRA_BOOTSTRAP_COMPOSE=""
     dl_assert_engine_pin
-    tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
-    if ! tui_run docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
-      tui_task_end fail
-      tui_logs_hint mega2
-      die "$(ui_text "重启 Mega2 启用 Cedar 强制策略失败。" "Failed to restart Mega2 with Cedar enforcement enabled.")"
-    fi
-    check_health "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" mega2
-    tui_task_end ok
+    _dl_restart_mega2_with_cedar
   fi
 
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
@@ -5472,9 +5798,16 @@ check_host() {
   if ! command -v curl >/dev/null 2>&1; then
     die "$(ui_text "需要 curl 来下载 Compose 文件和做启动后的健康检查。" "curl is required to download Compose files and run health checks.")"
   fi
+  _dl_surface_listener_warnings
   if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
     die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
   fi
+  if ! _dl_read_compose_caps; then
+    dl28_append_log "$platform_compose"
+    die "$(ui_text "Compose 能力预检失败，已在任何变更前停止。" "Compose capability preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_compose"))"
+  fi
+  dl28_append_log "$platform_compose"
+  _dl_load_compose_pull_caps "$platform_compose" || die "$(ui_text "Compose 能力快照解析失败，已在任何变更前停止。" "Failed to parse Compose capability snapshot; stopped before any change.")"
   if ! platform_snap=$(dl_engine_snapshot 2>&1); then
     dl28_append_log "$platform_snap"
     die "$(ui_text "Docker 引擎预检失败，已在任何变更前停止。" "Docker engine preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_snap"))"
@@ -5684,13 +6017,37 @@ start_gateway() {
   fi
   tui_task_start "$(ui_text "启动 Nginx HTTPS 入口" "Starting the Nginx HTTPS gateway")"
   dl_assert_engine_pin
-  tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
-    || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  local -a nginx_run=(run --rm --no-deps)
+  local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "${DEPLOY_PULL_POLICY:-always}" == never ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx configuration check.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_run+=("$flag")
+  done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+  nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
-  if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
+  tui_run docker_compose "${nginx_run[@]}" \
+    || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  DL59_PULL_NEVER_FILE="$saved_never"
+  dl_assert_engine_pin
+  local -a nginx_up=(up -d --no-deps --wait)
+  if [[ "${COMPOSE_UP_PULL:-1}" != 1 ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 启动使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx start.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_up+=("$flag")
+  done < <(_dl_compose_pull_flags up never)
+  nginx_up+=(nginx)
+  dl_assert_engine_pin
+  if ! tui_run docker_compose "${nginx_up[@]}"; then
+    DL59_PULL_NEVER_FILE="$saved_never"
     dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
+  DL59_PULL_NEVER_FILE="$saved_never"
   local tls_mode="${DL29_TLS_MODE:-}" tls_ca_file="${DL29_TLS_CA_FILE:-}"
   if [[ -z "$tls_mode" ]]; then
     dl29_resolve_tls || return 1
