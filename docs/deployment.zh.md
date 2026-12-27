@@ -3523,3 +3523,13 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 **vifs 与持锁。** `open` 之前的 `ps -axo comm=` 与 `pgrep -x vifs` 只证明明确发现 vifs（`FSTAB_LOCK_BUSY`）或有效的无匹配。`ps` 失败、`pgrep` 状态不是 0/1，或 `pgrep` 零输出，都是 `STORAGE_FENCE_UNPROVABLE`；探测失败绝不静默放行。该进程快照不提供无竞态证明。跨阶段的实际保证是持续持有的 `O_NOFOLLOW`、无 `O_CREAT`、非阻塞排他 `flock`，以及身份与 SHA-256 复核。获取锁时保留原始 `lstat` 身份，检查普通文件类型，并同时比较持锁描述符与当前路径；任一失败都关闭描述符；释放后丢锁也拒签。`class_a_precheck(system="Darwin")` 现包含 vifs 探测、fstab 存在性与持锁证明。
 
 **Prepared 事务。** `migrate_export_preflight()` 发出且仅发出 `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)`，参数是受管库列表。受管库计数大于零以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。缺行、空字段、畸形计数或多行都是 `BACKUP_CONSISTENCY_UNPROVABLE`，绝不静默当作零。无关库 `B` 不在绑定列表中，因此 `B` 的 prepared 事务仍可放行预检，且不写任何冻结状态。公共 CLI 路由仍是上文两条关闭的 intent 与 unfreeze，含 `--non-interactive`。
+
+#### 阶段 1 冻结记录、钉扎、屏障与改名（DL-68）
+
+**变更前准入。** `run_phase1_freeze()` 用 `process_state` 取得的进程启动时刻和 `resolve_anchor_image` 选出的锚点镜像持有运行时锁。写权检查带上该 Docker 读取器，因此干净的 v1 清单只有在两个 `mega2-auth-<project>` 锚点都匹配时才准入。锚点缺失或不匹配是 `AUTHORITY_CONFLICT`。清单不存在时，认领先提交 claim、锚点和清单，然后才发布 `pre_freeze_state.json`。认领失败不会留下 prepared 记录。随后把 `project`、`deployment_id`、`generation`、`freeze_seq`、受管角色和控制角色绑定到该已锁定权威，要求每个 `_PREIMAGE_FIELDS` 字段，把调用方快照与实时容器清单对齐，并要求每个已声明挂载组成员恰好有一个 bind。第二次冻结、外来挂点条目、prepared 事务、正在运行的 `vifs`、漏掉的组成员，或已存在的目标路径，都不会改清单或源目录。
+
+**持久阶段记录。** `0600` 文档在 `prepared`、`tagged`、`compose`、`revoking`、`revoked`、`stopped` 与 `phase1` 各重写一次。若 prepared 记录之后锚点发布失败，阶段变为 `anchor-pending`。同一 `tx_id` 可以续做该记录；不同事务被拒绝，且不会覆盖它。文档包含 11 字段元组 `service`、`existed`、`cid`、`image_ref`、`image_id`、`repo_digests`、`rollback_tag`、`rendered_compose_sha256`、`was_running`、`restart_policy` 与 `max_retry_count`。`repo_digests` 来自 `docker image inspect`。没有 `RepoDigests` 的镜像，包括本地构建镜像，在变更前以 `ROLLBACK_IMAGE_MISSING` 拒签。恢复用的 `fstab`、`systemd` 与 `lvm` 记录从 Class A 证明导出；Darwin 上不存在的 fstab 记为 `existed: false`，而不是空对象。回滚标签是 `mega2-rollback/<project>/<tx_id>:<service>`，停服前按镜像 id 创建，绝不改写 `:latest`。`rollback-compose-<tx_id>.yml` 为 `0600`，使用 Compose 服务名，并在停服前写入 `image: <rollback_tag>` 与 `pull_policy: never`。发布权威工件时保持数据目录原有模式。
+
+**屏障与改名。** `REVOKE CONNECT` 之后按库读回：每个受管角色的 `CONNECT` 必须是显式 false，每个控制角色的 `CONNECT` 必须仍为 true。停服屏障使用捕获的容器 id。容器只有在未运行、重启策略为 `no`、状态为 `exited` 时才算通过。改名先整体预检，任一冻结兄弟路径已存在就在第一次改名前以 `FREEZE_RENAME_COLLISION` 拒签。改名本身是原子且不替换的形式。`chmod -R a-w` 仍留给 `DL-74`。私有文件使用随机独占且 `O_NOFOLLOW` 的临时名，因此预先放置的 `<file>.tmp` 符号链接绝不是写入目标。Docker 调用经过共享适配器，向 `DockerClient.run` 转发分开的参数。
+
+**CLI 门控保持关闭。** 公共安装器（含 `--non-interactive`）对 `migrate export --intent=cutover` 回答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，对 `--intent=drill` 回答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate unfreeze` 回答 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。这些代码与上文门控表一致。

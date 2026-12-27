@@ -5786,5 +5786,16 @@ def record_update_adoption(authority_info, docker=None, *, now=None, dir_sync=No
     return sync_manifest_durable(path, document, dir_sync=dir_sync)
 
 
+def commit_freeze_intent(path, document, *, tx_id, freeze_seq, dir_sync=None, replace=os.replace):
+    """Persist the `cutover-frozen` freeze intent through `sync_manifest_durable`."""
+    staged = copy.deepcopy(document or {})
+    staged["schema_version"] = staged.get("schema_version", SCHEMA_VERSION)
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = "cutover-frozen"
+    staged["freeze_seq"] = int(freeze_seq)
+    staged["freeze_intent"] = {"tx_id": tx_id, "freeze_seq": int(freeze_seq), "at": utc_now()}
+    return sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+
+
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))

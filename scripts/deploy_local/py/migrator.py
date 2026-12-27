@@ -9,13 +9,16 @@ it is handed.
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import stat
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -113,15 +116,17 @@ def migrate_gate_refusal_code(entry):
     raise MigrateError("UNKNOWN_MIGRATE_ENTRY", "unknown migrate entry %r" % entry)
 
 
-def migrate_export_authority(manifest_path, authority_root=None):
+def migrate_export_authority(manifest_path, authority_root=None, *, docker=None, project=None):
     """Canonical (2): the operation-indexed, read-only write authority check.
 
     `inspect_local_write_authority(manifest, "migrate_export", read_only=True)`
     refuses a frozen or pending state before a single query is issued, so a
     second `migrate export` can never re-enter an existing freeze.
+    Passing `docker` makes the inspection verify both authority anchors.
     """
     info = mf.inspect_local_write_authority(
-        manifest_path, MIGRATE_EXPORT_OP, read_only=True, authority_root=authority_root
+        manifest_path, MIGRATE_EXPORT_OP, read_only=True, authority_root=authority_root,
+        docker=docker, project=project,
     )
     if not info.get("allowed"):
         error = info.get("error") or {}
@@ -1452,5 +1457,851 @@ def assert_no_managed_prepared_xacts(pg, managed_dbs, *, phase="migrate-prefligh
     return {"phase": phase, "pending": 0, "managed_dbs": [str(db) for db in managed_dbs]}
 
 
+# ---------------------------------------------------------------------------
+# DL-68: Phase 1 freeze records, rollback pins, CID barrier and renames.
+# ---------------------------------------------------------------------------
+
+FREEZE_ROLLBACK_TAG_TEMPLATE = "mega2-rollback/%s/%s:%s"
+REVOKE_CONNECT_TEMPLATE = "REVOKE CONNECT ON DATABASE %s FROM PUBLIC, %s"
+LOCKED_CONNECT_SQL = (
+    "SELECT r.rolname AS role, has_database_privilege(r.rolname, %s, 'CONNECT') AS ok "
+    "FROM pg_roles r WHERE r.rolname = ANY(%s)"
+)
+FREEZE_RESUME_STAGES = ("anchor-pending",)
+
+
+class DockerCallAdapter:
+    """Normalize list-form and DockerClient `*args` calls to separate strings."""
+
+    def __init__(self, docker):
+        self.docker = docker
+
+    def run(self, *args):
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            args = tuple(args[0])
+        return self.docker.run(*[str(part) for part in args])
+
+    def orphan_freeze_tags(self):
+        reader = getattr(self.docker, "orphan_freeze_tags", None)
+        if reader is None:
+            raise MigrateError(
+                "MIGRATE_RESIDUAL_READER_REQUIRED",
+                "migrate export requires a Docker reader for orphan freeze tags",
+            )
+        return reader()
+
+    def __getattr__(self, name):
+        return getattr(self.docker, name)
+
+
+def sql_identifier(name):
+    text = str(name)
+    if not re.fullmatch(r"[a-z0-9_]+", text or ""):
+        raise MigrateError("UNSAFE_IDENTIFIER", "refusing to quote identifier %r" % name)
+    return text
+
+
+def freeze_rollback_tag(tx_id, service, project="mega2"):
+    """Project-scoped rollback tag. The shared `:latest` tag is never used."""
+    tag = FREEZE_ROLLBACK_TAG_TEMPLATE % (project, tx_id, service)
+    if ":latest" in tag or not tag.startswith("mega2-rollback/"):
+        raise MigrateError("SHARED_LATEST_MUTATION", "rollback tag %s is not a project rollback tag" % tag)
+    return tag
+
+
+def _image_repo_digests(docker, image_id):
+    if docker is None or not image_id:
+        raise MigrateError("ROLLBACK_IMAGE_MISSING", "image inspect needs an image id")
+    rc, out, err = docker.run("image", "inspect", image_id)
+    if rc != 0:
+        raise MigrateError("ROLLBACK_IMAGE_MISSING", "image inspect failed for %s: %s" % (image_id, str(err).strip()))
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("ROLLBACK_IMAGE_MISSING", "image inspect for %s was not JSON" % image_id) from exc
+    document = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(document, dict):
+        raise MigrateError("ROLLBACK_IMAGE_MISSING", "image inspect for %s returned no object" % image_id)
+    digests = [str(item) for item in (document.get("RepoDigests") or ()) if item]
+    if not digests:
+        raise MigrateError(
+            "ROLLBACK_IMAGE_MISSING",
+            "image %s has no RepoDigests; a locally built image without a digest cannot be pinned" % image_id,
+        )
+    return digests
+
+
+def freeze_service_tuple(raw, *, rollback_tag, rendered_compose_sha256, service=None, existed=True, docker=None):
+    """The standard 11-field service snapshot, pinned to the image id."""
+    snapshot = br.service_snapshot(raw)
+    policy = (raw.get("HostConfig") or {}).get("RestartPolicy") or {}
+    image_id = str(raw.get("Image") or snapshot.get("image_id") or "")
+    if existed and (not image_id or image_id.endswith(":latest")):
+        raise MigrateError("SHARED_LATEST_MUTATION", "freeze snapshot for %s has no immutable image id" % service)
+    digest = str(rendered_compose_sha256 or "")
+    if existed and len(digest) != 64:
+        raise MigrateError("FREEZE_SERVICE_INCOMPLETE", "service %s lacks rendered_compose_sha256" % service)
+    entry = {
+        "service": service or snapshot["name"],
+        "existed": bool(existed),
+        "cid": str(raw.get("Id") or snapshot.get("id") or ""),
+        "image_ref": snapshot["image"],
+        "image_id": image_id,
+        "repo_digests": _image_repo_digests(docker, image_id) if existed else [],
+        "rollback_tag": rollback_tag,
+        "rendered_compose_sha256": digest,
+        "was_running": bool(snapshot["running"]),
+        "restart_policy": snapshot["restart_policy"],
+        "max_retry_count": int(policy.get("MaximumRetryCount") or 0),
+    }
+    if existed and not entry["cid"]:
+        raise MigrateError("FREEZE_SERVICE_INCOMPLETE", "service %s has no container id" % entry["service"])
+    missing = [field for field in FREEZE_SERVICE_FIELDS if field not in entry]
+    if missing:
+        raise MigrateError("FREEZE_SERVICE_INCOMPLETE", "service tuple lacks %s" % ",".join(missing))
+    return entry
+
+
+def absent_service_tuple(service):
+    return {
+        "service": service,
+        "existed": False,
+        "cid": "",
+        "image_ref": "",
+        "image_id": "",
+        "repo_digests": [],
+        "rollback_tag": "",
+        "rendered_compose_sha256": "",
+        "was_running": False,
+        "restart_policy": "",
+        "max_retry_count": 0,
+    }
+
+
+def validate_pre_freeze_state(document):
+    if document.get("schema") != FREEZE_STATE_SCHEMA:
+        raise MigrateError("FREEZE_STATE_SCHEMA", "unexpected pre_freeze_state schema")
+    services = document.get("services") or {}
+    if not services:
+        raise MigrateError("FREEZE_STATE_EMPTY", "pre_freeze_state carries no service tuple")
+    for name, entry in services.items():
+        missing = [field for field in FREEZE_SERVICE_FIELDS if field not in entry]
+        if missing:
+            raise MigrateError("FREEZE_SERVICE_INCOMPLETE", "service %s lacks %s" % (name, ",".join(missing)))
+    lock_state = document.get("external_pg_lock_state")
+    if not isinstance(lock_state, dict):
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "pre_freeze_state lacks the external_pg_lock_state preimage")
+    if lock_state.get("no_external_pg") is True:
+        if lock_state.get("apply_order"):
+            raise MigrateError("FREEZE_STATE_PG_LOCK", "no_external_pg state still names managed databases")
+        return document
+    if not lock_state.get("apply_order"):
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "pre_freeze_state lacks the external_pg_lock_state preimage")
+    for key in ("orig_managed_db_acl", "orig_managed_db_settings"):
+        for db in lock_state.get("apply_order") or ():
+            entry = (lock_state.get("databases") or {}).get(db) or {}
+            if key not in entry:
+                raise MigrateError("FREEZE_STATE_PG_LOCK", "database %s lacks %s" % (db, key))
+    return document
+
+
+def build_pre_freeze_state(*, tx_id, project, freeze_seq, services, freeze_manifest, fstab=None,
+                           systemd=None, lvm=None, created_at=None):
+    document = {
+        "schema": FREEZE_STATE_SCHEMA,
+        "tx_id": tx_id,
+        "project": project,
+        "created_at": created_at or br.utc_now(),
+        "stage": "prepared",
+        "lock_phase": "unmodified",
+        "freeze_seq": int(freeze_seq),
+        "services": {name: dict(entry) for name, entry in services.items()},
+        "absent_services": sorted(name for name, entry in services.items() if not entry.get("existed")),
+        "external_pg_lock_state": freeze_manifest["external_pg"]["lock_state"],
+        "mount_groups": dict(freeze_manifest.get("mount_groups") or {}),
+        "binds": [dict(item) for item in (freeze_manifest.get("binds") or ())],
+        "ports": dict(freeze_manifest.get("ports") or {}),
+        "fstab": dict(fstab or {}),
+        "systemd": dict(systemd or {}),
+        "lvm": dict(lvm or {}),
+        "freeze_manifest_sha256": hashlib.sha256(
+            json.dumps(freeze_manifest, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+        "frozen": False,
+    }
+    validate_pre_freeze_state(document)
+    return document
+
+
+def write_pre_freeze_state(authority_root, document):
+    validate_pre_freeze_state(document)
+    path = freeze_state_path(authority_root)
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    br.write_private_file(path, payload, mode=0o600)
+    return path
+
+
+def read_pre_freeze_state(authority_root):
+    path = freeze_state_path(authority_root)
+    if not path.is_file():
+        raise MigrateError("FREEZE_STATE_MISSING", "no %s under the authority root" % FREEZE_STATE_NAME)
+    return validate_pre_freeze_state(json.loads(path.read_text(encoding="utf-8")))
+
+
+def tag_freeze_rollback_images(docker, services, tx_id):
+    tags = {}
+    for name in sorted(services):
+        snapshot = services[name]
+        if not snapshot.get("existed"):
+            continue
+        tag = snapshot.get("rollback_tag") or ""
+        if not tag or ":latest" in tag or tag == snapshot.get("image_ref"):
+            raise MigrateError("SHARED_LATEST_MUTATION", "service %s has no rollback tag to pin" % name)
+        rc, _out, err = docker.run("tag", snapshot["image_id"], tag)
+        if rc != 0:
+            raise MigrateError("ROLLBACK_TAG_FAILED", "docker tag failed for %s: %s" % (name, str(err).strip()))
+        tags[name] = tag
+    return tags
+
+
+def render_freeze_rollback_compose(tx_id, services):
+    lines = [
+        "# rollback-compose-%s.yml" % tx_id,
+        "# fixed before the stop window; every image is a rollback tag, never the shared floating tag",
+        "services:",
+    ]
+    for name in sorted(services):
+        snapshot = services[name]
+        if not snapshot.get("existed"):
+            continue
+        tag = snapshot.get("rollback_tag") or ""
+        if not tag or ":latest" in tag:
+            raise MigrateError("SHARED_LATEST_MUTATION", "service %s has no rollback tag to pin" % name)
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % tag)
+        lines.append("    pull_policy: never")
+    return "\n".join(lines) + "\n"
+
+
+def write_freeze_rollback_compose(authority_root, services, tx_id):
+    text = render_freeze_rollback_compose(tx_id, services)
+    path = br.rollback_compose_path(authority_root, tx_id)
+    br.write_private_file(path, text, mode=0o600)
+    return path
+
+
+def _connect_rows(pg, db, roles):
+    rows = pg.query(LOCKED_CONNECT_SQL, (db, list(roles)))
+    found = {}
+    for row in rows:
+        role = row.get("role")
+        if role not in roles or not isinstance(row.get("ok"), bool):
+            raise MigrateError(
+                "BACKUP_CONSISTENCY_UNPROVABLE",
+                "CONNECT read-back for %s is missing or not boolean" % db,
+            )
+        found[role] = row["ok"]
+    return found
+
+
+def lock_managed_pg_for_freeze(pg, state, managed_roles, control_roles=()):
+    """REVOKE CONNECT, then require every managed role false and every control role true."""
+    roles = [str(role) for role in managed_roles]
+    controls = [str(role) for role in control_roles]
+    if not roles or not state.get("apply_order"):
+        if state.get("no_external_pg") is True:
+            state["lock_phase"] = "no-external-pg"
+            state["revoked"] = False
+            state["statements"] = []
+            return state
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "freeze has no managed role or database to lock")
+    role_sql = ", ".join(sql_identifier(role) for role in roles)
+    state["lock_phase"] = "revoking"
+    statements = []
+    for db in state.get("apply_order") or ():
+        sql = REVOKE_CONNECT_TEMPLATE % (sql_identifier(db), role_sql)
+        pg.execute(sql, ())
+        statements.append(sql)
+    state["statements"] = statements
+    for db in state.get("apply_order") or ():
+        found = _connect_rows(pg, db, roles)
+        for role, allowed in found.items():
+            if allowed:
+                raise MigrateError(
+                    "EXTERNAL_PG_CONNECT_STILL_OPEN",
+                    "role %s can still connect to %s after REVOKE CONNECT" % (role, db),
+                )
+        if set(found) != set(roles):
+            raise MigrateError(
+                "BACKUP_CONSISTENCY_UNPROVABLE",
+                "CONNECT read-back for %s does not cover %s" % (db, ",".join(roles)),
+            )
+        if controls:
+            kept = _connect_rows(pg, db, controls)
+            if set(kept) != set(controls):
+                raise MigrateError(
+                    "BACKUP_CONSISTENCY_UNPROVABLE",
+                    "control CONNECT read-back for %s is incomplete" % db,
+                )
+            for role, allowed in kept.items():
+                if not allowed:
+                    raise MigrateError(
+                        "EXTERNAL_PG_CONTROL_CONNECT_MISSING",
+                        "control role %s lost CONNECT on %s" % (role, db),
+                    )
+    state["lock_phase"] = "revoked"
+    state["revoked"] = True
+    state["roles"] = roles
+    state["control_roles"] = controls
+    return state
+
+
+def quarantine_path_for(mount, src, tx_id):
+    return str(Path(str(mount)) / (".mega2-frozen-%s-%s" % (tx_id, Path(str(src)).name)))
+
+
+def capture_tree_modes(root):
+    """Keep the stop-window record bounded to the root and first-level entries."""
+    root = Path(str(root))
+    modes = {".": stat.S_IMODE(os.lstat(root).st_mode)}
+    for path in sorted(root.iterdir(), key=lambda item: item.name):
+        modes[path.name] = stat.S_IMODE(os.lstat(path).st_mode)
+    return modes
+
+
+def _rename_noreplace(src, target):
+    """Atomically rename without replacing an existing target, or fail closed."""
+    system = platform.system()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if system == "Darwin":
+            result = libc.renamex_np(os.fsencode(src), os.fsencode(target), 0x4)
+        elif system == "Linux":
+            number = 316 if platform.machine() in ("x86_64", "amd64") else 276
+            result = libc.syscall(number, -100, os.fsencode(src), -100, os.fsencode(target), 1)
+        else:
+            raise MigrateError("FREEZE_RENAME_ATOMIC_UNSUPPORTED", "no atomic no-replace rename on this host")
+    except AttributeError as exc:
+        raise MigrateError("FREEZE_RENAME_ATOMIC_UNSUPPORTED", "atomic no-replace rename is unavailable") from exc
+    if result != 0:
+        error = ctypes.get_errno()
+        if error in (17, 66):
+            raise MigrateError("FREEZE_RENAME_COLLISION", "frozen path already exists: %s" % target)
+        raise MigrateError("FREEZE_RENAME_FAILED", "cannot rename %s: %s" % (src, os.strerror(error)))
+
+
+def _sync_parent(path):
+    fd = os.open(str(Path(path).parent), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def assert_mount_group_coverage(freeze_manifest):
+    """Every declared group member has exactly one bind, and every group is covered."""
+    groups = freeze_manifest.get("mount_groups") or {}
+    if not groups:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the freeze manifest names no mount group")
+    covered = {str(mount): [] for mount in groups}
+    seen = set()
+    for bind in freeze_manifest.get("binds") or ():
+        mount = str(bind.get("mount"))
+        src = str(bind.get("src_path"))
+        name = Path(src).name
+        if mount not in covered:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is outside every mount group" % src)
+        key = (mount, name)
+        if key in seen:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "mount group %s repeats member %s" % (mount, name))
+        seen.add(key)
+        covered[mount].append(name)
+    for mount, members in groups.items():
+        declared = [str(name) for name in members]
+        if len(declared) != len(set(declared)):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "mount group %s repeats a member" % mount)
+        if sorted(declared) != sorted(covered.get(str(mount), ())):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "mount group %s is not covered by exactly its declared members" % mount,
+            )
+    return covered
+
+
+def plan_phase1_renames(freeze_manifest, tx_id):
+    assert_mount_group_coverage(freeze_manifest)
+    groups = freeze_manifest.get("mount_groups") or {}
+    entries = mount_group_entries(freeze_manifest)
+    planned = []
+    seen = set()
+    for mount in sorted(groups):
+        for entry_mount, src in entries:
+            if entry_mount != mount:
+                continue
+            target = quarantine_path_for(mount, src, tx_id)
+            if target in seen:
+                raise MigrateError("FREEZE_RENAME_COLLISION", "frozen path already exists: %s" % target)
+            if os.path.lexists(target):
+                raise MigrateError("FREEZE_RENAME_COLLISION", "frozen path already exists: %s" % target)
+            if not os.path.lexists(src):
+                raise MigrateError("FREEZE_RENAME_SOURCE_MISSING", "source path is missing: %s" % src)
+            seen.add(target)
+            planned.append({"mount": mount, "src": src, "frozen": target})
+    if not planned:
+        raise MigrateError("FREEZE_RENAME_FAILED", "phase 1 has no bind to rename")
+    return planned
+
+
+def freeze_phase1_renames(freeze_manifest, tx_id, *, planned=None):
+    planned = list(planned or plan_phase1_renames(freeze_manifest, tx_id))
+    for item in planned:
+        if os.path.lexists(item["frozen"]):
+            raise MigrateError("FREEZE_RENAME_COLLISION", "frozen path already exists: %s" % item["frozen"])
+    renamed = []
+    for item in planned:
+        src = item["src"]
+        target = item["frozen"]
+        if os.path.lexists(target):
+            raise MigrateError("FREEZE_RENAME_COLLISION", "frozen path already exists: %s" % target)
+        if not os.path.lexists(src):
+            raise MigrateError("FREEZE_RENAME_SOURCE_MISSING", "source path is missing: %s" % src)
+        _rename_noreplace(src, target)
+        _sync_parent(src)
+        _sync_parent(target)
+        if os.path.lexists(src) or not os.path.isdir(target):
+            raise MigrateError("FREEZE_RENAME_FAILED", "rename of %s did not land on %s" % (src, target))
+        renamed.append({
+            "mount": item["mount"], "src": src, "frozen": target,
+            "owner_markers": sorted(path.name for path in Path(target).glob(".mega2-owner-*")),
+        })
+    return {"tx_id": tx_id, "renamed": renamed, "groups": sorted((freeze_manifest.get("mount_groups") or {}))}
+
+
+def _freeze_scope_ok(freeze_manifest, managed_roles, control_roles):
+    """Reject narrowed PG scope before any authority or SQL mutation."""
+    ext = freeze_manifest.get("external_pg") or {}
+    lock = ext.get("lock_state") or {}
+    no_pg = lock.get("no_external_pg") is True
+    dbs = list(ext.get("managed_dbs") or ())
+    roles = list(ext.get("managed_roles") or ())
+    controls = list(ext.get("control_roles") or ())
+    order = list(lock.get("apply_order") or ())
+    if no_pg:
+        if dbs or roles or order or managed_roles:
+            raise MigrateError("FREEZE_STATE_PG_LOCK", "no_external_pg contradicts managed database or role scope")
+        return
+    if set(dbs) != set(order):
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "apply_order does not cover every managed database")
+    if not roles or list(managed_roles or ()) != roles:
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "managed role scope does not match the freeze manifest")
+    if list(control_roles or ()) != controls:
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "control role scope does not match the freeze manifest")
+    records = lock.get("databases") or {}
+    for db in order:
+        entry = records.get(db)
+        if not isinstance(entry, dict):
+            raise MigrateError("FREEZE_STATE_PG_LOCK", "database %s lacks its preimage" % db)
+        missing = [field for field in _PREIMAGE_FIELDS if field not in entry]
+        if missing:
+            raise MigrateError("FREEZE_MANIFEST_INCOMPLETE", "database %s lacks %s" % (db, ",".join(missing)))
+
+
+def _bind_freeze_preflight(freeze_manifest, authority_doc, freeze_seq):
+    validate_freeze_manifest(freeze_manifest)
+    if "generation" not in freeze_manifest:
+        raise MigrateError("FREEZE_MANIFEST_IDENTITY", "freeze_manifest is missing generation")
+    if authority_doc is None:
+        return
+    if freeze_manifest.get("project") != authority_doc.get("project"):
+        raise MigrateError("FREEZE_MANIFEST_IDENTITY", "freeze project does not match the inspected authority")
+    if freeze_manifest.get("deployment_id") != authority_doc.get("deployment_id"):
+        raise MigrateError("FREEZE_MANIFEST_IDENTITY", "freeze deployment_id does not match the inspected authority")
+    if int(freeze_manifest.get("generation")) != int(authority_doc.get("generation")):
+        raise MigrateError("FREEZE_MANIFEST_IDENTITY", "freeze generation does not match the inspected authority")
+    if int(freeze_seq) < 0:
+        raise MigrateError("FREEZE_MANIFEST_IDENTITY", "freeze sequence is not a non-negative integer")
+
+
+def _inspect_live_container(docker, name):
+    rc, out, err = docker.run("inspect", name)
+    if rc != 0:
+        return None
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("FREEZE_INVENTORY_MISMATCH", "container inspect for %s was not JSON" % name) from exc
+    document = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(document, dict):
+        raise MigrateError("FREEZE_INVENTORY_MISMATCH", "container inspect for %s returned no object" % name)
+    return document
+
+
+def reconcile_freeze_inventory(docker, project, freeze_manifest, containers):
+    """Require the caller snapshot, the freeze manifest and the live inventory to agree."""
+    declared = []
+    for entry in freeze_manifest.get("services") or ():
+        name = str(entry.get("service") or "")
+        if not name:
+            raise MigrateError("FREEZE_MANIFEST_SERVICES", "freeze manifest service tuple has no name")
+        declared.append(name)
+    if len(declared) != len(set(declared)):
+        raise MigrateError("FREEZE_MANIFEST_SERVICES", "freeze manifest repeats a service")
+    if set(containers) != set(declared):
+        raise MigrateError("FREEZE_INVENTORY_MISMATCH", "caller containers do not match the freeze manifest services")
+    rc, out, err = docker.run("ps", "-a", "--format", "{{.Names}}")
+    if rc != 0:
+        raise MigrateError("FREEZE_INVENTORY_MISMATCH", "live container inventory cannot be read: %s" % str(err).strip())
+    live_names = set()
+    for line in str(out or "").splitlines():
+        name = line.strip().lstrip("/")
+        if name:
+            live_names.add(name)
+    ignored_prefixes = ("mega2-lock-", "mega2-auth-")
+    for name in sorted(declared):
+        raw = containers[name]
+        live = _inspect_live_container(docker, name)
+        if raw is None:
+            if live is not None or name in live_names:
+                raise MigrateError(
+                    "FREEZE_INVENTORY_MISMATCH",
+                    "service %s is absent from the snapshot but still present on the engine" % name,
+                )
+            continue
+        if live is None:
+            raise MigrateError("FREEZE_INVENTORY_MISMATCH", "service %s is missing from the live inventory" % name)
+        if str(live.get("Id") or "") != str(raw.get("Id") or ""):
+            raise MigrateError("FREEZE_INVENTORY_MISMATCH", "service %s container id does not match the live inventory" % name)
+        if str(live.get("Image") or "") != str(raw.get("Image") or ""):
+            raise MigrateError("FREEZE_INVENTORY_MISMATCH", "service %s image id does not match the live inventory" % name)
+    for name in sorted(live_names):
+        if name.startswith(ignored_prefixes):
+            continue
+        if name in declared:
+            continue
+        if name.startswith(str(project) + "-") or name in declared:
+            raise MigrateError("FREEZE_INVENTORY_MISMATCH", "live service %s is outside the freeze snapshot" % name)
+    return {"services": declared, "live": sorted(live_names)}
+
+
+def recovery_records_from_class_a(class_a, *, system, fstab_path=None):
+    """Derive durable recovery records from the Class A proof. Missing proof is refused."""
+    platform_proof = (class_a or {}).get("platform") or {}
+    if system == "Darwin":
+        darwin = platform_proof.get("darwin") or {}
+        existence = darwin.get("existence")
+        if not isinstance(existence, dict) or "existed" not in existence:
+            raise MigrateError("FREEZE_RECOVERY_INCOMPLETE", "Darwin Class A did not record fstab existence")
+        fstab = {
+            "path": str(fstab_path or platform_proof.get("fstab") or ""),
+            "existed": bool(existence.get("existed")),
+            "type": existence.get("type"),
+            "created_by_mega2": False,
+        }
+        if existence.get("existed"):
+            for key in ("dev", "ino", "mode", "size"):
+                if key not in existence:
+                    raise MigrateError("FREEZE_RECOVERY_INCOMPLETE", "Darwin fstab proof lacks %s" % key)
+                fstab[key] = existence.get(key)
+        return {"fstab": fstab, "systemd": {}, "lvm": {}}
+    if system == "Linux":
+        checks = platform_proof.get("checks")
+        if not isinstance(checks, list) or not checks:
+            raise MigrateError("FREEZE_RECOVERY_INCOMPLETE", "Linux Class A did not record fstab or systemd proof")
+        units = []
+        for item in checks:
+            if not isinstance(item, dict) or not item.get("unit"):
+                raise MigrateError("FREEZE_RECOVERY_INCOMPLETE", "Linux Class A unit proof is incomplete")
+            units.append(item.get("unit"))
+        return {
+            "fstab": {"path": str(fstab_path or "/etc/fstab"), "units": units},
+            "systemd": {"units": units, "branch": "fstab"},
+            "lvm": {},
+        }
+    raise MigrateError("FREEZE_RECOVERY_INCOMPLETE", "unsupported host platform %r" % system)
+
+
+def _release_class_a_lock(class_a):
+    handle = ((class_a or {}).get("platform") or {}).get("lock")
+    if isinstance(handle, dict) and handle.get("fd") is not None:
+        release_darwin_fstab_lock(handle)
+
+
+def _persist(authority_root, document, stage):
+    document["stage"] = stage
+    write_pre_freeze_state(authority_root, document)
+    return document
+
+
+def _same_tx_resume(authority_root, tx_id):
+    path = freeze_state_path(authority_root)
+    if not path.is_file():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MigrateError("FREEZE_STATE_SCHEMA", "pre_freeze_state cannot be read: %s" % exc) from exc
+    if document.get("tx_id") == tx_id and document.get("stage") in FREEZE_RESUME_STAGES:
+        return document
+    return None
+
+
+@contextmanager
+def _freeze_lock_scope(authority_root, project, docker):
+    """Hold the runtime lock and project flock across the whole write entry."""
+    root = Path(authority_root)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(root, 0o700)
+    exists, starttime = mf.process_state(os.getpid())
+    if not exists or starttime is None or str(starttime) == "":
+        raise MigrateError("LOCK_IDENTITY_MISMATCH", "freeze lock owner start time cannot be established")
+    owner = dict(mf.host_identity())
+    owner.update({"pid": str(os.getpid()), "pid_starttime": str(starttime)})
+    try:
+        anchor_image = mf.resolve_anchor_image(project, docker)
+        handle = mf.acquire_lock(project, root, docker, anchor_image, owner)
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    lock_fd = None
+    try:
+        lock_fd = os.open(str(root / ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        mf._verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name)
+        yield handle
+    finally:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        try:
+            mf.release_lock(handle, docker)
+        except mf.AuthorityError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+
+
+def write_authority_anchors(manifest_path, authority_root, document, *, tx_id, freeze_seq, mega2_root=None,
+                            dir_sync=None, replace=os.replace, authority_info=None, docker=None):
+    """Publish both anchors from the inspected authority and committed bytes."""
+    if mega2_root is None:
+        raise MigrateError("FREEZE_ANCHOR_REQUIRED", "phase 1 requires both authority anchors")
+    if docker is None:
+        raise MigrateError("FREEZE_ANCHOR_REQUIRED", "phase 1 requires the locked Docker reader")
+    current = mf.load_manifest(manifest_path)
+    if current is None:
+        raise MigrateError("FREEZE_ANCHOR_REQUIRED", "no manifest was established for the freeze")
+    info = authority_info or {}
+    project = current.get("project") or info.get("project")
+    try:
+        mf.verify_anchors(docker, project, current.get("deployment_id"), current.get("authority_root"))
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    anchor = mf.commit_freeze_intent(
+        manifest_path, current, freeze_seq=freeze_seq, tx_id=tx_id, dir_sync=dir_sync, replace=replace,
+    )
+    committed = Path(manifest_path).read_bytes()
+    artifact = br.resign_authority_artifact(
+        mega2_root, anchor, generation=anchor.get("generation"), manifest_bytes=committed
+    )
+    if not artifact:
+        raise MigrateError("FREEZE_ANCHOR_REQUIRED", "authority artifact was not published")
+    return {"manifest": anchor, "authority_artifact": artifact, "authority_root": str(authority_root)}
+
+
+def _adopt_before_prepared(manifest_path, authority_info, docker):
+    if authority_info.get("state") == "v1_ready":
+        return authority_info
+    try:
+        adopted = mf.commit_local_write_authority_adoption(authority_info, docker)
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    manifest = adopted.get("manifest") or mf.load_manifest(manifest_path)
+    if manifest is None:
+        raise MigrateError("FREEZE_ANCHOR_REQUIRED", "adoption did not publish a manifest")
+    refreshed = dict(authority_info)
+    refreshed["state"] = "v1_ready"
+    refreshed["manifest"] = manifest
+    refreshed["deployment_id"] = manifest.get("deployment_id")
+    return refreshed
+
+
+def run_phase1_freeze(
+    *,
+    manifest_path,
+    authority_root,
+    tx_id,
+    project,
+    freeze_seq,
+    freeze_manifest,
+    containers,
+    rendered_compose_sha256,
+    docker,
+    pg,
+    managed_roles,
+    mega2_root=None,
+    fstab=None,
+    systemd=None,
+    lvm=None,
+    dir_sync=None,
+    system=None,
+    host=None,
+    fstab_path=None,
+    unit_name=None,
+    branch="fstab",
+    listdir=os.listdir,
+    layers=None,
+    extra_roots=None,
+    control_roles=None,
+):
+    """Class A, locks, adoption, durable records, CID barrier, then renames."""
+    docker = DockerCallAdapter(docker)
+    controls = list(
+        control_roles if control_roles is not None
+        else (freeze_manifest.get("external_pg") or {}).get("control_roles") or ()
+    )
+    _freeze_scope_ok(freeze_manifest, managed_roles, controls)
+    validate_freeze_manifest(freeze_manifest)
+    assert_mount_group_coverage(freeze_manifest)
+    host_system = system or platform.system()
+    with _freeze_lock_scope(authority_root, project, docker):
+        resume = _same_tx_resume(authority_root, tx_id)
+        if resume is None:
+            assert_export_entry_clear(authority_root, True, docker)
+        try:
+            authority_info = migrate_export_authority(
+                manifest_path, authority_root, docker=docker, project=project,
+            )
+        except MigrateError:
+            if resume is None:
+                raise
+            authority_info = {
+                "state": "v1_ready",
+                "allowed": True,
+                "manifest": mf.load_manifest(manifest_path),
+                "project": project,
+            }
+        adopted_now = False
+        if resume is None and authority_info.get("state") != "v1_ready":
+            authority_info = _adopt_before_prepared(manifest_path, authority_info, docker)
+            adopted_now = True
+        authority_doc = authority_info.get("manifest") or mf.load_manifest(manifest_path)
+        if resume is None and adopted_now and authority_doc is not None:
+            freeze_manifest = dict(freeze_manifest)
+            freeze_manifest["project"] = authority_doc.get("project")
+            freeze_manifest["deployment_id"] = authority_doc.get("deployment_id")
+            freeze_manifest["generation"] = authority_doc.get("generation")
+        if resume is None:
+            _bind_freeze_preflight(freeze_manifest, authority_doc, freeze_seq)
+        elif authority_doc is not None and authority_doc.get("challenge_state") not in ("cutover-frozen", "clean"):
+            raise MigrateError("AUTHORITY_STATE_BLOCKED", "anchor-pending resume found an unexpected challenge state")
+        managed_dbs = list((freeze_manifest.get("external_pg") or {}).get("managed_dbs") or ())
+        lock_state = (freeze_manifest.get("external_pg") or {}).get("lock_state") or {}
+        if resume is None and lock_state.get("no_external_pg") is not True:
+            assert_no_managed_prepared_xacts(pg, managed_dbs)
+        class_a = None
+        if resume is None:
+            class_a = class_a_precheck(
+                freeze_manifest,
+                system=host_system,
+                host=host,
+                fstab_path=fstab_path,
+                unit_name=unit_name,
+                branch=branch,
+                listdir=listdir,
+                layers=layers,
+                extra_roots=extra_roots,
+            )
+        try:
+            if resume is not None:
+                document = resume
+                anchors = write_authority_anchors(
+                    manifest_path, authority_root, document,
+                    tx_id=tx_id, freeze_seq=freeze_seq, mega2_root=mega2_root,
+                    dir_sync=dir_sync, authority_info=authority_info, docker=docker,
+                )
+            else:
+                reconcile_freeze_inventory(docker, project, freeze_manifest, containers)
+                services = {}
+                expected_ids = {}
+                for service in sorted(containers):
+                    raw = containers[service]
+                    if raw is None:
+                        services[service] = absent_service_tuple(service)
+                        continue
+                    services[service] = freeze_service_tuple(
+                        raw,
+                        rollback_tag=freeze_rollback_tag(tx_id, service, project),
+                        rendered_compose_sha256=rendered_compose_sha256.get(service, ""),
+                        service=service,
+                        docker=docker,
+                    )
+                    expected_ids[service] = services[service]["cid"]
+                records = recovery_records_from_class_a(class_a, system=host_system, fstab_path=fstab_path)
+                document = build_pre_freeze_state(
+                    tx_id=tx_id, project=project, freeze_seq=freeze_seq, services=services,
+                    freeze_manifest=freeze_manifest,
+                    fstab=records["fstab"], systemd=records["systemd"], lvm=records["lvm"],
+                )
+                document["planned_renames"] = plan_phase1_renames(freeze_manifest, tx_id)
+                document["tree_modes"] = {
+                    item["src"]: capture_tree_modes(item["src"]) for item in document["planned_renames"]
+                }
+                document["rollback_compose"] = br.rollback_compose_path(authority_root, tx_id).name
+                document["deployment_id"] = (authority_doc or {}).get("deployment_id")
+                document["generation"] = (authority_doc or {}).get("generation")
+                validate_pre_freeze_state(document)
+                _persist(authority_root, document, "prepared")
+                try:
+                    anchors = write_authority_anchors(
+                        manifest_path, authority_root, document,
+                        tx_id=tx_id, freeze_seq=freeze_seq, mega2_root=mega2_root,
+                        dir_sync=dir_sync, authority_info=authority_info, docker=docker,
+                    )
+                except Exception:
+                    _persist(authority_root, document, "anchor-pending")
+                    raise
+            tags = tag_freeze_rollback_images(docker, document["services"], tx_id)
+            document["rollback_tags"] = tags
+            _persist(authority_root, document, "tagged")
+            compose = write_freeze_rollback_compose(authority_root, document["services"], tx_id)
+            document["rollback_compose"] = compose.name
+            _persist(authority_root, document, "compose")
+            document["external_pg_lock_state"]["lock_phase"] = "revoking"
+            _persist(authority_root, document, "revoking")
+            lock_managed_pg_for_freeze(pg, document["external_pg_lock_state"], managed_roles, controls)
+            _persist(authority_root, document, "revoked")
+            present = sorted(name for name, entry in document["services"].items() if entry["existed"])
+            expected_ids = {
+                name: document["services"][name]["cid"] for name in present
+            }
+            try:
+                barrier = br.close_stop_barrier(docker, present, expected_ids=expected_ids)
+            except br.BackupError as exc:
+                raise MigrateError(exc.code, getattr(exc, "message", str(exc))) from exc
+            document["barrier"] = barrier["fields"]
+            _persist(authority_root, document, "stopped")
+            renamed = freeze_phase1_renames(freeze_manifest, tx_id, planned=document["planned_renames"])
+            document["renamed"] = renamed["renamed"]
+            _persist(authority_root, document, "phase1")
+        except Exception:
+            if class_a is not None:
+                _release_class_a_lock(class_a)
+            raise
+        if class_a is not None:
+            _release_class_a_lock(class_a)
+    return {
+        "tx_id": tx_id,
+        "class_a": class_a,
+        "anchors": anchors,
+        "state": document,
+        "tags": tags,
+        "rollback_compose": compose.name,
+        "pg_lock": {
+            "statements": document["external_pg_lock_state"].get("statements") or [],
+            "apply_order": document["external_pg_lock_state"].get("apply_order") or [],
+        },
+        "barrier": barrier["fields"],
+        "renamed": renamed["renamed"],
+    }
+
+
 if __name__ == "__main__":
     sys.exit(main())
+
