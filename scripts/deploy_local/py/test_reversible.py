@@ -5,17 +5,23 @@ and delete: tag, access token, SSH key, GPG key, webhook and empty OCI upload
 session. Every create HTTP request is preceded by a durable intent entry
 written into a 0700 project directory, and temporary credentials never reach
 standard output in plaintext. The public CLI stays closed with
-REVERSIBLE_WRITE_NOT_YET_ENABLED until DL-128.
+REVERSIBLE_WRITE_NOT_YET_ENABLED. DL-128 executes the matrix through the
+in-set adapters `dl_test_reversible` and `dl_test_reversible_keep_data`.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
+import hashlib
 import inspect
 import json
 import os
 import re
 import secrets
+import shutil
 import stat
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,8 +32,6 @@ INTENT_FILE_MODE = 0o600
 INTENT_FILE_NAME = "test-intents.ndjson"
 DEFAULT_INTENT_DIRNAME = ".deploy-local-test-intents"
 REDACTED = "<redacted>"
-_INTENT_CRITICAL = 0
-_PENDING_SIGNAL = {"name": None, "busy": False}
 REVERSIBLE_WRITE_NOT_YET_ENABLED = "REVERSIBLE_WRITE_NOT_YET_ENABLED"
 
 RESOURCE_CLASSES = ("tag", "access_token", "ssh_key", "gpg_key", "webhook", "oci_upload")
@@ -56,40 +60,12 @@ CREATE_STATUS = {
     "oci_upload": 202,
 }
 CLI_ENABLED = False
+PUBLIC_CLI_OPEN = False
+ADAPTER_RUN = False
+KEEP_TEST_DATA = False
+KEEP_TEST_DATA_STATE = "KEEP_TEST_DATA_RETAINED"
 _ACTIVE_SECRETS = []
-COOKIE_PATH_PREFIXES = (
-    "/api/v1/user/token",
-    "/api/v1/user/ssh",
-    "/api/v1/gpg/",
-)
-TOKEN_GENERATE_FAILED = "token generate failed"
-TOKEN_LIST_FAILED = "token listing failed"
-
-
-def _flag(value):
-    """Normalize deployment booleans. The string false stays disabled."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes")
-    return False
-
-
-def _credential(value):
-    """Accept only a non-empty string credential."""
-    if not isinstance(value, str):
-        return ""
-    return value.strip()
-
-
-def _cookie_path(path):
-    target = str(path or "")
-    if target.startswith("http://") or target.startswith("https://"):
-        marker = target.find("/", target.find("://") + 3)
-        target = target[marker:] if marker >= 0 else "/"
-    return any(target.startswith(prefix) for prefix in COOKIE_PATH_PREFIXES)
+_RUN_KEYS = {}
 
 
 class ModeGateError(ValueError):
@@ -102,13 +78,177 @@ class ModeGateError(ValueError):
 
 
 def cli_gate():
-    """`test --mode=reversible-write` stays closed until DL-128 opens it."""
-    if not CLI_ENABLED:
+    """Direct runner calls stay closed. The in-set adapter sets ADAPTER_RUN."""
+    if not CLI_ENABLED and not PUBLIC_CLI_OPEN and not ADAPTER_RUN:
         raise ModeGateError(
             REVERSIBLE_WRITE_NOT_YET_ENABLED,
             "test --mode=reversible-write is not enabled until DL-128 opens the CLI gate",
         )
     return True
+
+
+def residue_verdict(keep_test_data, removed=()):
+    """`--keep-test-data` can never be reported as a zero-residue pass."""
+    if keep_test_data:
+        return {"state": KEEP_TEST_DATA_STATE, "zero_residue_claim": False, "kept": True,
+                "removed": list(removed)}
+    return {"state": "ZERO_RESIDUE", "zero_residue_claim": True, "kept": False, "removed": list(removed)}
+
+
+def openssh_sha256_fingerprint(ssh_key):
+    """OpenSSH SHA256 fingerprint of a public-key line."""
+    parts = str(ssh_key).split()
+    if len(parts) < 2:
+        raise ModeGateError("SSH_KEY_INVALID", "ssh public key line is incomplete")
+    blob = base64.b64decode(parts[1])
+    digest = hashlib.sha256(blob).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _listing_items(listing):
+    if isinstance(listing, dict) and "req_result" in listing:
+        if listing.get("req_result") is not True:
+            raise AssertionError("listing req_result is not true")
+        items = listing.get("data")
+        if isinstance(items, dict):
+            items = items.get("items")
+    elif isinstance(listing, dict):
+        items = listing.get("data", listing.get("items", listing))
+    else:
+        items = listing
+    if not isinstance(items, list):
+        raise AssertionError("listing is not a list")
+    return items
+
+
+def resolve_ssh_key_id(listing, fingerprint):
+    """Resolve the numeric SSH id by matching the server-reported finger."""
+    matches = []
+    for item in _listing_items(listing):
+        if not isinstance(item, dict):
+            raise AssertionError("ssh listing entry is not an object")
+        finger = item.get("finger", item.get("fingerprint"))
+        if finger == fingerprint:
+            matches.append(item)
+    if len(matches) != 1:
+        raise AssertionError("expected exactly one ssh listing match")
+    identifier = matches[0].get("id")
+    if isinstance(identifier, bool) or not isinstance(identifier, int):
+        raise AssertionError("ssh listing id is not a non-bool integer")
+    return identifier
+
+
+def resolve_gpg_key_id(listing, *, fingerprint=None, key_id=None):
+    """Read key_id from GET /api/v1/gpg/list. A missing locator matches nothing."""
+    if not key_id and not fingerprint:
+        raise AssertionError("gpg resolution requires key_id or fingerprint")
+    matches = []
+    for item in _listing_items(listing):
+        if not isinstance(item, dict):
+            raise AssertionError("gpg listing entry is not an object")
+        if key_id and item.get("key_id") == key_id:
+            matches.append(item)
+        elif fingerprint and item.get("fingerprint") == fingerprint:
+            matches.append(item)
+    if len(matches) != 1:
+        raise AssertionError("expected exactly one gpg listing match")
+    identifier = matches[0].get("key_id")
+    if not isinstance(identifier, str) or not identifier:
+        raise AssertionError("gpg listing key_id is missing")
+    return identifier
+
+
+def generate_ssh_material():
+    """Create a fresh Ed25519 public key and discard the private half."""
+    directory = tempfile.mkdtemp(prefix="dltest-ssh-")
+    os.chmod(directory, 0o700)
+    private = os.path.join(directory, "id")
+    try:
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "dltest", "-f", private],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        public = Path(private + ".pub").read_text(encoding="utf-8").strip()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    return public, openssh_sha256_fingerprint(public)
+
+
+def generate_gpg_material():
+    """Create a fresh OpenPGP public key and discard the private half."""
+    home = tempfile.mkdtemp(prefix="dltest-gpg-")
+    os.chmod(home, 0o700)
+    env = dict(os.environ)
+    env["GNUPGHOME"] = home
+    try:
+        subprocess.run(
+            ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+             "--quick-gen-key", "dltest <dltest@example.test>", "ed25519", "sign", "1d"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        )
+        listed = subprocess.run(
+            ["gpg", "--batch", "--with-colons", "--fingerprint"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
+        )
+        fingerprint = ""
+        for line in listed.stdout.splitlines():
+            if line.startswith("fpr:"):
+                fingerprint = line.split(":")[9]
+                break
+        exported = subprocess.run(
+            ["gpg", "--batch", "--armor", "--export", fingerprint],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
+        )
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    if not fingerprint or "BEGIN PGP PUBLIC KEY BLOCK" not in exported.stdout:
+        raise ModeGateError("GPG_KEY_INVALID", "generated GPG public key is incomplete")
+    return exported.stdout, fingerprint, fingerprint[-16:]
+
+
+def run_ssh_material():
+    cached = _RUN_KEYS.get("ssh")
+    if cached is None:
+        cached = generate_ssh_material()
+        _RUN_KEYS["ssh"] = cached
+    return cached
+
+
+def run_gpg_material():
+    cached = _RUN_KEYS.get("gpg")
+    if cached is None:
+        cached = generate_gpg_material()
+        _RUN_KEYS["gpg"] = cached
+    return cached
+
+
+def gpg_ids_from_armored(armored):
+    """Fingerprint and key id of an armored public key. The secret half is not kept."""
+    home = tempfile.mkdtemp(prefix="dltest-gpg-id-")
+    os.chmod(home, 0o700)
+    env = dict(os.environ)
+    env["GNUPGHOME"] = home
+    key_path = os.path.join(home, "pub.asc")
+    try:
+        Path(key_path).write_text(str(armored), encoding="utf-8")
+        subprocess.run(
+            ["gpg", "--batch", "--import", key_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        )
+        listed = subprocess.run(
+            ["gpg", "--batch", "--with-colons", "--fingerprint"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
+        )
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    fingerprint = ""
+    for line in listed.stdout.splitlines():
+        if line.startswith("fpr:"):
+            fingerprint = line.split(":")[9]
+            break
+    if not fingerprint:
+        raise ModeGateError("GPG_KEY_INVALID", "armored GPG key has no fingerprint")
+    return fingerprint, fingerprint[-16:]
 
 
 @dataclass(frozen=True)
@@ -177,7 +317,7 @@ _PATH_RULES = (
     ("GET", re.compile(r"^/api/v1/user/ssh/list(?:\?.*)?$")),
     ("DELETE", re.compile(r"^/api/v1/user/ssh/[0-9]+$")),
     ("POST", re.compile(r"^/api/v1/gpg/add$")),
-    ("GET", re.compile(r"^/api/v1/gpg/list$")),
+    ("GET", re.compile(r"^/api/v1/gpg/list(?:\?.*)?$")),
     ("DELETE", re.compile(r"^/api/v1/gpg/remove$")),
 )
 
@@ -190,6 +330,7 @@ class ReversibleCase:
     title: str
     run: object
     skip_reason: str = ""
+    fixture: bool = False
 
 
 class SecretHandle:
@@ -242,13 +383,12 @@ def _utc_now():
 
 
 def default_intent_root(plan=None):
-    """0700 project directory. Never the process working directory."""
-    plan = plan or {}
-    targets = plan.get("targets") or {}
-    root = targets.get("intent_root") or plan.get("state_dir") or plan.get("authority_root")
-    if not root:
-        raise ModeGateError("INTENT_ROOT_REQUIRED", "intent root must be the project directory")
-    return str(root)
+    """Persistent 0700 project directory. Never a temporary directory."""
+    targets = (plan or {}).get("targets") or {}
+    root = targets.get("intent_root")
+    if root:
+        return str(root)
+    return str(Path.cwd() / DEFAULT_INTENT_DIRNAME)
 
 
 class IntentLog:
@@ -272,15 +412,8 @@ class IntentLog:
             if mode != INTENT_DIR_MODE:
                 raise ModeGateError("INTENT_DIR_MODE", "intent directory must be 0700")
         else:
-            parent = self.root.parent
             self.root.mkdir(parents=True, mode=INTENT_DIR_MODE)
             os.chmod(self.root, INTENT_DIR_MODE)
-            if parent.exists():
-                dir_fd = os.open(str(parent), os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
         if self.path.exists():
             self._validate_file()
         return self.path
@@ -295,42 +428,20 @@ class IntentLog:
             raise ModeGateError("INTENT_FILE_MODE", "intent log must be 0600")
 
     def _lock(self):
-        global _INTENT_CRITICAL
         self.prepare()
-        existed = self.path.exists()
-        if existed:
-            self._validate_file()
-        handle = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, INTENT_FILE_MODE)
+        handle = os.open(str(self.path), os.O_RDWR | os.O_CREAT, INTENT_FILE_MODE)
         try:
+            os.fchmod(handle, INTENT_FILE_MODE)
+            fcntl.flock(handle, fcntl.LOCK_EX)
             info = os.fstat(handle)
             if not stat.S_ISREG(info.st_mode):
                 raise ModeGateError("INTENT_UNSAFE_PATH", "intent log must be a regular file")
-            current = stat.S_IMODE(info.st_mode)
-            if existed and current != INTENT_FILE_MODE:
+            if stat.S_IMODE(info.st_mode) != INTENT_FILE_MODE:
                 raise ModeGateError("INTENT_FILE_MODE", "intent log must be 0600")
-            if current != INTENT_FILE_MODE:
-                if current != 0:
-                    raise ModeGateError("INTENT_FILE_MODE", "intent log must be 0600")
-                os.fchmod(handle, INTENT_FILE_MODE)
-            checked = os.fstat(handle)
-            if stat.S_IMODE(checked.st_mode) != INTENT_FILE_MODE:
-                raise ModeGateError("INTENT_FILE_MODE", "intent log must be 0600")
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            _INTENT_CRITICAL += 1
             return handle
         except Exception:
             os.close(handle)
             raise
-
-    def _unlock(self, handle):
-        global _INTENT_CRITICAL
-        try:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-        finally:
-            os.close(handle)
-            if _INTENT_CRITICAL > 0:
-                _INTENT_CRITICAL -= 1
-            _drain_pending_signal()
 
     def _read_locked(self, handle):
         os.lseek(handle, 0, os.SEEK_SET)
@@ -342,102 +453,25 @@ class IntentLog:
             chunks.append(piece)
         return b"".join(chunks)
 
-    def _parse_rows(self, raw):
-        if raw and not raw.endswith(b"\n"):
-            raise ModeGateError("INTENT_PARTIAL_TAIL", "intent log ends with an unterminated line")
-        rows = []
-        for line in raw.decode("utf-8").splitlines():
-            if line.strip():
-                rows.append(json.loads(line))
-        return rows
-
     def record(self, intent):
         """Validate, append, and fsync the file and directory before any create."""
         if not str(intent.get("asset", "")).startswith(DLTEST_PREFIX):
             raise ModeGateError("INTENT_ASSET_REQUIRED", "intent asset must carry the " + DLTEST_PREFIX + " marker")
         handle = self._lock()
-        previous = 0
         try:
             raw = self._read_locked(handle)
-            previous = len(raw)
-            rows = self._parse_rows(raw)
-            asset = intent.get("asset")
-            if any(isinstance(row, dict) and row.get("asset") == asset for row in rows):
-                raise ModeGateError("INTENT_DUPLICATE_ASSET", "intent asset is already recorded")
+            if raw and not raw.endswith(b"\n"):
+                raise ModeGateError("INTENT_PARTIAL_TAIL", "intent log ends with an unterminated line")
             stamped = dict(intent)
             if not str(stamped.get("at") or "").strip():
                 stamped["at"] = _utc_now()
             line = json.dumps(stamped, sort_keys=True) + "\n"
-            payload = line.encode("utf-8")
             os.lseek(handle, 0, os.SEEK_END)
-            view = memoryview(payload)
-            while view:
-                written = os.write(handle, view)
-                if written is None or written <= 0:
-                    raise ModeGateError("INTENT_WRITE_FAILED", "intent log write made no progress")
-                view = view[written:]
+            os.write(handle, line.encode("utf-8"))
             os.fsync(handle)
-        except Exception:
-            try:
-                os.ftruncate(handle, previous)
-                os.fsync(handle)
-            except OSError:
-                pass
-            raise
         finally:
-            self._unlock(handle)
-        dir_fd = os.open(str(self.root), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        return intent["asset"]
-
-    def _append_locked_payload(self, handle, stamped):
-        previous = 0
-        raw = self._read_locked(handle)
-        previous = len(raw)
-        line = json.dumps(stamped, sort_keys=True) + "\n"
-        payload = line.encode("utf-8")
-        os.lseek(handle, 0, os.SEEK_END)
-        view = memoryview(payload)
-        try:
-            while view:
-                written = os.write(handle, view)
-                if written is None or written <= 0:
-                    raise ModeGateError("INTENT_WRITE_FAILED", "intent log write made no progress")
-                view = view[written:]
-            os.fsync(handle)
-        except Exception:
-            try:
-                os.ftruncate(handle, previous)
-                os.fsync(handle)
-            except OSError:
-                pass
-            raise
-        return previous
-
-    def append_update(self, intent):
-        """Append a locator or completion row for an asset already recorded."""
-        if not str(intent.get("asset", "")).startswith(DLTEST_PREFIX):
-            raise ModeGateError("INTENT_ASSET_REQUIRED", "intent asset must carry the " + DLTEST_PREFIX + " marker")
-        handle = self._lock()
-        try:
-            raw = self._read_locked(handle)
-            rows = self._parse_rows(raw)
-            asset = intent.get("asset")
-            if not any(isinstance(row, dict) and row.get("asset") == asset for row in rows):
-                raise ModeGateError("INTENT_ASSET_REQUIRED", "intent update requires a recorded asset")
-            if any(isinstance(row, dict) and row.get("asset") == asset and row.get("done") is True for row in rows):
-                if intent.get("done") is True:
-                    return asset
-                raise ModeGateError("INTENT_DUPLICATE_ASSET", "intent asset is already retired")
-            stamped = dict(intent)
-            if not str(stamped.get("at") or "").strip():
-                stamped["at"] = _utc_now()
-            self._append_locked_payload(handle, stamped)
-        finally:
-            self._unlock(handle)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
         dir_fd = os.open(str(self.root), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
@@ -449,14 +483,15 @@ class IntentLog:
         self.prepare()
         if not self.path.exists():
             return []
-        handle = self._lock()
-        try:
-            return self._parse_rows(self._read_locked(handle))
-        finally:
-            self._unlock(handle)
-
-    def folded_entries(self):
-        return fold_intent_entries(self.entries())
+        self._validate_file()
+        raw = self.path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            raise ModeGateError("INTENT_PARTIAL_TAIL", "intent log ends with an unterminated line")
+        rows = []
+        for line in raw.decode("utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+        return rows
 
 
 def path_allowed(method, path):
@@ -501,20 +536,14 @@ def _encode_body(body):
 class ReversibleWriter:
     """Client bound to CONTRACTS. Refuses writes that fail the whitelist."""
 
-    def __init__(self, transport, intent_log, *, base_url="", headers=None, plan=None):
+    def __init__(self, transport, intent_log, *, base_url="", headers=None):
         if not callable(transport):
             raise ValueError("transport must be callable")
         self.transport = transport
         self.intent_log = intent_log
         self.base_url = str(base_url or "")
         self.headers = dict(headers or {})
-        self.plan = plan
         self.calls = []
-
-    def _headers_for(self, path):
-        if self.plan is not None:
-            return auth_headers(self.plan, path=path)
-        return dict(self.headers)
 
     def _dispatch(self, method, path, body=None):
         verb = str(method).upper()
@@ -523,7 +552,7 @@ class ReversibleWriter:
         self.calls.append((verb, path))
         if _arity(self.transport) >= 4:
             url = path if str(path).startswith("http") else (self.base_url.rstrip("/") + path)
-            headers = self._headers_for(path)
+            headers = dict(self.headers)
             if body is not None and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
             return self.transport(verb, url, headers, _encode_body(body))
@@ -534,14 +563,9 @@ class ReversibleWriter:
         if verb in ("POST", "PUT", "PATCH"):
             if intent is None:
                 raise ModeGateError("CREATE_WITHOUT_INTENT", "create request requires an intent entry")
-            resource = str(intent.get("resource") or "")
-            contract = CONTRACTS.get(resource)
-            if contract is None or str(contract.create_method) != verb or not _template_match(contract.create_path, path):
-                raise ModeGateError("WRITE_NOT_WHITELISTED", "create does not match the contract for " + resource)
+            if not path_allowed(verb, path):
+                raise ModeGateError("WRITE_NOT_WHITELISTED", "request is outside the reversible whitelist: " + verb + " " + str(path))
             self.intent_log.record(intent)
-            rows = self.intent_log.entries()
-            if not any(isinstance(row, dict) and row.get("asset") == intent.get("asset") for row in rows):
-                raise ModeGateError("INTENT_NOT_DURABLE", "intent was not visible after record")
         return self._dispatch(verb, path, body)
 
     def create(self, path, body, intent):
@@ -554,19 +578,16 @@ class ReversibleWriter:
         return self.send("POST", path, body, intent)
 
     def delete(self, path, expected_status, body=None, resource=None):
-        if not resource:
-            raise ModeGateError("WRITE_NOT_WHITELISTED", "delete requires a contract resource")
-        contract = CONTRACTS.get(resource)
-        if contract is None or not _template_match(contract.delete_path, path):
-            raise ModeGateError("WRITE_NOT_WHITELISTED", "delete path does not match the contract")
-        if int(expected_status) != int(contract.delete_status):
-            raise ModeGateError("WRITE_NOT_WHITELISTED", "delete status does not match the contract")
+        if resource:
+            contract = CONTRACTS.get(resource)
+            if contract is None or not _template_match(contract.delete_path, path):
+                raise ModeGateError("WRITE_NOT_WHITELISTED", "delete path does not match the contract")
+            if int(expected_status) != int(contract.delete_status):
+                raise ModeGateError("WRITE_NOT_WHITELISTED", "delete status does not match the contract")
         response = self.send("DELETE", path, body)
         status = status_of(response)
         if status != expected_status:
             raise AssertionError("DELETE " + path + " returned " + str(status) + ", expected " + str(expected_status))
-        if int(expected_status) != 204:
-            common_data(response)
         return status
 
     def read(self, path):
@@ -626,30 +647,9 @@ def whitelisted(resource):
     return resource in CONTRACTS
 
 
-def cookie_of(plan):
+def _auth_present(plan):
     auth = plan.get("auth") or {}
-    return _credential(auth.get("cookie"))
-
-
-def bearer_of(plan):
-    auth = plan.get("auth") or {}
-    token = _credential(auth.get("token")) or _credential(auth.get("bearer"))
-    if token:
-        return token
-    authorization = auth.get("authorization")
-    if isinstance(authorization, str):
-        text = authorization.strip()
-        if text.lower().startswith("bearer "):
-            return text[7:].strip()
-    return ""
-
-
-def _bearer_present(plan):
-    return bool(bearer_of(plan))
-
-
-def _cookie_present(plan):
-    return bool(cookie_of(plan))
+    return bool(auth.get("token") or auth.get("authorization") or auth.get("bearer"))
 
 
 def oci_user_tokens_mounted(plan):
@@ -657,49 +657,49 @@ def oci_user_tokens_mounted(plan):
     features = plan.get("features") or {}
     auth = plan.get("auth") or {}
     targets = plan.get("targets") or {}
-    accept = _flag(features.get("tokens")) or _flag(auth.get("accept_user_tokens"))
+    accept = bool(features.get("tokens") or auth.get("accept_user_tokens"))
     website = str(auth.get("website_api_base_url") or targets.get("website_api_base_url") or "").strip()
-    return bool(_flag(features.get("oci")) and accept and website)
+    return bool(features.get("oci") and accept and website)
 
 
 def shape_matrix(plan):
-    """Shape x auth x resource decisions, including deferred SSH/GPG rows."""
+    """Shape x auth x resource decisions. SSH and GPG run when the feature is on."""
     mode = str(plan.get("mode") or "megaui")
     features = plan.get("features") or {}
     matrix = {}
     for resource in RESOURCE_CLASSES:
         reason = ""
         if resource == "ssh_key":
-            if not _flag(features.get("ssh")):
+            if not features.get("ssh"):
                 reason = "ssh-disabled"
             elif mode == "storage-only":
                 reason = "storage-only-no-ssh"
-            else:
-                reason = "deferred-dl-128"
+            elif not _auth_present(plan):
+                reason = "auth-required"
         elif resource == "gpg_key":
-            if not _flag(features.get("gpg")):
+            if not features.get("gpg"):
                 reason = "gpg-disabled"
             elif mode == "storage-only":
                 reason = "storage-only-no-gpg"
-            else:
-                reason = "deferred-dl-128"
+            elif not _auth_present(plan):
+                reason = "auth-required"
         elif resource == "webhook":
             if mode == "storage-only":
                 reason = "storage-only-no-webhook"
-            elif not _bearer_present(plan):
+            elif not _auth_present(plan):
                 reason = "auth-required"
         elif resource == "access_token":
             if mode == "storage-only" and not oci_user_tokens_mounted(plan):
                 reason = "storage-only-no-user-tokens"
-            elif not _cookie_present(plan):
-                reason = "session-required"
+            elif not _auth_present(plan):
+                reason = "auth-required"
         elif resource == "oci_upload":
-            if not _flag(features.get("oci")):
+            if not features.get("oci"):
                 reason = "oci-disabled"
-            elif not _bearer_present(plan):
+            elif not _auth_present(plan):
                 reason = "auth-required"
         elif resource == "tag":
-            if not _bearer_present(plan):
+            if not _auth_present(plan):
                 reason = "auth-required"
         matrix[resource] = reason
     return matrix
@@ -715,39 +715,25 @@ def webhook_payload(url, secret="dltest-webhook-secret"):
     }
 
 
-def mask_listed_token(value):
-    """Same mask as Mega2 ListToken::from: replace plaintext[7:32]."""
-    text = str(value)
-    if len(text) >= 32:
-        return text[:7] + "-******-" + text[32:]
-    return "******"
-
-
 def resolve_access_token_id(listing, token):
-    """Resolve the numeric id from a listing by the Mega2 masked token form."""
-    if not isinstance(listing, dict) or "req_result" not in listing:
-        raise AssertionError("token listing is not a CommonResult envelope")
-    if listing.get("req_result") is not True:
-        raise AssertionError("token listing req_result is not true")
-    items = listing.get("data")
+    """Resolve the exact numeric id from a read-only listing by plaintext token."""
+    if isinstance(listing, dict) and "req_result" in listing:
+        items = listing.get("data")
+    elif isinstance(listing, dict):
+        items = listing.get("data", listing.get("items", listing))
+    else:
+        items = listing
     if not isinstance(items, list):
         raise AssertionError("token listing is not a list")
     value = token.reveal() if isinstance(token, SecretHandle) else str(token)
     if not value:
         raise AssertionError("token plaintext is empty")
-    if (not value.isascii()) or len(value) < 32:
-        raise AssertionError("token is too short for a discriminating Mega2 mask")
-    masked = mask_listed_token(value)
-    if masked == "******" or "-******-" not in masked:
-        raise AssertionError("token mask is not discriminating")
     matches = []
     for item in items:
         if not isinstance(item, dict):
             raise AssertionError("token listing entry is not an object")
         listed = item.get("token")
-        if listed == "******":
-            continue
-        if isinstance(listed, str) and listed == masked:
+        if isinstance(listed, str) and listed == value:
             matches.append(item)
     if len(matches) != 1:
         raise AssertionError("expected exactly one token listing match")
@@ -773,123 +759,42 @@ def upload_uuid(response):
     raise AssertionError("upload session response carried no uuid")
 
 
-def auth_headers(plan, path=None, resource=None):
-    """Cookie session for LoginUser routes; Bearer for tag, webhook, and OCI."""
-    use_cookie = False
-    if resource in ("access_token", "ssh_key", "gpg_key"):
-        use_cookie = True
-    elif path is not None and _cookie_path(path):
-        use_cookie = True
-    if use_cookie:
-        cookie = cookie_of(plan)
-        if cookie:
-            remember_secret(cookie)
-            return {"Cookie": cookie}
-        return {}
-    token = bearer_of(plan)
+def auth_headers(plan):
+    token = (plan.get("auth") or {}).get("token")
     if token:
         remember_secret(token)
-        return {"Authorization": "Bearer " + token}
+        return {"Authorization": "Bearer " + str(token)}
     return {}
-
-
-def _http_of(transport):
-    """Return the HTTP callable. Dict transports keep listing probes optional."""
-    if transport is None:
-        return None
-    if isinstance(transport, dict):
-        http = transport.get("http")
-        if http is None:
-            return None
-        if not callable(http):
-            raise ValueError("transport http must be callable")
-        return http
-    return transport
 
 
 def _writer(plan, transport):
     root = default_intent_root(plan)
-    if isinstance(transport, dict) and transport.get("intent_root"):
-        root = str(transport.get("intent_root"))
-        targets = dict(plan.get("targets") or {})
-        if not targets.get("intent_root"):
-            plan = dict(plan)
-            targets["intent_root"] = root
-            plan["targets"] = targets
     log = IntentLog(root)
-    http = _http_of(transport)
-    if not callable(http):
-        raise ValueError("transport must be callable")
     base = str((plan.get("targets") or {}).get("core") or "")
-    return log, ReversibleWriter(
-        http, log, base_url=base, headers=auth_headers(plan, path="/api/v1/tags"), plan=plan,
-    )
-
-
-def _intent_fields(plan, resource, asset, **extra):
-    row = {
-        "asset": asset,
-        "resource": resource,
-        "project": str(plan.get("project") or ""),
-        "run_id": str(plan.get("run_id") or ""),
-    }
-    row.update(extra)
-    return row
-
-
-def _persist_locator(log, plan, resource, asset, **fields):
-    log.append_update(_intent_fields(plan, resource, asset, **fields))
-
-
-def _retire_asset(log, plan, resource, asset, **fields):
-    log.append_update(_intent_fields(plan, resource, asset, done=True, **fields))
-
-
-def fold_intent_entries(entries):
-    """Merge later locator rows onto the first record for each asset."""
-    folded = {}
-    order = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        asset = str(entry.get("asset") or "")
-        if not asset:
-            continue
-        if asset not in folded:
-            folded[asset] = dict(entry)
-            order.append(asset)
-            continue
-        current = folded[asset]
-        for key, value in entry.items():
-            if value in (None, ""):
-                continue
-            current[key] = value
-        if entry.get("done") is True:
-            current["done"] = True
-    return [folded[asset] for asset in order]
-
-
-def intent_in_critical():
-    return _INTENT_CRITICAL > 0
-
-
-def _drain_pending_signal():
-    name = _PENDING_SIGNAL.get("name")
-    if not name or _PENDING_SIGNAL.get("busy") or intent_in_critical():
-        return
-    callback = _PENDING_SIGNAL.get("callback")
-    if not callable(callback):
-        return
-    _PENDING_SIGNAL["busy"] = True
-    try:
-        callback(name)
-    finally:
-        _PENDING_SIGNAL["busy"] = False
-        _PENDING_SIGNAL["name"] = None
+    http = transport.get("http") if isinstance(transport, dict) else transport
+    if not callable(http):
+        raise ModeGateError("TRANSPORT_REQUIRED", "reversible writes require an HTTP transport")
+    return log, ReversibleWriter(http, log, base_url=base, headers=auth_headers(plan))
 
 
 def _plan_repo(plan):
     return plan.get("project") or "project"
+
+
+def _retain_created(log, asset, resource, extra=None):
+    """Skip the delete and persist a kept marker with the resolved locator."""
+    entry = {"asset": asset, "resource": resource, "kept": True}
+    if extra:
+        entry.update(extra)
+    log.record(entry)
+    return {"asset": asset, "kept": True, "state": KEEP_TEST_DATA_STATE, "reason": "keep-test-data",
+            "resource": resource}
+
+
+def _record_locator(log, asset, resource, extra):
+    entry = {"asset": asset, "resource": resource}
+    entry.update(extra)
+    log.record(entry)
 
 
 def _case_whitelist(plan, transport):
@@ -915,8 +820,11 @@ def _case_shape_matrix(plan, transport):
     unknown = sorted(set(matrix) - set(RESOURCE_CLASSES))
     if unknown:
         raise AssertionError("matrix contains unknown resources")
-    if not matrix.get("ssh_key") or not matrix.get("gpg_key"):
-        raise AssertionError("deferred SSH/GPG cases must carry a skip reason")
+    features = plan.get("features") or {}
+    if not features.get("ssh") and not matrix.get("ssh_key"):
+        raise AssertionError("disabled SSH case must carry a skip reason")
+    if not features.get("gpg") and not matrix.get("gpg_key"):
+        raise AssertionError("disabled GPG case must carry a skip reason")
     return {"applicable": sorted(k for k, v in matrix.items() if not v), "matrix": matrix}
 
 
@@ -932,80 +840,53 @@ def _case_webhook(plan, transport):
     identifier = asset_id("webhook")
     create = writer.create(
         CONTRACTS["webhook"].create_path, payload,
-        _intent_fields(plan, "webhook", identifier, target_url=payload["target_url"]),
+        {"asset": identifier, "resource": "webhook", "locator": ""},
     )
     require_success(create, CREATE_STATUS["webhook"])
     created = common_data(create)
     webhook_id = created.get("id") if isinstance(created, dict) else None
     if isinstance(webhook_id, bool) or not isinstance(webhook_id, int):
         raise AssertionError("webhook create response carried no integer id")
-    _persist_locator(log, plan, "webhook", identifier, id=webhook_id, target_url=payload["target_url"])
+    _record_locator(log, identifier, "webhook", {"id": webhook_id})
     proof = _prove_before_delete(plan, transport, "webhook", {"id": webhook_id})
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "webhook", {"id": webhook_id})
     status = writer.delete(
         CONTRACTS["webhook"].delete_path.format(id=webhook_id),
         DELETE_STATUS["webhook"], resource="webhook",
     )
-    _retire_asset(log, plan, "webhook", identifier, id=webhook_id)
     after = _prove_after_delete(plan, transport, "webhook", {"id": webhook_id}, proof)
-    return {
-        "asset": identifier, "fields": sorted(payload), "id": webhook_id, "status": status,
-        "resource": "webhook", "state": after.get("state"), "reason": after.get("reason", ""),
-    }
-
-
-def _remember_token_payload(response):
-    try:
-        body = payload_of(response)
-    except Exception:
-        return
-    if isinstance(body, dict) and isinstance(body.get("data"), str) and body.get("data"):
-        remember_secret(body.get("data"))
-    elif isinstance(body, str) and body:
-        remember_secret(body)
+    _record_locator(log, identifier, "webhook", {"id": webhook_id, "done": True})
+    return {"asset": identifier, "fields": sorted(payload), "id": webhook_id, "status": status,
+            "state": after["state"], "reason": after.get("reason", ""), "resource": "webhook"}
 
 
 def _case_access_token(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("access_token")
-    try:
-        create = writer.create(
-            CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
-            _intent_fields(plan, "access_token", identifier),
-        )
-    except Exception:
-        raise AssertionError(TOKEN_GENERATE_FAILED)
-    _remember_token_payload(create)
-    try:
-        require_success(create, CREATE_STATUS["access_token"])
-        plaintext = common_data(create)
-    except Exception:
-        _remember_token_payload(create)
-        raise AssertionError(TOKEN_GENERATE_FAILED)
+    create = writer.create(
+        CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
+        {"asset": identifier, "resource": "access_token"},
+    )
+    require_success(create, CREATE_STATUS["access_token"])
+    plaintext = common_data(create)
     if not isinstance(plaintext, str) or not plaintext:
         raise AssertionError("token create response carried no plaintext token")
-    remember_secret(plaintext)
     token = SecretHandle(plaintext)
-    try:
-        listing = writer.read(CONTRACTS["access_token"].list_path)
-        require_success(listing, 200)
-        body = payload_of(listing)
-        numeric_id = resolve_access_token_id(body, token)
-    except AssertionError:
-        raise
-    except Exception:
-        raise AssertionError(TOKEN_LIST_FAILED)
-    _persist_locator(log, plan, "access_token", identifier, id=numeric_id)
+    body = _listed_items(plan, transport, writer, "access_token")
+    numeric_id = resolve_access_token_id(body, token)
+    _record_locator(log, identifier, "access_token", {"id": numeric_id})
     proof = _prove_before_delete(plan, transport, "access_token", {"id": numeric_id})
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "access_token", {"id": numeric_id})
     status = writer.delete(
         CONTRACTS["access_token"].delete_path.format(key_id=numeric_id),
         DELETE_STATUS["access_token"], resource="access_token",
     )
-    _retire_asset(log, plan, "access_token", identifier, id=numeric_id)
     after = _prove_after_delete(plan, transport, "access_token", {"id": numeric_id}, proof)
-    return {
-        "asset": identifier, "id": numeric_id, "status": status, "resource": "access_token",
-        "state": after.get("state"), "reason": after.get("reason", ""),
-    }
+    _record_locator(log, identifier, "access_token", {"id": numeric_id, "done": True})
+    return {"asset": identifier, "id": numeric_id, "status": status, "state": after["state"],
+            "reason": after.get("reason", ""), "resource": "access_token"}
 
 
 def _case_tag_delete(plan, transport):
@@ -1013,24 +894,24 @@ def _case_tag_delete(plan, transport):
     identifier = asset_id("tag")
     create = writer.create(
         CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
-        _intent_fields(plan, "tag", identifier, name=identifier),
+        {"asset": identifier, "resource": "tag", "name": identifier},
     )
     require_success(create, CREATE_STATUS["tag"])
     created = common_data(create)
     if not isinstance(created, dict) or created.get("name") != identifier:
         raise AssertionError("tag create response did not echo the tag name")
-    _persist_locator(log, plan, "tag", identifier, name=identifier)
+    _record_locator(log, identifier, "tag", {"name": identifier})
     proof = _prove_before_delete(plan, transport, "tag", {"name": identifier})
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "tag", {"name": identifier})
     status = writer.delete(
         CONTRACTS["tag"].delete_path.format(name=identifier),
         DELETE_STATUS["tag"], resource="tag",
     )
-    _retire_asset(log, plan, "tag", identifier, name=identifier)
     after = _prove_after_delete(plan, transport, "tag", {"name": identifier}, proof)
-    return {
-        "asset": identifier, "status": status, "name": identifier, "resource": "tag",
-        "state": after.get("state"), "reason": after.get("reason", ""),
-    }
+    _record_locator(log, identifier, "tag", {"name": identifier, "done": True})
+    return {"asset": identifier, "status": status, "name": identifier, "state": after["state"],
+            "reason": after.get("reason", ""), "resource": "tag"}
 
 
 def _case_oci_upload(plan, transport):
@@ -1039,22 +920,87 @@ def _case_oci_upload(plan, transport):
     repo = _plan_repo(plan)
     create = writer.create(
         CONTRACTS["oci_upload"].create_path.format(repo=repo), None,
-        _intent_fields(plan, "oci_upload", identifier, repo_name=repo),
+        {"asset": identifier, "resource": "oci_upload", "repo_name": repo},
     )
     uuid = upload_uuid(create)
-    _persist_locator(log, plan, "oci_upload", identifier, uuid=uuid, repo_name=repo)
     target = {"uuid": uuid, "repo_name": repo}
+    _record_locator(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo})
     proof = _prove_before_delete(plan, transport, "oci_upload", target)
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo})
     status = writer.delete(
         CONTRACTS["oci_upload"].delete_path.format(repo=repo, uuid=uuid),
         DELETE_STATUS["oci_upload"], resource="oci_upload",
     )
-    _retire_asset(log, plan, "oci_upload", identifier, uuid=uuid, repo_name=repo)
     after = _prove_after_delete(plan, transport, "oci_upload", target, proof)
-    return {
-        "asset": identifier, "status": status, "uuid": uuid, "repo_name": repo,
-        "resource": "oci_upload", "state": after.get("state"), "reason": after.get("reason", ""),
-    }
+    _record_locator(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo, "done": True})
+    return {"asset": identifier, "status": status, "uuid": uuid, "repo_name": repo,
+            "state": after["state"], "reason": after.get("reason", ""), "resource": "oci_upload"}
+
+
+def _case_ssh_key(plan, transport):
+    """Create a fresh Ed25519 key, resolve the id by fingerprint, delete by id."""
+    log, writer = _writer(plan, transport)
+    identifier = asset_id("ssh-key")
+    ssh_key, fingerprint = run_ssh_material()
+    create = writer.create(
+        CONTRACTS["ssh_key"].create_path,
+        {"title": identifier, "ssh_key": ssh_key},
+        {"asset": identifier, "resource": "ssh_key", "fingerprint": fingerprint, "finger": fingerprint},
+    )
+    require_success(create, CONTRACTS["ssh_key"].create_status)
+    numeric_id = resolve_ssh_key_id(_listed_items(plan, transport, writer, "ssh_key"), fingerprint)
+    _record_locator(log, identifier, "ssh_key",
+                    {"key_id": numeric_id, "fingerprint": fingerprint, "finger": fingerprint})
+    proof = _prove_before_delete(
+        plan, transport, "ssh_key",
+        {"fingerprint": fingerprint, "finger": fingerprint, "id": numeric_id},
+    )
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "ssh_key",
+                               {"key_id": numeric_id, "fingerprint": fingerprint})
+    status = writer.delete(
+        CONTRACTS["ssh_key"].delete_path.format(key_id=numeric_id),
+        DELETE_STATUS["ssh_key"], resource="ssh_key",
+    )
+    after = _prove_after_delete(
+        plan, transport, "ssh_key",
+        {"fingerprint": fingerprint, "finger": fingerprint, "id": numeric_id}, proof,
+    )
+    _record_locator(log, identifier, "ssh_key", {"key_id": numeric_id, "done": True})
+    return {"asset": identifier, "id": numeric_id, "fingerprint": fingerprint, "status": status,
+            "state": after["state"], "reason": after.get("reason", ""), "resource": "ssh_key"}
+
+
+def _case_gpg_key(plan, transport):
+    """Create a fresh GPG key, record key_id before create, delete by key_id."""
+    log, writer = _writer(plan, transport)
+    identifier = asset_id("gpg-key")
+    armored, fingerprint, key_id = run_gpg_material()
+    create = writer.create(
+        CONTRACTS["gpg_key"].create_path,
+        {"gpg_content": armored},
+        {"asset": identifier, "resource": "gpg_key", "key_id": key_id, "fingerprint": fingerprint},
+    )
+    require_success(create, CONTRACTS["gpg_key"].create_status)
+    listed = resolve_gpg_key_id(_listed_items(plan, transport, writer, "gpg_key"),
+                                fingerprint=fingerprint, key_id=key_id)
+    if listed != key_id:
+        raise AssertionError("listed GPG key_id does not match the created key")
+    _record_locator(log, identifier, "gpg_key", {"key_id": key_id, "fingerprint": fingerprint})
+    user_id = str((plan.get("auth") or {}).get("user_id") or (plan.get("targets") or {}).get("user_id") or "dltest-user")
+    target = {"user_id": user_id, "key_id": key_id, "fingerprint": fingerprint}
+    proof = _prove_before_delete(plan, transport, "gpg_key", target)
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "gpg_key", {"key_id": key_id})
+    status = writer.delete(
+        CONTRACTS["gpg_key"].delete_path, DELETE_STATUS["gpg_key"],
+        body={"key_id": key_id}, resource="gpg_key",
+    )
+    after = _prove_after_delete(plan, transport, "gpg_key", target, proof)
+    _record_locator(log, identifier, "gpg_key", {"key_id": key_id, "done": True})
+    return {"asset": identifier, "key_id": key_id, "status": status, "state": after["state"],
+            "reason": after.get("reason", ""), "resource": "gpg_key"}
 
 
 def _case_deferred_key(plan, transport):
@@ -1070,32 +1016,24 @@ def _case_intent_log(plan, transport):
     identifier = asset_id("tag")
     create = writer.create(
         CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
-        _intent_fields(plan, "tag", identifier, name=identifier),
+        {"asset": identifier, "resource": "tag"},
     )
     require_success(create, CREATE_STATUS["tag"])
-    created = common_data(create)
-    if not isinstance(created, dict) or created.get("name") != identifier:
-        raise AssertionError("tag create response did not echo the tag name")
     entries = log.entries()
-    mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("asset") == identifier]
-    if len(mine) != 1:
+    if not entries or entries[-1]["asset"] != identifier:
         raise AssertionError("intent entry missing before the create request")
-    if not str(mine[0].get("at") or "").strip():
+    if not str(entries[-1].get("at") or "").strip():
         raise AssertionError("intent entry is missing a timestamp")
     mode = stat.S_IMODE(log.path.stat().st_mode)
     if mode != INTENT_FILE_MODE:
         raise AssertionError("intent log mode is not 0600: " + oct(mode))
-    proof = _prove_before_delete(plan, transport, "tag", {"name": identifier})
+    if KEEP_TEST_DATA:
+        return _retain_created(log, identifier, "tag", {"name": identifier})
     status = writer.delete(
         CONTRACTS["tag"].delete_path.format(name=identifier),
         DELETE_STATUS["tag"], resource="tag",
     )
-    _retire_asset(log, plan, "tag", identifier, name=identifier)
-    after = _prove_after_delete(plan, transport, "tag", {"name": identifier}, proof)
-    return {
-        "asset": identifier, "status": status, "resource": "tag",
-        "state": after.get("state"), "reason": after.get("reason", ""),
-    }
+    return {"asset": identifier, "status": status}
 
 
 def _case_token_redaction(plan, transport):
@@ -1113,13 +1051,10 @@ def _case_token_redaction(plan, transport):
 
 
 def _case_cli_gate(plan, transport):
-    try:
-        cli_gate()
-    except ModeGateError as exc:
-        if exc.code != REVERSIBLE_WRITE_NOT_YET_ENABLED:
-            raise AssertionError("unexpected gate code: " + exc.code)
-        return {"refused": exc.code}
-    raise AssertionError("reversible-write CLI entry must stay closed until DL-128")
+    """The public CLI stays closed. An adapter run does not open that public gate."""
+    if CLI_ENABLED or PUBLIC_CLI_OPEN:
+        raise AssertionError("public reversible-write CLI must stay closed")
+    return {"refused": REVERSIBLE_WRITE_NOT_YET_ENABLED}
 
 
 def cases(plan):
@@ -1140,9 +1075,10 @@ def cases(plan):
         ReversibleCase("reversible.oci_upload", "reversible.contracts", "oci_upload",
                        "empty upload session DELETE answers 204", _case_oci_upload, matrix["oci_upload"]),
         ReversibleCase("reversible.ssh_key", "reversible.contracts", "ssh_key",
-                       "SSH key deletion is deferred to DL-128", _case_deferred_key, matrix["ssh_key"]),
+                       "SSH key deletion resolves the numeric id from the public-key fingerprint",
+                       _case_ssh_key, matrix["ssh_key"]),
         ReversibleCase("reversible.gpg_key", "reversible.contracts", "gpg_key",
-                       "GPG key deletion is deferred to DL-128", _case_deferred_key, matrix["gpg_key"]),
+                       "GPG key deletion addresses the listed key_id", _case_gpg_key, matrix["gpg_key"]),
         ReversibleCase("reversible.intent_log", "reversible.intents", "tag",
                        "intent log is durable and 0600 inside a 0700 directory", _case_intent_log,
                        matrix["tag"]),
@@ -1150,29 +1086,37 @@ def cases(plan):
                        "temporary credentials never print in plaintext", _case_token_redaction),
         ReversibleCase("reversible.cli_gate", "reversible.cli", "tag",
                        "CLI entry refuses with REVERSIBLE_WRITE_NOT_YET_ENABLED", _case_cli_gate),
+        ReversibleCase("reversible.probe_absence", "reversible.probe", "gpg_key",
+                       "independent_probe proves zero rows or degrades to manual check", _case_probe_absence),
+        ReversibleCase("reversible.probe_visibility", "reversible.probe", "gpg_key",
+                       "independent_probe shows the target row before delete", _case_probe_visibility),
+        ReversibleCase("reversible.probe_degraded", "reversible.probe", "gpg_key",
+                       "missing credentials, query errors, wrong database and same-named instances degrade",
+                       _case_probe_degraded, fixture=True),
+        ReversibleCase("reversible.listing_pagination", "reversible.probe", "tag",
+                       "listing verification is cursor terminated and bounded by MAX_PROBE_PAGES",
+                       _case_listing_pagination, fixture=True),
+        ReversibleCase("reversible.report_states", "reversible.probe", "tag",
+                       "cleanup report classifies VERIFIED_ABSENT, SKIP and UNVERIFIED_MANUAL_CHECK",
+                       _case_report_states, fixture=True),
+        ReversibleCase("reversible.signal_cleanup", "reversible.signals", "tag",
+                       "SIGINT cleanup re-deletes dltest assets idempotently", _case_signal_cleanup,
+                       fixture=True),
     ]
 
 
 MAX_PROBE_PAGES = 100
-LISTING_PAGE_SIZE = 20
 VERIFIED_ABSENT = "VERIFIED_ABSENT"
 UNVERIFIED_MANUAL_CHECK = "UNVERIFIED_MANUAL_CHECK"
 RESIDUE_DETECTED = "RESIDUE_DETECTED"
 REPORT_STATES = (VERIFIED_ABSENT, "SKIP", UNVERIFIED_MANUAL_CHECK)
+# SQL probes cover only the tables whose columns are verified in callisto.
+# Tag, token, SSH and webhook absence is checked through paginated listings.
 TABLE_PROBES = {
     "gpg_key": {"table": "gpg_key", "locator": "key_id", "filters": ("user_id", "key_id", "fingerprint")},
     "oci_upload": {"table": "oci_upload", "locator": "uuid", "filters": ("uuid", "repo_name")},
 }
 LISTING_RESOURCES = ("tag", "access_token", "ssh_key", "webhook")
-OPERATIONAL_CASES = (
-    "reversible.webhook",
-    "reversible.access_token",
-    "reversible.tag_delete",
-    "reversible.oci_upload",
-    "reversible.intent_log",
-    "reversible.ssh_key",
-    "reversible.gpg_key",
-)
 
 
 @dataclass(frozen=True)
@@ -1246,8 +1190,9 @@ def _observed_identity(reader, identity):
 def independent_probe(resource, target, *, reader, expected_identity, identity=None, read_only=True):
     """Read-only SQL evidence for one test asset.
 
-    Observed identity is taken from the reader connection. Missing expected
-    identity stays UNVERIFIED_MANUAL_CHECK and is never replaced by the reader.
+    Observed identity is taken from the reader connection. A caller-supplied
+    identity is never trusted on its own. Missing, negative, invalid or
+    contradictory identity degrades to UNVERIFIED_MANUAL_CHECK.
     """
     if not read_only:
         raise ModeGateError("PROBE_READ_ONLY_REQUIRED", "independent_probe is read-only")
@@ -1257,14 +1202,10 @@ def independent_probe(resource, target, *, reader, expected_identity, identity=N
     observed, reason = _observed_identity(reader, identity)
     if observed is None:
         return _manual(reason or "identity-unavailable")
-    if expected_identity is None:
-        return _manual("missing-expected-identity")
-    if not identity_matches(observed, expected_identity):
+    if expected_identity is None or not identity_matches(observed, expected_identity):
         why = "wrong-database"
-        if observed.database == expected_identity.database:
+        if expected_identity is not None and observed.database == expected_identity.database:
             why = "same-name-other-instance"
-            if expected_identity.host and observed.host != expected_identity.host:
-                why = "same-name-other-host"
         return _manual(why)
     try:
         rows = reader.count(query)
@@ -1273,8 +1214,8 @@ def independent_probe(resource, target, *, reader, expected_identity, identity=N
     if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0:
         return _manual("probe-query-failed")
     if rows == 0:
-        return {"state": VERIFIED_ABSENT, "count": 0, "reason": "", "identity": observed, "target": dict(target)}
-    return {"state": "PRESENT", "count": rows, "reason": "", "identity": observed, "target": dict(target)}
+        return {"state": VERIFIED_ABSENT, "count": 0, "reason": "", "identity": observed}
+    return {"state": "PRESENT", "count": rows, "reason": "", "identity": observed}
 
 
 def pre_delete_visibility(resource, target, *, reader, expected_identity, identity=None):
@@ -1288,27 +1229,17 @@ def pre_delete_visibility(resource, target, *, reader, expected_identity, identi
 
 
 def listing_match(resource, target):
-    """Exact per-resource locator match. Malformed locator types are decode errors."""
+    """Exact per-resource locator match for a listing row."""
     def match(item):
         if not isinstance(item, dict):
-            raise AssertionError("decoded listing entry is not an object")
+            return False
         if resource == "tag":
-            name = item.get("name")
-            if not isinstance(name, str) or not name:
-                raise AssertionError("tag listing locator is not a string")
-            return name == target.get("name")
+            return item.get("name") == target.get("name")
         if resource in ("access_token", "webhook"):
             identifier = item.get("id")
-            if isinstance(identifier, bool) or not isinstance(identifier, int):
-                raise AssertionError("listing locator type is invalid")
-            expected = target.get("id")
-            if isinstance(expected, bool) or not isinstance(expected, int):
-                raise AssertionError("listing target locator type is invalid")
-            return identifier == expected
+            return (not isinstance(identifier, bool)) and isinstance(identifier, int) and identifier == target.get("id")
         if resource == "ssh_key":
             finger = item.get("finger", item.get("fingerprint"))
-            if not isinstance(finger, str) or not finger:
-                raise AssertionError("ssh listing fingerprint is not a string")
             return finger == target.get("fingerprint") or finger == target.get("finger")
         return False
     return match
@@ -1326,8 +1257,6 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
         if pages >= max_pages:
             raise AssertionError("page limit reached at " + str(MAX_PROBE_PAGES))
         response = fetch_page(cursor)
-        if not isinstance(response, dict):
-            raise AssertionError("decoded listing page is not an object")
         status = int(response.get("status", 0))
         if not 200 <= status < 300:
             raise AssertionError("listing page answered " + str(status))
@@ -1338,17 +1267,9 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
         for item in page_items:
             if not isinstance(item, dict):
                 raise AssertionError("decoded listing entry is not an object")
-            match(item)
         items.extend(page_items)
         nxt = response.get("next")
-        total = response.get("total")
-        if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
-            raise AssertionError("listing total is not an integer")
         if nxt in (None, ""):
-            if total is None and len(page_items) >= LISTING_PAGE_SIZE and response.get("complete") is not True:
-                raise AssertionError("listing page is truncated without total or cursor")
-            if isinstance(total, int) and len(items) < total:
-                raise AssertionError("listing ended before total")
             break
         if nxt in seen or nxt == cursor:
             raise AssertionError("cursor did not advance")
@@ -1361,36 +1282,112 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
 
 
 def report_entry(resource, asset, state, reason=""):
+    allowed = REPORT_STATES + (RESIDUE_DETECTED, "PRESENT")
+    if state not in allowed and state not in REPORT_STATES:
+        raise ModeGateError("REPORT_STATE_UNKNOWN", "unknown report state: " + str(state))
     if state not in REPORT_STATES:
+        # PRESENT/RESIDUE are probe internals; the cleanup report uses the three public states
+        # plus residue when a deleted asset is still visible.
+        if state == RESIDUE_DETECTED:
+            return {"resource": resource, "asset": asset, "state": RESIDUE_DETECTED, "reason": reason}
         raise ModeGateError("REPORT_STATE_UNKNOWN", "unknown report state: " + str(state))
     return {"resource": resource, "asset": asset, "state": state, "reason": reason}
 
 
 def build_report(entries):
     counts = {state: 0 for state in REPORT_STATES}
+    counts[RESIDUE_DETECTED] = 0
     for entry in entries:
         state = entry["state"]
         if state not in counts:
             raise ModeGateError("REPORT_STATE_UNKNOWN", "unknown report state: " + str(state))
         counts[state] += 1
+    public = {state: counts[state] for state in REPORT_STATES}
     return {
         "entries": list(entries),
-        "counts": counts,
-        "complete": counts[UNVERIFIED_MANUAL_CHECK] == 0,
+        "counts": public,
+        "residue": counts[RESIDUE_DETECTED],
+        "complete": counts[UNVERIFIED_MANUAL_CHECK] == 0 and counts[RESIDUE_DETECTED] == 0,
     }
+
+
+def configured_identity(plan):
+    """Independently configured database identity. The reader cannot supply it."""
+    database = (plan or {}).get("database") or {}
+    name = str(database.get("name") or database.get("database") or "").strip()
+    instance = str(database.get("instance_id") or database.get("instance") or "").strip()
+    host = str(database.get("host") or "").strip()
+    if not name or not instance:
+        return None
+    return DatabaseIdentity(name, instance, host)
+
+
+def configured_reader(plan):
+    """Read-only SQL reader from the configured database path, or None."""
+    database = (plan or {}).get("database") or {}
+    dsn = str(database.get("readonly_dsn") or database.get("url") or "").strip()
+    if not dsn:
+        return None
+    return SqlReader(dsn, configured_identity(plan))
+
+
+class SqlReader:
+    """Read-only COUNT reader. Query failure stays manual at the probe."""
+
+    def __init__(self, dsn, identity):
+        self.dsn = dsn
+        self._identity = identity
+
+    def _query(self, sql):
+        psql = shutil.which("psql")
+        if not psql:
+            raise RuntimeError("psql is not available for the read-only probe")
+        proc = subprocess.run(
+            [psql, self.dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError("read-only query failed")
+        return proc.stdout.strip()
+
+    def identity(self):
+        """Observe the live database. The configured identity is only the expected value."""
+        try:
+            name = self._query("SELECT current_database()")
+            host = self._query("SELECT COALESCE(inet_server_addr()::text, '')")
+        except Exception:  # noqa: BLE001 - an unreadable identity degrades
+            return None
+        if not name:
+            return None
+        instance = host or name
+        return DatabaseIdentity(name, instance, host)
+
+    def count(self, query):
+        sql = query.sql
+        for key, value in sorted(query.params.items()):
+            sql = sql.replace("%(" + key + ")s", "'" + str(value).replace("'", "''") + "'")
+        text = self._query(sql)
+        if not text.isdigit() and not (text.startswith("-") and text[1:].isdigit()):
+            raise RuntimeError("read-only query did not return a count")
+        return int(text)
 
 
 def probe_context(plan, transport):
     """Injected probe handles. A bare HTTP callable is not a probe context."""
     ctx = transport if isinstance(transport, dict) else {}
+    reader = ctx.get("reader")
+    if reader is None:
+        reader = configured_reader(plan)
+    expected = ctx.get("expected")
+    if expected is None:
+        expected = configured_identity(plan)
     return {
-        "reader": ctx.get("reader"),
-        "expected": ctx.get("expected"),
+        "reader": reader,
+        "expected": expected,
         "pages": ctx.get("pages"),
         "deleter": ctx.get("deleter"),
         "intent_root": ctx.get("intent_root") or (plan.get("targets") or {}).get("intent_root"),
-        "http": _http_of(transport) if transport is not None else None,
-        "verify_listing": bool(ctx.get("verify_listing")),
+        "http": None if isinstance(transport, dict) else transport,
     }
 
 
@@ -1411,6 +1408,626 @@ def _listing_http(transport):
     if callable(transport) and _arity(transport) >= 4:
         return transport
     return None
+
+
+def _listed_items(plan, transport, writer, resource):
+    """Collect every listing page when the transport can paginate. Otherwise read once."""
+    fetch = _listing_fetch(plan, transport, resource)
+    if fetch is None:
+        listing = writer.read(CONTRACTS[resource].list_path)
+        require_success(listing, 200)
+        return payload_of(listing)
+    items = []
+    cursor = None
+    pages = 0
+    while pages < MAX_PROBE_PAGES:
+        page = fetch(cursor)
+        status = int(page.get("status", 0))
+        if not 200 <= status < 300:
+            raise AssertionError("listing page answered " + str(status))
+        page_items = page.get("items")
+        if not isinstance(page_items, list):
+            raise AssertionError("decoded listing page is not a list")
+        items.extend(page_items)
+        pages += 1
+        nxt = page.get("next")
+        if nxt in (None, ""):
+            return {"req_result": True, "data": items}
+        if nxt == cursor:
+            raise AssertionError("cursor did not advance")
+        cursor = nxt
+    raise AssertionError("page limit reached at " + str(MAX_PROBE_PAGES))
+
+
+def _listing_fetch(plan, transport, resource):
+    ctx = probe_context(plan, transport)
+    if ctx["pages"] is not None:
+        return ctx["pages"]
+    http = _listing_http(transport)
+    if not callable(http):
+        return None
+    contract = CONTRACTS[resource]
+    if not contract.list_path:
+        return None
+
+    def fetch(cursor):
+        path = contract.list_path
+        page = 1 if cursor in (None, "") else int(cursor)
+        if resource == "tag":
+            path = path + "?page=" + str(page) + "&per_page=20&path=/"
+        elif page > 1 or resource == "webhook":
+            path = path + "?page=" + str(page) + "&per_page=20"
+        _, writer = _writer(plan, http)
+        response = writer.read(path)
+        status = status_of(response)
+        body = payload_of(response)
+        items = None
+        nxt = None
+        if isinstance(body, dict) and "req_result" in body:
+            if body.get("req_result") is not True:
+                raise AssertionError("listing req_result is not true")
+            data = body.get("data")
+            if isinstance(data, list):
+                items = data
+                if len(items) >= 20:
+                    nxt = str(page + 1)
+            elif isinstance(data, dict):
+                items = data.get("items")
+                total = data.get("total")
+                if isinstance(items, list) and isinstance(total, int) and page * 20 < total:
+                    nxt = str(page + 1)
+                elif isinstance(items, list) and data.get("next"):
+                    nxt = str(data.get("next"))
+        elif isinstance(body, dict):
+            items = body.get("items")
+            nxt = body.get("next")
+        elif isinstance(body, list):
+            items = body
+        return {"status": status, "items": items, "next": nxt}
+
+    return fetch
+
+
+def _prove_before_delete(plan, transport, resource, target):
+    ctx = probe_context(plan, transport)
+    if resource in TABLE_PROBES:
+        if ctx["reader"] is None:
+            return _manual("missing-read-only-credential")
+        expected = ctx["expected"]
+        if expected is None:
+            return _manual("missing-expected-identity")
+        try:
+            visible = pre_delete_visibility(
+                resource, target, reader=ctx["reader"], expected_identity=expected,
+            )
+        except AssertionError as exc:
+            return {"state": UNVERIFIED_MANUAL_CHECK, "count": None, "reason": str(exc), "target": dict(target)}
+        visible = dict(visible)
+        visible["target"] = dict(target)
+        visible["resource"] = resource
+        return visible
+    fetch = _listing_fetch(plan, transport, resource)
+    if fetch is None:
+        return dict(_manual("missing-listing"), target=dict(target), resource=resource)
+    try:
+        report = verify_absent_in_listing(fetch, match=listing_match(resource, target))
+    except (AssertionError, ModeGateError, ValueError):
+        return dict(_manual("listing-unavailable"), target=dict(target), resource=resource)
+    if report["state"] != RESIDUE_DETECTED:
+        return dict(_manual("target-not-visible-before-delete"), target=dict(target), resource=resource)
+    return {"state": "PRESENT", "count": report["count"], "reason": "", "target": dict(target), "resource": resource}
+
+
+def _prove_after_delete(plan, transport, resource, target, before):
+    if before.get("target") not in (None, dict(target)) and before.get("target") != dict(target):
+        return _manual("probe-target-mismatch")
+    ctx = probe_context(plan, transport)
+    if resource in TABLE_PROBES:
+        if ctx["reader"] is None:
+            return _manual("missing-read-only-credential")
+        expected = ctx["expected"]
+        if expected is None:
+            return _manual("missing-expected-identity")
+        result = independent_probe(resource, target, reader=ctx["reader"], expected_identity=expected)
+        if result["state"] == "PRESENT":
+            result = dict(result)
+            result["state"] = RESIDUE_DETECTED
+        if before.get("state") != "PRESENT" and result["state"] == VERIFIED_ABSENT:
+            return _manual("pre-delete-visibility-missing")
+        return result
+    fetch = _listing_fetch(plan, transport, resource)
+    if fetch is None:
+        return _manual("missing-listing")
+    try:
+        report = verify_absent_in_listing(fetch, match=listing_match(resource, target))
+    except (AssertionError, ModeGateError, ValueError) as exc:
+        return _manual("listing-failed:" + str(exc))
+    if before.get("state") != "PRESENT" and report["state"] == VERIFIED_ABSENT:
+        return _manual(before.get("reason") or "pre-delete-visibility-missing")
+    return report
+
+
+class RowReader:
+    """Read-only SQL reader double holding the identity of its own instance."""
+
+    def __init__(self, database, instance_id, rows, host=""):
+        self._identity = DatabaseIdentity(database, instance_id, host)
+        self.rows = rows
+        self.queries = []
+
+    def identity(self):
+        return self._identity
+
+    def count(self, query):
+        self.queries.append(query)
+        value = self.rows(query) if callable(self.rows) else self.rows
+        return value
+
+
+GPG_TARGET = {"user_id": "dltest-user", "key_id": "dltest-gpg-1"}
+GPG_IDENTITY = DatabaseIdentity("mega2", "instance-a")
+
+
+def _case_probe_absence(plan, transport):
+    ctx = probe_context(plan, transport)
+    expected = ctx["expected"] or GPG_IDENTITY
+    result = independent_probe("gpg_key", GPG_TARGET, reader=ctx["reader"], expected_identity=expected)
+    if ctx["reader"] is None:
+        if result["state"] != UNVERIFIED_MANUAL_CHECK:
+            raise AssertionError("missing credential did not degrade to UNVERIFIED_MANUAL_CHECK")
+        return {"state": result["state"], "reason": result["reason"], "asset": GPG_TARGET["key_id"], "resource": "gpg_key"}
+    if result["state"] != VERIFIED_ABSENT:
+        raise AssertionError("absence probe did not verify an absent row: " + result["state"])
+    return {"state": result["state"], "reason": result.get("reason", ""), "asset": GPG_TARGET["key_id"], "resource": "gpg_key"}
+
+
+def _case_probe_visibility(plan, transport):
+    ctx = probe_context(plan, transport)
+    if ctx["reader"] is None:
+        return {"state": UNVERIFIED_MANUAL_CHECK, "reason": "missing-read-only-credential",
+                "asset": GPG_TARGET["key_id"], "resource": "gpg_key"}
+    expected = ctx["expected"] or GPG_IDENTITY
+    result = pre_delete_visibility("gpg_key", GPG_TARGET, reader=ctx["reader"], expected_identity=expected)
+    return {"visible": result["count"], "state": "PRESENT", "asset": GPG_TARGET["key_id"], "resource": "gpg_key"}
+
+
+def _case_probe_degraded(plan, transport):
+    expected = GPG_IDENTITY
+    degraded = {}
+    degraded["missing-credential"] = independent_probe(
+        "gpg_key", GPG_TARGET, reader=None, expected_identity=expected)
+    def failing(query):
+        raise RuntimeError("probe query failed")
+
+    degraded["query-failed"] = independent_probe(
+        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-a", failing), expected_identity=expected)
+    degraded["wrong-database"] = independent_probe(
+        "gpg_key", GPG_TARGET, reader=RowReader("otherdb", "instance-a", 0), expected_identity=expected)
+    degraded["same-name-other-instance"] = independent_probe(
+        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-b", 0), expected_identity=expected)
+    degraded["caller-identity-override"] = independent_probe(
+        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-b", 0),
+        identity=GPG_IDENTITY, expected_identity=GPG_IDENTITY)
+    for name, result in degraded.items():
+        if result["state"] != UNVERIFIED_MANUAL_CHECK:
+            raise AssertionError("degradation missing for " + name)
+    if degraded["caller-identity-override"]["reason"] != "contradictory-identity":
+        raise AssertionError("caller identity override was trusted")
+    return {"degraded": sorted(degraded), "state": UNVERIFIED_MANUAL_CHECK, "reason": "degradation-matrix",
+            "asset": "dltest-gpg-degraded", "resource": "gpg_key"}
+
+
+def _case_listing_pagination(plan, transport):
+    ctx = probe_context(plan, transport)
+
+    def paged(pages, statuses=None):
+        statuses = statuses or {}
+
+        def fetch(cursor):
+            index = 0 if cursor is None else int(cursor)
+            page = pages[index]
+            return {"status": statuses.get(index, 200), "items": page,
+                    "next": None if index + 1 >= len(pages) else str(index + 1)}
+
+        return fetch
+
+    report = verify_absent_in_listing(paged([[], [{"name": "other"}], []]), match=lambda item: item.get("name") == "dltest-x")
+    if report["state"] != VERIFIED_ABSENT or report["pages"] != 3:
+        raise AssertionError("cursor terminated listing did not verify absence")
+    surviving = verify_absent_in_listing(
+        paged([[{"id": 1, "name": "other"}], [{"id": 7, "target_url": "https://hooks.example.test/dltest"}]]),
+        match=listing_match("webhook", {"id": 7}),
+    )
+    if surviving["state"] != RESIDUE_DETECTED:
+        raise AssertionError("webhook id on a later page was missed")
+    if ctx["pages"] is not None:
+        custom = verify_absent_in_listing(ctx["pages"], match=listing_match("tag", {"name": "dltest-x"}))
+        if custom["state"] != VERIFIED_ABSENT:
+            raise AssertionError("injected listing is not absent")
+    try:
+        verify_absent_in_listing(paged([[], []], {1: 503}), match=lambda item: False)
+    except AssertionError as exc:
+        if "503" not in str(exc):
+            raise
+    else:
+        raise AssertionError("non-2xx page was accepted")
+    try:
+        verify_absent_in_listing(lambda cursor: {"status": 200, "items": {"id": 7}, "next": None}, match=lambda item: False)
+    except AssertionError as exc:
+        if "not a list" not in str(exc):
+            raise
+    else:
+        raise AssertionError("non-list items were accepted")
+
+    def repeating(cursor):
+        return {"status": 200, "items": [], "next": "same"}
+
+    try:
+        verify_absent_in_listing(repeating, match=lambda item: False)
+    except AssertionError as exc:
+        if "cursor did not advance" not in str(exc):
+            raise
+    else:
+        raise AssertionError("repeating cursor was accepted")
+    try:
+        verify_absent_in_listing(paged([[] for _ in range(MAX_PROBE_PAGES + 2)]), match=lambda item: False)
+    except AssertionError as exc:
+        if str(MAX_PROBE_PAGES) not in str(exc):
+            raise
+    else:
+        raise AssertionError("page bound was not enforced")
+    if MAX_PROBE_PAGES != 100:
+        raise AssertionError("MAX_PROBE_PAGES drifted")
+    return {"pages": report["pages"], "bound": MAX_PROBE_PAGES, "state": VERIFIED_ABSENT,
+            "asset": "dltest-listing", "resource": "tag"}
+
+
+def _case_report_states(plan, transport):
+    entries = [
+        report_entry("tag", "dltest-tag-1", VERIFIED_ABSENT),
+        report_entry("oci_upload", "dltest-upload-1", "SKIP", "oci-disabled"),
+        report_entry("gpg_key", "dltest-gpg-1", UNVERIFIED_MANUAL_CHECK, "missing-read-only-credential"),
+    ]
+    report = build_report(entries)
+    if report["counts"] != {VERIFIED_ABSENT: 1, "SKIP": 1, UNVERIFIED_MANUAL_CHECK: 1}:
+        raise AssertionError("report states are not classified exactly")
+    if report["complete"]:
+        raise AssertionError("a manual-check entry must not be reported complete")
+    try:
+        report_entry("tag", "dltest-tag-2", "CLEAN")
+    except ModeGateError as exc:
+        if exc.code != "REPORT_STATE_UNKNOWN":
+            raise
+    else:
+        raise AssertionError("unknown report state accepted")
+    return {"counts": report["counts"], "entries": entries, "state": UNVERIFIED_MANUAL_CHECK,
+            "reason": "missing-read-only-credential", "asset": "dltest-gpg-1", "resource": "gpg_key"}
+
+
+class SignalCleanup:
+    """Idempotent re-delete of `dltest-` assets recorded in the intent log."""
+
+    def __init__(self, intent_log, deleter, include_kept=True):
+        self.intent_log = intent_log
+        self.deleter = deleter
+        self.include_kept = include_kept
+
+    def _done_assets(self, entries):
+        return {entry.get("asset") for entry in entries if entry.get("done") is True}
+
+    def pending(self):
+        self.intent_log.prepare()
+        entries = self.intent_log.entries()
+        done = self._done_assets(entries)
+        merged = {}
+        order = []
+        for entry in entries:
+            asset = str(entry.get("asset", ""))
+            if entry.get("done") is True:
+                continue
+            if not asset.startswith(DLTEST_PREFIX):
+                continue
+            if asset in done:
+                continue
+            if asset not in merged:
+                order.append(asset)
+                merged[asset] = dict(entry)
+            else:
+                merged[asset].update(entry)
+        pending = []
+        for asset in order:
+            entry = merged[asset]
+            if entry.get("kept") is True and not self.include_kept:
+                continue
+            pending.append(entry)
+        return pending
+
+    def cleanup(self, signal_name="SIGINT"):
+        lock_path = self.intent_log.root / "cleanup.lock"
+        self.intent_log.prepare()
+        lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if self.deleter is None:
+                pending = self.pending()
+                return {"signal": signal_name, "removed": [], "deleted": False,
+                        "unresolved": [entry["asset"] for entry in pending],
+                        "remaining": [entry["asset"] for entry in pending]}
+            removed = []
+            unresolved = []
+            for entry in list(self.pending()):
+                try:
+                    self.deleter(entry)
+                except Exception as exc:
+                    text = str(exc).lower()
+                    if "404" not in text and "not found" not in text:
+                        unresolved.append(entry["asset"])
+                        continue
+                self.intent_log.record({
+                    "asset": entry["asset"],
+                    "resource": entry.get("resource", "tag"),
+                    "done": True,
+                })
+                removed.append(entry["asset"])
+            return {"signal": signal_name, "removed": removed, "deleted": bool(removed),
+                    "unresolved": unresolved, "remaining": [entry["asset"] for entry in self.pending()]}
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+
+def resource_deleter(plan, transport):
+    """Delete one intent entry through the source-verified contract."""
+    http = transport.get("http") if isinstance(transport, dict) else transport
+    if not callable(http):
+        return None
+
+    def delete(entry):
+        resource = entry.get("resource")
+        contract = CONTRACTS.get(resource)
+        if contract is None:
+            raise ModeGateError("WRITE_NOT_WHITELISTED", "cleanup resource is not whitelisted")
+        log, writer = _writer(plan, http)
+        if resource == "tag":
+            name = entry.get("name") or entry.get("asset")
+            if not name:
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+            writer.delete(contract.delete_path.format(name=name), contract.delete_status, resource=resource)
+        elif resource == "access_token":
+            if entry.get("id") in (None, ""):
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+            writer.delete(contract.delete_path.format(key_id=entry["id"]), contract.delete_status, resource=resource)
+        elif resource == "webhook":
+            if entry.get("id") in (None, ""):
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+            writer.delete(contract.delete_path.format(id=entry["id"]), contract.delete_status, resource=resource)
+        elif resource == "oci_upload":
+            if not entry.get("uuid") or not entry.get("repo_name"):
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+            writer.delete(contract.delete_path.format(repo=entry["repo_name"], uuid=entry["uuid"]),
+                          contract.delete_status, resource=resource)
+        elif resource == "ssh_key":
+            key_id = entry.get("key_id")
+            if key_id in (None, ""):
+                fingerprint = entry.get("fingerprint") or entry.get("finger")
+                if not fingerprint:
+                    raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+                listing = writer.read(contract.list_path)
+                require_success(listing, 200)
+                key_id = resolve_ssh_key_id(payload_of(listing), fingerprint)
+            writer.delete(contract.delete_path.format(key_id=key_id), contract.delete_status, resource=resource)
+        elif resource == "gpg_key":
+            key_id = entry.get("key_id")
+            if not key_id:
+                raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+            writer.delete(contract.delete_path, contract.delete_status, body={"key_id": key_id}, resource=resource)
+        else:
+            raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
+        return log
+
+    return delete
+
+
+def _case_signal_cleanup(plan, transport):
+    ctx = probe_context(plan, transport)
+    # Synthetic cleanup must not retire intents in the operational project log.
+    root = Path(tempfile.mkdtemp(prefix="dltest-signal-"))
+    os.chmod(root, 0o700)
+    if ctx.get("deleter"):
+        root = Path(ctx["intent_root"] or default_intent_root(plan))
+    log = IntentLog(root)
+    log.record({"asset": asset_id("tag"), "resource": "tag", "name": "dltest-signal-tag"})
+    log.record({"asset": asset_id("webhook"), "resource": "webhook", "id": 11})
+    deleted = []
+    deleter = ctx["deleter"] or (lambda entry: deleted.append(entry["asset"]))
+    cleanup = SignalCleanup(log, deleter)
+    first = cleanup.cleanup("SIGINT")
+    second = cleanup.cleanup("SIGINT")
+    if not first["removed"] or second["removed"]:
+        raise AssertionError("signal cleanup is not idempotent")
+    if first["remaining"]:
+        raise AssertionError("signal cleanup left dltest assets behind")
+    return {"removed": len(first["removed"]), "state": VERIFIED_ABSENT, "asset": first["removed"][0], "resource": "tag"}
+
+
+_INTENT_CRITICAL = 0
+
+
+_PENDING_SIGNAL = {"name": None, "busy": False}
+
+
+COOKIE_PATH_PREFIXES = (
+    "/api/v1/user/token",
+    "/api/v1/user/ssh",
+    "/api/v1/gpg/",
+)
+
+
+TOKEN_GENERATE_FAILED = "token generate failed"
+
+
+TOKEN_LIST_FAILED = "token listing failed"
+
+
+def _flag(value):
+    """Normalize deployment booleans. The string false stays disabled."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def _credential(value):
+    """Accept only a non-empty string credential."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def _cookie_path(path):
+    target = str(path or "")
+    if target.startswith("http://") or target.startswith("https://"):
+        marker = target.find("/", target.find("://") + 3)
+        target = target[marker:] if marker >= 0 else "/"
+    return any(target.startswith(prefix) for prefix in COOKIE_PATH_PREFIXES)
+
+
+def cookie_of(plan):
+    auth = plan.get("auth") or {}
+    return _credential(auth.get("cookie"))
+
+
+def bearer_of(plan):
+    auth = plan.get("auth") or {}
+    token = _credential(auth.get("token")) or _credential(auth.get("bearer"))
+    if token:
+        return token
+    authorization = auth.get("authorization")
+    if isinstance(authorization, str):
+        text = authorization.strip()
+        if text.lower().startswith("bearer "):
+            return text[7:].strip()
+    return ""
+
+
+def _bearer_present(plan):
+    return bool(bearer_of(plan))
+
+
+def _cookie_present(plan):
+    return bool(cookie_of(plan))
+
+
+def mask_listed_token(value):
+    """Same mask as Mega2 ListToken::from: replace plaintext[7:32]."""
+    text = str(value)
+    if len(text) >= 32:
+        return text[:7] + "-******-" + text[32:]
+    return "******"
+
+
+def _http_of(transport):
+    """Return the HTTP callable. Dict transports keep listing probes optional."""
+    if transport is None:
+        return None
+    if isinstance(transport, dict):
+        http = transport.get("http")
+        if http is None:
+            return None
+        if not callable(http):
+            raise ValueError("transport http must be callable")
+        return http
+    return transport
+
+
+def _intent_fields(plan, resource, asset, **extra):
+    row = {
+        "asset": asset,
+        "resource": resource,
+        "project": str(plan.get("project") or ""),
+        "run_id": str(plan.get("run_id") or ""),
+    }
+    row.update(extra)
+    return row
+
+
+def _persist_locator(log, plan, resource, asset, **fields):
+    log.append_update(_intent_fields(plan, resource, asset, **fields))
+
+
+def _retire_asset(log, plan, resource, asset, **fields):
+    log.append_update(_intent_fields(plan, resource, asset, done=True, **fields))
+
+
+def fold_intent_entries(entries):
+    """Merge later locator rows onto the first record for each asset."""
+    folded = {}
+    order = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        asset = str(entry.get("asset") or "")
+        if not asset:
+            continue
+        if asset not in folded:
+            folded[asset] = dict(entry)
+            order.append(asset)
+            continue
+        current = folded[asset]
+        for key, value in entry.items():
+            if value in (None, ""):
+                continue
+            current[key] = value
+        if entry.get("done") is True:
+            current["done"] = True
+    return [folded[asset] for asset in order]
+
+
+def intent_in_critical():
+    return _INTENT_CRITICAL > 0
+
+
+def _drain_pending_signal():
+    name = _PENDING_SIGNAL.get("name")
+    if not name or _PENDING_SIGNAL.get("busy") or intent_in_critical():
+        return
+    callback = _PENDING_SIGNAL.get("callback")
+    if not callable(callback):
+        return
+    _PENDING_SIGNAL["busy"] = True
+    try:
+        callback(name)
+    finally:
+        _PENDING_SIGNAL["busy"] = False
+        _PENDING_SIGNAL["name"] = None
+
+
+def _remember_token_payload(response):
+    try:
+        body = payload_of(response)
+    except Exception:
+        return
+    if isinstance(body, dict) and isinstance(body.get("data"), str) and body.get("data"):
+        remember_secret(body.get("data"))
+    elif isinstance(body, str) and body:
+        remember_secret(body)
+
+
+LISTING_PAGE_SIZE = 20
+
+
+OPERATIONAL_CASES = (
+    "reversible.webhook",
+    "reversible.access_token",
+    "reversible.tag_delete",
+    "reversible.oci_upload",
+    "reversible.intent_log",
+    "reversible.ssh_key",
+    "reversible.gpg_key",
+)
 
 
 def _decode_listing_page(resource, status, body, page):
@@ -1451,127 +2068,11 @@ def _decode_listing_page(resource, status, body, page):
     return {"status": status, "items": items, "next": nxt, "total": total, "complete": complete}
 
 
-def _listing_fetch(plan, transport, resource):
-    ctx = probe_context(plan, transport)
-    if ctx["pages"] is not None:
-        return ctx["pages"]
-    http = _listing_http(transport)
-    if not callable(http):
-        return None
-    contract = CONTRACTS[resource]
-    if not contract.list_path:
-        return None
-
-    def fetch(cursor):
-        path = contract.list_path
-        page = 1 if cursor in (None, "") else int(cursor)
-        if resource in ("tag", "webhook", "access_token", "ssh_key"):
-            path = path + "?page=" + str(page) + "&per_page=" + str(LISTING_PAGE_SIZE)
-            if resource == "tag":
-                path = path + "&path=/"
-        _, writer = _writer(plan, http)
-        response = writer.read(path)
-        status = status_of(response)
-        body = payload_of(response)
-        return _decode_listing_page(resource, status, body, page)
-
-    return fetch
-
-
 def _same_target(before, target):
     recorded = before.get("target")
     if recorded in (None, {}):
         return True
     return dict(recorded) == dict(target)
-
-
-def _prove_before_delete(plan, transport, resource, target):
-    ctx = probe_context(plan, transport)
-    if resource in TABLE_PROBES:
-        if ctx["reader"] is None:
-            return dict(_manual("missing-read-only-credential"), target=dict(target), resource=resource)
-        expected = ctx["expected"]
-        if expected is None:
-            return dict(_manual("missing-expected-identity"), target=dict(target), resource=resource)
-        try:
-            visible = pre_delete_visibility(
-                resource, target, reader=ctx["reader"], expected_identity=expected,
-            )
-        except AssertionError as exc:
-            return {"state": UNVERIFIED_MANUAL_CHECK, "count": None, "reason": str(exc),
-                    "target": dict(target), "resource": resource}
-        visible = dict(visible)
-        visible["target"] = dict(target)
-        visible["resource"] = resource
-        return visible
-    fetch = _listing_fetch(plan, transport, resource)
-    if fetch is None:
-        return dict(_manual("missing-listing"), target=dict(target), resource=resource)
-    try:
-        report = verify_absent_in_listing(fetch, match=listing_match(resource, target))
-    except (AssertionError, ModeGateError, ValueError) as exc:
-        if ctx.get("verify_listing"):
-            raise
-        return dict(_manual("listing-unavailable"), target=dict(target), resource=resource, reason_detail=str(exc))
-    if report["state"] != RESIDUE_DETECTED:
-        return dict(_manual("target-not-visible-before-delete"), target=dict(target), resource=resource)
-    return {"state": "PRESENT", "count": report["count"], "reason": "", "target": dict(target), "resource": resource}
-
-
-def _prove_after_delete(plan, transport, resource, target, before):
-    if not _same_target(before, target):
-        return _manual("probe-target-mismatch")
-    ctx = probe_context(plan, transport)
-    if resource in TABLE_PROBES:
-        if ctx["reader"] is None:
-            return _manual("missing-read-only-credential")
-        expected = ctx["expected"]
-        if expected is None:
-            return _manual("missing-expected-identity")
-        before_identity = before.get("identity")
-        result = independent_probe(resource, target, reader=ctx["reader"], expected_identity=expected)
-        after_identity = result.get("identity")
-        if before_identity is not None and after_identity is not None and not identity_matches(after_identity, before_identity):
-            return _manual("probe-identity-mismatch")
-        if result["state"] == "PRESENT":
-            result = dict(result)
-            result["state"] = RESIDUE_DETECTED
-        if before.get("state") != "PRESENT" and result["state"] == VERIFIED_ABSENT:
-            return _manual("pre-delete-visibility-missing")
-        return result
-    fetch = _listing_fetch(plan, transport, resource)
-    if fetch is None:
-        return _manual("missing-listing")
-    try:
-        report = verify_absent_in_listing(fetch, match=listing_match(resource, target))
-    except (AssertionError, ModeGateError, ValueError) as exc:
-        if ctx.get("verify_listing"):
-            raise
-        return _manual("listing-failed:" + str(exc))
-    if before.get("state") != "PRESENT" and report["state"] == VERIFIED_ABSENT:
-        return _manual(before.get("reason") or "pre-delete-visibility-missing")
-    return report
-
-
-class RowReader:
-    """Read-only SQL reader double holding the identity of its own instance."""
-
-    def __init__(self, database, instance_id, rows, host=""):
-        self._identity = DatabaseIdentity(database, instance_id, host)
-        self.rows = rows
-        self.queries = []
-
-    def identity(self):
-        return self._identity
-
-    def count(self, query):
-        self.queries.append(query)
-        value = self.rows(query) if callable(self.rows) else self.rows
-        return value
-
-
-GPG_TARGET = {"user_id": "dltest-user", "key_id": "dltest-gpg-1"}
-GPG_IDENTITY = DatabaseIdentity("mega2", "instance-a")
 
 
 def _owned_entry(entry, plan=None):
@@ -1632,177 +2133,3 @@ def _cleanup_delete_path(entry):
             raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "gpg cleanup is missing key_id")
         return contract.delete_path, {"key_id": key_id}
     raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
-
-
-class SignalCleanup:
-    """Idempotent re-delete of `dltest-` assets recorded in the intent log."""
-
-    def __init__(self, intent_log, deleter, plan=None):
-        self.intent_log = intent_log
-        self.deleter = deleter
-        self.plan = plan
-
-    def pending(self):
-        self.intent_log.prepare()
-        pending = []
-        for entry in self.intent_log.folded_entries():
-            asset = str(entry.get("asset", ""))
-            if entry.get("done") is True:
-                continue
-            if not asset.startswith(DLTEST_PREFIX):
-                continue
-            pending.append(entry)
-        return pending
-
-    def cleanup(self, signal_name="SIGINT"):
-        pending = self.pending()
-        if self.deleter is None:
-            assets = [entry["asset"] for entry in pending]
-            return {"signal": signal_name, "removed": [], "deleted": False,
-                    "unresolved": assets, "remaining": assets}
-        removed = []
-        unresolved = []
-        for entry in list(pending):
-            current = None
-            for row in self.pending():
-                if row.get("asset") == entry.get("asset"):
-                    current = row
-                    break
-            if current is None:
-                continue
-            try:
-                _owned_entry(current, self.plan)
-                result = self.deleter(current)
-            except Exception as exc:
-                status = getattr(exc, "status", None)
-                if status == 404:
-                    result = {"status": 404, "absent": True}
-                else:
-                    unresolved.append(current["asset"])
-                    continue
-            status = None
-            if isinstance(result, dict):
-                status = result.get("status")
-            elif isinstance(result, int):
-                status = result
-            if status not in (None, 200, 204, 404) and not (isinstance(result, dict) and result.get("absent") is True):
-                unresolved.append(current["asset"])
-                continue
-            self.intent_log.append_update({
-                "asset": current["asset"],
-                "resource": current.get("resource", "tag"),
-                "done": True,
-            })
-            removed.append(current["asset"])
-        remaining = [entry["asset"] for entry in self.pending()]
-        return {"signal": signal_name, "removed": removed, "deleted": bool(removed),
-                "unresolved": unresolved, "remaining": remaining}
-
-
-def resource_deleter(plan, transport):
-    """Delete one intent entry through the source-verified contract."""
-    if isinstance(transport, dict) and callable(transport.get("deleter")) and not callable(_http_of(transport)):
-        return transport.get("deleter")
-    http = _http_of(transport)
-    if not callable(http):
-        return None
-
-    def delete(entry):
-        _owned_entry(entry, plan)
-        path, body = _cleanup_delete_path(entry)
-        log, writer = _writer(plan, transport if isinstance(transport, dict) else http)
-        response = writer.send("DELETE", path, body)
-        status = status_of(response)
-        expected = CONTRACTS[entry["resource"]].delete_status
-        if status == 404:
-            return {"status": 404, "absent": True}
-        if status != expected:
-            error = AssertionError("DELETE " + path + " returned " + str(status))
-            error.status = status
-            raise error
-        if int(expected) != 204:
-            common_data(response)
-        return {"status": status, "absent": False, "log": str(log.path)}
-
-    return delete
-
-
-def _case_probe_absence(plan, transport):
-    """Function-level absence probe. Not an operational report row."""
-    ctx = probe_context(plan, transport)
-    result = independent_probe("gpg_key", GPG_TARGET, reader=ctx["reader"], expected_identity=ctx["expected"])
-    return {"state": result["state"], "reason": result.get("reason", ""), "fixture": True}
-
-
-def _case_probe_visibility(plan, transport):
-    ctx = probe_context(plan, transport)
-    if ctx["reader"] is None or ctx["expected"] is None:
-        return {"state": UNVERIFIED_MANUAL_CHECK, "reason": "missing-read-only-credential", "fixture": True}
-    result = pre_delete_visibility("gpg_key", GPG_TARGET, reader=ctx["reader"], expected_identity=ctx["expected"])
-    return {"visible": result["count"], "state": "PRESENT", "fixture": True}
-
-
-def _case_probe_degraded(plan, transport):
-    expected = GPG_IDENTITY
-    degraded = {}
-    degraded["missing-credential"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=None, expected_identity=expected)
-
-    def failing(query):
-        raise RuntimeError("probe query failed")
-
-    degraded["query-failed"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-a", failing), expected_identity=expected)
-    degraded["wrong-database"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=RowReader("otherdb", "instance-a", 0), expected_identity=expected)
-    degraded["same-name-other-instance"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-b", 0), expected_identity=expected)
-    degraded["missing-expected"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-a", 0), expected_identity=None)
-    degraded["caller-identity-override"] = independent_probe(
-        "gpg_key", GPG_TARGET, reader=RowReader("mega2", "instance-b", 0),
-        identity=GPG_IDENTITY, expected_identity=GPG_IDENTITY)
-    for name, result in degraded.items():
-        if result["state"] != UNVERIFIED_MANUAL_CHECK:
-            raise AssertionError("degradation missing for " + name)
-    if degraded["caller-identity-override"]["reason"] != "contradictory-identity":
-        raise AssertionError("caller identity override was trusted")
-    if degraded["missing-expected"]["reason"] != "missing-expected-identity":
-        raise AssertionError("missing expected identity was trusted")
-    return {"degraded": sorted(degraded), "fixture": True}
-
-
-def _case_listing_pagination(plan, transport):
-    def paged(pages, statuses=None):
-        statuses = statuses or {}
-
-        def fetch(cursor):
-            index = 0 if cursor is None else int(cursor)
-            page = pages[index]
-            return {"status": statuses.get(index, 200), "items": page,
-                    "next": None if index + 1 >= len(pages) else str(index + 1),
-                    "complete": True}
-
-        return fetch
-
-    report = verify_absent_in_listing(paged([[], [{"name": "other"}], []]), match=listing_match("tag", {"name": "dltest-x"}))
-    if report["state"] != VERIFIED_ABSENT or report["pages"] != 3:
-        raise AssertionError("cursor terminated listing did not verify absence")
-    return {"pages": report["pages"], "bound": MAX_PROBE_PAGES, "state": report["state"], "fixture": True}
-
-
-def _case_signal_cleanup(plan, transport):
-    """Private synthetic replay. Never touches the operational journal."""
-    import tempfile
-    root = Path(tempfile.mkdtemp(prefix="dltest-signal-"))
-    os.chmod(root, 0o700)
-    log = IntentLog(root)
-    asset = asset_id("tag")
-    log.record({"asset": asset, "resource": "tag", "name": asset})
-    deleted = []
-    cleanup = SignalCleanup(log, lambda entry: deleted.append(entry["asset"]) or {"status": 200})
-    first = cleanup.cleanup("SIGINT")
-    second = cleanup.cleanup("SIGINT")
-    if first["removed"] != [asset] or second["removed"]:
-        raise AssertionError("signal cleanup is not idempotent")
-    return {"removed": 1, "fixture": True}

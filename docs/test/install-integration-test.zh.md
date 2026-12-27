@@ -1266,3 +1266,17 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 ```
 
 公开的 `./deploy-local.sh test --mode=reversible-write` 路径保持关闭。
+
+### 缺失与信号清理（DL-57）
+
+非 2xx 的列表页被拒绝。`SKIP` 是报告状态，不是已验证的删除。缺少凭据、查询失败、错库，以及同名不同主机，都保持 `UNVERIFIED_MANUAL_CHECK`。标签列表请求包含 `path=/`。`SIGINT` 清理是幂等的，并把 HTTP 404 视为已经不存在。公开执行仍属于 DL-128。
+
+### 可逆写入适配器（DL-128）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config plan.json --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
+```
+
+公开的 `./deploy-local.sh test --mode=reversible-write` 仍返回 `REVERSIBLE_WRITE_NOT_YET_ENABLED`。已 source 的适配器按指纹删除 SSH 密钥，并按 `key_id` 删除 GPG 密钥。`--keep-test-data` 不会报告零残留通过。只读探针通过 `database.name`、`database.instance_id` 或 `database.host`，以及 `database.readonly_dsn` 配置。reader 观察当前库名和服务器地址。`database.instance_id` 必须等于该地址；地址为空时等于库名。错库、同名不同主机、查询失败和缺少凭据都保持 `UNVERIFIED_MANUAL_CHECK`。`run-context.json` 不保存 bearer token。运行中的信号保留 `kept: true` 资产；显式 `--signal-cleanup` 再删除它们。

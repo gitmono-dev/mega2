@@ -1250,3 +1250,17 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 ```
 
 The public `./deploy-local.sh test --mode=reversible-write` path stays closed.
+
+### Absence and signal cleanup (DL-57)
+
+A non-2xx listing page is refused. `SKIP` is a report state, not a verified delete. Missing credentials, query failure, the wrong database, and the same name on another host stay `UNVERIFIED_MANUAL_CHECK`. Tag list requests include `path=/`. `SIGINT` cleanup is idempotent and treats HTTP 404 as already absent. Public execution remains DL-128.
+
+### Reversible-write adapter (DL-128)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config plan.json --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
+```
+
+The public `./deploy-local.sh test --mode=reversible-write` path stays `REVERSIBLE_WRITE_NOT_YET_ENABLED`. The sourced adapter executes SSH deletion by fingerprint and GPG deletion by `key_id`. `--keep-test-data` never reports a zero-residue pass. Configure the read-only probe with `database.name`, `database.instance_id` or `database.host`, and `database.readonly_dsn`. The reader observes the live database name and server address. `database.instance_id` must match that address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and missing credentials each stay `UNVERIFIED_MANUAL_CHECK`. `run-context.json` does not store the bearer token. An in-run signal leaves `kept: true` assets; explicit `--signal-cleanup` removes them.

@@ -451,41 +451,52 @@ dl_test_arm_cleanup() {
 }
 
 # dl_test_reversible: opt-in reversible-write entry. The public CLI stays closed
-# with REVERSIBLE_WRITE_NOT_YET_ENABLED until DL-128. The post-deploy hook never
-# selects this mode. SIGINT/SIGTERM replay the intent log even when
-# DL_TEST_INTENT_ROOT is unset; the resolved project state directory is used.
+# with REVERSIBLE_WRITE_NOT_YET_ENABLED. The adapter sets DL_REVERSIBLE_ADAPTER
+# so the runner executes. The post-deploy hook never selects this mode.
 dl_test_reversible() {
-  local arg has_mode=0
-  local root="${DL_TEST_INTENT_ROOT:-}"
-  for arg in "$@"; do
-    if [[ "$arg" == --mode=* || "$arg" == --mode ]]; then
-      has_mode=1
-    fi
-    if [[ "$arg" == --config=* ]]; then
-      DL_TEST_CONFIG="${arg#--config=}"
-      export DL_TEST_CONFIG
-    fi
-  done
+  local arg has_mode=0 dry=0 config=""
   local prev=""
   for arg in "$@"; do
-    if [[ "$prev" == --config ]]; then
-      DL_TEST_CONFIG="$arg"
-      export DL_TEST_CONFIG
+    if [[ "$arg" == --mode=* || "$arg" == --mode || "$arg" == reversible-write ]]; then
+      has_mode=1
     fi
-    if [[ "$prev" == --state-dir && -z "$root" ]]; then
-      root="$arg"
+    if [[ "$arg" == --dry-run || "$arg" == --dry-run=* ]]; then
+      dry=1
+    fi
+    if [[ "$arg" == --config=* ]]; then
+      config="${arg#--config=}"
+    fi
+    if [[ "$prev" == --config ]]; then
+      config="$arg"
     fi
     prev="$arg"
   done
-  if [[ -z "$root" ]]; then
-    root=$(dl_post_deploy_state_dir)
+  if [[ "$dry" -eq 0 ]]; then
+    if [[ -n "$config" ]]; then
+      DL_TEST_CONFIG="$config"
+    fi
+    if [[ -z "${DL_TEST_INTENT_ROOT:-}" && -n "$config" ]]; then
+      DL_TEST_INTENT_ROOT=$(python3 -I -B -c 'import json,sys
+doc=json.load(open(sys.argv[1], encoding="utf-8"))
+targets=doc.get("targets") or {}
+print(targets.get("intent_root") or "")' "$config")
+    fi
+    if [[ -z "${DL_TEST_INTENT_ROOT:-}" ]]; then
+      DL_TEST_INTENT_ROOT="${PWD}/.deploy-local-test-intents"
+    fi
+    dl_test_arm_cleanup "$DL_TEST_INTENT_ROOT"
   fi
-  dl_test_arm_cleanup "$root"
   if [[ "$has_mode" -eq 1 ]]; then
-    dl_ops_module test_runner "$@"
+    DL_REVERSIBLE_ADAPTER=1 dl_ops_module test_runner "$@"
   else
-    dl_ops_module test_runner --mode=reversible-write "$@"
+    DL_REVERSIBLE_ADAPTER=1 dl_ops_module test_runner --mode=reversible-write "$@"
   fi
+}
+
+# dl_test_reversible_keep_data: retain created dltest assets and never claim
+# a zero-residue pass.
+dl_test_reversible_keep_data() {
+  dl_test_reversible --mode=reversible-write --keep-test-data "$@"
 }
 
 # The whitelist matrix is computed from the effective configuration only.

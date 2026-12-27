@@ -402,13 +402,47 @@ def _operational_report_row(entry, outcome, status, reason=""):
     return suite.report_entry(entry.module, asset, suite.UNVERIFIED_MANUAL_CHECK, detail or "unverified")
 
 
-def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None):
+def urllib_transport_factory(plan):
+    """HTTP transport for reversible writes. Bodies stay raw bytes."""
+    base = str((plan.get("targets") or {}).get("core") or "http://127.0.0.1:9000")
+    token = (plan.get("auth") or {}).get("token") or (plan.get("auth") or {}).get("bearer")
+    timeout = float((plan.get("targets") or {}).get("timeout") or 10)
+
+    def transport(method, url, headers, body):
+        target = url if str(url).startswith("http") else (base.rstrip("/") + str(url))
+        request_headers = dict(headers or {})
+        if token and "Authorization" not in request_headers:
+            request_headers["Authorization"] = "Bearer " + str(token)
+        data = None if body in (None, b"", "") else body
+        request = urllib.request.Request(target, data=data, method=str(method).upper(), headers=request_headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return {"status": int(response.status), "headers": dict(response.headers.items()),
+                        "body": response.read()}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() if hasattr(exc, "read") else b""
+            return {"status": int(exc.code), "headers": dict(getattr(exc, "headers", {}) or {}), "body": raw}
+        except urllib.error.URLError as exc:
+            return {"status": 0, "headers": {}, "body": str(exc.reason).encode("utf-8")}
+
+    return transport
+
+
+def residue_verdict(keep_test_data, removed=()):
+    return _suite("test_reversible").residue_verdict(keep_test_data, removed)
+
+
+def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None, keep_test_data=False):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
     plan.pop("_git_advertisement", None)
     plan.pop("_git_snapshot_pair", None)
     if dry_run:
         return matrix(plan, mode)
+    if mode == "reversible-write":
+        suite_flags = _suite("test_reversible")
+        suite_flags.KEEP_TEST_DATA = bool(keep_test_data)
+        suite_flags._RUN_KEYS.clear()
     suite = _suite(SUITES[mode])
     baseline = None
     bracket_error = None
@@ -444,6 +478,8 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
                 stream.write("# ignored 0 foreign row(s)\n")
             return summary
         for entry in suite_cases(plan, mode):
+            if getattr(entry, "fixture", False):
+                continue
             if entry.skip_reason:
                 item = CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason)
                 results.append(item)
@@ -522,6 +558,11 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
             if residue:
                 summary["status"] = "fail"
                 summary["counts"]["fail"] = max(int(summary["counts"].get("fail") or 0), 1)
+        if mode == "reversible-write":
+            summary["residue"] = residue_verdict(keep_test_data)
+            if keep_test_data:
+                summary["status"] = "incomplete"
+                summary["residue"]["zero_residue_claim"] = False
         if stream is not None:
             for item in results:
                 stream.write(_safe_text(item.line(), plan) + "\n")
@@ -549,6 +590,7 @@ def parse_args(argv):
     parser.add_argument("--skip-post-test", action="store_true")
     parser.add_argument("--events", default=None)
     parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--keep-test-data", action="store_true")
     parser.add_argument("--signal-cleanup", default=None)
     parser.add_argument("--signal-name", default=None)
     return parser.parse_args(argv)
@@ -626,6 +668,75 @@ def restore_signal_handlers(previous):
         suite = None
     for number, handler in previous.items():
         signal.signal(number, handler)
+
+
+def _context_path(intent_root):
+    return Path(intent_root) / "run-context.json"
+
+
+def _load_run_context(intent_root):
+    path = _context_path(intent_root)
+    if path.is_symlink() or not path.is_file():
+        return None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        handle = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        raw = os.read(handle, 1024 * 1024)
+    finally:
+        os.close(handle)
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document
+
+
+def write_run_context(intent_root, plan):
+    """Publish private run context without the bearer token."""
+    suite = _suite("test_reversible")
+    log = suite.IntentLog(intent_root)
+    log.prepare()
+    path = _context_path(intent_root)
+    if path.is_symlink():
+        raise TestConfigError("CONTEXT_UNSAFE_PATH", "run context must not be a symlink")
+    existing = _load_run_context(intent_root)
+    payload = {
+        "run_id": plan.get("run_id"),
+        "mode": plan.get("mode"),
+        "project": plan.get("project"),
+        "account": str((plan.get("auth") or {}).get("user_id") or ""),
+        "target": str((plan.get("targets") or {}).get("core") or ""),
+        "features": dict(plan.get("features") or {}),
+        "targets": {key: value for key, value in dict(plan.get("targets") or {}).items() if key != "token"},
+        "database": dict(plan.get("database") or {}),
+    }
+    if existing is not None:
+        pending = suite.SignalCleanup(log, None).pending()
+        if pending:
+            for key in ("run_id", "project", "account", "target"):
+                if existing.get(key) not in (None, "") and payload.get(key) not in (None, "") and existing.get(key) != payload.get(key):
+                    raise TestConfigError("CONTEXT_CONFLICT", "run context belongs to a different run")
+    tmp = path.with_name("run-context.json.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    handle = os.open(str(tmp), flags, 0o600)
+    try:
+        os.write(handle, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return path
 
 
 def signal_cleanup_cli(args, out, *, transport_factory=None, stdin=None, environ=None):
@@ -785,6 +896,13 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
     except SystemExit as exc:
         return int(exc.code or 2)
     out = stdout if stdout is not None else sys.stdout
+    environment = os.environ if environ is None else environ
+    if getattr(args, "keep_test_data", False) and (
+        args.mode != "reversible-write" or args.dry_run or args.post_deploy or args.signal_cleanup
+    ):
+        out.write(json.dumps({"error": {"code": "UNKNOWN_ARGUMENT",
+                                        "message": "The argument is not registered."}}) + "\n")
+        return 2
     if getattr(args, "signal_cleanup", None) is not None:
         try:
             return signal_cleanup_cli(
@@ -805,14 +923,41 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
             raise TestConfigError("CONFLICTING_ARGUMENT", "--post-deploy and --dry-run cannot be combined")
         if args.skip_post_test and not args.post_deploy:
             raise TestConfigError("CONFLICTING_ARGUMENT", "--skip-post-test requires --post-deploy")
-        plan = resolve_plan(args, stdin, environ)
+        adapter = str(environment.get("DL_REVERSIBLE_ADAPTER") or "") == "1"
+        suite_mod = None
+        previous_sig = None
         if args.mode == "reversible-write" and not args.dry_run:
-            _suite("test_reversible").cli_gate()
+            suite_mod = _suite("test_reversible")
+            suite_mod.ADAPTER_RUN = adapter
+            try:
+                suite_mod.cli_gate()
+            finally:
+                if not adapter:
+                    suite_mod.ADAPTER_RUN = False
+        plan = resolve_plan(args, stdin, environ)
         if args.post_deploy:
             return post_deploy_cli(args, plan, out, transport_factory, environ=environ)
-        transport = transport_factory(plan) if transport_factory and not args.dry_run else None
-        summary = run_mode(plan, args.mode, dry_run=args.dry_run, transport=transport,
-                           stream=None if args.json else out)
+        if transport_factory and not args.dry_run:
+            transport = transport_factory(plan)
+        elif args.mode == "reversible-write" and not args.dry_run and adapter:
+            transport = urllib_transport_factory(plan)
+        else:
+            transport = None
+        try:
+            if args.mode == "reversible-write" and not args.dry_run and adapter:
+                suite_mod = _suite("test_reversible")
+                intent_root = (plan.get("targets") or {}).get("intent_root") or suite_mod.default_intent_root(plan)
+                write_run_context(intent_root, plan)
+                deleter = suite_mod.resource_deleter(plan, transport)
+                _cleanup_fn, previous_sig = install_signal_cleanup(intent_root, deleter, plan=plan)
+            summary = run_mode(plan, args.mode, dry_run=args.dry_run, transport=transport,
+                               stream=None if args.json else out,
+                               keep_test_data=bool(getattr(args, "keep_test_data", False)))
+        finally:
+            if suite_mod is not None:
+                suite_mod.ADAPTER_RUN = False
+            if previous_sig is not None:
+                restore_signal_handlers(previous_sig)
     except TestConfigError as exc:
         out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
         return 2
@@ -823,6 +968,11 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         out.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     elif args.dry_run:
         out.write(format_dry_run(summary))
+    if args.keep_test_data and not args.json:
+        out.write("residue: " + summary["residue"]["state"] + "\n")
+    kept = bool(summary.get("residue")) and not summary["residue"]["zero_residue_claim"]
+    if kept:
+        return 1
     if summary.get("counts", {}).get("fail") or summary.get("status") == "fail":
         return 1
     if summary.get("status") == "incomplete" or summary.get("counts", {}).get("manual"):

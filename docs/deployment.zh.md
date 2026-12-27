@@ -1600,3 +1600,33 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 结构化清理报告只使用三种公开状态：`VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。每个可操作结果贡献一行可归属记录。夹具探针不进入该统计。计数由这些行导出。缺少读取器或人工核查状态不会被报告为通过。未完成的运行以非零退出。
 
 遇到 `SIGINT` 或 `SIGTERM` 时，即使未设置 `DL_TEST_INTENT_ROOT`，`dl_test_reversible` 也会启用 `dl_test_arm_cleanup`，并使用解析后的项目状态目录。陷阱调用 `dl_ops_cleanup_pending`，由它运行写集内 runner 的 `--signal-cleanup`，并带上 `--state-dir`；若已设置，还带上 `--config` / `DL_TEST_CONFIG`。清理重新读取 `0700` 意图目录和常规私有日志，拒绝符号链接或非 `0700` 目录，并且只处理项目与定位符都匹配已记录意图的 `dltest-` 资产。创建后会追加已解析定位符，后续行在锁内折叠，正常删除成功后会退役该意图。生产路径会取得真实的契约删除器。重放会推迟到日志锁释放之后，重复信号不会启动第二个工作者。HTTP `404` 只按状态码接受，不按异常文本，也不按资产名中的 `404` 子串。`500` 会使该资产保持未解决。如果没有删除器，命令失败关闭并把资产报告为未解决。确认完成后追加 `{"asset": ..., "done": true}`，因此第二次运行不会重复删除。陷阱仍会衔接 `cleanup_tmp`。
+
+### 未证明归属卷与残留围栏守卫（DL-58）
+
+当首认意图仍处于 `phase: claiming`（`.claim-intent.json` 存在）且 `mega2-auth-${project_name}` 卷存在但缺少 `com.mega2.authority_schema` 标签时，无论是 `Prefix 0d`（匹配的 `mega2-auth-${project_name}` 容器仍挂载该无标签卷）还是 `Prefix 0e`（容器已被 prune，只剩孤立无标签卷），均以 `AUTHORITY_UNPROVEN_VOLUME` 失败关闭。`deploy-local.sh` 在这两种情况下绝不自动执行 `docker volume rm`，并完整保留卷内容；请只读核对卷内无他主数据后由运维手动删除，或改用不同的 `-p` 项目名避让。
+
+所有写入与运维入口在获锁后先执行残留围栏守卫。遗留的 `*-fence-state.json`（`backup-fence-state.json`、`update-fence-state.json`、`restore-fence-state.json`、`pre_freeze_state.json`）、孤立的 `$AUTHORITY_ROOT/rollback-compose-*.yml` 或 `candidate-compose-*.yml` 文件，以及孤立的 `mega2-rollback/<project>/*` 或 `mega2-candidate/<project>/*` 镜像标签，一律报 `RESIDUAL_FENCE_STATE` 并零写盘退出。只有对应入口才可合规重入自身围栏态（例如 `update` 对应 `update-fence-state.json`，`migrate*` 对应 `pre_freeze_state.json`）。崩溃重入按持久化的 11 字段快照恢复 `restart_policy`、`max_retry_count`、`was_running` 等原始值，绝不把中断运行留下的 `restart=no` 屏障误当作原策略。
+
+### status、authority repair 与 authority unlock（DL-58）
+
+`deploy-local.sh status`（亦即 `manifest status`）在不写盘的前提下实时比对现行容器与 `deployment-manifest.json`。对每个已钉服务输出精确分类：`in_sync`、`pinned_image_missing`、`current_tag_missing`、`current_tag_redirected`、`container_missing`、`image_id_drift` 或 `config_ref_drift`，并附已钉镜像 ID 与现行容器镜像 ID。
+
+`deploy-local.sh authority repair` 会审计全部现存权威产物（清单、`.mega2-scope.json`、绑定归属标记、`.mega2-authority.json`、首认意图、`mega2-auth-*` 卷与容器标签）的 `(deployment_id, authority_root)` 是否一致。仅当全部产物零冲突一致时，才重建运行态 `mega2-auth-${project_name}` 容器及其带标签卷；任何冲突均报 `AUTHORITY_CONFLICT`，修复次数与写操作均为 0。
+
+`deploy-local.sh authority unlock --lock-id <64 位十六进制 ID> --lock-token <64 位十六进制令牌>` 先核对精确容器 ID 与 `com.mega2.lock_token` 标签，再按 ID（绝不按名称）删除锁容器。若锁属于本机且 PID 仍存活（包括被 `SIGSTOP` 暂停的进程），以 `LOCK_HELD` 拒绝；令牌不符以 `LOCK_TOKEN_MISMATCH` 拒绝且不删除任何对象。
+
+### 缺失探针与信号清理（DL-57）
+
+`independent_probe` 为 `gpg_key`（`user_id`、`key_id`，见 `gpg_key.rs`）和 `oci_upload`（`uuid`、`repo_name`，见 `oci_upload.rs`）构造只读 `SELECT count(*)`。缺少凭据、查询失败、错库，以及同名但不同主机或实例，都标为 `UNVERIFIED_MANUAL_CHECK`。删除前没有看到的行不会被报成 `VERIFIED_ABSENT`。标签列表请求带 `path=/`。分页停在 `MAX_PROBE_PAGES`（100），并拒绝非 2xx。报告三态是 `VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。`SIGINT` 按 `0700` 意图日志重放。重放遇到 404 表示资产已经不存在。合成的信号用例使用私有日志，不会把运行中的意图标成完成。公开 CLI 的执行和零残留策略留在 DL-128。本卡没有生产 SQL 连接：没有注入只读 reader 时，SQL 证据保持人工核对。
+
+### 可逆写入解锁、密钥删除与留存（DL-128）
+
+公开的 `./deploy-local.sh test --mode=reversible-write` 仍以 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 关闭。保留的 DL-57 分发器继续拥有该公开路由，`--dry-run` 同样关闭。执行入口是已 source 的适配器 `dl_test_reversible`，它设置 `DL_REVERSIBLE_ADAPTER=1` 并运行 runner。`dl_test_reversible --dry-run --json` 打印矩阵且不发送请求。部署后钩子从不选择该模式。
+
+SSH 删除为本次运行生成新的 Ed25519 密钥，向 `POST /api/v1/user/ssh` 提交 `{title, ssh_key}`，在 `GET /api/v1/user/ssh/list` 上匹配服务端 `finger`，再执行 `DELETE /api/v1/user/ssh/{id}`。私钥随即丢弃。GPG 删除生成新的公钥，在 `POST /api/v1/gpg/add` 之前把 `key_id` 写入意图，从 `GET /api/v1/gpg/list` 读取 `key_id`，再以 `{"key_id": ...}` 调用 `DELETE /api/v1/gpg/remove`。不是按指纹或 `key_id` 解析的删除视为失败。缺少定位符记为 `unresolved`，不会崩溃。
+
+`--keep-test-data` 只接受非 dry-run 的适配器运行。已创建资产保留，写入 `kept: true`，摘要记录 `KEEP_TEST_DATA_RETAINED` 且 `zero_residue_claim: false`。运行中的 `SIGINT` 或 `SIGTERM` 不删除留存资产。`dl_test_reversible_keep_data` 是留存入口。显式 `--signal-cleanup` 会删除留存资产。失败的删除保持待清理。第二次清理不再发出删除。
+
+只读默认传输保持不变。urllib 传输只用于适配器的可逆写入，并返回原始响应字节。`run-context.json` 保存运行 id、项目、账户和目标，不保存 bearer token。文件以原子方式写入，模式 `0600`，并拒绝符号链接。运行、目标、项目或账户冲突会被拒绝。
+
+SQL reader 使用 `database.name`、`database.instance_id`、`database.host` 和 `database.readonly_dsn`。期望身份是配置中的库名加上主机或实例。reader 观察 `current_database()` 和服务器地址，不能提供期望身份。`database.instance_id` 必须等于该观察地址；地址为空时等于库名。错库、同名不同主机、查询失败、缺少只读凭据，分别记为 `UNVERIFIED_MANUAL_CHECK`。夹具自检使用私有日志，不计入运行用例。
