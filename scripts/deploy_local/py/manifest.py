@@ -79,7 +79,13 @@ CHALLENGE_STATES = (
     "committing",
     "COMMITTED",
     "REVOKED",
+    "fenced",
+    "locked",
+    "revoked",
+    "disabled",
 )
+
+WRITE_DISABLED_CHALLENGE_STATES = ("fenced", "locked", "revoked", "disabled")
 
 WRITE_AUTHORITY_STATES = frozenset({"clean", "active", "cutover_committed"})
 ORDINARY_WRITE_OPS = frozenset({"deploy", "start", "rebuild", "backup", "restore", "update"})
@@ -1724,6 +1730,7 @@ def inspect_local_write_authority(
     supplied_revoke_commit=None,
     environ=None,
     deploy_dir=None,
+    expected_tx=None,
 ):
     """Pure read-only, operation-indexed authority inspection.
 
@@ -1760,7 +1767,7 @@ def inspect_local_write_authority(
         return _deny(info, "DAEMON_UNREACHABLE", "write operations require Docker evidence")
     if op not in READ_ONLY_OPS and op != "authority_unlock":
         try:
-            residual = residual_fence_state(root, op, docker=docker, project=project)
+            residual = residual_fence_state(root, op, docker=docker, project=project, expected_tx=expected_tx)
         except AuthorityError as exc:
             return _deny(info, exc.code, exc.message)
         if residual:
@@ -1792,6 +1799,15 @@ def inspect_local_write_authority(
                     )
             except AuthorityError as exc:
                 return _deny(info, exc.code, exc.message)
+        challenge = str(doc.get("challenge_state") or "clean")
+        if op == "update" and challenge in WRITE_DISABLED_CHALLENGE_STATES:
+            info["state"] = "v1_ready"
+            info["manifest"] = doc
+            return _deny(
+                info,
+                "WRITE_AUTHORITY_FENCED",
+                "challenge_state=%s forbids %s" % (challenge, op),
+            )
         allowed, code = _op_state_allowed(doc, op, supplied_revoke_commit)
         info["state"] = "v1_ready"
         info["manifest"] = doc
@@ -2701,7 +2717,35 @@ def _recorded_rollback_artifacts(record, project=None):
     return tags, compose_names, candidate_names, candidate_tags_tx
 
 
-def residual_fence_state(authority_root, op, *, docker=None, project=None):
+def _proven_update_fence(path, project=None, expected_tx=None):
+    """A same-name update fence is re-entry only when ownership is proven."""
+    if not isinstance(expected_tx, str) or not expected_tx.strip():
+        return False
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(document, dict) or not document:
+        return False
+    if document.get("schema") != "mega2.update-fence-state.v1":
+        return False
+    if document.get("op") != "update":
+        return False
+    tx_id = document.get("tx_id")
+    if not isinstance(tx_id, str) or not tx_id.strip() or tx_id != expected_tx:
+        return False
+    fence_project = document.get("project")
+    if not isinstance(fence_project, str) or not fence_project:
+        return False
+    if project and fence_project != project:
+        return False
+    phase = document.get("phase") or document.get("subphase")
+    if phase is not None and not isinstance(phase, str):
+        return False
+    return True
+
+
+def residual_fence_state(authority_root, op, *, docker=None, project=None, expected_tx=None):
     """Return residual fence items blocking ``op``; empty when the entry is clean."""
     root = Path(authority_root)
     own_fence = FENCE_BY_OP.get(op)
@@ -2713,8 +2757,14 @@ def residual_fence_state(authority_root, op, *, docker=None, project=None):
         if (
             name == own_fence
             and record is not None
-            and _fence_owned_by(record, op, root, project)
-            and (not _barrier_reached(record) or _services_snapshot_complete(record))
+            and (
+                (op == "update" and expected_tx is not None and _proven_update_fence(fence, project=project, expected_tx=expected_tx))
+                or (
+                    not (op == "update" and expected_tx is not None)
+                    and _fence_owned_by(record, op, root, project)
+                    and (not _barrier_reached(record) or _services_snapshot_complete(record))
+                )
+            )
         ):
             continue
         residual.append({"kind": "fence", "path": str(fence)})
@@ -2750,8 +2800,8 @@ def residual_fence_state(authority_root, op, *, docker=None, project=None):
     return residual
 
 
-def check_residual_fence_state(authority_root, op, *, docker=None, project=None):
-    residual = residual_fence_state(authority_root, op, docker=docker, project=project)
+def check_residual_fence_state(authority_root, op, *, docker=None, project=None, expected_tx=None):
+    residual = residual_fence_state(authority_root, op, docker=docker, project=project, expected_tx=expected_tx)
     if residual:
         raise AuthorityError(
             "RESIDUAL_FENCE_STATE",
@@ -5673,6 +5723,54 @@ def services_from_pinned_images(pinned):
             "platform": entry.get("platform"),
         })
     return rows
+
+
+def record_update_adoption(authority_info, docker=None, *, now=None, dir_sync=None):
+    """Persist update adoption fields after the cumulative claim commit."""
+    if not isinstance(authority_info, dict):
+        raise AuthorityError("AUTHORITY_CONFLICT", "authority info must be a dict")
+    if not authority_info.get("allowed"):
+        err = authority_info.get("error") or {}
+        raise AuthorityError(err.get("code") or "AUTHORITY_CONFLICT", err.get("message") or "authority not allowed")
+    root = Path(authority_info["authority_root"])
+    path = manifest_path(root)
+    document = load_manifest(path)
+    if document is None:
+        raise AuthorityError("AUTHORITY_CONFLICT", "update adoption requires a manifest")
+    challenge = str(document.get("challenge_state") or "clean")
+    if challenge in WRITE_DISABLED_CHALLENGE_STATES:
+        raise AuthorityError(
+            "WRITE_AUTHORITY_FENCED",
+            "challenge_state=%s forbids update adoption" % challenge,
+        )
+    expected = authority_info.get("manifest") or {}
+    if expected:
+        if expected.get("deployment_id") and document.get("deployment_id") != expected.get("deployment_id"):
+            raise AuthorityError("AUTHORITY_CONFLICT", "deployment identity drifted before update adoption")
+        if authority_info.get("state") == "v1_ready" and "authority_tx_id" in expected:
+            if document.get("authority_tx_id") != expected.get("authority_tx_id"):
+                raise AuthorityError("AUTHORITY_CONFLICT", "authority transaction drifted before update adoption")
+    residual = residual_fence_state(
+        root,
+        "update",
+        docker=docker,
+        project=document.get("project"),
+        expected_tx=authority_info.get("expected_tx") or authority_info.get("resume_tx_id"),
+    )
+    if residual:
+        raise AuthorityError("RESIDUAL_FENCE_STATE", "residual fence state blocks update adoption")
+    if docker is not None and document.get("deployment_id"):
+        verify_anchors(docker, document.get("project"), document.get("deployment_id"), document.get("authority_root"))
+    adopted = list(document.get("adopted_ops") or [])
+    op = authority_info.get("op") or "update"
+    if op not in adopted:
+        adopted.append(op)
+    document["adopted_ops"] = adopted
+    document["authority_state"] = "v1_ready"
+    document["adopted_at"] = utc_now() if now is None else now
+    if docker is not None:
+        document["adoption_docker_calls"] = len(list(getattr(docker, "calls", []) or []))
+    return sync_manifest_durable(path, document, dir_sync=dir_sync)
 
 
 if __name__ == "__main__":

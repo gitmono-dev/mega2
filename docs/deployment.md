@@ -3445,3 +3445,81 @@ The same code guards the pre-cutover failure recovery: when a rebuild needs an i
 **Dual-repo release pairing.** In `megaui` mode on a public registry, both the deployed `mega2` tag and the deployed `megaui` tag must be concrete `X.Y.Z` versions, including a digest-pinned `repo:X.Y.Z@sha256:...` reference. `latest`, a missing service, or a prerelease tag is `unpaired`. The deployment mode comes from the manifest `mode`, or from the deployed service keys `megaui`, `megaui-next`, `megaui-collab`, `website` and `website-db-init`, or from a `megaui` image repository; a stock MegaUI stack is therefore checked as `megaui` and is never bypassed as storage-only. Only the two product images decide the release channel: a private mirror of a sidecar such as Redis does not make the deployment private. Published pairs come from manifest `release_evidence` or `release-evidence.json`. Ambiguous records for the same `mega2` version are detected before the `megaui` tag narrows the match. A match requires one same-record pair. Historical pairs that do not match the deployed versions are `unpaired`. A private registry returns `not_applicable` and states that a private registry has no public release channel, so dual-repo pairing is not applicable. `storage-only` returns `not_applicable` because that mode publishes one repository.
 
 **Zero writes.** The check re-enumerates the manifest, `active-tags.json`, and `*-fence-state.json` at the end of the read and compares bounded snapshots (at most 1 MiB per file) taken before and after. It does not change the container set, request a write fence, rewrite the authority manifest, or overwrite an active tag. A write performed by the check process itself under the deploy root is refused with `UPDATE_CHECK_MUTATED`; a change made concurrently by another process is reported on the `concurrent_change` line and in the JSON report instead of being attributed to the check.
+
+#### Update preflight before any write (DL-21)
+
+Canonical `(1)`–`(3)` for `update` is a read-only preflight. The library first
+refuses the illegal bypass flags `--skip-pre-backup` and `--skip-pre-backup=*`
+with `UPDATE_PRECHECK_FAILED` before any whole-tree disk snapshot. It then
+refuses a residual foreign fence (`backup-fence-state.json`,
+`restore-fence-state.json`, leftover `rollback-compose-*.yml` /
+`candidate-compose-*.yml`, or a project-scoped `mega2-rollback/<project>/` /
+`mega2-candidate/<project>/` tag) with `RESIDUAL_FENCE_STATE` and zero disk
+writes. A fenced, locked, revoked, or disabled write authority is refused with
+`WRITE_AUTHORITY_FENCED`. Inspection calls
+`inspect_local_write_authority(manifest, "update", read_only=True)` with the
+real Docker client, so authority anchors and the project-scoped residual tag
+scan are part of the read-only budget.
+
+The preflight resolves the active mode's administrator from
+`external_admin_urls` and proves that role from `pg_catalog.pg_roles` (never
+`pg_authid`). The connected identity must match that resolved administrator.
+An empty managed-database list, an empty administrator map, or a control role
+that does not match the active administrator URL refuses with
+`UPDATE_PRECHECK_FAILED`. The administrator must not be a superuser
+(`CONTROL_ROLE_IS_SUPERUSER`). Missing PostgreSQL evidence, an absent adapter,
+empty rows, or malformed rows refuse with `BACKUP_CONSISTENCY_UNPROVABLE`. The
+administrator must hold `pg_signal_backend`. Control and migrator roles must
+hold an explicit direct `CONNECT` grant on each managed database, checked by
+role OID even when `PUBLIC` also holds `CONNECT`; a `PUBLIC`-only or
+inherited-only grant is not enough. Each business role must hold schema
+`CREATE` on `public` in its target managed database. The role sets must
+satisfy `$managed_roles ∩ $control_and_migrator_roles == ∅`.
+
+Database non-sharing reuses the DL-85 `_check_unrelated_dbs` and
+`_effective_b_roles` proofs across every non-managed database except the
+maintenance database `postgres`. JSON-list ACLs, quoted role names, ownership,
+and inherited membership are resolved in both directions. The required
+non-inheriting `ADMIN OPTION` edge from the administrator to each managed role
+is excluded before the unrelated-database check. A proven landing refuses with
+`MANAGED_ROLE_ON_FOREIGN_DB`. Missing or malformed ACL evidence refuses with
+`BACKUP_CONSISTENCY_UNPROVABLE`. A managed-role session on an unrelated
+database remains an independent refusal.
+
+An optional `external_mega2_migrator_url` is parsed as a PostgreSQL DSN.
+User and database are percent-decoded. Query parameters that override `host`,
+`hostaddr`, `port`, `dbname`, or `user` are refused. Schemes other than
+`postgresql`/`postgres`, a missing host or database, a bad port, or a newline
+are refused. The resolved identity must not cycle onto the business DSN, the
+migrator DSN, or an admin URL, and the URL role must not overlap
+`$managed_roles`. Connectivity is proven only through an injected read-only
+connection factory that receives the full DSN; a missing factory or a failed
+probe refuses with `UPDATE_PRECHECK_FAILED`. The probe is not skipped when
+`external_admin_urls` is empty, and it does not fall back to `SELECT 1` on the
+control connection. Migrations are not executed.
+
+`CREATEROLE` is part of the Canonical external-PG capability set and is
+previewed here so operators can grant it before update opens. This card does
+not yet refuse a missing `CREATEROLE`; that refusal code
+`BACKUP_CONSISTENCY_UNPROVABLE` is delivered by DL-137.
+
+Canonical `(3)` runs only after every read-only check passes. The write path
+holds an exclusive `fcntl.flock` on `root/.lock` and the Docker authority lock
+together, re-validates authority, anchors, transaction identity, fences, and
+the PostgreSQL proofs under both locks, then calls
+`commit_local_write_authority_adoption`. An unproven same-name
+`update-fence-state.json`, including `{}`, refuses with
+`RESIDUAL_FENCE_STATE` before adoption. A non-zero `docker images` result also
+fails closed. A ready `v1` deployment records adoption without recreating
+anchors. A legacy or schema-0 deployment creates the claim intent, labelled
+`mega2-auth-*` volume and container, and the v1 manifest. Docker call counts
+and lock counts come from the observed client calls. A dry run takes neither
+lock and writes no Compose file. A lock-release failure is reported as
+`LOCK_RELEASE_FAILED` and does not hide an earlier refusal or pretend the
+adoption write did not commit.
+
+Canonical `(4)`–`(5)` (`prepared`, rollback tags, and
+`rollback-compose-<tx_id>.yml`) and the Stage A matrix belong to DL-90. The
+non-check `update` CLI stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+A same-name `update-fence-state.json` is re-entry only when the caller supplies a matching `resume_tx_id` and the fence schema is `mega2.update-fence-state.v1`, its operation is `update`, its project matches, and its transaction id equals that resume identity. Without a resume identity, an existing update fence is residual, including a fence whose transaction id is merely present. A contradictory operation, including `restore` under the update schema, is residual. Beside a proven matching fence, only that transaction's own `rollback-compose-<tx_id>.yml` and `candidate-compose-<tx_id>.yml` may remain; any other rollback or candidate file is residual. The control-role set includes the optional export identity, falling back to the administrator when `external_export_url` is unset, and the configured `external_db_init_admin_url` identity. Each of those roles must hold direct `CONNECT` on every managed database and must stay disjoint from `$managed_roles`. Schema `CREATE` is checked for each business role only on that role's configured target database. A database ACL entry without a grantor, including `mega_app=c` and `{mega_app=c}`, is malformed and refuses with `BACKUP_CONSISTENCY_UNPROVABLE`. The unrelated-database proof also reads `pg_shdepend` ownership and `pg_db_role_setting`, including quoted `array_out` role names and settings that belong to an unrelated role, and expands `$managed_roles` through `inherited`. A migrator cycle check that cannot parse the business DSN, the migrator DSN, or an administrator URL refuses with `UPDATE_PRECHECK_FAILED`. `root/.lock` is opened with `O_NOFOLLOW`. A dry run without a Docker client refuses with `BACKUP_CONSISTENCY_UNPROVABLE`. An interrupt, including an interrupt during lock release, releases both locks before it propagates. `update --check` still runs the DL-32 read-only report and is not reduced to the marker alone.

@@ -2754,3 +2754,61 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 **双仓发布配对。** 在公开仓库的 `megaui` 模式下，已部署的 `mega2` 标签和 `megaui` 标签都必须是具体的 `X.Y.Z` 版本，包括摘要钉住的 `repo:X.Y.Z@sha256:...` 引用。`latest`、缺失服务或预发布标签均为 `unpaired`。部署模式来自清单的 `mode`，或来自已部署的服务键 `megaui`、`megaui-next`、`megaui-collab`、`website` 与 `website-db-init`，或来自 `megaui` 镜像仓库；因此标准 MegaUI 栈按 `megaui` 检查，不会被当作 storage-only 绕过。只有两个产品镜像决定发布渠道：Redis 之类旁路服务的私有镜像不会让整个部署变成私有。已发布配对来自清单的 `release_evidence` 或 `release-evidence.json`。同一 `mega2` 版本的歧义记录会在用 `megaui` 标签收窄之前检出。匹配要求同一条记录上的一对版本。与已部署版本不符的历史配对为 `unpaired`。私有仓库返回 `not_applicable`，并写明私有仓库没有公开的发布渠道，因此双仓配对不适用。`storage-only` 返回 `not_applicable`，因为该模式只发布一个仓库。
 
 **零写入。** 检查在读取结束时重新枚举清单、`active-tags.json` 和 `*-fence-state.json`，并比较读取前后取得的有界快照（每个文件最多 1 MiB）。它不改变容器集合，不申请写围栏，不改写权威清单，也不覆盖活跃标签。检查进程自身在部署根下发生的写入以 `UPDATE_CHECK_MUTATED` 拒行；其他进程并发造成的改动在 `concurrent_change` 行和 JSON 报告中列出，而不会归因于检查本身。
+
+#### 任何写入之前的更新预检（DL-21）
+
+`update` 的 Canonical `(1)`–`(3)` 是只读预检。库函数首先在任何整树磁盘快照之前，
+以 `UPDATE_PRECHECK_FAILED` 拒绝非法旁路标志 `--skip-pre-backup` 与
+`--skip-pre-backup=*`。随后对残留的外部围栏（`backup-fence-state.json`、
+`restore-fence-state.json`、遗留的 `rollback-compose-*.yml` /
+`candidate-compose-*.yml`，或项目范围内的 `mega2-rollback/<project>/` /
+`mega2-candidate/<project>/` 标签）以 `RESIDUAL_FENCE_STATE` 拒行，且磁盘写入为零。
+对 fenced、locked、revoked 或 disabled 的写权以 `WRITE_AUTHORITY_FENCED` 拒行。
+检查调用 `inspect_local_write_authority(manifest, "update", read_only=True)` 并传入
+真实 Docker 客户端，因此权威锚点与项目范围残留标签扫描属于只读调用预算。
+
+预检从 `external_admin_urls` 解析当前模式的管理员，并从 `pg_catalog.pg_roles`
+（而不是 `pg_authid`）证明该角色。已连接身份必须与解析出的管理员一致。受管库列表
+为空、管理员映射为空，或控制角色与当前模式管理员 URL 不一致时，以
+`UPDATE_PRECHECK_FAILED` 拒行。管理员不得为超级用户
+（`CONTROL_ROLE_IS_SUPERUSER`）。缺少 PostgreSQL 证据、适配器缺失、空行或畸形行
+以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。管理员必须持有 `pg_signal_backend`。
+控制角色与迁库角色必须在每个受管库上持有直接显式 `CONNECT` 授权，并按角色 OID
+核验；即使 `PUBLIC` 同时持有 `CONNECT` 也要核验直接授权。仅靠 `PUBLIC` 或仅靠
+继承授权不够。每个业务角色必须在其目标受管库的 `public` schema 上持有 `CREATE`。
+角色集合必须满足 `$managed_roles ∩ $control_and_migrator_roles == ∅`。
+
+无关库非共享证明复用 DL-85 的 `_check_unrelated_dbs` 与 `_effective_b_roles`，
+覆盖除维护库 `postgres` 以外的每一个非受管库。JSON 列表 ACL、带引号角色名、属主
+以及双向继承成员关系都会解析。管理员对每个受管角色所必需的非继承
+`ADMIN OPTION` 边会在无关库检查前排除。已证明落入无关库时以
+`MANAGED_ROLE_ON_FOREIGN_DB` 拒行。ACL 证据缺失或畸形时以
+`BACKUP_CONSISTENCY_UNPROVABLE` 拒行。受管角色在无关库上的会话仍是独立拒行条件。
+
+可选的 `external_mega2_migrator_url` 按 PostgreSQL DSN 解析。用户名与库名会做
+百分号解码。会覆盖 `host`、`hostaddr`、`port`、`dbname` 或 `user` 的查询参数一律
+拒绝。非 `postgresql`/`postgres` 方案、缺少主机或库名、非法端口或换行一律拒绝。
+解析后的身份不得循环指向业务 DSN、迁库 DSN 或管理 URL，且该 URL 角色不得与
+`$managed_roles` 重叠。连通性只能通过接收完整 DSN 的注入式只读连接工厂证明；
+缺少工厂或探测失败时以 `UPDATE_PRECHECK_FAILED` 拒行。`external_admin_urls`
+为空时仍执行该探测，并且不会退回到控制连接上的 `SELECT 1`。不执行迁移。
+
+`CREATEROLE` 属于 Canonical 外置 PG 能力集合，此处先行说明，便于在开放 update
+之前完成授权。本卡尚未因缺少 `CREATEROLE` 而拒绝；该拒绝码
+`BACKUP_CONSISTENCY_UNPROVABLE` 由 DL-137 交付。
+
+Canonical `(3)` 仅在全部只读检查通过后执行。写路径同时持有 `root/.lock` 上的
+排他 `fcntl.flock` 与 Docker 权威锁，在两把锁内复验写权、锚点、事务身份、围栏
+与 PostgreSQL 证明，再调用 `commit_local_write_authority_adoption`。未经证明的
+同名 `update-fence-state.json`（包括 `{}`）在纳管前以 `RESIDUAL_FENCE_STATE`
+拒行。`docker images` 的非零结果同样失败关闭。已就绪的 `v1` 部署只记录纳管，
+不重建锚点。历史或 schema-0 部署会创建认领意图、带标签的 `mega2-auth-*` 卷与
+容器以及 v1 清单。Docker 调用次数与锁次数来自实际观测到的客户端调用。演练不取
+任何一把锁、不写 Compose 文件。锁释放失败以 `LOCK_RELEASE_FAILED` 报告，既不
+掩盖先前的拒绝，也不把已经提交的纳管说成未写入。
+
+Canonical `(4)`–`(5)`（`prepared`、回滚标签与 `rollback-compose-<tx_id>.yml`）以及
+Stage A 矩阵属于 DL-90。非检查形态的 `update` CLI 仍以 `UPDATE_NOT_YET_ENABLED`
+关闭。
+
+同名 `update-fence-state.json` 只有在调用方提供匹配的 `resume_tx_id`，且 schema 为 `mega2.update-fence-state.v1`、操作为 `update`、项目匹配、事务 id 等于该恢复身份时才算重入。没有恢复身份时，已有的更新围栏一律视为残留，即使其中的事务 id 只是存在。操作互相矛盾时，包括在更新 schema 下写成 `restore`，一律视为残留。在已证明且匹配的围栏旁边，只允许保留该事务自己的 `rollback-compose-<tx_id>.yml` 与 `candidate-compose-<tx_id>.yml`；其他回滚或候选文件仍是残留。控制角色集合包含可选导出身份；未设置 `external_export_url` 时回退到管理员，并包含已配置的 `external_db_init_admin_url` 身份。这些角色都必须在每个受管库上持有直接 `CONNECT`，并与 `$managed_roles` 互斥。schema `CREATE` 只在每个业务角色各自配置的目标库上核验。缺少 grantor 的数据库 ACL 项，包括 `mega_app=c` 与 `{mega_app=c}`，视为畸形并以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。无关库证明还会读取 `pg_shdepend` 属主与 `pg_db_role_setting`，解析 `array_out` 的带引号角色名以及属于无关角色的设置，并通过 `inherited` 展开 `$managed_roles`。迁库循环检查若无法解析业务 DSN、迁库 DSN 或管理员 URL，以 `UPDATE_PRECHECK_FAILED` 拒行。`root/.lock` 以 `O_NOFOLLOW` 打开。没有 Docker 客户端的演练以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。中断（包括锁释放期间的中断）会先释放两把锁再向外抛出。`update --check` 仍执行 DL-32 只读报告，不会退化成只打印标记。
