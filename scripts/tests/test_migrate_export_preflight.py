@@ -605,6 +605,71 @@ class MigrateExportPreflightTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(ctx.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
 
 
+def _replace_answer(answers, needle, rows):
+    return [(needle, rows) if item == needle or item[0] == needle else item for item in answers]
+
+
+class MigrateUnrelatedDatabaseProofTests(TempRootMixin, unittest.TestCase):
+    """DL-142: every failed read-back of unrelated database B is unprovable."""
+
+    def _refuse(self, pg):
+        root = self.make_root()
+        before = sorted(path.name for path in root.iterdir())
+        manifest = (root / "deployment-manifest.json").read_bytes()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.migrate_export_preflight(**preflight_kwargs(root, pg=pg))
+        self.assertEqual(ctx.exception.code, "BACKUP_CONSISTENCY_UNPROVABLE")
+        self.assertEqual(sorted(path.name for path in root.iterdir()), before)
+        self.assertEqual((root / "deployment-manifest.json").read_bytes(), manifest)
+        self.assertEqual(pg.executed, [])
+        self.assertFalse(mg.freeze_state_path(root).exists())
+        for statement in pg.statements():
+            self.assertTrue(mg.sql_is_read_only(statement), statement)
+        return ctx.exception
+
+    def test_dl142_unreadable_unrelated_database_refuses_as_unprovable(self):
+        pg = FakePg(standard_answers(unrelated_readable=False))
+        exc = self._refuse(pg)
+        self.assertIn(UNRELATED_DB, exc.message)
+        self.assertTrue(any(UNRELATED_DB in params for _sql, params in pg.queries))
+
+    def test_dl142_missing_database_row_and_later_catalog_errors_refuse(self):
+        missing = _replace_answer(
+            standard_answers(), "SELECT datname, datacl FROM pg_database WHERE datname = %s", [],
+        )
+        codes = [self._refuse(FakePg(missing)).code]
+
+        def boom(sql, params):
+            raise RuntimeError("catalog read-back failed")
+
+        for needle in ("FROM pg_stat_activity", "pg_auth_members", "FROM pg_shdepend"):
+            answers = _replace_answer(standard_answers(), needle, boom)
+            codes.append(self._refuse(FakePg(answers)).code)
+        self.assertEqual(codes, ["BACKUP_CONSISTENCY_UNPROVABLE"] * 4)
+
+    def test_dl142_ownership_count_requires_one_integer_and_accepts_genuine_zero(self):
+        for rows in ([], [{}], [{"shared": None}], [{"shared": "no"}]):
+            answers = _replace_answer(standard_answers(), "FROM pg_shdepend", rows)
+            self._refuse(FakePg(answers))
+        root = self.make_root()
+        pg = FakePg(standard_answers())
+        result = mg.migrate_export_preflight(**preflight_kwargs(root, pg=pg))
+        self.assertTrue(result["isolation"]["proved"])
+        shdepend = [statement for statement in pg.statements() if "pg_shdepend" in statement][0]
+        joined = "\n".join(pg.statements())
+        self.assertIn("refclassid = 'pg_authid'::regclass", shdepend)
+        self.assertIn("refobjid", shdepend)
+        self.assertNotIn("s.objid", shdepend)
+        self.assertIn("pg_get_userbyid(m.member)", joined)
+        self.assertNotIn("m.rolname", joined)
+        self.assertIn("count(*)", shdepend)
+
+    def test_dl142_unprovable_refusal_writes_nothing(self):
+        exc = self._refuse(FakePg(standard_answers(unrelated_readable=False)))
+        self.assertEqual(exc.code, "BACKUP_CONSISTENCY_UNPROVABLE")
+        self.assertIn(UNRELATED_DB, exc.message)
+
+
 class MigrateCliEntryTests(unittest.TestCase):
     """GC-06: migrate helpers are reached from the real installer CLI."""
 
@@ -627,3 +692,27 @@ class MigrateCliEntryTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 78)
         self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+
+    def test_dl142_deploy_local_migrate_export_stays_gated(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), "--non-interactive", "migrate", "export", "--intent=cutover"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", proc.stderr)
+        drill = subprocess.run(
+            [str(script), "--non-interactive", "migrate", "export", "--intent=drill"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(drill.returncode, 78)
+        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+
+    def test_dl142_deploy_local_migrate_unfreeze_stays_gated(self):
+        script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
+        proc = subprocess.run(
+            [str(script), "--non-interactive", "migrate", "unfreeze"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)

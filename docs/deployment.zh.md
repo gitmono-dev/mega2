@@ -3503,3 +3503,7 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 **唯一 `freeze_manifest`。** 采样真实查询 `orig_schema_table_acl`、`orig_default_acl`、`orig_role_memberships`、`orig_role_connlimits`、按库的 `pg_settings` 以及角色级 `pg_db_role_setting`。采样 `datacl` 与 `CONNECT` 证明不一致则为 `PREIMAGE_DRIFT`。`project`、`deployment_id` 与 `generation` 必须匹配已检视的权威（`FREEZE_MANIFEST_IDENTITY`）。库条目重复为 `FREEZE_MANIFEST_DUPLICATE`；库映射不等于 `apply_order` 为 `FREEZE_MANIFEST_INCOMPLETE`。维护库 `postgres` 永不是受管库，且不接受 ACL 写。
 
 **零痕迹拒签。** 预检失败时盘上零改动：不写 `pre_freeze_state.json`、不打回滚标签、不执行 `rename`、不触碰容器。本快照内公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。模块适配器 `dl_migrate` / `dl_migrate_export` / `dl_migrate_unfreeze` 对同一关闭入口分别以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 与 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行。
+
+#### 无关库隔离证明不可成立（DL-142）
+
+**读回失败即拒签。** `DL-22` 的无关库证明读取同实例库 `B` 的 `pg_database`、`pg_auth_members`、`pg_stat_activity` 与 `pg_shdepend`。探针中断、目录报错、`pg_database` 无对应行，或者所有权 `count(*)` 缺失、为空或不是单一整数，都在任何冻结动作之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。唯一可接受的空证明是真实计数为零。成员关系仍用 `pg_get_userbyid(roleid/member)`（`pg_auth_members` 没有 `rolname` 列），所有权仍用 `pg_shdepend.refobjid` 且 `refclassid = 'pg_authid'::regclass`。该拒签保持权威根目录逐字节不变：不写 `pre_freeze_state.json`、不打回滚标签、不发出任何非单条 `SELECT` 语句。
