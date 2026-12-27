@@ -4530,3 +4530,23 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **`promotable` 装载可写且与源锚隔离。** 业务文件落到可写的 `/var/lib/mega2`（目录 `0755`，文件 `0644`）。源 `.mega2-authority.json` 只复制到 `provenance/source-authority-anchor.json`。装载拒绝重叠的源与目标根——包括目标嵌在源内与源嵌在目标内（`PROMOTABLE_ROOTS_OVERLAP`）——也拒绝已存在的目标且不删除它。文件先写入目标父目录下独占预留的 `0700` 暂存目录（`tempfile.mkdtemp`），因此不会复用或删除其他尝试的暂存树，且仅在本尝试拥有该目录之后才开始清理；暂存被拒答 `PROMOTABLE_STAGE_FAILED`。发布使用原子的不替换改名（macOS 为 `renamex_np(..., RENAME_EXCL)`，Linux 为 `renameat2(..., RENAME_NOREPLACE)`），因此已存在或并发创建的目标——即使是空目录——都答 `PROMOTABLE_TARGET_EXISTS` 且不被触碰；若主机 libc/文件系统两者都不提供，则以 `PROMOTABLE_PUBLISH_UNSUPPORTED` 失败即拒，而不会暴露空目标目录，也不会把竞争者刚创建的目录改名覆盖。源内符号链接答 `PROMOTABLE_SYMLINK`，第二个源锚答 `PROVENANCE_ANCHOR_DUPLICATE`。缺少源锚答 `PROVENANCE_ANCHOR_REQUIRED`，且不留下目标。装载保持 `outbox_started` 为假。`assert_promotable_outbox_disabled()` 用真实哨兵 `SELECT` 读取 `cl_webhook_outbox`，并按真实的 `CHECK (state IN ('pending', 'leased', 'delivered', 'dead_letter'))` 状态判定返回行：未变化的 `pending`、`delivered`、`dead_letter` 行（包含 `attempt_count > 0` 的重试行）属于合法的已恢复数据，而活动租约（`state = 'leased'` 或非空 `lease_owner`）以及该约束之外的状态答 `PROMOTABLE_OUTBOX_FORBIDDEN`。装载自身的证明是覆盖每一行的前后哨兵摘要，它能捕获任一单次快照都看不见的 epoch 前进（`pending` 的 `lease_epoch` 0 → 1）；缺失快照或哨兵发生变化同样答 `PROMOTABLE_OUTBOX_FORBIDDEN`。前后证明在暂存目录发布之前执行，故失败的证明不留下目标，重试也不会看到半发布的目标。Stage 1 与 Stage 2 复用同一个 `verify_clone_id` 与同一条派生子网。`DL-152` 的存活与销毁前后租约助手（`run_cutover_liveness()`、`prove_lease_across_destroy()`）已在本基线交付，用于守住销毁前后 `outbox == 0` 变更；本卡既不启动克隆，也不做销毁前后的实况租约比对，且绝不假设 `ssl_reject_handshake`。
 
 **切主 CLI 维持禁闭。** 带归档的 `export --intent=cutover`、`authorize-cutover`、`import --intent=cutover` 与 `cutover` 仍答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-154`。
+
+#### `prepare-target --source-grant-key-sha256`、`PENDING`/`REVOKED` 写拦截与内部 `TARGET_REVOKED`（DL-75）
+
+**进入 `PENDING` 之前先过双锚。** `prepare_target()` 拒收空指纹（`SOURCE_GRANT_KEY_REQUIRED`）、格式不合法的摘要（`SOURCE_GRANT_KEY_INVALID`，须为 64 位小写十六进制），以及参数、清单中已记录指纹与实测授权密钥指纹之间的任何不一致（`SOURCE_GRANT_KEY_MISMATCH`）。这些检查发生在写入清单与权威目录之前。若提供 Docker 驱动，`inspect_local_write_authority(..., read_only=True)` 还会核验双权威锚。
+
+**双锁之内经 `sync_manifest_durable` 落盘 `PENDING`。** `prepare_target()` 先取 `authority.lock` 与清单锁（占用时 `TARGET_LOCKS_BUSY`），在锁内重载清单，先写出 `0600` 的 `revoke-secret.json`，再经 `sync_manifest_durable()` 提交 `challenge_state="PENDING"` 及 `source_grant_key_sha256` 与 `target_prepare` 记录（`target_id`、`challenge`、指纹、时间戳）。`generation` 保持不变。`PENDING` 提交失败时删除本次写出的秘密。若清单已是 `PENDING` 但秘密缺失，则按已记录的 challenge 补写秘密；对已完整的 `PENDING` 目标再次预配应答 `WRITE_AUTHORITY_FENCED`。
+
+**`0600` 的 `revoke_secret` 与其 `revoke_commit`。** `write_revoke_secret()` 先暂存 `revoke-secret.json`（`0600`，模式 `mega2.revoke-secret.v1`，含 `target_id`、`challenge` 与 32 字节 `revoke_secret`），原子替换并对权威根 `fsync`。权限失败应答 `REVOKE_SECRET_PERMISSION_DENIED`。释放锁后调用方得到 `revoke_commit = framed_sha256(domain, target_id, challenge, revoke_secret)`。秘密本身不返回。
+
+**`PENDING` 与 `REVOKED` 阻断一切常规写。** `inspect_local_write_authority()` 对 `deploy`、`start`、`rebuild`、`backup`、`restore`、`update` 在 `PENDING` 或 `REVOKED` 态报 `WRITE_AUTHORITY_FENCED`，且该路径不写清单一个字节。内部操作 `migrate_import_cutover` 在目标挑战为 `REVOKED` 时报 `TARGET_REVOKED`。`migrate_prepare_target` 仍自 `clean`、`active` 与 `REVOKED` 放行。
+
+**公开 CLI 维持禁闭。** `migrate prepare-target` 仍答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`migrate cutover` 答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。这些禁闭码在 `DL-112` 与 `DL-154` 之前始终先于任何预配或撤销动作。
+
+#### 同一验证克隆的验活与 outbox 租约（DL-152）
+
+**DL-16 与 DL-30 共用一个已启动的验证克隆。** `begin_cutover_verify_clone()` 仍然只构建 Stage 1 编排字典。`run_cutover_stage12()` 经注入的 `start_clone` 驱动启动该克隆，再在同一个 `verify_clone_id` 上调用 `run_cutover_liveness()`。DL-16 对克隆派生的 core 目标运行 `clone_core_probes()`，并拒绝缺失传输或现网 `:9000` 目标。DL-30 经克隆绑定的 connector 运行 `tls_gateway.external_probe()`，并要求克隆渲染后的 nginx 配置以 TLS 监听、对错误 Host 返回 `421`。握手参数会被接受但忽略，因此验活不依赖 `ssl_reject_handshake`。从未启动的克隆、失败的探针、不是 `421` 的错误 Host，或不同的克隆 id，分别以 `VERIFY_CLONE_LIVENESS` 或 `VERIFY_CLONE_ID_DIVERGED` 拒行。
+
+**Stage 1 与 Stage 2 销毁前后 outbox 租约不变。** 每一阶段，`run_cutover_stage12()` 读取 promotable 库 `cl_webhook_outbox` 的 `id`、`state`、`lease_owner`、`lease_epoch`、`lease_expires_at` 与 `attempt_count`，启动共用克隆，跑两路探活，再经 `destroy_clone` 销毁该克隆，并要求销毁证据绑定同一个 `verify_clone_id`。销毁后的租约快照必须等于启动前的快照。租约变化答 `OUTBOX_LEASE_CHANGED`。缺失或失败的销毁答 `VERIFY_CLONE_TEARDOWN_FAILED`。该语句是只读 `SELECT`，只读取上述列。该证明守住 `outbox == 0` 变更，且不假设 `ssl_reject_handshake`。
+
+**三个切主 CLI 维持禁闭直到 DL-154。** 在该卡之前，带归档参数的 `export --intent=cutover`、`authorize-cutover`、`import --intent=cutover` 与 `cutover` 仍应答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。

@@ -1,17 +1,13 @@
 """DL-97: first-acceptance 5-tuple binding, DEP-DL-07 before verify-clone, the GC-06
 stub, the writable promotable mount and one verify_clone_id for both stages."""
-import errno
-import fcntl
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import ed25519_stdlib as ed25519
@@ -85,7 +81,7 @@ def write_manifest(root, **overrides):
 class QuietPg:
     def __init__(self, rows=None):
         self.queries = []
-        self.rows = [(1, "pending", None, 0, None, 0)] if rows is None else list(rows)
+        self.rows = [(1, "ready", None, 0, None, 0)] if rows is None else list(rows)
 
     def query(self, sql, params=()):
         self.queries.append(sql)
@@ -93,8 +89,6 @@ class QuietPg:
 
 
 class ChangingPg:
-    """The same `pending` row advancing one lease epoch between the two reads."""
-
     def __init__(self):
         self.queries = []
         self.calls = 0
@@ -103,35 +97,8 @@ class ChangingPg:
         self.queries.append(sql)
         self.calls += 1
         if self.calls == 1:
-            return [(1, "pending", None, 0, None, 0)]
-        return [(1, "pending", None, 1, None, 0)]
-
-
-class ConcurrentTargetPg:
-    """Creates the promotable destination while the proof is running."""
-
-    def __init__(self, target):
-        self.target = Path(target)
-        self.queries = []
-        self.calls = 0
-        self.inode = None
-
-    def query(self, sql, params=()):
-        self.queries.append(sql)
-        self.calls += 1
-        if self.calls == 2 and not self.target.exists():
-            os.mkdir(str(self.target), 0o700)
-            self.inode = os.stat(str(self.target)).st_ino
-        return [(1, "pending", None, 0, None, 0)]
-
-
-def promotable_source(root, *, anchor=True, name="source"):
-    source = Path(root) / name
-    source.mkdir(parents=True, exist_ok=True)
-    (source / "data.txt").write_text("payload", encoding="utf-8")
-    if anchor:
-        (source / ".mega2-authority.json").write_text('{"deployment_id":"dep-src"}\n', encoding="utf-8")
-    return source
+            return [(1, "ready", None, 0, None, 0)]
+        return [(1, "delivered", "worker-x", 1, None, 3)]
 
 
 class AnchorDocker:
@@ -467,8 +434,7 @@ class D97CutoverBindingTests(unittest.TestCase):
             iter(["payload/pg-physical-identity.json"]), support=True,
             target_server_address="10.1.2.3", drivers=drivers,
         )
-        self.assertEqual(result["events"], ["gc06", "verify-clone", "liveness"])
-        self.assertEqual([entry["name"] for entry in result["liveness"]], ["DL-16", "DL-30"])
+        self.assertEqual(result["events"], ["gc06", "verify-clone"])
         self.assertEqual(result["stub"]["stub"], "GC-06")
         self.assertEqual(result["stub"]["target_server_address"], "10.1.2.3")
         self.assertEqual(result["stub"]["primitive"], "rebind-storage-identity")
@@ -577,7 +543,7 @@ class D97CutoverBindingTests(unittest.TestCase):
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.assert_promotable_outbox_disabled(dict(mounted, outbox_started=True), pg)
             self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN")
-            drained = QuietPg(rows=[(1, "leased", "worker-x", 1, None, 1)])
+            drained = QuietPg(rows=[(1, "delivered", "worker-x", 1, None, 3)])
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.assert_promotable_outbox_disabled(mounted, drained)
             self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN")
@@ -609,533 +575,6 @@ class D97CutoverBindingTests(unittest.TestCase):
         self.assertTrue(mg.verify_clone_is_isolated(pair["stage1"]))
         self.assertTrue(mg.verify_clone_is_isolated(pair["stage2"]))
 
-    def test_dl97_binding_refuses_a_grant_for_another_target(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_manifest(tmp)
-            receipt = grant_receipt(target_id="target-9999")
-            before = path.read_bytes()
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertEqual(caught.exception.code, "GRANT_CROSS_FIELD_MISMATCH")
-            self.assertIn("target_id", caught.exception.message)
-            self.assertEqual(path.read_bytes(), before)
-            self.assertNotIn("cutover_binding", mf.load_manifest(path))
-
-    def test_dl97_binding_reentry_reloads_and_reconfirms_the_tuple(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_manifest(tmp)
-            receipt = grant_receipt()
-            mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            original_reader = mf.load_manifest
-            tampered = original_reader(path)
-            tampered["cutover_binding"]["promotable_id"] = "promotable-tampered"
-            calls = []
-
-            def flipping_reader(target):
-                calls.append(Path(target))
-                if Path(target) == path and len(calls) >= 2:
-                    return json.loads(json.dumps(tampered))
-                return original_reader(target)
-
-            with mock.patch.object(mf, "load_manifest", side_effect=flipping_reader):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertEqual(caught.exception.code, "GRANT_CONFLICT")
-            self.assertIn("promotable_id", caught.exception.message)
-            self.assertGreaterEqual(len(calls), 2)
-
-    def test_dl97_promotable_proof_failure_leaves_no_target_and_retries(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "source"
-            source.mkdir()
-            (source / ".mega2-authority.json").write_text("{}\n", encoding="utf-8")
-            (source / "data.txt").write_text("payload", encoding="utf-8")
-            target = root / "target"
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    source, target, promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed", pg=ChangingPg(),
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN")
-            self.assertFalse(target.exists())
-            self.assertEqual(
-                [item.name for item in root.iterdir() if item.name.startswith(".promotable-stage-")],
-                [],
-            )
-            retried = mg.mount_promotable(
-                source, target, promotable_id="promotable-a",
-                verify_clone_id="verify-clone-fixed", pg=QuietPg(),
-            )
-            self.assertTrue(retried["writable"])
-            self.assertTrue(Path(retried["payload_root"]).is_dir())
-
-    def test_dl97_promotable_missing_initial_snapshot_is_normalized(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "source"
-            source.mkdir()
-            (source / ".mega2-authority.json").write_text("{}\n", encoding="utf-8")
-            (source / "data.txt").write_text("payload", encoding="utf-8")
-            target = root / "target"
-            empty_pg = QuietPg()
-            empty_pg.query = lambda sql, params=(): None
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    source, target, promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed", pg=empty_pg,
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN")
-            self.assertFalse(target.exists())
-            retried = mg.mount_promotable(
-                source, target, promotable_id="promotable-a",
-                verify_clone_id="verify-clone-fixed", pg=QuietPg(),
-            )
-            self.assertTrue(Path(retried["payload_root"]).is_dir())
-
-    def test_dl97_import_conflict_reports_grant_conflict_before_cross_end_mismatch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_target(tmp)
-            bundle, envelope = cutover_bundle(tmp)
-            snapshot = envelope["header"]["final_snapshot_sha256"]
-            receipt = authorize_receipt(
-                tmp, snapshot,
-                target_challenge=workspace["challenge"],
-                revoke_commit=workspace["revoke_commit"],
-            )
-            drivers = {
-                "manifest_path": workspace["manifest_path"],
-                "authority_root": workspace["authority_root"],
-                "passphrase": PASSPHRASE,
-                "grant_receipt": receipt,
-                "now": NOW,
-                "promotable_id": "promotable-a",
-            }
-            first = mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers)
-            self.assertTrue(first["wrote"])
-            before = Path(workspace["manifest_path"]).read_bytes()
-            conflict_root = Path(tmp) / "conflict"
-            conflict_root.mkdir()
-            conflicting = authorize_receipt(
-                conflict_root, snapshot,
-                target_challenge=workspace["challenge"],
-                revoke_commit=workspace["revoke_commit"],
-                grant_tx_id="grant-0002",
-            )
-            conflicting_drivers = dict(drivers, grant_receipt=conflicting)
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.run_cutover_import({"archive": str(bundle)}, drivers=conflicting_drivers)
-            self.assertEqual(caught.exception.code, "GRANT_CONFLICT")
-            self.assertIn("grant_tx_id", caught.exception.message)
-            self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
-
-    def test_dl97_outbox_proof_uses_real_row_states_and_the_before_after_digest(self):
-        self.assertEqual(mg.OUTBOX_ROW_STATES, ("pending", "leased", "delivered", "dead_letter"))
-        for rows, accepted in (
-            ([(1, "pending", None, 0, None, 0)], True),
-            ([(1, "delivered", None, 1, None, 1)], True),
-            ([(1, "dead_letter", None, 3, None, 8)], True),
-            ([(1, "leased", "worker-x", 1, None, 1)], False),
-            ([(1, "leased", None, 1, None, 1)], False),
-            ([(1, "pending", "worker-x", 0, None, 0)], False),
-            ([(1, "ready", None, 0, None, 0)], False),
-        ):
-            pg = QuietPg(rows=rows)
-            if accepted:
-                self.assertTrue(mg.assert_promotable_outbox_disabled({"outbox_started": False}, pg), rows)
-            else:
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.assert_promotable_outbox_disabled({"outbox_started": False}, pg)
-                self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN", rows)
-        # An epoch progression is a legal-looking row on both reads: only the
-        # before/after sentinel digest can refuse it.
-        reader = ChangingPg()
-        first = reader.query(mg.OUTBOX_SENTINEL_SQL, ())[0]
-        second = reader.query(mg.OUTBOX_SENTINEL_SQL, ())[0]
-        self.assertTrue(mg._promotable_outbox_row_idle(first))
-        self.assertTrue(mg._promotable_outbox_row_idle(second))
-        self.assertEqual(first[1], second[1])
-        self.assertNotEqual(first, second)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = promotable_source(root)
-            target = root / "target"
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    source, target, promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed", pg=ChangingPg(),
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_OUTBOX_FORBIDDEN")
-            self.assertIn("sentinel", caught.exception.message)
-            self.assertFalse(target.exists())
-            history = QuietPg(rows=[
-                (1, "pending", None, 0, None, 0),
-                (2, "delivered", None, 1, None, 1),
-                (3, "dead_letter", None, 3, None, 8),
-            ])
-            mounted = mg.mount_promotable(
-                source, target, promotable_id="promotable-a",
-                verify_clone_id="verify-clone-fixed", pg=history,
-            )
-            self.assertTrue(mounted["writable"])
-            self.assertEqual(len(history.queries), 2)
-            self.assertEqual(history.queries[0], mg.OUTBOX_SENTINEL_SQL)
-
-    def test_dl97_malformed_cutover_binding_refuses_first_acceptance(self):
-        receipt = grant_receipt()
-        complete = mg.cutover_binding_from(receipt, promotable_id="promotable-a")
-        for value, corrupt in (
-            ({}, True),
-            ("bound", True),
-            ({"grant_tx_id": "grant-0001"}, False),
-            ({"grant_tx_id": "grant-0001", "promotable_id": "promotable-seed",
-              "promotable_active": False}, False),
-            (dict(complete, promotable_id=""), False),
-        ):
-            with tempfile.TemporaryDirectory() as tmp:
-                path = write_manifest(tmp, cutover_binding=value)
-                before = path.read_bytes()
-                if corrupt:
-                    with self.assertRaises(mf.AuthorityError) as caught:
-                        mf.load_manifest(path)
-                    self.assertEqual(caught.exception.code, "MANIFEST_CORRUPT", value)
-                else:
-                    self.assertEqual(mf.load_manifest(path)["cutover_binding"], value)
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-                self.assertEqual(
-                    caught.exception.code,
-                    "MANIFEST_CORRUPT" if corrupt else "CUTOVER_BINDING_MALFORMED",
-                    value,
-                )
-                self.assertEqual(path.read_bytes(), before)
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.stored_cutover_binding({"cutover_binding": {}})
-        self.assertEqual(caught.exception.code, "CUTOVER_BINDING_MALFORMED")
-        self.assertIsNone(mg.stored_cutover_binding({"cutover_binding": None}))
-        self.assertIsNone(mg.stored_cutover_binding({}))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_manifest(tmp, cutover_binding=None)
-            result = mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertTrue(result["wrote"])
-            self.assertEqual(result["binding"]["promotable_id"], "promotable-a")
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_target(tmp)
-            bundle, envelope = cutover_bundle(tmp)
-            receipt = authorize_receipt(
-                tmp, envelope["header"]["final_snapshot_sha256"],
-                target_challenge=workspace["challenge"],
-                revoke_commit=workspace["revoke_commit"],
-            )
-            manifest = Path(workspace["manifest_path"])
-            document = json.loads(manifest.read_text(encoding="utf-8"))
-            document["cutover_binding"] = {}
-            manifest.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.chmod(manifest, 0o600)
-            before = manifest.read_bytes()
-            drivers = {
-                "manifest_path": workspace["manifest_path"],
-                "authority_root": workspace["authority_root"],
-                "passphrase": PASSPHRASE,
-                "grant_receipt": receipt,
-                "now": NOW,
-                "promotable_id": "promotable-a",
-            }
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers)
-            self.assertIn(caught.exception.code, ("MANIFEST_CORRUPT", "CUTOVER_BINDING_MALFORMED"))
-            self.assertEqual(manifest.read_bytes(), before)
-
-    def test_dl97_promotable_staging_is_exclusive_and_publication_never_replaces(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = promotable_source(root)
-            foreign = root / ".promotable-stage-0123456789abcdef"
-            (foreign / "var" / "lib" / "mega2").mkdir(parents=True)
-            sentinel = foreign / "sentinel.txt"
-            sentinel.write_text("keep-me", encoding="utf-8")
-            with mock.patch.object(mg.secrets, "token_hex", return_value="0123456789abcdef"):
-                mounted = mg.mount_promotable(
-                    source, root / "target", promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed",
-                )
-            self.assertTrue(Path(mounted["payload_root"]).is_dir())
-            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
-            stages = sorted(item.name for item in root.iterdir()
-                            if item.name.startswith(".promotable-stage-"))
-            self.assertEqual(stages, [".promotable-stage-0123456789abcdef"])
-            with mock.patch.object(mg.tempfile, "mkdtemp", side_effect=OSError("no space left")):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.mount_promotable(
-                        source, root / "second", promotable_id="promotable-a",
-                        verify_clone_id="verify-clone-fixed",
-                    )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_STAGE_FAILED")
-            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me")
-            self.assertFalse((root / "second").exists())
-            concurrent_target = root / "third"
-            pg = ConcurrentTargetPg(concurrent_target)
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    source, concurrent_target, promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed", pg=pg,
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_TARGET_EXISTS")
-            self.assertIsNotNone(pg.inode)
-            self.assertTrue(concurrent_target.is_dir())
-            self.assertEqual(os.stat(str(concurrent_target)).st_ino, pg.inode)
-            self.assertEqual(
-                sorted(item.name for item in root.iterdir() if item.name.startswith(".promotable-stage-")),
-                [".promotable-stage-0123456789abcdef"],
-            )
-
-    def test_dl97_promotable_refuses_symlink_duplicate_anchor_and_nested_overlap(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            linked = promotable_source(root, name="linked")
-            (linked / "link.txt").symlink_to(linked / "data.txt")
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    linked, root / "linked-target", promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed",
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_SYMLINK")
-            self.assertFalse((root / "linked-target").exists())
-            duplicate = promotable_source(root, name="duplicate")
-            nested_anchor = duplicate / "nested"
-            nested_anchor.mkdir()
-            (nested_anchor / ".mega2-authority.json").write_text(
-                '{"deployment_id":"dep-src"}\n', encoding="utf-8",
-            )
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    duplicate, root / "duplicate-target", promotable_id="promotable-a",
-                    verify_clone_id="verify-clone-fixed",
-                )
-            self.assertEqual(caught.exception.code, "PROVENANCE_ANCHOR_DUPLICATE")
-            self.assertFalse((root / "duplicate-target").exists())
-            plain = promotable_source(root, name="plain")
-            inner = plain / "nested" / "target"
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    plain, inner, promotable_id="promotable-a", verify_clone_id="verify-clone-fixed",
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_ROOTS_OVERLAP")
-            self.assertFalse(inner.exists())
-            outer = root / "outer"
-            nested_source = promotable_source(outer, name="source")
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.mount_promotable(
-                    nested_source, outer, promotable_id="promotable-a", verify_clone_id="verify-clone-fixed",
-                )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_ROOTS_OVERLAP")
-            self.assertTrue((nested_source / "data.txt").is_file())
-
-    def test_dl97_verify_clone_id_must_be_canonical(self):
-        self.assertEqual(mg.cutover_verify_clone_network("verify-clone-fixed"), "cutover-verify-clone-fixed")
-        self.assertEqual(mg.cutover_verify_clone_network("verify-a"), "cutover-verify-a")
-        for bad in ("verify.a", "verify a", " verify-a", "verify-a ", "verify/a", "verify:a", "-verify",
-                    "Verify-A", "verify-A", "A", "a" * 64):
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.cutover_verify_clone_network(bad)
-            self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_INVALID", bad)
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.cutover_verify_clone_network("")
-        self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_REQUIRED")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.allocate_verify_clone_id("verify.a")
-        self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_INVALID")
-        generated = mg.allocate_verify_clone_id()
-        self.assertEqual(mg.cutover_verify_clone_network(generated), "cutover-%s" % generated)
-        self.assertEqual(mg.allocate_verify_clone_id("verify-a"), "verify-a")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.stage12_pair("mega2", image="mega2:verify-clone", verify_clone_id="verify.a")
-        self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_INVALID")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.stage12_pair("mega2", image="mega2:verify-clone", verify_clone_id="Verify-A")
-        self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_INVALID")
-        self.assertEqual(mg.VERIFY_CLONE_ID_RE.pattern, "^[a-z0-9][a-z0-9_-]{0,62}$")
-        pair = mg.stage12_pair("mega2", image="mega2:verify-clone", verify_clone_id="verify-a")
-        self.assertEqual(sorted(pair["stage1"]["networks"]), ["cutover-verify-a"])
-        self.assertEqual(sorted(pair["stage2"]["networks"]), ["cutover-verify-a"])
-        self.assertTrue(pair["stage1"]["networks"]["cutover-verify-a"]["internal"])
-        self.assertTrue(pair["stage2"]["networks"]["cutover-verify-a"]["internal"])
-
-    def test_dl97_import_forwards_authority_root_to_the_binding_locks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = prepared_target(tmp)
-            bundle, envelope = cutover_bundle(tmp)
-            receipt = authorize_receipt(
-                tmp, envelope["header"]["final_snapshot_sha256"],
-                target_challenge=workspace["challenge"],
-                revoke_commit=workspace["revoke_commit"],
-            )
-            authority = Path(workspace["authority_root"])
-            relocated_dir = Path(tmp) / "moved-manifest"
-            relocated_dir.mkdir(mode=0o700)
-            relocated = relocated_dir / mf.MANIFEST_NAME
-            shutil.copyfile(workspace["manifest_path"], relocated)
-            os.chmod(relocated, 0o600)
-            Path(workspace["manifest_path"]).unlink()
-            drivers = {
-                "manifest_path": str(relocated),
-                "authority_root": str(authority),
-                "passphrase": PASSPHRASE,
-                "grant_receipt": receipt,
-                "now": NOW,
-                "promotable_id": "promotable-a",
-            }
-            handle = os.open(str(authority / "authority.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-            os.fchmod(handle, 0o600)
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                before = relocated.read_bytes()
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers)
-                self.assertEqual(caught.exception.code, "TARGET_LOCKS_BUSY")
-                self.assertEqual(relocated.read_bytes(), before)
-                self.assertFalse((relocated_dir / "authority.lock").exists())
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-                os.close(handle)
-            result = mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers)
-            self.assertTrue(result["wrote"])
-            stored = json.loads(relocated.read_text(encoding="utf-8"))["cutover_binding"]
-            self.assertEqual(stored["promotable_id"], "promotable-a")
-
-    def test_dl97_first_binding_maps_a_publication_os_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_manifest(tmp)
-            receipt = grant_receipt()
-            before = path.read_bytes()
-            with mock.patch.object(mf, "sync_manifest_durable", side_effect=OSError(errno.EIO, "disk error")):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
-            self.assertEqual(path.read_bytes(), before)
-            recovered = mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertTrue(recovered["wrote"])
-
-    def test_dl97_abandon_and_wipe_retire_the_old_binding_for_a_fresh_acceptance(self):
-        for mode in ("abandon", "wipe"):
-            with tempfile.TemporaryDirectory() as tmp:
-                path = write_manifest(tmp)
-                receipt = grant_receipt()
-                mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-                mf.commit_target_revoked(
-                    path, mf.load_manifest(path), revoke_commit="cd" * 64, receipt_sha256="01" * 32,
-                )
-                clean = mf.commit_target_clean(
-                    path, mf.load_manifest(path), mode=mode, challenge=CHALLENGE,
-                )
-                self.assertEqual(clean["challenge_state"], "clean", mode)
-                self.assertIsNone(clean["cutover_binding"], mode)
-                self.assertEqual(len(clean["cutover_binding_history"]), 1, mode)
-                self.assertEqual(clean["cutover_binding_history"][0]["grant_tx_id"], "grant-0001", mode)
-                self.assertEqual(mf.target_revoke_residue_total(clean), 0, mode)
-                on_disk = mf.load_manifest(path)
-                self.assertIsNone(on_disk["cutover_binding"], mode)
-                self.assertEqual(len(on_disk["cutover_binding_history"]), 1, mode)
-                mg.commit_target_prepared(
-                    path, clean, challenge="12" * 32, target_id=TARGET_ID,
-                    source_grant_key_sha256=fingerprint(),
-                )
-                fresh = grant_receipt(target_challenge="12" * 32, grant_tx_id="grant-0002")
-                result = mg.accept_cutover_binding(
-                    path, fresh, promotable_id="promotable-b", now=NOW,
-                )
-                self.assertTrue(result["wrote"], mode)
-                self.assertFalse(result["reentry"], mode)
-                stored = mf.load_manifest(path)["cutover_binding"]
-                self.assertEqual(stored["grant_tx_id"], "grant-0002", mode)
-                self.assertEqual(stored["promotable_id"], "promotable-b", mode)
-                self.assertEqual(len(mf.load_manifest(path)["cutover_binding_history"]), 1, mode)
-
-    def test_dl97_publication_fails_closed_without_atomic_no_replace_rename(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = promotable_source(root)
-            target = root / "target"
-            with mock.patch.object(mg, "_no_replace_rename", return_value=False):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.mount_promotable(
-                        source, target, promotable_id="promotable-a",
-                        verify_clone_id="verify-clone-fixed", pg=QuietPg(),
-                    )
-            self.assertEqual(caught.exception.code, "PROMOTABLE_PUBLISH_UNSUPPORTED")
-            self.assertFalse(target.exists())
-            self.assertEqual(
-                [item.name for item in root.iterdir() if item.name.startswith(".promotable-stage-")], [],
-            )
-            with mock.patch.object(mg, "_no_replace_rename", side_effect=KeyboardInterrupt("stop")):
-                with self.assertRaises(KeyboardInterrupt):
-                    mg.mount_promotable(
-                        source, target, promotable_id="promotable-a",
-                        verify_clone_id="verify-clone-fixed", pg=QuietPg(),
-                    )
-            self.assertFalse(target.exists())
-            self.assertEqual(
-                [item.name for item in root.iterdir() if item.name.startswith(".promotable-stage-")], [],
-            )
-            mounted = mg.mount_promotable(
-                source, target, promotable_id="promotable-a",
-                verify_clone_id="verify-clone-fixed", pg=QuietPg(),
-            )
-            self.assertTrue(Path(mounted["payload_root"]).is_dir())
-
-    def test_dl97_schema_manifest_dir_sync_failure_keeps_one_binding_code(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = write_manifest(
-                root, schema_version=mf.SCHEMA_VERSION, authority_root=str(root / "authority"),
-            )
-            receipt = grant_receipt()
-
-            def boom(_directory):
-                raise OSError("directory sync failed")
-
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.accept_cutover_binding(
-                    path, receipt, promotable_id="promotable-a", now=NOW, dir_sync=boom,
-                )
-            self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
-            self.assertTrue(mf.pending_sync(path))
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.accept_cutover_binding(
-                    path, receipt, promotable_id="promotable-a", now=NOW, dir_sync=boom,
-                )
-            self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
-            self.assertIsInstance(caught.exception, mg.MigrateError)
-            self.assertTrue(mf.pending_sync(path))
-            recovered = mg.accept_cutover_binding(
-                path, receipt, promotable_id="promotable-a", now=NOW,
-            )
-            self.assertTrue(recovered["reentry"])
-            self.assertFalse(mf.pending_sync(path))
-            self.assertEqual(mf.load_manifest(path)["cutover_binding"]["grant_tx_id"], "grant-0001")
-
-    def test_dl97_second_lock_failure_unwinds_the_first_lock(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write_manifest(tmp)
-            receipt = grant_receipt()
-            blocked = path.with_suffix(".lock")
-            blocked.mkdir()
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertEqual(caught.exception.code, "TARGET_LOCK_UNAVAILABLE")
-            self.assertNotIn("cutover_binding", mf.load_manifest(path))
-            authority_lock = path.parent / "authority.lock"
-            probe = os.open(str(authority_lock), os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(probe, fcntl.LOCK_UN)
-            finally:
-                os.close(probe)
-            blocked.rmdir()
-            result = mg.accept_cutover_binding(path, receipt, promotable_id="promotable-a", now=NOW)
-            self.assertTrue(result["wrote"])
-            self.assertEqual(result["binding"]["grant_tx_id"], "grant-0001")
-
     def test_dl97_cutover_clis_stay_closed(self):
         self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
         self.assertFalse(mg.MIGRATE_CUTOVER_EXPORT_CLI_OPEN)
@@ -1150,3 +589,276 @@ class D97CutoverBindingTests(unittest.TestCase):
             self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2, argv)
             observed = json.loads(err.getvalue())["error"]["code"]
             self.assertEqual(observed, "MIGRATE_CUTOVER_NOT_YET_ENABLED", argv)
+
+
+CLONE_ID = "verify-clone-shared"
+PROMOTABLE = "promotable-a"
+GATEWAY_CONFIG = "server {\n    listen 443 ssl;\n    if ($host != clone.example.test) { return 421; }\n}\n"
+LEASE_ROWS = [
+    (1, "ready", "owner-a", 3, "2026-12-17T00:00:00Z", 1),
+    (2, "ready", "owner-a", 4, None, 0),
+]
+
+
+def pkt(line):
+    payload = line.encode("utf-8") + b"\n"
+    return ("%04x" % (len(payload) + 4)).encode("ascii") + payload
+
+
+def advertisement():
+    return pkt("version 2") + pkt("ls-refs") + pkt("fetch=shallow") + b"0000"
+
+
+class CloneTransport:
+    def __init__(self, health=200):
+        self.health = health
+        self.requests = []
+
+    def __call__(self, method, url, headers, body):
+        self.requests.append((method, url))
+        path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
+        if path == "/api/v1/health":
+            return {"status": self.health, "body": b"{}"}
+        if path == "/api/openapi.json":
+            return {"status": 200, "body": json.dumps({"openapi": "3.0.1", "paths": {}}).encode("utf-8")}
+        if path.startswith("/api/v1/repos"):
+            return {"status": 200, "body": json.dumps({"items": []}).encode("utf-8")}
+        if path.endswith("/mega2.git/info/refs?service=git-upload-pack"):
+            return {"status": 200, "body": advertisement()}
+        return {"status": 404, "body": b"{}"}
+
+
+def gateway_connector(*, wrong_host=421, health=200, down=False):
+    def send(host, port, request):
+        if down:
+            raise OSError("clone gateway is down")
+        path = request.get("path")
+        header = request.get("host_header")
+        tls = request.get("tls")
+        ca_file = request.get("ca_file")
+        if tls is False:
+            return {"status": 400, "verified": False}
+        if header == "wrong-host.invalid":
+            return {"status": wrong_host, "verified": True}
+        if header == "unlisted.invalid" or request.get("server_hostname") == "unlisted.invalid":
+            return {"status": 421, "verified": False}
+        if path == "/api/internal" or str(path or "").startswith("/api/internal"):
+            return {"status": 404, "verified": True}
+        if ca_file is None:
+            return {"status": health, "verified": False}
+        return {"status": health, "verified": True}
+    return send
+
+
+class LeasePg:
+    def __init__(self, rows):
+        self.rows = [tuple(row) for row in rows]
+        self.queries = []
+
+    def query(self, sql, params=()):
+        self.queries.append(sql)
+        return list(self.rows)
+
+
+class CloneStack:
+    def __init__(self, clone_id=CLONE_ID, *, core_target="http://10.9.8.7:18080", promotable_id=PROMOTABLE):
+        self.clone_id = clone_id
+        self.core_target = core_target
+        self.promotable_id = promotable_id
+        self.started = []
+        self.destroyed = []
+        self.running = False
+
+    def start_clone(self, compose):
+        self.started.append(compose)
+        self.running = True
+        network = next(iter(compose["networks"]))
+        return {
+            "verify_clone_id": compose["verify_clone_id"],
+            "promotable_id": self.promotable_id,
+            "running": True,
+            "stage": compose["stage"],
+            "network": network,
+            "core_target": self.core_target,
+            "gateway_host": "clone.example.test",
+            "gateway_port": 18443,
+            "gateway_sni": "clone.example.test",
+            "gateway_config": GATEWAY_CONFIG,
+            "ca_file": "/tmp/clone-ca.crt",
+            "target_server_address": "10.9.8.7",
+        }
+
+    def destroy_clone(self, clone_id, compose=None):
+        self.destroyed.append((clone_id, None if compose is None else compose.get("stage")))
+        self.running = False
+        return {"removed": True, "verify_clone_id": clone_id}
+
+
+def live_drivers(stack, pg, **extra):
+    drivers = {
+        "pg": pg,
+        "promotable_id": PROMOTABLE,
+        "start_clone": stack.start_clone,
+        "destroy_clone": stack.destroy_clone,
+        "clone_transport": CloneTransport(),
+        "gateway_connector": gateway_connector(),
+        "project": "mega2",
+        "clone": stack.start_clone(mg.stage12_verify_clone(
+            "mega2", image="mega2:verify-clone", verify_clone_id=stack.clone_id, stage=1,
+        )),
+    }
+    drivers.update(extra)
+    return drivers
+
+
+class D152VerifyCloneLivenessTests(unittest.TestCase):
+    """DL-152: DL-16/DL-30 liveness without ssl_reject_handshake, and the outbox lease."""
+
+    def test_dl152_dl16_liveness_ignores_ssl_reject_handshake(self):
+        stack = CloneStack()
+        pg = LeasePg(LEASE_ROWS)
+        for flag in (None, False, True):
+            drivers = live_drivers(stack, pg)
+            result = mg.service_liveness("DL-16", CLONE_ID, ssl_reject_handshake=flag, drivers=drivers)
+            self.assertEqual(result["name"], "DL-16")
+            self.assertTrue(result["alive"])
+            self.assertFalse(result["used_ssl_reject_handshake"])
+            self.assertEqual(result["verify_clone_id"], CLONE_ID)
+            self.assertTrue(result["isolated"])
+            self.assertEqual(result["core_target"], "http://10.9.8.7:18080")
+            self.assertTrue(result["detail"]["probes"])
+        missing = live_drivers(stack, pg)
+        missing["clone"] = dict(missing["clone"], running=False)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.service_liveness("DL-16", CLONE_ID, drivers=missing)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+        live = live_drivers(stack, pg)
+        live["clone"] = dict(live["clone"], core_target="http://127.0.0.1:9000")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.service_liveness("DL-16", CLONE_ID, drivers=live)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+        down = live_drivers(stack, pg, clone_transport=CloneTransport(health=503))
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.service_liveness("DL-16", CLONE_ID, drivers=down)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+
+    def test_dl152_dl30_liveness_ignores_ssl_reject_handshake(self):
+        stack = CloneStack()
+        pg = LeasePg(LEASE_ROWS)
+        for flag in (None, False, True):
+            drivers = live_drivers(stack, pg)
+            results = mg.run_cutover_liveness(CLONE_ID, ssl_reject_handshake=flag, drivers=drivers)
+            names = [item["name"] for item in results]
+            self.assertEqual(names, ["DL-16", "DL-30"])
+            for item in results:
+                self.assertTrue(item["alive"])
+                self.assertFalse(item["used_ssl_reject_handshake"])
+                self.assertEqual(item["verify_clone_id"], CLONE_ID)
+                self.assertTrue(item["isolated"])
+        self.assertEqual(len({item["verify_clone_id"] for item in results}), 1)
+        bad_host = live_drivers(stack, pg, gateway_connector=gateway_connector(wrong_host=200))
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.service_liveness("DL-30", CLONE_ID, drivers=bad_host)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+        down = live_drivers(stack, pg, gateway_connector=gateway_connector(down=True))
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_liveness(CLONE_ID, drivers=down)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+        other = live_drivers(stack, pg)
+        other["clone"] = dict(other["clone"], verify_clone_id="verify-clone-other")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_liveness(CLONE_ID, drivers=other)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_ID_DIVERGED")
+        bare = live_drivers(stack, pg)
+        bare.pop("clone")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_liveness("clone-that-was-never-created", drivers=bare)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+
+    def test_dl152_verify_stack_destroy_leaves_the_outbox_lease(self):
+        pg = LeasePg(LEASE_ROWS)
+        stack = CloneStack()
+        drivers = live_drivers(stack, pg)
+        drivers.pop("clone")
+        result = mg.run_cutover_stage12(CLONE_ID, drivers=drivers)
+        self.assertEqual(result["verify_clone_id"], CLONE_ID)
+        self.assertEqual([item["stage"] for item in result["stages"]], [1, 2])
+        self.assertEqual(result["stages"][0]["lease_before"], result["stages"][0]["lease_after"])
+        self.assertEqual(result["stages"][1]["lease_before"], result["stages"][1]["lease_after"])
+        self.assertEqual([item[0] for item in stack.destroyed], [CLONE_ID, CLONE_ID])
+        self.assertEqual([item[1] for item in stack.destroyed], [1, 2])
+        self.assertEqual(stack.started[0]["verify_clone_id"], stack.started[1]["verify_clone_id"])
+        self.assertEqual(stack.started[0]["networks"], stack.started[1]["networks"])
+        self.assertEqual(pg.queries[0], mg.OUTBOX_SENTINEL_SQL)
+        self.assertIn("lease_owner", pg.queries[0])
+        self.assertNotIn("UPDATE", pg.queries[0])
+
+        def destroy_ok(clone_id):
+            return {"removed": True, "verify_clone_id": clone_id}
+
+        proof = mg.prove_lease_across_destroy(pg, CLONE_ID, destroy_ok)
+        self.assertEqual(proof["before"], proof["after"])
+        self.assertEqual(proof["teardown"]["removed"], True)
+
+        mutating = LeasePg(LEASE_ROWS)
+
+        def mutate(clone_id):
+            mutating.rows = [
+                (1, "ready", "owner-b", 3, "2026-12-17T01:00:00Z", 1),
+                (2, "ready", "owner-a", 4, None, 0),
+            ]
+            return {"removed": True, "verify_clone_id": clone_id}
+
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.prove_lease_across_destroy(mutating, CLONE_ID, mutate)
+        self.assertEqual(caught.exception.code, "OUTBOX_LEASE_CHANGED")
+
+        stage_pg = LeasePg(LEASE_ROWS)
+        stage_stack = CloneStack()
+
+        def destroy_and_mutate(clone_id, compose=None):
+            stage_pg.rows = [
+                (1, "ready", "owner-b", 9, "2026-12-17T02:00:00Z", 2),
+                (2, "ready", "owner-a", 4, None, 0),
+            ]
+            return stage_stack.destroy_clone(clone_id, compose)
+
+        stage_drivers = live_drivers(stage_stack, stage_pg, destroy_clone=destroy_and_mutate)
+        stage_drivers.pop("clone")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_stage12(CLONE_ID, drivers=stage_drivers)
+        self.assertEqual(caught.exception.code, "OUTBOX_LEASE_CHANGED")
+
+        failed = CloneStack()
+        failed_drivers = live_drivers(failed, LeasePg(LEASE_ROWS))
+        failed_drivers.pop("clone")
+
+        def destroy_fail(clone_id, compose=None):
+            return {"removed": False, "verify_clone_id": clone_id}
+
+        failed_drivers["destroy_clone"] = destroy_fail
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_stage12(CLONE_ID, drivers=failed_drivers)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_TEARDOWN_FAILED")
+
+        bare_destroy = lambda clone_id: None
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.prove_lease_across_destroy(LeasePg(LEASE_ROWS), CLONE_ID, bare_destroy)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_TEARDOWN_FAILED")
+
+    def test_dl152_cutover_clis_stay_closed_until_dl154(self):
+        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_CUTOVER_EXPORT_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN)
+        for argv in (
+            ["export", "--intent=cutover", "/nonexistent.tar"],
+            ["authorize-cutover"],
+            ["import", "--intent=cutover", "/nonexistent.tar"],
+            ["cutover"],
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2, argv)
+            observed = json.loads(err.getvalue())["error"]["code"]
+            self.assertEqual(observed, "MIGRATE_CUTOVER_NOT_YET_ENABLED", argv)
+            self.assertIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+

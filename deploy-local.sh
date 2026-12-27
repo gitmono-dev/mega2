@@ -63375,10 +63375,116 @@ def _promotable_outbox_row_idle(row):
         return False
     return True
 
+
+
+def _readonly_module():
+    try:
+        from . import test_readonly as readonly
+    except ImportError:
+        import test_readonly as readonly
+    return readonly
+
+
+def _tls_gateway_module():
+    try:
+        from . import tls_gateway as tg
+    except ImportError:
+        import tls_gateway as tg
+    return tg
+
+
+def assert_clone_gateway_config(config_text):
+    """Static check of the clone's rendered nginx config, not an app.py substring."""
+    text = str(config_text or "")
+    if "listen" not in text or "ssl" not in text:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "the clone gateway config does not listen with TLS")
+    if "return 421" not in text:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "the clone gateway config does not reject a bad Host with 421")
+    return {"tls_listen": True, "host_reject": 421}
+
+
+def _require_started_clone(verify_clone_id, drivers):
+    drivers = drivers or {}
+    clone = drivers.get("clone")
+    wanted = str(verify_clone_id or "")
+    if not wanted:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "liveness needs a verify_clone_id")
+    if not isinstance(clone, dict) or not clone.get("running"):
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "liveness needs the started clone %s" % wanted)
+    if str(clone.get("verify_clone_id") or "") != wanted:
+        raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "the started clone is not %s" % wanted)
+    target = str(clone.get("core_target") or "").rstrip("/")
+    if not target:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "the started clone has no core target")
+    if target.endswith(":9000") or target == "http://127.0.0.1:9000":
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "liveness refuses the live core target")
+    return clone
+
+
+def _require_teardown_evidence(evidence, verify_clone_id):
+    if not isinstance(evidence, dict):
+        raise MigrateError("VERIFY_CLONE_TEARDOWN_FAILED", "verify-stack teardown returned no evidence")
+    if evidence.get("removed") is not True:
+        raise MigrateError("VERIFY_CLONE_TEARDOWN_FAILED", "verify-stack teardown did not remove the clone")
+    if str(evidence.get("verify_clone_id") or "") != str(verify_clone_id):
+        raise MigrateError("VERIFY_CLONE_TEARDOWN_FAILED", "teardown evidence is not bound to the verified clone")
+    return evidence
+
+
+def run_cutover_stage12(verify_clone_id, *, drivers=None, project="mega2", image="mega2:verify-clone"):
+    """Stage 1 then Stage 2 on one clone: start, probe, tear down, and compare the promotable lease."""
+    drivers = dict(drivers or {})
+    clone_id = str(verify_clone_id or "")
+    pg = drivers.get("pg")
+    start = drivers.get("start_clone")
+    destroy = drivers.get("destroy_clone")
+    promotable_id = str(drivers.get("promotable_id") or "")
+    if not clone_id or pg is None or start is None or destroy is None or not promotable_id:
+        raise MigrateError(
+            "VERIFY_CLONE_LIVENESS",
+            "stage 1/2 needs verify_clone_id, promotable_id, pg, start_clone and destroy_clone",
+        )
+    pair = stage12_pair(project, image=image, verify_clone_id=clone_id)
+    stages = []
+    for stage_number, compose in ((1, pair["stage1"]), (2, pair["stage2"])):
+        if str(compose.get("verify_clone_id") or "") != clone_id:
+            raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "stage compose left verify_clone_id %s" % clone_id)
+        before = outbox_lease_snapshot(pg)
+        started = start(compose)
+        if not isinstance(started, dict) or not started.get("running"):
+            raise MigrateError("VERIFY_CLONE_LIVENESS", "stage %s did not start clone %s" % (stage_number, clone_id))
+        if str(started.get("verify_clone_id") or "") != clone_id:
+            raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "started clone is not %s" % clone_id)
+        if str(started.get("promotable_id") or "") != promotable_id:
+            raise MigrateError("VERIFY_CLONE_LIVENESS", "started clone is not bound to promotable %s" % promotable_id)
+        stage_drivers = dict(drivers)
+        stage_drivers["clone"] = started
+        liveness = run_cutover_liveness(
+            clone_id, ssl_reject_handshake=drivers.get("ssl_reject_handshake"), drivers=stage_drivers,
+        )
+        evidence = destroy(clone_id, compose)
+        _require_teardown_evidence(evidence, clone_id)
+        after = outbox_lease_snapshot(pg)
+        assert_outbox_lease_unchanged(before, after)
+        stages.append({
+            "stage": stage_number,
+            "verify_clone_id": clone_id,
+            "liveness": liveness,
+            "lease_before": before,
+            "lease_after": after,
+            "teardown": evidence,
+        })
+    return {
+        "verify_clone_id": clone_id,
+        "promotable_id": promotable_id,
+        "stages": stages,
+        "network": cutover_verify_clone_network(clone_id),
+    }
+
 if __name__ == "__main__":
     sys.exit(main())
 DL930bac7734ba6f6c
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "7fd2a25d6f2965683b18a4ac03c3cf42be457d35d3ae3c1c8de671c2b671f1f2"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "02e3649acc7072073420f0d17b14aa1cebeb8ac113b493a330c27aa5181efed5"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
