@@ -802,7 +802,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             self.assertEqual(no_driver.exception.code, "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED")
             self.assertFalse(target.exists())
 
-    def test_dl149_app_front_door_keeps_cutover_closed(self):
+    def test_dl149_app_front_door_registers_migration_gates(self):
         from deploy_local.py import app
         for argv, code in (
             (["migrate", "cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
@@ -813,9 +813,11 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             gate, refusal = app._parse_lifecycle(argv)
             self.assertEqual(gate, code)
             self.assertIsNone(refusal)
-        gate, refusal = app._parse_lifecycle(["migrate", "unfreeze", "--revoke-receipt"])
-        self.assertIsNone(gate)
-        self.assertIsNone(refusal)
+        route = ["migrate", "unfreeze", "--revoke-receipt"]
+        code = "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"
+        self.assertEqual(app._parse_lifecycle(route), (code, None))
+        self.assertIsNone(app.evaluate_gate(route))
+        self.assertEqual(app.evaluate_gate(route, stage=5), code)
         self.assertIn(94, app.DELIVERED_CLOSURES)
 
     def test_dl149_path_escape_and_duplicate_anchor_are_refused(self):

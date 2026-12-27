@@ -4915,17 +4915,12 @@ def _migrate_lifecycle_handler(args, err, stdout=None):
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import migrator
-    if args[1] in ("import", "unfreeze"):
-        options = {}
-        _, refusal = _parse_lifecycle(args, migrate_options=options)
-        if refusal:
-            return _write_error(err, *refusal)
-        if args[1] == "unfreeze":
-            command = migrator.revoke_unfreeze_command if "revoke_receipt" in options else migrator.unfreeze_command
-        else:
-            command = migrator.drill_import_command if options["intent"] == "drill" else migrator.cutover_import_command
-        return int(command(options, out=stdout, err=err) or 0)
-    return int(migrator.migrate_cli(args[1:], out=(sys.stdout if stdout is None else stdout), err=err) or 0)
+    # Let the migrator validate required operands before selecting its handler.
+    out = sys.stdout if stdout is None else stdout
+    try:
+        return int(migrator.migrate_cli(args[1:], out=out, err=err) or 0)
+    except migrator.MigrateError as exc:
+        return _write_error(err, exc.code, exc.message)
 
 
 def _migrate_drill_export_handler(args, err, stdout=None, environment=None):
@@ -5329,14 +5324,14 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         resolved_state,
                         dry_run=True,
                         environ=environment,
-DLa85786a016e9f830
-  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                         saved_path=saved_path,
                     )
                     locked_project = resolved_state["values"]["deployment.project_name"]
                     deploy_dir = resolved_state["values"].get("deployment.deploy_dir")
 
                     def _recheck_regenerate(_info):
+DLa85786a016e9f830
+  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                         secrets_mgr.regenerate_from_state(
                             resolved_state,
                             dry_run=True,
@@ -5495,7 +5490,7 @@ DLa85786a016e9f830
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL503dafadd41fd8d5
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "193150a6a75a0a9a95d75de2e4c1a6837c237ba0bb817836c264c21dc32544c8"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "dabb0c2305ec5c9f49de097d18d4dd8a0b64f90a61abdbf9ac11b868d7ad3688"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -13424,7 +13419,8 @@ def assert_restore_member_names_unique(names, *, code, detail):
         key = restore_member_collision_key(name)
         if key in seen:
             raise BackupError(code, detail % (name, seen[key]))
-        seen[key] = name
+        # Keep only one string for names already in canonical form.
+        seen[name if key == name else key] = name
     return seen
 
 
@@ -13444,7 +13440,9 @@ class _DeclaredMembers:
             raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index is already frozen")
         self._names.append(name)
         self._sizes.append(size)
-        self._modes.append(mode)
+        # Consecutive files usually have the same mode. Share the immutable
+        # integer without narrowing the range accepted by the index parser.
+        self._modes.append(self._modes[-1] if self._modes and self._modes[-1] == mode else mode)
         self._digests.extend(digest)
 
     def freeze(self):
@@ -13458,44 +13456,33 @@ class _DeclaredMembers:
             if previous is not None and name == previous:
                 raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats member %s" % name)
             previous = name
-        assert_restore_member_names_unique(self._names, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
-        dest_of = [0] * count
-        for dest, src in enumerate(order):
-            dest_of[src] = dest
-        del order
-        visited = bytearray(count)
+        # order[dest] is the original source slot. Pull each cycle into
+        # place and mark it complete in order itself, avoiding an inverse
+        # permutation and a second set of Python integers.
         for start in range(count):
-            if visited[start]:
+            if order[start] == start:
                 continue
-            current = start
             saved_name = self._names[start]
             saved_size = self._sizes[start]
             saved_mode = self._modes[start]
-            saved_digest = bytes(self._digests[start * 32:start * 32 + 32])
-            while True:
-                visited[current] = 1
-                dest = dest_of[current]
-                if dest == start:
-                    self._names[dest] = saved_name
-                    self._sizes[dest] = saved_size
-                    self._modes[dest] = saved_mode
-                    self._digests[dest * 32:dest * 32 + 32] = saved_digest
-                    break
-                next_name = self._names[dest]
-                next_size = self._sizes[dest]
-                next_mode = self._modes[dest]
-                next_digest = bytes(self._digests[dest * 32:dest * 32 + 32])
-                self._names[dest] = saved_name
-                self._sizes[dest] = saved_size
-                self._modes[dest] = saved_mode
-                self._digests[dest * 32:dest * 32 + 32] = saved_digest
-                saved_name = next_name
-                saved_size = next_size
-                saved_mode = next_mode
-                saved_digest = next_digest
-                current = dest
-        del dest_of
-        del visited
+            saved_digest = self._digests[start * 32:start * 32 + 32]
+            dest = start
+            while order[dest] != start:
+                src = order[dest]
+                self._names[dest] = self._names[src]
+                self._sizes[dest] = self._sizes[src]
+                self._modes[dest] = self._modes[src]
+                self._digests[dest * 32:dest * 32 + 32] = self._digests[src * 32:src * 32 + 32]
+                order[dest] = dest
+                dest = src
+            self._names[dest] = saved_name
+            self._sizes[dest] = saved_size
+            self._modes[dest] = saved_mode
+            self._digests[dest * 32:dest * 32 + 32] = saved_digest
+            order[dest] = dest
+        del order
+        # Do not overlap the collision map with the sort workspace.
+        assert_restore_member_names_unique(self._names, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
         self._verified = bytearray(count)
         self._frozen = True
 
@@ -13540,7 +13527,9 @@ class _MemberRecords:
 
     def __init__(self, declared=None, order=None):
         self._declared = declared if declared is not None else _DeclaredMembers()
-        self._order = list(order or ())
+        from array import array
+        # The bounded manifest cannot contain 2**32 entries.
+        self._order = array("I", order or ())
 
     def append_slot(self, slot):
         self._order.append(slot)
@@ -13828,7 +13817,7 @@ class _StreamingIndexParser:
                         self.pos += 1
                         continue
                     name, size, mode, digest_bytes = self._read_member_entry(final)
-                    self.declared.add(sys.intern(name), size, mode, digest_bytes)
+                    self.declared.add(name, size, mode, digest_bytes)
                     continue
                 raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: parser state")
         except _NeedMore:
@@ -14058,11 +14047,11 @@ class _StreamingIndexParser:
                     self.skip_in_string = False
                 continue
             if byte == 0x22:
+DLbb609e3bc13df1aa
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb11619902a823446'
                 self.skip_in_string = True
             elif byte == self.skip_opener:
                 self.skip_depth += 1
-DLbb609e3bc13df1aa
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb11619902a823446'
             elif byte == self.skip_closer:
                 self.skip_depth -= 1
                 if self.skip_depth == 0:
@@ -14415,7 +14404,7 @@ def _iter_tar_members(plain, chunk):
             raise BackupError("ARCHIVE_MEMBER_UNSAFE", "unsafe member path %r" % name)
         if kind not in (b"0", b"\0", b""):
             raise BackupError("ARCHIVE_MEMBER_TYPE", "unexpected member type for %s" % name)
-        yield {"name": sys.intern(name), "mode": header["mode"], "size": size, "mtime": mtime, "reader": plain}
+        yield {"name": name, "mode": header["mode"], "size": size, "mtime": mtime, "reader": plain}
         # The caller must drain the payload before the next header is read.
         # Drain happens in verify_archive; leftover bytes are a caller bug.
         pad = (512 - (size % 512)) % 512
@@ -14481,9 +14470,8 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
     anchor = _load_archive_anchor(path)
     peak = 0
     index = None
-    records = _MemberRecords()
-    declared_by_name = _DeclaredMembers()
-    declared_by_name.freeze()
+    records = None
+    declared_by_name = None
     identity_evidence = {}
     identity = None
     vault_marker = None
@@ -14552,6 +14540,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
                         raise BackupError("ARCHIVE_INDEX_TAMPERED", "manifest.json does not match the sidecar index digest")
                     index_cost = index_guard.finish("manifest.json")
                     index, declared_by_name = index_parser.finish()
+                    records = _MemberRecords(declared_by_name)
                     del index_parser
                     del index_guard
                     peak = max(peak, index_cost)
@@ -14622,7 +14611,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
         "sha256": archive_sha,
         "index_sha256": anchor["index_sha256"],
         "member_count": len(records),
-        "members": _MemberRecords(declared_by_name, records._order),
+        "members": records,
         "index": index,
         "bundle_kind": index.get("bundle_kind"),
         "peak_buffer": peak,
@@ -14806,13 +14795,13 @@ def verify_command(options, out=None, err=None):
         "bundle_kind": record["bundle_kind"],
     }
     payload.update(verdict)
+DLb11619902a823446
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL237eeac180cc412f'
     print(json.dumps(payload, sort_keys=True), file=out)
     return 0
 
 
 _DOCKER_ABSENCE_MARKERS = (
-DLb11619902a823446
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL237eeac180cc412f'
     "no such container",
     "no such volume",
     "no such object",
@@ -15623,11 +15612,11 @@ class TrialSqlCatalog:
     """
 
     def __init__(self, database_url):
+DL237eeac180cc412f
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL99590cc1290e52fb'
         self.database_url = str(database_url)
 
     def query(self, sql, params=(), database=None):
-DL237eeac180cc412f
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL99590cc1290e52fb'
         kind = _oracle_sql_kind(sql)
         if kind is None:
             raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "unknown SQL Catalog Oracle query")
@@ -16337,13 +16326,13 @@ def _decode_volume_bytes(raw, name):
 def persist_trial_rebind(docker, *, container, document):
     payload = json.dumps(document, sort_keys=True, separators=(",", ":"))
     _trial_volume_write_text(docker, container, "rebind-writeback.json", payload)
+DL99590cc1290e52fb
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL2eff90a8301a1160'
     return payload
 
 
 def read_trial_rebind(docker, *, container, expected_databases=None):
     try:
-DL99590cc1290e52fb
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL2eff90a8301a1160'
         raw = _trial_volume_read(docker, container, "rebind-writeback.json")
     except BackupError:
         raise BackupError("IDENTITY_WRITEBACK_MISSING", "restarted trial stack did not return the writeback")
@@ -16986,9 +16975,9 @@ def _recover_after_failure(docker, authority_root, fence_state, tx_id, pg, archi
         notes["archive_removed"] = aborted["archive_removed"]
         notes["restored"] = aborted["order"]
     elif Path(archive_path).exists():
-        notes["archive_removed"] = delete_partial_archive(archive_path)
 DL2eff90a8301a1160
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc54cf786d9554bc3'
+        notes["archive_removed"] = delete_partial_archive(archive_path)
     if rollback_compose_path(authority_root, tx_id).is_file():
         notes["recovery"] = recover_backup_failure(docker, authority_root, fence_state, tx_id)
         notes["restarted"] = restart_was_running(docker, fence_state)
@@ -17806,9 +17795,9 @@ def assert_unrelated_database_isolated(pg, name):
         except Exception as exc:
             raise BackupError(
                 "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
-                "unrelated database %s refused a read-only connection: %s" % (name, exc),
 DLc54cf786d9554bc3
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL637c99237a72892b'
+                "unrelated database %s refused a read-only connection: %s" % (name, exc),
             )
         if client is None or client is False:
             raise BackupError(
@@ -18647,12 +18636,12 @@ def _rollback_lock_for(docker, project, tx_id):
     target = getattr(docker, "daemon_id", None) or getattr(docker, "base_url", None) or "default"
     key = (str(target), str(project), str(tx_id))
     with _ROLLBACK_LOCKS_GUARD:
+DL637c99237a72892b
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL95a697442a5184cf'
         return _ROLLBACK_LOCKS.setdefault(key, threading.Lock())
 
 
 def _inspect_image_id(docker, ref):
-DL637c99237a72892b
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL95a697442a5184cf'
     """Only an explicit not-found permits recovery to recreate a tag."""
     rc, out, err = docker.run(["image", "inspect", ref])
     if rc:
@@ -19390,12 +19379,12 @@ def clone_service_environment(env=None):
 
 
 def _clone_data_root(work_root, token):
+DL95a697442a5184cf
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb650d8ab6f13fb4d'
     return Path(work_root) / ("verify-clone-data-%s" % token)
 
 
 def render_clone_compose(images, *, project="mega2", token="clone", data_root=None):
-DL95a697442a5184cf
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb650d8ab6f13fb4d'
     """Render a complete disposable clone, not just a container with two env flags."""
     if not images:
         raise BackupError("CLONE_IMAGES_MISSING", "no fixed images recorded for the verify clone")
@@ -20153,12 +20142,12 @@ def verify_archive_identity(document, source_observed):
 
 
 def frozen_help_probe(runner, image):
+DLb650d8ab6f13fb4d
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
     """Frozen offline DEP-DL-07 probe against the pinned image."""
     if not _fixed_image_id(image):
         raise BackupError(
             "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
-DLb650d8ab6f13fb4d
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
             "the DEP-DL-07 probe requires an immutable sha256 image id",
         )
     argv = [
@@ -20966,10 +20955,10 @@ def _require_verified_cutover(authority_root, fence_state, tx_id, clone_evidence
     stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
     for field in ("services", "compose_services", "absent_services", "external_pg_lock_state", "restart_retry_limits"):
         if fence_state.get(field) != stored.get(field):
-            raise BackupError("CUTOVER_FENCE_REQUIRED", "caller fence %s differs from durable evidence" % field)
-    services = sorted(set(_cutover_service_map(stored).values()))
 DLc07e71f3500f26e7
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe112091cb46206ac'
+            raise BackupError("CUTOVER_FENCE_REQUIRED", "caller fence %s differs from durable evidence" % field)
+    services = sorted(set(_cutover_service_map(stored).values()))
     if not isinstance(clone_evidence, dict) or clone_evidence.get("ready") is not True:
         raise BackupError("VERIFY_CLONE_REQUIRED", "cutover commit requires a green verify-clone result")
     if clone_evidence.get("tx_id") != tx_id:
@@ -21688,13 +21677,13 @@ def _cleanup_owned_promotable(authority_root, tx_id):
 
 
 def _find_production_compose(authority_root, compose_file=None):
+DLe112091cb46206ac
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL8da233ca32083a69'
     if compose_file:
         path = Path(compose_file)
         if path.is_file():
             return path
     for name in ("deploy-local.compose.yml", "docker-compose.yml", "compose.yml"):
-DLe112091cb46206ac
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL8da233ca32083a69'
         path = Path(authority_root) / name
         if path.is_file() and not path.is_symlink():
             return path
@@ -22486,12 +22475,12 @@ def _promotable_has_residue(root):
 def quarantine_failed_promotable(authority_root, tx_id):
     """Move a failed staging tree aside so the next attempt starts clean."""
     root = promotable_root(authority_root)
+DL8da233ca32083a69
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe5b26e859a313d6e'
     if not root.exists() and not root.is_symlink():
         return None
     if root.is_symlink():
         raise BackupError("UNSAFE_PATH", "promotable must not be a symlink")
-DL8da233ca32083a69
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe5b26e859a313d6e'
     dest = Path(authority_root) / ("%s%s" % (STAGING_FAILED_PREFIX, tx_id))
     if dest.exists() or dest.is_symlink():
         dest = Path(authority_root) / ("%s%s-%s" % (STAGING_FAILED_PREFIX, tx_id, os.urandom(4).hex()))
@@ -23014,7 +23003,7 @@ def stage_promotable(
 if __name__ == "__main__":
     sys.exit(main())
 DLe5b26e859a313d6e
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "7743067f4a369b4f462dc6f9c8d4043cec17eab451460ec0afb5129c737eb0df"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "7e8a8f486d8a9073efb2bd5a131ba0805e6fe0de260dfdb202a8c8e56bf27960"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -93782,6 +93771,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93935,13 +93925,25 @@ def generate_ssh_material():
     return public, openssh_sha256_fingerprint(public)
 
 
+@contextmanager
+def _gpg_environment():
+    """Keep agent sockets short even when the caller has a long TMPDIR."""
+    with tempfile.TemporaryDirectory(prefix="dltest-gpg-", dir="/tmp") as home:
+        os.chmod(home, 0o700)
+        env = dict(os.environ, GNUPGHOME=home, TMPDIR=home)
+        try:
+            yield env
+        finally:
+            # Stop only this isolated agent before deleting its socket and keys.
+            subprocess.run(
+                ["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+            )
+
+
 def generate_gpg_material():
     """Create a fresh OpenPGP public key and discard the private half."""
-    home = tempfile.mkdtemp(prefix="dltest-gpg-")
-    os.chmod(home, 0o700)
-    env = dict(os.environ)
-    env["GNUPGHOME"] = home
-    try:
+    with _gpg_environment() as env:
         subprocess.run(
             ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
              "--quick-gen-key", "dltest <dltest@example.test>", "ed25519", "sign", "1d"],
@@ -93960,8 +93962,6 @@ def generate_gpg_material():
             ["gpg", "--batch", "--armor", "--export", fingerprint],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
         )
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
     if not fingerprint or "BEGIN PGP PUBLIC KEY BLOCK" not in exported.stdout:
         raise ModeGateError("GPG_KEY_INVALID", "generated GPG public key is incomplete")
     return exported.stdout, fingerprint, fingerprint[-16:]
@@ -93985,12 +93985,8 @@ def run_gpg_material():
 
 def gpg_ids_from_armored(armored):
     """Fingerprint and key id of an armored public key. The secret half is not kept."""
-    home = tempfile.mkdtemp(prefix="dltest-gpg-id-")
-    os.chmod(home, 0o700)
-    env = dict(os.environ)
-    env["GNUPGHOME"] = home
-    key_path = os.path.join(home, "pub.asc")
-    try:
+    with _gpg_environment() as env:
+        key_path = os.path.join(env["GNUPGHOME"], "pub.asc")
         Path(key_path).write_text(str(armored), encoding="utf-8")
         subprocess.run(
             ["gpg", "--batch", "--import", key_path],
@@ -94000,8 +93996,6 @@ def gpg_ids_from_armored(armored):
             ["gpg", "--batch", "--with-colons", "--fingerprint"],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
         )
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
     fingerprint = ""
     for line in listed.stdout.splitlines():
         if line.startswith("fpr:"):
@@ -94627,6 +94621,8 @@ def _case_shape_matrix(plan, transport):
     features = plan.get("features") or {}
     if not features.get("ssh") and not matrix.get("ssh_key"):
         raise AssertionError("disabled SSH case must carry a skip reason")
+DLf0e07cf012c2ab5b
+  cat >> "$root/deploy_local/py/test_reversible.py" <<'DL81e1ef86a0604cb2'
     if not features.get("gpg") and not matrix.get("gpg_key"):
         raise AssertionError("disabled GPG case must carry a skip reason")
     return {"applicable": sorted(k for k, v in matrix.items() if not v), "matrix": matrix}
@@ -94634,8 +94630,6 @@ def _case_shape_matrix(plan, transport):
 
 def _case_webhook(plan, transport):
     log, writer = _writer(plan, transport)
-DLf0e07cf012c2ab5b
-  cat >> "$root/deploy_local/py/test_reversible.py" <<'DL81e1ef86a0604cb2'
     payload = webhook_payload("https://hooks.example.test/dltest")
     if "name" in payload:
         raise AssertionError("webhook payload must not carry a name field")
@@ -95330,12 +95324,12 @@ def _prove_after_delete(plan, transport, resource, target, before):
     if fetch is None:
         return _manual("missing-listing")
     try:
+DL81e1ef86a0604cb2
+  cat >> "$root/deploy_local/py/test_reversible.py" <<'DL22e5d1f201ad4eb5'
         report = verify_absent_in_listing(fetch, match=listing_match(resource, target))
     except (AssertionError, ModeGateError, ValueError) as exc:
         return _manual("listing-failed:" + str(exc))
     if before.get("state") != "PRESENT" and report["state"] == VERIFIED_ABSENT:
-DL81e1ef86a0604cb2
-  cat >> "$root/deploy_local/py/test_reversible.py" <<'DL22e5d1f201ad4eb5'
         return _manual(before.get("reason") or "pre-delete-visibility-missing")
     return report
 
@@ -95876,7 +95870,7 @@ def _cleanup_delete_path(entry):
         return contract.delete_path, {"key_id": key_id}
     raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
 DL22e5d1f201ad4eb5
-  dl_verify_sha256 "$root/deploy_local/py/test_reversible.py" "125f822dff71e410b7d724f29eaaea7e5419e6ea376ec04af57a13d2696446ba"
+  dl_verify_sha256 "$root/deploy_local/py/test_reversible.py" "4316d84ddc0ddf370cb2a8996058a6181739b8cb08f9d79857f65ede499a062a"
   rm -f "$root/deploy_local/py/test_runner.py"
   if [[ -e "$root/deploy_local/py/test_runner.py" || -L "$root/deploy_local/py/test_runner.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_runner.py" <<'DL2e513af1b33de395'
@@ -117530,7 +117524,8 @@ fi
 # Sourceable stand-alone; bundled into deploy-local.sh by build.py.
 # sh_40 is sourced before sh_10_wizard.sh. The wizard later redefines
 # docker_compose, apply_stack and tui_run, so the write guard is installed
-# from a DEBUG trap once those functions exist.
+# from a DEBUG trap once those functions exist. apply_stack must stay the last
+# of the three: redefining a wrapped function afterwards drops its guard.
 
 dl_manifest() {
   local script
@@ -117645,7 +117640,7 @@ dl15_authority_override_path() {
 dl15_run_guarded() {
   local op="$1"
   shift
-  local project root deploy script scratch ready fifo pid rc hold_rc waited
+  local project root deploy script scratch ready fifo pid rc hold_rc waited release_pid
   project="${PROJECT:-}"
   if [[ -z "$project" ]]; then
     "$@"
@@ -117674,7 +117669,7 @@ dl15_run_guarded() {
     --release-fifo "$fifo" &
   pid=$!
   waited=0
-  while [[ ! -f "$ready" && "$waited" -lt 300 ]]; do
+  while [[ ! -s "$ready" && "$waited" -lt 300 ]]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
@@ -117687,16 +117682,22 @@ dl15_run_guarded() {
     else
       printf '%s\n' "AUTHORITY_CONFLICT: write-authority session did not start" >&2
     fi
-    printf 'release\n' >"$fifo" 2>/dev/null || true
+    # The helper may never open the fifo, so a write here could block forever.
+    # A lock left by a killed helper is reclaimed once its owner pid is gone.
+    kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -rf "$scratch"
     return 2
   fi
   rc=0
   "$@" || rc=$?
-  printf 'release\n' >"$fifo" || true
+  # Release from a child: if the helper died, opening the fifo would block.
+  { printf 'release\n' >"$fifo"; } 2>/dev/null &
+  release_pid=$!
   hold_rc=0
   wait "$pid" || hold_rc=$?
+  kill "$release_pid" 2>/dev/null || true
+  wait "$release_pid" 2>/dev/null || true
   rm -rf "$scratch"
   if [[ "$rc" -ne 0 ]]; then
     return "$rc"
@@ -120582,6 +120583,23 @@ print_details() {
     cells+=("$(ui_text "访问范围" "Access")" "$(ui_text "仅此设备" "this device only")")
   fi
   tui_panel info "$(ui_text "配置明细" "Configuration details")" "${cells[@]}"
+}
+
+# Redacting task runner; replaces the sh_00_base.sh version. Keep it above
+# apply_stack: sh_40_ops.sh wraps tui_run with the write guard as soon as
+# apply_stack exists, and a later definition would drop that guard.
+tui_run() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
 }
 
 docker_compose() {
@@ -123694,7 +123712,8 @@ finally:
     fi
   fi
   dl_assert_engine_pin
-  if ! dl28_run_stderr_to_log remove_our_gateway; then
+  # Keep the current gateway serving until publication commits on non-wipe installs.
+  if [[ "$VOLUME_ACTION" == wipe ]] && ! dl28_run_stderr_to_log remove_our_gateway; then
     dl07_restore_publication || true
     dl_assert_engine_pin
     die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
@@ -124235,7 +124254,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   DL86_TX_TLS_DIGESTS=""
   DL86_TX_GW_DIR=""
   if [[ "$VOLUME_ACTION" != wipe ]]; then
-    remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+    if ! dl28_run_stderr_to_log remove_our_gateway; then
+      dl_assert_engine_pin
+      die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+    fi
   fi
   COMPOSE_FILE="$OVERRIDE_FILE"
   DL26_VERIFIED_COMPOSE_FILE=""
@@ -132273,20 +132295,6 @@ dl28_run_all_to_log() {
   dl28_refresh_secret_cache
   local -a ps
   "$@" 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
-  return "${ps[0]:-1}"
-}
-
-tui_run() {
-  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
-    "$@" </dev/null >/dev/null 2>&1
-    return $?
-  fi
-  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
-    make_py_runtime
-  fi
-  dl28_refresh_secret_cache
-  local -a ps
-  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
   return "${ps[0]:-1}"
 }
 

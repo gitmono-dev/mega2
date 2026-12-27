@@ -742,7 +742,11 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.assertEqual(payload["challenge_state"], "clean")
         self.assertNotIn("migrate show-grant-pubkey", mg.DEFAULT_DISPATCH)
         self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, True)
-        self.assertEqual(app._parse_lifecycle(["migrate", "unfreeze", "--revoke-receipt", str(receipt_path)]), (None, None))
+        route = ["migrate", "unfreeze", "--revoke-receipt", str(receipt_path)]
+        code = "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"
+        self.assertEqual(app._parse_lifecycle(route), (code, None))
+        self.assertIsNone(app.evaluate_gate(route))
+        self.assertEqual(app.evaluate_gate(route, unlocked=()), code)
 
     def test_dl94_bundled_entry_requires_receipt_and_completes_with_fakes(self):
         script = _ROOT / "deploy-local.sh"

@@ -1923,6 +1923,23 @@ print_details() {
   tui_panel info "$(ui_text "配置明细" "Configuration details")" "${cells[@]}"
 }
 
+# Redacting task runner; replaces the sh_00_base.sh version. Keep it above
+# apply_stack: sh_40_ops.sh wraps tui_run with the write guard as soon as
+# apply_stack exists, and a later definition would drop that guard.
+tui_run() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
+}
+
 docker_compose() {
   local -a cmd
   local compose_input="${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}"
@@ -5033,7 +5050,8 @@ finally:
     fi
   fi
   dl_assert_engine_pin
-  if ! dl28_run_stderr_to_log remove_our_gateway; then
+  # Keep the current gateway serving until publication commits on non-wipe installs.
+  if [[ "$VOLUME_ACTION" == wipe ]] && ! dl28_run_stderr_to_log remove_our_gateway; then
     dl07_restore_publication || true
     dl_assert_engine_pin
     die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
@@ -5574,7 +5592,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   DL86_TX_TLS_DIGESTS=""
   DL86_TX_GW_DIR=""
   if [[ "$VOLUME_ACTION" != wipe ]]; then
-    remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+    if ! dl28_run_stderr_to_log remove_our_gateway; then
+      dl_assert_engine_pin
+      die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+    fi
   fi
   COMPOSE_FILE="$OVERRIDE_FILE"
   DL26_VERIFIED_COMPOSE_FILE=""
@@ -13612,20 +13633,6 @@ dl28_run_all_to_log() {
   dl28_refresh_secret_cache
   local -a ps
   "$@" 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
-  return "${ps[0]:-1}"
-}
-
-tui_run() {
-  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
-    "$@" </dev/null >/dev/null 2>&1
-    return $?
-  fi
-  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
-    make_py_runtime
-  fi
-  dl28_refresh_secret_cache
-  local -a ps
-  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
   return "${ps[0]:-1}"
 }
 

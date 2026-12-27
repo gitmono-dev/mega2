@@ -326,6 +326,22 @@ class ArchiveVerificationTests(unittest.TestCase):
             self.assertTrue(record["memory_limited"])
             self.assertLess(record["peak_buffer"], br.STREAM_MEMORY_LIMIT)
 
+            # Sorting these names requires a three-slot cycle. The result
+            # must retain tar order and each file's own header and digest.
+            unordered = Path(tmp) / "unordered.tar.gz"
+            specs = [
+                {"name": "payload/c", "data": b"ccc", "mode": 0o600},
+                {"name": "payload/a", "data": b"a", "mode": 0o400},
+                {"name": "payload/b", "data": b"bb", "mode": 0o600},
+            ]
+            br.write_archive(unordered, specs)
+            rows = br.verify_archive(unordered)["members"]
+            self.assertEqual(rows[:], [
+                {"name": item["name"], "size": len(item["data"]), "mode": item["mode"],
+                 "sha256": hashlib.sha256(item["data"]).hexdigest()}
+                for item in specs
+            ])
+
     def test_dl46_verify_refuses_a_single_tampered_byte(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "backup.tar.gz"

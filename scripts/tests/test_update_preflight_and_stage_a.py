@@ -14,14 +14,20 @@ from deploy_local.py import updater
 
 
 def _isolated_update(argv):
+    # HOME, the preview parent (TMPDIR) and the deployment directory are
+    # sibling private directories: the installer refuses a preview parent that
+    # sits inside the real deployment directory (INSECURE_PREVIEW).
     with tempfile.TemporaryDirectory() as raw:
-        home = Path(raw)
-        os.chmod(home, 0o700)
+        sandbox = Path(raw).resolve()
+        os.chmod(sandbox, 0o700)
+        home, tmp, deploy = sandbox / "home", sandbox / "tmp", sandbox / "deploy"
+        for path in (home, tmp, deploy):
+            path.mkdir(mode=0o700)
         env = os.environ.copy()
         env.update({
             "HOME": str(home),
-            "TMPDIR": str(home),
-            "MEGA2_DEPLOY_DIR": str(home),
+            "TMPDIR": str(tmp),
+            "MEGA2_DEPLOY_DIR": str(deploy),
             "MEGA2_PROJECT": "mega2",
         })
         for key in (
@@ -68,6 +74,31 @@ def ready_world(self, root, **manifest_overrides):
     )
     docker.calls.clear()  # Measure only calls made after fixture setup.
     return path, spec, docker, pg
+
+
+def assert_no_update_state(test, path, root):
+    """No update field or value was written; the fixture's own root path is exempt.
+
+    `authority_root` is the temporary root, so it may contain `update` when
+    TMPDIR does; it is checked for equality instead of by substring.
+    """
+    document = json.loads(path.read_text(encoding="utf-8"))
+    test.assertEqual(document.get("authority_root"), str(Path(root)))
+
+    def walk(node, where):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                test.assertNotIn("update", str(key).lower(), where + "/" + str(key))
+                if where == "" and key == "authority_root":
+                    continue
+                walk(value, where + "/" + str(key))
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                walk(item, "{0}[{1}]".format(where, index))
+        elif isinstance(node, str):
+            test.assertNotIn("update", node.lower(), where)
+
+    walk(document, "")
 
 
 def mutating_calls(docker):
@@ -195,7 +226,7 @@ class Dl21Tests(unittest.TestCase):
                 updater.precheck_foundations(spec, root, docker, pg)
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
             self.assertEqual(path.read_bytes(), before)
-            self.assertNotIn("update", path.read_text(encoding="utf-8"))
+            assert_no_update_state(self, path, root)
             member_queries = [(sql, params) for sql, params in pg.queries if "pg_auth_members" in sql]
             self.assertTrue(member_queries)
             self.assertTrue(any("AS parent" in sql for sql, _params in member_queries))

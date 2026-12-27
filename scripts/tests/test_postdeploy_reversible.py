@@ -657,8 +657,12 @@ class ReversibleWriteTests(unittest.TestCase):
         stderr = io.StringIO()
         rc = app.cli_main(["test", "--mode=reversible-write", "--dry-run", "--json"],
                           stdout=stdout, stderr=stderr, environ={})
-        self.assertEqual(rc, 2)
-        self.assertIn("UNKNOWN_ARGUMENT", stderr.getvalue())
+        self.assertEqual(rc, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        preview = json.loads(stdout.getvalue())
+        self.assertEqual(preview["mode"], "reversible-write")
+        self.assertTrue(preview["dryRun"])
+        self.assertIn("reversible.gpg_key", {row["case"] for row in preview["cases"]})
         dry = io.StringIO()
         self.assertEqual(runner.main(["--mode=reversible-write", "--dry-run", "--json"],
                                      stdin=io.StringIO(json.dumps({"mode": "megaui", "auth": {"token": "x"}})),

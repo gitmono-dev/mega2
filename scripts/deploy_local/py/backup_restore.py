@@ -7903,7 +7903,8 @@ def assert_restore_member_names_unique(names, *, code, detail):
         key = restore_member_collision_key(name)
         if key in seen:
             raise BackupError(code, detail % (name, seen[key]))
-        seen[key] = name
+        # Keep only one string for names already in canonical form.
+        seen[name if key == name else key] = name
     return seen
 
 
@@ -7923,7 +7924,9 @@ class _DeclaredMembers:
             raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index is already frozen")
         self._names.append(name)
         self._sizes.append(size)
-        self._modes.append(mode)
+        # Consecutive files usually have the same mode. Share the immutable
+        # integer without narrowing the range accepted by the index parser.
+        self._modes.append(self._modes[-1] if self._modes and self._modes[-1] == mode else mode)
         self._digests.extend(digest)
 
     def freeze(self):
@@ -7937,44 +7940,33 @@ class _DeclaredMembers:
             if previous is not None and name == previous:
                 raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats member %s" % name)
             previous = name
-        assert_restore_member_names_unique(self._names, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
-        dest_of = [0] * count
-        for dest, src in enumerate(order):
-            dest_of[src] = dest
-        del order
-        visited = bytearray(count)
+        # order[dest] is the original source slot. Pull each cycle into
+        # place and mark it complete in order itself, avoiding an inverse
+        # permutation and a second set of Python integers.
         for start in range(count):
-            if visited[start]:
+            if order[start] == start:
                 continue
-            current = start
             saved_name = self._names[start]
             saved_size = self._sizes[start]
             saved_mode = self._modes[start]
-            saved_digest = bytes(self._digests[start * 32:start * 32 + 32])
-            while True:
-                visited[current] = 1
-                dest = dest_of[current]
-                if dest == start:
-                    self._names[dest] = saved_name
-                    self._sizes[dest] = saved_size
-                    self._modes[dest] = saved_mode
-                    self._digests[dest * 32:dest * 32 + 32] = saved_digest
-                    break
-                next_name = self._names[dest]
-                next_size = self._sizes[dest]
-                next_mode = self._modes[dest]
-                next_digest = bytes(self._digests[dest * 32:dest * 32 + 32])
-                self._names[dest] = saved_name
-                self._sizes[dest] = saved_size
-                self._modes[dest] = saved_mode
-                self._digests[dest * 32:dest * 32 + 32] = saved_digest
-                saved_name = next_name
-                saved_size = next_size
-                saved_mode = next_mode
-                saved_digest = next_digest
-                current = dest
-        del dest_of
-        del visited
+            saved_digest = self._digests[start * 32:start * 32 + 32]
+            dest = start
+            while order[dest] != start:
+                src = order[dest]
+                self._names[dest] = self._names[src]
+                self._sizes[dest] = self._sizes[src]
+                self._modes[dest] = self._modes[src]
+                self._digests[dest * 32:dest * 32 + 32] = self._digests[src * 32:src * 32 + 32]
+                order[dest] = dest
+                dest = src
+            self._names[dest] = saved_name
+            self._sizes[dest] = saved_size
+            self._modes[dest] = saved_mode
+            self._digests[dest * 32:dest * 32 + 32] = saved_digest
+            order[dest] = dest
+        del order
+        # Do not overlap the collision map with the sort workspace.
+        assert_restore_member_names_unique(self._names, code="ARCHIVE_MEMBER_UNSAFE", detail="%s collides with %s")
         self._verified = bytearray(count)
         self._frozen = True
 
@@ -8019,7 +8011,9 @@ class _MemberRecords:
 
     def __init__(self, declared=None, order=None):
         self._declared = declared if declared is not None else _DeclaredMembers()
-        self._order = list(order or ())
+        from array import array
+        # The bounded manifest cannot contain 2**32 entries.
+        self._order = array("I", order or ())
 
     def append_slot(self, slot):
         self._order.append(slot)
@@ -8307,7 +8301,7 @@ class _StreamingIndexParser:
                         self.pos += 1
                         continue
                     name, size, mode, digest_bytes = self._read_member_entry(final)
-                    self.declared.add(sys.intern(name), size, mode, digest_bytes)
+                    self.declared.add(name, size, mode, digest_bytes)
                     continue
                 raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: parser state")
         except _NeedMore:
@@ -8892,7 +8886,7 @@ def _iter_tar_members(plain, chunk):
             raise BackupError("ARCHIVE_MEMBER_UNSAFE", "unsafe member path %r" % name)
         if kind not in (b"0", b"\0", b""):
             raise BackupError("ARCHIVE_MEMBER_TYPE", "unexpected member type for %s" % name)
-        yield {"name": sys.intern(name), "mode": header["mode"], "size": size, "mtime": mtime, "reader": plain}
+        yield {"name": name, "mode": header["mode"], "size": size, "mtime": mtime, "reader": plain}
         # The caller must drain the payload before the next header is read.
         # Drain happens in verify_archive; leftover bytes are a caller bug.
         pad = (512 - (size % 512)) % 512
@@ -8958,9 +8952,8 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
     anchor = _load_archive_anchor(path)
     peak = 0
     index = None
-    records = _MemberRecords()
-    declared_by_name = _DeclaredMembers()
-    declared_by_name.freeze()
+    records = None
+    declared_by_name = None
     identity_evidence = {}
     identity = None
     vault_marker = None
@@ -9029,6 +9022,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
                         raise BackupError("ARCHIVE_INDEX_TAMPERED", "manifest.json does not match the sidecar index digest")
                     index_cost = index_guard.finish("manifest.json")
                     index, declared_by_name = index_parser.finish()
+                    records = _MemberRecords(declared_by_name)
                     del index_parser
                     del index_guard
                     peak = max(peak, index_cost)
@@ -9099,7 +9093,7 @@ def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
         "sha256": archive_sha,
         "index_sha256": anchor["index_sha256"],
         "member_count": len(records),
-        "members": _MemberRecords(declared_by_name, records._order),
+        "members": records,
         "index": index,
         "bundle_kind": index.get("bundle_kind"),
         "peak_buffer": peak,

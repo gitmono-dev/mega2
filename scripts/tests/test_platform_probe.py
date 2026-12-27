@@ -592,7 +592,7 @@ check_host
 
     def test_dl09_wizard_mid_apply_drift_aborts_before_rm_wipe_and_up(self):
         """Runtime drift mid-apply_stack aborts before rm -f, down -v, and up -d."""
-        for phase in ("gateway_rm", "wipe", "up"):
+        for phase in ("gateway_rm", "gateway_rm_keep", "wipe", "up"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 bin_dir = root / "bin"
@@ -632,7 +632,7 @@ elif "compose" in args and "--help" in args:
 elif "ps" in args:
     joined = " ".join(args)
     if "ai.gitmega.deploy-local.gateway=1" in joined:
-        if phase == "gateway_rm":
+        if phase in ("gateway_rm", "gateway_rm_keep"):
             daemon_path.write_text("daemon-B", encoding="utf-8")
             print("gw-ctr-1")
         elif phase == "wipe":
@@ -647,7 +647,7 @@ else:
                 (bin_dir / "docker").chmod(0o755)
                 (bin_dir / "lsof").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (bin_dir / "lsof").chmod(0o755)
-                vol_action = "wipe" if phase == "wipe" else "keep"
+                vol_action = "wipe" if phase in ("wipe", "gateway_rm") else "keep"
                 sh_script = (
                     self._wizard_harness(tmp_work, state_dir, gw_dir, "Linux")
                     + f"""
@@ -717,6 +717,9 @@ apply_stack
                 if phase == "gateway_rm":
                     self.assertIn("ai.gitmega.deploy-local.gateway=1", recorded)
                     self.assertFalse((gw_dir / "deploy-local.compose.yml").exists())
+                elif phase == "gateway_rm_keep":
+                    self.assertIn("ai.gitmega.deploy-local.gateway=1", recorded)
+                    self.assertTrue((gw_dir / "deploy-local.compose.yml").exists())
                 elif phase == "wipe":
                     self.assertIn("ai.gitmega.deploy-local.gateway=1", recorded)
                     self.assertFalse((gw_dir / "deploy-local.compose.yml").exists())

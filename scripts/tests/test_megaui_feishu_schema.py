@@ -3691,8 +3691,21 @@ class MegauiFeishuTests(unittest.TestCase):
                     '}; '
                 )
                 if hook_point == "before_commit_staged":
-                    gw_hook = f'remove_our_gateway() {{ {rotate_cmd}; return 0; }}; '
-                    strip_hook = ""
+                    if volume_action == "wipe":
+                        gw_hook = f'remove_our_gateway() {{ {rotate_cmd}; return 0; }}; '
+                        strip_hook = ""
+                    else:
+                        gw_hook = 'remove_our_gateway() { return 0; }; '
+                        strip_hook = (
+                            'eval "orig_$(declare -f dl_credentials)"; '
+                            'dl_credentials() { '
+                            '  if [[ "${1:-}" == commit-staged && ! -f "$TEST_ROOT/rotated_once" ]]; then '
+                            '    : >"$TEST_ROOT/rotated_once"; '
+                            f'    {rotate_cmd}; '
+                            '  fi; '
+                            '  orig_dl_credentials "$@"; '
+                            '}; '
+                        )
                 else:
                     gw_hook = 'remove_our_gateway() { return 0; }; '
                     strip_hook = (

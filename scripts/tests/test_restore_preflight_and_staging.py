@@ -323,7 +323,10 @@ def clean_archive(path, *, authority=None, payload=None):
 class RestoreAdmissionTests(unittest.TestCase):
     def test_dl20_write_authority_blocks_fenced_manifest_state(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = write_manifest(tmp, challenge_state="cutover-frozen")
+            # A non-clean manifest carries the full authority envelope: the
+            # compact form without `active_grant` is accepted only for clean
+            # records, so the frozen fixture states its null grant explicitly.
+            manifest = write_manifest(tmp, challenge_state="cutover-frozen", active_grant=None)
             pg = FakePg(answers=pg_answers())
             archive = clean_archive(Path(tmp) / "restore.tar.gz")
             before = archive.read_bytes()

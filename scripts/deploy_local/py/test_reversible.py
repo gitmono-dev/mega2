@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -173,13 +174,25 @@ def generate_ssh_material():
     return public, openssh_sha256_fingerprint(public)
 
 
+@contextmanager
+def _gpg_environment():
+    """Keep agent sockets short even when the caller has a long TMPDIR."""
+    with tempfile.TemporaryDirectory(prefix="dltest-gpg-", dir="/tmp") as home:
+        os.chmod(home, 0o700)
+        env = dict(os.environ, GNUPGHOME=home, TMPDIR=home)
+        try:
+            yield env
+        finally:
+            # Stop only this isolated agent before deleting its socket and keys.
+            subprocess.run(
+                ["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+            )
+
+
 def generate_gpg_material():
     """Create a fresh OpenPGP public key and discard the private half."""
-    home = tempfile.mkdtemp(prefix="dltest-gpg-")
-    os.chmod(home, 0o700)
-    env = dict(os.environ)
-    env["GNUPGHOME"] = home
-    try:
+    with _gpg_environment() as env:
         subprocess.run(
             ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
              "--quick-gen-key", "dltest <dltest@example.test>", "ed25519", "sign", "1d"],
@@ -198,8 +211,6 @@ def generate_gpg_material():
             ["gpg", "--batch", "--armor", "--export", fingerprint],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
         )
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
     if not fingerprint or "BEGIN PGP PUBLIC KEY BLOCK" not in exported.stdout:
         raise ModeGateError("GPG_KEY_INVALID", "generated GPG public key is incomplete")
     return exported.stdout, fingerprint, fingerprint[-16:]
@@ -223,12 +234,8 @@ def run_gpg_material():
 
 def gpg_ids_from_armored(armored):
     """Fingerprint and key id of an armored public key. The secret half is not kept."""
-    home = tempfile.mkdtemp(prefix="dltest-gpg-id-")
-    os.chmod(home, 0o700)
-    env = dict(os.environ)
-    env["GNUPGHOME"] = home
-    key_path = os.path.join(home, "pub.asc")
-    try:
+    with _gpg_environment() as env:
+        key_path = os.path.join(env["GNUPGHOME"], "pub.asc")
         Path(key_path).write_text(str(armored), encoding="utf-8")
         subprocess.run(
             ["gpg", "--batch", "--import", key_path],
@@ -238,8 +245,6 @@ def gpg_ids_from_armored(armored):
             ["gpg", "--batch", "--with-colons", "--fingerprint"],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True,
         )
-    finally:
-        shutil.rmtree(home, ignore_errors=True)
     fingerprint = ""
     for line in listed.stdout.splitlines():
         if line.startswith("fpr:"):

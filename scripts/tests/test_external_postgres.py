@@ -284,6 +284,47 @@ def write_psql_stub(path, log=None, fail_web=None, web_created_flag=None, web_db
     return path
 
 
+def write_authority_docker_stub(path):
+    """Share DL-15 Docker state across public CLI invocations within one fixture."""
+    body = r"""
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, SCRIPTS)
+from tests.test_manifest_and_status import FakeDocker
+
+root = Path(__file__).resolve().parents[1]
+args = sys.argv[1:]
+with (root / 'docker.log').open('a', encoding='utf-8') as log:
+    print(*args, file=log)
+
+if args[:2] == ['compose', '-p']:
+    if 'up' in args and (root / 'fail-up').exists():
+        print('up failed', file=sys.stderr)
+        sys.exit(1)
+    if '--format' in args and '--quiet' not in args:
+        model = Path(args[args.index('-f') + 1])
+        sys.stdout.write(model.read_text(encoding='utf-8'))
+    sys.exit(0)
+
+state = root / 'docker-state.json'
+docker = FakeDocker()
+fields = ('counter', 'images', 'containers', 'volumes')
+if state.exists():
+    saved = json.loads(state.read_text(encoding='utf-8'))
+    for field in fields:
+        setattr(docker, field, saved[field])
+rc, out, err = docker.run(*args)
+state.write_text(json.dumps({key: getattr(docker, key) for key in fields}), encoding='utf-8')
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.exit(rc)
+"""
+    path.write_text(f'#!{sys.executable} -B\nSCRIPTS = {str(STAGE / "scripts")!r}\n' + body, encoding='utf-8')
+    path.chmod(0o755)
+
+
 class External(unittest.TestCase):
     def test_dl27_schema_secret_nonpersistent_and_required_admin_enforced(self):
         for key in config():
@@ -2036,26 +2077,14 @@ class External(unittest.TestCase):
             }
             (tmp / 'base.json').write_text(json.dumps(base_model), encoding='utf-8')
             write_psql_stub(bindir / 'psql', log=psql_log, fail_file=fail_psql, log_style='pair')
-            (bindir / 'docker').write_text(
-                '#!/bin/sh\n'
-                f'printf "%s\\n" "$*" >> "{docker_log}"\n'
-                'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
-                'if [ "$1" = "compose" ] && [ "$2" = "-p" ]; then\n'
-                '  for arg in "$@"; do\n'
-                '    if [ "$arg" = "--format" ]; then cat "' + str(tmp / 'base.json') + '"; exit 0; fi\n'
-                '  done\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 0\n',
-                encoding='utf-8',
-            )
-            (bindir / 'docker').chmod(0o755)
+            write_authority_docker_stub(bindir / 'docker')
 
             app_f = write_secret(tmp / 'app.dsn', url('app', 'a'))
             adm_f = write_secret(tmp / 'adm.dsn', url('control', 'postgres'))
             deploy_dir = tmp / 'deploy'
             env = {
-                'PATH': f'{bindir}:/bin:/usr/bin',
+                'PATH': f'{bindir}:/bin:/usr/bin:/usr/sbin',
+                'MEGA2_LOCAL_AUTHORITY_DIR': str(tmp / 'local-authority'),
                 'HOME': str(tmp),
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(deploy_dir),
@@ -2126,7 +2155,7 @@ class External(unittest.TestCase):
             lock_mtime_before = (sec_root / 'install.lock').stat().st_mtime_ns
             wiz_script = (
                 f'set -euo pipefail\n'
-                f'export PATH="{bindir}:/bin:/usr/bin" HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{deploy_dir}"\n'
+                f'export PATH="{bindir}:/bin:/usr/bin:/usr/sbin" HOME="{tmp}" TMPDIR="{tmp}" MEGA2_DEPLOY_LANG="en" MEGA2_DEPLOY_DIR="{deploy_dir}"\n'
                 f'{WIZARD_BOOTSTRAP}\n'
                 f'TMP_DIR="{tmp}"; TUI_LOG="{tmp}/tui.log"\n'
                 f'DEPLOY_DIR="{deploy_dir}"; STATE_DIR="{deploy_dir}"; AUTHORITY_ROOT="{sec_root}"; GATEWAY_DIR="{sec_root}"\n'
@@ -2135,7 +2164,7 @@ class External(unittest.TestCase):
                 'die() { echo "$1" >&2; exit 2; }\n'
                 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'
             )
-            wiz_proc = subprocess.run(['bash', '-c', wiz_script], capture_output=True, text=True, check=False)
+            wiz_proc = subprocess.run(['bash', '-c', wiz_script], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(wiz_proc.returncode, 2)
             self.assertIn('DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED', wiz_proc.stderr)
             self.assertNotIn('UNEXPECTED_DL06', wiz_proc.stderr)
@@ -2311,22 +2340,7 @@ class External(unittest.TestCase):
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
             write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
-            (bindir / 'docker').write_text(
-                '#!/bin/sh\n'
-                'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
-                'if [ "$1" = "compose" ] && [ "$2" = "-p" ]; then\n'
-                '  prev=""; farg=""\n'
-                '  for arg in "$@"; do\n'
-                '    if [ "$prev" = "-f" ]; then farg="$arg"; fi\n'
-                '    if [ "$arg" = "--format" ]; then cat "$farg"; exit 0; fi\n'
-                '    prev="$arg"\n'
-                '  done\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 0\n',
-                encoding='utf-8',
-            )
-            (bindir / 'docker').chmod(0o755)
+            write_authority_docker_stub(bindir / 'docker')
 
             cfg = config()
             sec_args = []
@@ -2335,7 +2349,8 @@ class External(unittest.TestCase):
                 sf = write_secret(tmp / f'{short}.dsn', val)
                 sec_args.extend(['--secret-file', f'{key}={sf}'])
             env = {
-                'PATH': f'{bindir}:/bin:/usr/bin',
+                'PATH': f'{bindir}:/bin:/usr/bin:/usr/sbin',
+                'MEGA2_LOCAL_AUTHORITY_DIR': str(tmp / 'local-authority'),
                 'HOME': str(tmp),
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(tmp / 'deploy'),
@@ -4919,26 +4934,9 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'docker').write_text(
-                '#!/bin/sh\n'
-                'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
-                'if [ "$1" = "compose" ] && [ "$2" = "-p" ]; then\n'
-                '  prev=""; farg=""\n'
-                '  for arg in "$@"; do\n'
-                '    if [ "$prev" = "-f" ]; then farg="$arg"; fi\n'
-                '    if [ "$arg" = "--quiet" ]; then exit 0; fi\n'
-                '    if [ "$arg" = "--format" ]; then cat "$farg"; exit 0; fi\n'
-                f'    if [ "$arg" = "up" ] && [ -f "{up_fail_flag}" ]; then echo "up failed" >&2; exit 1; fi\n'
-                '    prev="$arg"\n'
-                '  done\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 0\n',
-                encoding='utf-8',
-            )
-            (bindir / 'docker').chmod(0o755)
+            write_authority_docker_stub(bindir / 'docker')
             # Symlink essential utilities for empty_bin (sh/python3) without exposing host psql.
-            sys_path = '/bin:/usr/bin'
+            sys_path = '/bin:/usr/bin:/usr/sbin'
             cfg = config()
             app_f = write_secret(tmp / 'app.dsn', cfg['database.external_mega2_url'])
             adm_f = write_secret(tmp / 'adm.dsn', cfg['database.external_admin_url'])
@@ -5107,6 +5105,7 @@ class External(unittest.TestCase):
             up_fail_flag.write_text('1', encoding='utf-8')
             up_dep = tmp / 'upfail-dep'
             up_env = {'PATH': f'{bindir}:{sys_path}', 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(up_dep)}
+            up_env['MEGA2_LOCAL_AUTHORITY_DIR'] = str(tmp / 'local-authority')
             up_proc = subprocess.run(
                 [
                     str(SCRIPT), '--non-interactive', '--mode', 'storage-only',

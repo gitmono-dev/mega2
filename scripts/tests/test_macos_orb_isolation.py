@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import concurrent.futures
 import hashlib
 import http.server
+import itertools
 import json
 import os
 from pathlib import Path
@@ -187,7 +189,32 @@ sys.exit(0)
     return calls_log
 
 
+# These fixtures replay apply_stack against a recording Docker CLI: there is no
+# daemon to hold write authority and no Mega2 server for the read-only matrix.
+# Replace both at their process boundary and check the arguments the hook passes.
+# test_postdeploy_hook.py and test_authority_guards_and_repair.py own the real behaviour.
+_POST_DEPLOY_MARK = ".post-deploy-called"
+_APPLY_BOUNDARY = (
+    'dl15_run_guarded() { shift; "$@"; }; '
+    'dl_test() { [[ "$#" == 5 && "$1" == --post-deploy && "$2" == --state-dir '
+    '&& "$3" == "$AUTHORITY_ROOT" && "$4" == --events '
+    '&& "$5" == "$AUTHORITY_ROOT/.post-deploy-events.ndjson" '
+    '&& -f "$AUTHORITY_ROOT/scope-labels.yml" ]] || return 1; '
+    f'printf "run\\n" >>"$AUTHORITY_ROOT/{_POST_DEPLOY_MARK}"; }}; '
+)
+_CASE_WORKERS = min(8, os.cpu_count() or 1)
+
+
 class MacosOrbIsolationTests(unittest.TestCase):
+    def _run_cases(self, cases):
+        """Run independent cases concurrently and report every failing one by name."""
+        self.assertTrue(cases)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_CASE_WORKERS) as pool:
+            futures = [(name, args, pool.submit(func, *args)) for name, func, args in cases]
+        for name, args, future in futures:
+            with self.subTest(case=name, args=args):
+                future.result()
+
     def test_dl43_default_project_and_adopted_legacy_default_preserve_mega2_rustfs(self):
         # Root macOS templates keep expected upstream container & OrbStack endpoint contracts.
         sto_tpl_txt = (STAGE / "macos-orbstack-storage-only-compose.yml").read_text(encoding="utf-8")
@@ -302,7 +329,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                         'PORT_MEGA2="$7"; PORT_WEB="$7"; PORT_COLLAB="$7"; ADMIN_LIST=mega2; FEISHU_ENABLED=0; TEST_ACCOUNT_ENABLED=false; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(leg_dep),
@@ -318,6 +345,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(proc_leg.returncode, 0, proc_leg.stderr)
+                self.assertEqual((leg_auth_dir / _POST_DEPLOY_MARK).read_text(encoding="utf-8"), "run\n")
                 leg_lbl = (leg_auth_dir / "scope-labels.yml").read_text(encoding="utf-8")
                 self.assertIn('container_name: "mega2-rustfs"', leg_lbl)
                 self.assertIn('"com.mega2.project": "mega2-megaui-macos"', leg_lbl)
@@ -914,7 +942,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(bad_dep),
@@ -965,7 +993,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                         'FEISHU_ENABLED=0; TEST_ACCOUNT_ENABLED=false; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(good_dep),
@@ -984,6 +1012,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
             self.assertEqual(proc_good.returncode, 0, proc_good.stderr)
+            self.assertEqual((good_auth / _POST_DEPLOY_MARK).read_text(encoding="utf-8"), "run\n")
             lbl_txt = (good_auth / "scope-labels.yml").read_text(encoding="utf-8")
             self.assertIn('container_name: "team-a-rustfs"', lbl_txt)
             self.assertIn("http://team-a-rustfs.orb.local:9000/mega2", lbl_txt)
@@ -1008,10 +1037,24 @@ class MacosOrbIsolationTests(unittest.TestCase):
             )
             sto_cfg = _macos_storage_fixture()
             mui_cfg = _macos_megaui_fixture()
-            fake_bin = root / "fake-bin"
-            fake_bin.mkdir()
+            stub_root = root / "fake-bin"
+            stub_root.mkdir()
+            stub_ids = itertools.count(1)
             tmp_work = root / "tmpwork"
             tmp_work.mkdir(mode=0o700)
+
+            # Each case uses its own state directory and is independent of the others,
+            # so the cases below run in a bounded pool instead of one long chain.
+            cases: list[tuple[str, Callable[..., None], tuple]] = []
+
+            def case(*rows):
+                def register(func):
+                    for row in rows or ((),):
+                        args = row if isinstance(row, tuple) else (row,)
+                        cases.append((func.__name__, func, args))
+                    return func
+
+                return register
 
             def make_docker(
                 base_cfg: dict,
@@ -1028,6 +1071,9 @@ class MacosOrbIsolationTests(unittest.TestCase):
                 state_silent_fail: bool = False,
                 state_fail_proj: str = "",
             ) -> Path:
+                # A private stub per call: its config, log and counters are never shared.
+                fake_bin = stub_root / str(next(stub_ids))
+                fake_bin.mkdir()
                 c_log = _write_recording_docker(fake_bin, base_cfg)
                 occ_list: list[tuple[str, str, str, str]] = []
                 for item in occupants or []:
@@ -1037,15 +1083,6 @@ class MacosOrbIsolationTests(unittest.TestCase):
                         occ_list.append((item[0], item[1], item[2], "False"))
                 if live_owner:
                     occ_list.append((live_cname, live_owner, "rustfs", "False"))
-                for ctr_name in (
-                    "ps-fail-counter.txt",
-                    "ps-filter-fail-counter.txt",
-                    "state-ps-counter.txt",
-                    "state-vol-ls-counter.txt",
-                ):
-                    ctr_p = fake_bin / ctr_name
-                    if ctr_p.exists():
-                        ctr_p.unlink()
                 ps_ctr_file = fake_bin / "ps-fail-counter.txt"
                 ps_flt_ctr_file = fake_bin / "ps-filter-fail-counter.txt"
                 st_ps_ctr_file = fake_bin / "state-ps-counter.txt"
@@ -1206,7 +1243,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 state_silent_fail: bool = False,
                 state_fail_proj: str = "",
             ):
-                make_docker(
+                fake_bin = make_docker(
                     base_cfg,
                     live_owner=live_owner,
                     live_cname=live_cname,
@@ -1220,7 +1257,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     state_vol_ls_unfiltered_fail=state_vol_ls_unfiltered_fail,
                     state_silent_fail=state_silent_fail,
                     state_fail_proj=state_fail_proj,
-                )
+                ).parent
                 extra_env = {}
                 if explicit_proj:
                     extra_env["DL_PROJECT"] = explicit_proj
@@ -1253,90 +1290,102 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 return proc
 
             # Sequence 1 (Codex R2 P1-1): Storage first -> Add MegaUI -> Repeat MegaUI
-            dep1 = root / "seq-sto-first"
-            r1 = run_seq(dep1, sto_yml, sto_cfg)
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertIn("PROJECT=mega2\n", r1.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", r1.stdout)
 
-            r2 = run_seq(dep1, mui_yml, mui_cfg)
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", r2.stdout)
-            self.assertIn("SOURCE=mode-isolated\n", r2.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", r2.stdout)
+            @case()
+            def storage_then_megaui():
+                dep1 = root / "seq-sto-first"
+                r1 = run_seq(dep1, sto_yml, sto_cfg)
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertIn("PROJECT=mega2\n", r1.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", r1.stdout)
 
-            r3 = run_seq(dep1, mui_yml, mui_cfg)
-            self.assertEqual(r3.returncode, 0, r3.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", r3.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", r3.stdout)
+                r2 = run_seq(dep1, mui_yml, mui_cfg)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", r2.stdout)
+                self.assertIn("SOURCE=mode-isolated\n", r2.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", r2.stdout)
+
+                r3 = run_seq(dep1, mui_yml, mui_cfg)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", r3.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", r3.stdout)
 
             # Sequence 2 (Codex R2 P1-1): MegaUI first -> Add Storage -> Repeat Storage
-            dep2 = root / "seq-mui-first"
-            m1 = run_seq(dep2, mui_yml, mui_cfg)
-            self.assertEqual(m1.returncode, 0, m1.stderr)
-            self.assertIn("PROJECT=mega2\n", m1.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", m1.stdout)
 
-            m2 = run_seq(dep2, sto_yml, sto_cfg)
-            self.assertEqual(m2.returncode, 0, m2.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", m2.stdout)
-            self.assertIn("SOURCE=mode-isolated\n", m2.stdout)
-            self.assertIn("RUSTFS=mega2-macos-rustfs\n", m2.stdout)
+            @case()
+            def megaui_then_storage():
+                dep2 = root / "seq-mui-first"
+                m1 = run_seq(dep2, mui_yml, mui_cfg)
+                self.assertEqual(m1.returncode, 0, m1.stderr)
+                self.assertIn("PROJECT=mega2\n", m1.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", m1.stdout)
 
-            m3 = run_seq(dep2, sto_yml, sto_cfg)
-            self.assertEqual(m3.returncode, 0, m3.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", m3.stdout)
-            self.assertIn("RUSTFS=mega2-macos-rustfs\n", m3.stdout)
+                m2 = run_seq(dep2, sto_yml, sto_cfg)
+                self.assertEqual(m2.returncode, 0, m2.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", m2.stdout)
+                self.assertIn("SOURCE=mode-isolated\n", m2.stdout)
+                self.assertIn("RUSTFS=mega2-macos-rustfs\n", m2.stdout)
+
+                m3 = run_seq(dep2, sto_yml, sto_cfg)
+                self.assertEqual(m3.returncode, 0, m3.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", m3.stdout)
+                self.assertIn("RUSTFS=mega2-macos-rustfs\n", m3.stdout)
 
             # Sequence 3 (Codex R2 P1-1 + Claude R2 P2-2 Case 2): Legacy storage first -> Adopt Storage -> Add MegaUI -> Repeat both
-            dep3 = root / "seq-legacy-first"
-            leg_sto_sec = dep3 / "secrets" / "mega2-macos"
-            leg_sto_sec.mkdir(parents=True, mode=0o700)
-            (leg_sto_sec / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
 
-            l1 = run_seq(dep3, sto_yml, sto_cfg)
-            self.assertEqual(l1.returncode, 0, l1.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", l1.stdout)
-            self.assertIn("SOURCE=legacy-default\n", l1.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", l1.stdout)
+            @case()
+            def legacy_storage_then_megaui():
+                dep3 = root / "seq-legacy-first"
+                leg_sto_sec = dep3 / "secrets" / "mega2-macos"
+                leg_sto_sec.mkdir(parents=True, mode=0o700)
+                (leg_sto_sec / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
 
-            l2 = run_seq(dep3, mui_yml, mui_cfg)
-            self.assertEqual(l2.returncode, 0, l2.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", l2.stdout)
-            self.assertIn("SOURCE=mode-isolated\n", l2.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", l2.stdout)
+                l1 = run_seq(dep3, sto_yml, sto_cfg)
+                self.assertEqual(l1.returncode, 0, l1.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", l1.stdout)
+                self.assertIn("SOURCE=legacy-default\n", l1.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", l1.stdout)
 
-            l3 = run_seq(dep3, sto_yml, sto_cfg)
-            self.assertEqual(l3.returncode, 0, l3.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", l3.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", l3.stdout)
+                l2 = run_seq(dep3, mui_yml, mui_cfg)
+                self.assertEqual(l2.returncode, 0, l2.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", l2.stdout)
+                self.assertIn("SOURCE=mode-isolated\n", l2.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", l2.stdout)
 
-            l4 = run_seq(dep3, mui_yml, mui_cfg)
-            self.assertEqual(l4.returncode, 0, l4.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", l4.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", l4.stdout)
+                l3 = run_seq(dep3, sto_yml, sto_cfg)
+                self.assertEqual(l3.returncode, 0, l3.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", l3.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", l3.stdout)
+
+                l4 = run_seq(dep3, mui_yml, mui_cfg)
+                self.assertEqual(l4.returncode, 0, l4.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", l4.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", l4.stdout)
 
             # Claude R2 P2-2 Case 1: Explicit deployment.project_name on adopted legacy install preserves mega2-rustfs;
             # fresh explicit install gets mega2-megaui-macos-rustfs; two claimants stop with ORB_CONTAINER_CONFLICT (exit 2).
-            dep4 = root / "seq-explicit-legacy"
-            leg_mui_sec = dep4 / "secrets" / "mega2-megaui-macos"
-            leg_mui_sec.mkdir(parents=True, mode=0o700)
-            (leg_mui_sec / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
-            e_adopt = run_seq(dep4, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", live_owner="mega2-megaui-macos")
-            self.assertEqual(e_adopt.returncode, 0, e_adopt.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", e_adopt.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", e_adopt.stdout)
 
-            dep5 = root / "seq-explicit-fresh"
-            e_fresh = run_seq(dep5, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
-            self.assertEqual(e_fresh.returncode, 0, e_fresh.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", e_fresh.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", e_fresh.stdout)
+            @case()
+            def explicit_project_on_legacy():
+                dep4 = root / "seq-explicit-legacy"
+                leg_mui_sec = dep4 / "secrets" / "mega2-megaui-macos"
+                leg_mui_sec.mkdir(parents=True, mode=0o700)
+                (leg_mui_sec / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
+                e_adopt = run_seq(dep4, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", live_owner="mega2-megaui-macos")
+                self.assertEqual(e_adopt.returncode, 0, e_adopt.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", e_adopt.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", e_adopt.stdout)
 
-            # Explicit unified mega2 while live/disk legacy mega2-megaui-macos already owns mega2-rustfs -> exit 2 ORB_CONTAINER_CONFLICT.
-            e_conflict = run_seq(dep4, mui_yml, mui_cfg, explicit_proj="mega2", live_owner="mega2-megaui-macos")
-            self.assertEqual(e_conflict.returncode, 2, e_conflict.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", e_conflict.stderr)
+                dep5 = root / "seq-explicit-fresh"
+                e_fresh = run_seq(dep5, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
+                self.assertEqual(e_fresh.returncode, 0, e_fresh.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", e_fresh.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", e_fresh.stdout)
+
+                # Explicit unified mega2 while live/disk legacy mega2-megaui-macos already owns mega2-rustfs -> exit 2 ORB_CONTAINER_CONFLICT.
+                e_conflict = run_seq(dep4, mui_yml, mui_cfg, explicit_proj="mega2", live_owner="mega2-megaui-macos")
+                self.assertEqual(e_conflict.returncode, 2, e_conflict.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", e_conflict.stderr)
 
             # Codex R3 P1-1 & Claude R3 P2-2: Adopted legacy mega2-macos and mega2-megaui-macos with custom my-rustfs
             # (including trailing dot) preserve my-rustfs across initial adoption, live container upgrade, and reruns.
@@ -1347,10 +1396,11 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
             custom_mui_cfg["services"]["rustfs"]["container_name"] = "my-rustfs"
             custom_mui_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://my-rustfs.orb.local.:9000"
             custom_mui_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://my-rustfs.orb.local.:9000/mega2"
-            for leg_name, tpl_p, cfg_obj, ov_txt in (
+            @case(*(
                 ("mega2-macos", sto_yml, custom_sto_cfg, "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n"),
                 ("mega2-megaui-macos", mui_yml, custom_mui_cfg, "services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n"),
-            ):
+            ))
+            def legacy_custom_container_name(leg_name, tpl_p, cfg_obj, ov_txt):
                 dep_c = root / f"cust-leg-{leg_name}"
                 sec_c = dep_c / "secrets" / leg_name
                 sec_c.mkdir(parents=True, mode=0o700)
@@ -1369,146 +1419,175 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
 
             # Codex R3 P1-2: Collision guard catches ANY shared target container name in both orders (custom my-rustfs <-> explicit my,
             # custom mega2-megaui-macos-rustfs <-> isolated mega2-megaui-macos, and live container owner).
-            dep_coll_a = root / "coll-custom-then-explicit"
-            ca1 = run_seq(dep_coll_a, mui_yml, custom_mui_cfg)
-            self.assertEqual(ca1.returncode, 0, ca1.stderr)
-            self.assertIn("RUSTFS=my-rustfs\n", ca1.stdout)
-            ca2 = run_seq(dep_coll_a, mui_yml, mui_cfg, explicit_proj="my")
-            self.assertEqual(ca2.returncode, 2, ca2.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", ca2.stderr)
-            self.assertIn("my-rustfs", ca2.stderr)
 
-            dep_coll_b = root / "coll-explicit-then-custom"
-            cb1 = run_seq(dep_coll_b, mui_yml, mui_cfg, explicit_proj="my")
-            self.assertEqual(cb1.returncode, 0, cb1.stderr)
-            self.assertIn("RUSTFS=my-rustfs\n", cb1.stdout)
-            cb2 = run_seq(dep_coll_b, mui_yml, custom_mui_cfg)
-            self.assertEqual(cb2.returncode, 2, cb2.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", cb2.stderr)
+            @case()
+            def custom_then_explicit_collision():
+                dep_coll_a = root / "coll-custom-then-explicit"
+                ca1 = run_seq(dep_coll_a, mui_yml, custom_mui_cfg)
+                self.assertEqual(ca1.returncode, 0, ca1.stderr)
+                self.assertIn("RUSTFS=my-rustfs\n", ca1.stdout)
+                ca2 = run_seq(dep_coll_a, mui_yml, mui_cfg, explicit_proj="my")
+                self.assertEqual(ca2.returncode, 2, ca2.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", ca2.stderr)
+                self.assertIn("my-rustfs", ca2.stderr)
 
-            dep_coll_iso = root / "coll-custom-iso"
-            custom_iso_cfg = _macos_storage_fixture()
-            custom_iso_cfg["services"]["rustfs"]["container_name"] = "mega2-megaui-macos-rustfs"
-            ci1 = run_seq(dep_coll_iso, sto_yml, custom_iso_cfg)
-            self.assertEqual(ci1.returncode, 0, ci1.stderr)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ci1.stdout)
-            ci2 = run_seq(dep_coll_iso, mui_yml, mui_cfg)
-            self.assertEqual(ci2.returncode, 2, ci2.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", ci2.stderr)
+            @case()
+            def explicit_then_custom_collision():
+                dep_coll_b = root / "coll-explicit-then-custom"
+                cb1 = run_seq(dep_coll_b, mui_yml, mui_cfg, explicit_proj="my")
+                self.assertEqual(cb1.returncode, 0, cb1.stderr)
+                self.assertIn("RUSTFS=my-rustfs\n", cb1.stdout)
+                cb2 = run_seq(dep_coll_b, mui_yml, custom_mui_cfg)
+                self.assertEqual(cb2.returncode, 2, cb2.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", cb2.stderr)
+
+            @case()
+            def custom_name_blocks_isolated_name():
+                dep_coll_iso = root / "coll-custom-iso"
+                custom_iso_cfg = _macos_storage_fixture()
+                custom_iso_cfg["services"]["rustfs"]["container_name"] = "mega2-megaui-macos-rustfs"
+                ci1 = run_seq(dep_coll_iso, sto_yml, custom_iso_cfg)
+                self.assertEqual(ci1.returncode, 0, ci1.stderr)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ci1.stdout)
+                ci2 = run_seq(dep_coll_iso, mui_yml, mui_cfg)
+                self.assertEqual(ci2.returncode, 2, ci2.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", ci2.stderr)
 
             # Claude R3 P2-1: Leftover stopped volume from an un-adopted stack does not block or deadlock existing owners.
-            dep_left = root / "leftover-vol-ok"
-            left_vols = ["mega2-megaui-macos_mega2-postgres", "mega2-macos_mega2-postgres"]
-            lv1 = run_seq(dep_left, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=left_vols)
-            self.assertEqual(lv1.returncode, 0, lv1.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", lv1.stdout)
-            lv2 = run_seq(dep_left, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=left_vols)
-            self.assertEqual(lv2.returncode, 0, lv2.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", lv2.stdout)
 
-            dep_both_vols = root / "leftover-both-vols"
-            both_vols = ["mega2-megaui-macos_mega2-postgres", "mega2_mega2-postgres"]
-            bv_ambig = run_seq(dep_both_vols, mui_yml, mui_cfg, retained_volumes=both_vols)
-            self.assertEqual(bv_ambig.returncode, 2)
-            bv_leg = run_seq(dep_both_vols, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=both_vols)
-            self.assertEqual(bv_leg.returncode, 0, bv_leg.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", bv_leg.stdout)
-            dep_both_vols2 = root / "leftover-both-vols-uni"
-            bv_uni = run_seq(dep_both_vols2, mui_yml, mui_cfg, explicit_proj="mega2", retained_volumes=both_vols)
-            self.assertEqual(bv_uni.returncode, 0, bv_uni.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", bv_uni.stdout)
+            @case()
+            def leftover_volumes():
+                dep_left = root / "leftover-vol-ok"
+                left_vols = ["mega2-megaui-macos_mega2-postgres", "mega2-macos_mega2-postgres"]
+                lv1 = run_seq(dep_left, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=left_vols)
+                self.assertEqual(lv1.returncode, 0, lv1.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", lv1.stdout)
+                lv2 = run_seq(dep_left, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=left_vols)
+                self.assertEqual(lv2.returncode, 0, lv2.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", lv2.stdout)
+
+            @case()
+            def leftover_volumes_of_both_projects():
+                dep_both_vols = root / "leftover-both-vols"
+                both_vols = ["mega2-megaui-macos_mega2-postgres", "mega2_mega2-postgres"]
+                bv_ambig = run_seq(dep_both_vols, mui_yml, mui_cfg, retained_volumes=both_vols)
+                self.assertEqual(bv_ambig.returncode, 2)
+                bv_leg = run_seq(dep_both_vols, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos", retained_volumes=both_vols)
+                self.assertEqual(bv_leg.returncode, 0, bv_leg.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", bv_leg.stdout)
+                dep_both_vols2 = root / "leftover-both-vols-uni"
+                bv_uni = run_seq(dep_both_vols2, mui_yml, mui_cfg, explicit_proj="mega2", retained_volumes=both_vols)
+                self.assertEqual(bv_uni.returncode, 0, bv_uni.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", bv_uni.stdout)
 
             # Codex R4 P1-1: Standalone container (unlabeled) and wrong-service container fail ORB_CONTAINER_CONFLICT (exit 2),
             # while same-project service=rustfs allows reuse (and Note 1 suggests moving aside scope-labels.yml).
-            occ_dep = root / "occ-checks"
-            occ_standalone = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "", "")])
-            self.assertEqual(occ_standalone.returncode, 2, occ_standalone.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", occ_standalone.stderr)
 
-            occ_wrong_svc = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "team-a", "worker")])
-            self.assertEqual(occ_wrong_svc.returncode, 2, occ_wrong_svc.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", occ_wrong_svc.stderr)
+            @case()
+            def occupant_ownership():
+                occ_dep = root / "occ-checks"
+                occ_standalone = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "", "")])
+                self.assertEqual(occ_standalone.returncode, 2, occ_standalone.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", occ_standalone.stderr)
 
-            occ_same_rustfs = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "team-a", "rustfs")])
-            self.assertEqual(occ_same_rustfs.returncode, 0, occ_same_rustfs.stderr)
-            self.assertIn("RUSTFS=team-a-rustfs\n", occ_same_rustfs.stdout)
+                occ_wrong_svc = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "team-a", "worker")])
+                self.assertEqual(occ_wrong_svc.returncode, 2, occ_wrong_svc.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", occ_wrong_svc.stderr)
+
+                occ_same_rustfs = run_seq(occ_dep, mui_yml, mui_cfg, explicit_proj="team-a", occupants=[("team-a-rustfs", "team-a", "rustfs")])
+                self.assertEqual(occ_same_rustfs.returncode, 0, occ_same_rustfs.stderr)
+                self.assertIn("RUSTFS=team-a-rustfs\n", occ_same_rustfs.stdout)
 
             # Codex R4 P1-2: Mixed-case My-RustFS vs my-rustfs collides in both orders and against live Docker occupants.
             mixed_sto = _macos_storage_fixture()
             mixed_sto["services"]["rustfs"]["container_name"] = "My-RustFS"
             mixed_sto["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://My-RustFS.orb.local.:9000"
-            dep_mix_a = root / "coll-mixed-a"
-            mx_a1 = run_seq(dep_mix_a, sto_yml, mixed_sto)
-            self.assertEqual(mx_a1.returncode, 0, mx_a1.stderr)
-            self.assertIn("RUSTFS=My-RustFS\n", mx_a1.stdout)
-            mx_a2 = run_seq(dep_mix_a, mui_yml, mui_cfg, explicit_proj="my")
-            self.assertEqual(mx_a2.returncode, 2, mx_a2.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", mx_a2.stderr)
-            self.assertIn("scope-labels.yml", mx_a2.stderr)
 
-            dep_mix_b = root / "coll-mixed-b"
-            mx_b1 = run_seq(dep_mix_b, mui_yml, mui_cfg, explicit_proj="my")
-            self.assertEqual(mx_b1.returncode, 0, mx_b1.stderr)
-            mx_b2 = run_seq(dep_mix_b, sto_yml, mixed_sto)
-            self.assertEqual(mx_b2.returncode, 2, mx_b2.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", mx_b2.stderr)
+            @case()
+            def mixed_case_saved_claim():
+                dep_mix_a = root / "coll-mixed-a"
+                mx_a1 = run_seq(dep_mix_a, sto_yml, mixed_sto)
+                self.assertEqual(mx_a1.returncode, 0, mx_a1.stderr)
+                self.assertIn("RUSTFS=My-RustFS\n", mx_a1.stdout)
+                mx_a2 = run_seq(dep_mix_a, mui_yml, mui_cfg, explicit_proj="my")
+                self.assertEqual(mx_a2.returncode, 2, mx_a2.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", mx_a2.stderr)
+                self.assertIn("scope-labels.yml", mx_a2.stderr)
 
-            mx_live = run_seq(root / "coll-mixed-live", mui_yml, mui_cfg, explicit_proj="my", occupants=[("My-RustFS", "mega2", "rustfs")])
-            self.assertEqual(mx_live.returncode, 2, mx_live.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", mx_live.stderr)
+            @case()
+            def mixed_case_target_claim():
+                dep_mix_b = root / "coll-mixed-b"
+                mx_b1 = run_seq(dep_mix_b, mui_yml, mui_cfg, explicit_proj="my")
+                self.assertEqual(mx_b1.returncode, 0, mx_b1.stderr)
+                mx_b2 = run_seq(dep_mix_b, sto_yml, mixed_sto)
+                self.assertEqual(mx_b2.returncode, 2, mx_b2.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", mx_b2.stderr)
+
+            @case()
+            def mixed_case_live_occupant():
+                mx_live = run_seq(root / "coll-mixed-live", mui_yml, mui_cfg, explicit_proj="my", occupants=[("My-RustFS", "mega2", "rustfs")])
+                self.assertEqual(mx_live.returncode, 2, mx_live.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", mx_live.stderr)
 
             # Claude R4 Note 3 (test gaps):
             # (1) Wizard forwards --source to dl06_verify_final_labels (catches omitted-field injection that passes without --source).
-            make_docker(sto_cfg)
-            src_fwd_proc = subprocess.run(
-                [
-                    _bash(),
-                    "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
-                    'HOST_OS=macos; dl06_resolve_scope; prepare_deployment "$2"; '
-                    'dl06_stamp_scope_labels; docker_compose config --format json >"$TMP_DIR/final.json"; '
-                    'python3 -I -B -c \'import json,sys; d=json.load(open(sys.argv[1])); d["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"]="http://team-b-rustfs.orb.local:9000"; open(sys.argv[1],"w").write(json.dumps(d))\' "$TMP_DIR/final.json"; '
-                    'dl06_verify_final_labels "$TMP_DIR/final.json"',
-                    "bash",
-                    str(SCRIPT),
-                    str(sto_yml),
-                ],
-                env=_clean_env(HOME=str(root / "home"), MEGA2_DEPLOY_DIR=str(root / "wiz-src-fwd"), TMPDIR=str(tmp_work), PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]),
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(src_fwd_proc.returncode, 2, src_fwd_proc.stderr)
-            self.assertIn("ORB_ISOLATION_MISMATCH", src_fwd_proc.stderr)
+
+            @case()
+            def wizard_forwards_source():
+                fake_bin = make_docker(sto_cfg).parent
+                src_fwd_proc = subprocess.run(
+                    [
+                        _bash(),
+                        "-c",
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; make_py_runtime; tui_init; '
+                        'HOST_OS=macos; dl06_resolve_scope; prepare_deployment "$2"; '
+                        'dl06_stamp_scope_labels; docker_compose config --format json >"$TMP_DIR/final.json"; '
+                        'python3 -I -B -c \'import json,sys; d=json.load(open(sys.argv[1])); d["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"]="http://team-b-rustfs.orb.local:9000"; open(sys.argv[1],"w").write(json.dumps(d))\' "$TMP_DIR/final.json"; '
+                        'dl06_verify_final_labels "$TMP_DIR/final.json"',
+                        "bash",
+                        str(SCRIPT),
+                        str(sto_yml),
+                    ],
+                    env=_clean_env(HOME=str(root / "home"), MEGA2_DEPLOY_DIR=str(root / "wiz-src-fwd"), TMPDIR=str(tmp_work), PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(src_fwd_proc.returncode, 2, src_fwd_proc.stderr)
+                self.assertIn("ORB_ISOLATION_MISMATCH", src_fwd_proc.stderr)
 
             # (2) Existing live container lookup without saved secrets/<proj> distinguishes mega2-megaui-macos-rustfs from legacy mega2-rustfs.
-            dep_live_only = root / "live-no-disk"
-            ln_iso = run_seq(
-                dep_live_only,
-                mui_yml,
-                mui_cfg,
-                explicit_proj="mega2-megaui-macos",
-                occupants=[("mega2-megaui-macos-rustfs", "mega2-megaui-macos", "rustfs")],
-            )
-            self.assertEqual(ln_iso.returncode, 0, ln_iso.stderr)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ln_iso.stdout)
-            dep_live_leg = root / "live-no-disk-leg"
-            ln_leg = run_seq(
-                dep_live_leg,
-                mui_yml,
-                mui_cfg,
-                explicit_proj="mega2-megaui-macos",
-                occupants=[("mega2-rustfs", "mega2-megaui-macos", "rustfs")],
-            )
-            self.assertEqual(ln_leg.returncode, 0, ln_leg.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", ln_leg.stdout)
+
+            @case()
+            def live_container_without_saved_state():
+                dep_live_only = root / "live-no-disk"
+                ln_iso = run_seq(
+                    dep_live_only,
+                    mui_yml,
+                    mui_cfg,
+                    explicit_proj="mega2-megaui-macos",
+                    occupants=[("mega2-megaui-macos-rustfs", "mega2-megaui-macos", "rustfs")],
+                )
+                self.assertEqual(ln_iso.returncode, 0, ln_iso.stderr)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ln_iso.stdout)
+                dep_live_leg = root / "live-no-disk-leg"
+                ln_leg = run_seq(
+                    dep_live_leg,
+                    mui_yml,
+                    mui_cfg,
+                    explicit_proj="mega2-megaui-macos",
+                    occupants=[("mega2-rustfs", "mega2-megaui-macos", "rustfs")],
+                )
+                self.assertEqual(ln_leg.returncode, 0, ln_leg.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", ln_leg.stdout)
 
             # Codex R5 P1-1: Multi-occupant ordering and mixed-case foreign/standalone alias never hide conflicts.
-            for multi_occ in (
+            @case(*(
                 [("team-a-RustFS", "team-a", "rustfs"), ("team-a-rustfs", "", "")],
                 [("team-a-rustfs", "", ""), ("team-a-RustFS", "team-a", "rustfs")],
                 [("team-a-rustfs", "team-a", "rustfs"), ("team-a-RustFS", "other-proj", "rustfs")],
-            ):
+            ))
+            def multiple_occupants(multi_occ):
                 mo_res = run_seq(root / "multi-occ-dep", mui_yml, mui_cfg, explicit_proj="team-a", occupants=multi_occ)
                 self.assertEqual(mo_res.returncode, 2, mo_res.stderr)
                 mo_err = json.loads(mo_res.stderr.splitlines()[0])
@@ -1517,93 +1596,102 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
             # Codex R9 P1-1: Transient Docker ps -a failure retries and catches case-only conflict;
             # persistent failure stops with ORB_CONTAINER_CHECK_FAILED before wipe/stamping/verify;
             # clean empty inventory passes.
-            mo_retry = run_seq(
-                root / "ps-retry-dep",
-                mui_yml,
-                mui_cfg,
-                explicit_proj="team-a",
-                occupants=[("team-a-RustFS", "", "")],
-                ps_fail_count=1,
-            )
-            self.assertEqual(mo_retry.returncode, 2, mo_retry.stderr)
-            self.assertEqual(json.loads(mo_retry.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
-            self.assertFalse((root / "ps-retry-dep" / "secrets" / "team-a" / "scope-labels.yml").exists())
 
-            mo_persist = run_seq(
-                root / "ps-persist-dep",
-                mui_yml,
-                mui_cfg,
-                explicit_proj="team-a",
-                occupants=[("team-a-RustFS", "", "")],
-                ps_fail_count=5,
-            )
-            self.assertEqual(mo_persist.returncode, 2, mo_persist.stderr)
-            mo_p_err = json.loads(mo_persist.stderr.splitlines()[0])
-            self.assertEqual(mo_p_err["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
-            self.assertIn("simulated daemon timeout", mo_p_err["error"]["message"])
-            self.assertFalse((root / "ps-persist-dep" / "secrets" / "team-a" / "scope-labels.yml").exists())
+            @case()
+            def transient_listing_failure():
+                mo_retry = run_seq(
+                    root / "ps-retry-dep",
+                    mui_yml,
+                    mui_cfg,
+                    explicit_proj="team-a",
+                    occupants=[("team-a-RustFS", "", "")],
+                    ps_fail_count=1,
+                )
+                self.assertEqual(mo_retry.returncode, 2, mo_retry.stderr)
+                self.assertEqual(json.loads(mo_retry.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
+                self.assertFalse((root / "ps-retry-dep" / "secrets" / "team-a" / "scope-labels.yml").exists())
 
-            dep_wipe_fail = root / "ps-persist-wipe-dep"
-            auth_wipe_fail = dep_wipe_fail / "secrets" / "team-a"
-            wipe_log = make_docker(mui_cfg, occupants=[("team-a-RustFS", "", "")], ps_fail_count=5)
+            @case()
+            def persistent_listing_failure():
+                mo_persist = run_seq(
+                    root / "ps-persist-dep",
+                    mui_yml,
+                    mui_cfg,
+                    explicit_proj="team-a",
+                    occupants=[("team-a-RustFS", "", "")],
+                    ps_fail_count=5,
+                )
+                self.assertEqual(mo_persist.returncode, 2, mo_persist.stderr)
+                mo_p_err = json.loads(mo_persist.stderr.splitlines()[0])
+                self.assertEqual(mo_p_err["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
+                self.assertIn("simulated daemon timeout", mo_p_err["error"]["message"])
+                self.assertFalse((root / "ps-persist-dep" / "secrets" / "team-a" / "scope-labels.yml").exists())
+
             wipe_cfg_json = root / "wipe-cfg.json"
             wipe_cfg_json.write_text(json.dumps(mui_cfg), encoding="utf-8")
-            proc_wipe_fail = subprocess.run(
-                [
-                    _bash(),
-                    "-c",
-                    'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
-                    'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
-                    'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
-                    'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
-                    'RECREATE=0; VOLUME_ACTION=wipe; ARTIFACTS_ENABLED=true; OCI_ENABLED=false; OCI_MAX_UPLOAD=1073741824; '
-                    'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
-                    'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
-                    'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
-                    "bash",
-                    str(SCRIPT),
-                    str(dep_wipe_fail),
-                    str(auth_wipe_fail),
-                    str(mui_yml),
-                    str(root),
-                    str(wipe_cfg_json),
-                ],
-                env=_clean_env(
-                    HOME=str(root / "home"),
-                    MEGA2_DEPLOY_DIR=str(dep_wipe_fail),
-                    TMPDIR=str(tmp_work),
-                    PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-                ),
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(proc_wipe_fail.returncode, 2, proc_wipe_fail.stderr)
-            pw_err = json.loads(proc_wipe_fail.stderr.splitlines()[0])
-            self.assertEqual(pw_err["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
-            self.assertIn("simulated daemon timeout", pw_err["error"]["message"])
-            self.assertFalse((auth_wipe_fail / ".mega2-scope.json").exists())
-            self.assertFalse((auth_wipe_fail / "scope-labels.yml").exists())
-            recorded_wipe_calls = [json.loads(ln) for ln in wipe_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertFalse(any("down" in c and "-v" in c for c in recorded_wipe_calls))
-            self.assertFalse(any("up" in c for c in recorded_wipe_calls))
 
-            mo_empty_ok = run_seq(root / "ps-empty-ok-dep", mui_yml, mui_cfg, explicit_proj="team-a", occupants=[], ps_fail_count=0)
-            self.assertEqual(mo_empty_ok.returncode, 0, mo_empty_ok.stderr)
-            self.assertIn("RUSTFS=team-a-rustfs\n", mo_empty_ok.stdout)
-            self.assertIn("S3_PUB=http://team-a-rustfs.orb.local:9000\n", mo_empty_ok.stdout)
+            @case()
+            def persistent_listing_failure_before_wipe():
+                dep_wipe_fail = root / "ps-persist-wipe-dep"
+                auth_wipe_fail = dep_wipe_fail / "secrets" / "team-a"
+                wipe_log = make_docker(mui_cfg, occupants=[("team-a-RustFS", "", "")], ps_fail_count=5)
+                fake_bin = wipe_log.parent
+                proc_wipe_fail = subprocess.run(
+                    [
+                        _bash(),
+                        "-c",
+                        'set -euo pipefail; exec 4>/dev/null; source "$1"; reset_runtime_state; trap cleanup_tmp EXIT; make_tmp; dl_ensure_modules; tui_init; '
+                        'STATE_DIR="$2"; DEPLOY_DIR="$2"; PROJECT=team-a; AUTHORITY_ROOT="$3"; GATEWAY_DIR="$3"; '
+                        'OVERRIDE_FILE="$3/deploy-local.compose.yml"; COMPOSE_FILE="$4"; COMPOSE_DIR="$5"; '
+                        'cp "$6" "$TMP_DIR/config.json"; PLATFORM=macos; HOST_OS=macos; MODE=megaui; ACCESS=local; '
+                        'RECREATE=0; VOLUME_ACTION=wipe; ARTIFACTS_ENABLED=true; OCI_ENABLED=false; OCI_MAX_UPLOAD=1073741824; '
+                        'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
+                        'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
+                        'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
+                        "bash",
+                        str(SCRIPT),
+                        str(dep_wipe_fail),
+                        str(auth_wipe_fail),
+                        str(mui_yml),
+                        str(root),
+                        str(wipe_cfg_json),
+                    ],
+                    env=_clean_env(
+                        HOME=str(root / "home"),
+                        MEGA2_DEPLOY_DIR=str(dep_wipe_fail),
+                        TMPDIR=str(tmp_work),
+                        PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                    ),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc_wipe_fail.returncode, 2, proc_wipe_fail.stderr)
+                pw_err = json.loads(proc_wipe_fail.stderr.splitlines()[0])
+                self.assertEqual(pw_err["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
+                self.assertIn("simulated daemon timeout", pw_err["error"]["message"])
+                self.assertFalse((auth_wipe_fail / ".mega2-scope.json").exists())
+                self.assertFalse((auth_wipe_fail / "scope-labels.yml").exists())
+                recorded_wipe_calls = [json.loads(ln) for ln in wipe_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertFalse(any("down" in c and "-v" in c for c in recorded_wipe_calls))
+                self.assertFalse(any("up" in c for c in recorded_wipe_calls))
+
+            @case()
+            def empty_inventory():
+                mo_empty_ok = run_seq(root / "ps-empty-ok-dep", mui_yml, mui_cfg, explicit_proj="team-a", occupants=[], ps_fail_count=0)
+                self.assertEqual(mo_empty_ok.returncode, 0, mo_empty_ok.stderr)
+                self.assertIn("RUSTFS=team-a-rustfs\n", mo_empty_ok.stdout)
+                self.assertIn("S3_PUB=http://team-a-rustfs.orb.local:9000\n", mo_empty_ok.stdout)
 
             # Codex R10 P1-1: Filtered rustfs lookup failure must retry/reconcile full inventory and fail closed rather than switching to mega2-rustfs.
-            for mode_proj, mode_tpl, mode_cfg, url_key, url_val in (
-                ("mega2-macos", sto_yml, sto_cfg, "S3_EP", "http://mega2-macos-rustfs.orb.local:9000"),
-                ("mega2-megaui-macos", mui_yml, mui_cfg, "S3_UI_PUB", "http://mega2-megaui-macos-rustfs.orb.local:9000/mega2"),
-            ):
+            def register_mode_cases(mode_proj, mode_tpl, mode_cfg, url_key, url_val):
                 scoped_cname = f"{mode_proj}-rustfs"
-                for fail_tag, flt_n, ps_n, occ_rows_flt in (
+                @case(*(
                     ("transient", 1, 0, [(scoped_cname, mode_proj, "rustfs")]),
                     ("reconcile", 5, 0, [(f"{mode_proj}-mega2", mode_proj, "mega2"), (scoped_cname, mode_proj, "rustfs")]),
-                ):
+                ))
+                def filtered_lookup_failure(fail_tag, flt_n, ps_n, occ_rows_flt):
                     dep_flt = root / f"ps-flt-{mode_proj}-{fail_tag}"
                     flt_r1 = run_seq(
                         dep_flt,
@@ -1626,28 +1714,31 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     self.assertIn(f"RUSTFS={scoped_cname}\n", flt_r2.stdout)
                     self.assertIn(f"{url_key}={url_val}\n", flt_r2.stdout)
 
-                dep_flt_both = root / f"ps-flt-{mode_proj}-both-fail"
-                flt_both = run_seq(
-                    dep_flt_both,
-                    mode_tpl,
-                    mode_cfg,
-                    explicit_proj=mode_proj,
-                    occupants=[(scoped_cname, mode_proj, "rustfs")],
-                    ps_fail_count=2,
-                    ps_filter_fail_count=2,
-                )
-                self.assertEqual(flt_both.returncode, 2, flt_both.stderr)
-                flt_doc = json.loads(flt_both.stderr.splitlines()[0])["error"]
-                self.assertEqual(flt_doc["code"], "ORB_CONTAINER_CHECK_FAILED")
-                self.assertIn("rustfs lookup failed", flt_doc["message"])
-                self.assertFalse((dep_flt_both / "secrets" / mode_proj / "scope-labels.yml").exists())
+                @case()
+                def both_lookups_fail():
+                    dep_flt_both = root / f"ps-flt-{mode_proj}-both-fail"
+                    flt_both = run_seq(
+                        dep_flt_both,
+                        mode_tpl,
+                        mode_cfg,
+                        explicit_proj=mode_proj,
+                        occupants=[(scoped_cname, mode_proj, "rustfs")],
+                        ps_fail_count=2,
+                        ps_filter_fail_count=2,
+                    )
+                    self.assertEqual(flt_both.returncode, 2, flt_both.stderr)
+                    flt_doc = json.loads(flt_both.stderr.splitlines()[0])["error"]
+                    self.assertEqual(flt_doc["code"], "ORB_CONTAINER_CHECK_FAILED")
+                    self.assertIn("rustfs lookup failed", flt_doc["message"])
+                    self.assertFalse((dep_flt_both / "secrets" / mode_proj / "scope-labels.yml").exists())
 
                 # Codex R11 P1-1: Compose one-off containers (com.docker.compose.oneoff=True) never shadow the regular rustfs container.
                 oneoff_cname = f"{mode_proj}-rustfs-run-abc123"
-                for order_tag, row_pair in (
+                @case(*(
                     ("oneoff-first", [(oneoff_cname, mode_proj, "rustfs", "True"), (scoped_cname, mode_proj, "rustfs", "False")]),
                     ("regular-first", [(scoped_cname, mode_proj, "rustfs", "False"), (oneoff_cname, mode_proj, "rustfs", "True")]),
-                ):
+                ))
+                def oneoff_beside_regular(order_tag, row_pair):
                     for q_tag, flt_fails in (("filtered", 0), ("fallback", 5)):
                         dep_oo = root / f"oneoff-{mode_proj}-{order_tag}-{q_tag}"
                         oo_r1 = run_seq(
@@ -1671,7 +1762,8 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         self.assertIn(f"{url_key}={url_val}\n", oo_r2.stdout)
 
                 # Codex R11 P1-1 & R13 P1-1: Ambiguous multiple regular rustfs containers fail closed (fresh AND seeded reruns) rather than picking arbitrarily.
-                for amb_tag, flt_fails in (("filtered", 0), ("fallback", 5)):
+                @case(*(("filtered", 0), ("fallback", 5)))
+                def ambiguous_regular_containers(amb_tag, flt_fails):
                     dep_amb = root / f"ambig-rf-{mode_proj}-{amb_tag}"
                     amb_r = run_seq(
                         dep_amb,
@@ -1722,13 +1814,14 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         self.assertIn(f"RUSTFS={scoped_cname}\n", r_ctrl.stdout)
 
                 # Codex R11 P1-1 & R12 P1-1: Occupant collision check rejects BOTH foreign AND same-project exact/alias one-off containers (even on VOLUME_ACTION=wipe).
-                for occ_tag, occ_name, occ_proj_lbl, seed_isolated in (
+                @case(*(
                     ("foreign", scoped_cname, "other-proj", False),
                     ("same-proj-legacy", "mega2-rustfs", mode_proj, False),
                     ("same-proj-legacy-alias", "Mega2-RustFS", mode_proj, False),
                     ("same-proj-iso", scoped_cname, mode_proj, True),
                     ("same-proj-iso-alias", scoped_cname.upper(), mode_proj, True),
-                ):
+                ))
+                def oneoff_occupant_collision(occ_tag, occ_name, occ_proj_lbl, seed_isolated):
                     dep_oo_col = root / f"oneoff-col-{mode_proj}-{occ_tag}"
                     if seed_isolated:
                         oo_seed = run_seq(dep_oo_col, mode_tpl, mode_cfg, explicit_proj=mode_proj)
@@ -1748,14 +1841,15 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         self.assertFalse((dep_oo_col / "secrets" / mode_proj / "scope-labels.yml").exists())
 
                 # Codex R12 P2-1 & Claude R11 P2-1: Volume-only legacy install fails closed on both diagnostic and silent Docker state probe errors, then preserves legacy mega2-rustfs when healthy.
-                for probe_tag, expected_hint, probe_kw in (
+                @case(*(
                     ("ps-aq-fail", "ps -aq state lookup failed", {"retained_volumes": [f"{mode_proj}_mega2-postgres"], "state_ps_fail_after": 3}),
                     ("ps-aq-silent", "exit 24", {"retained_volumes": [f"{mode_proj}_mega2-postgres"], "state_ps_fail_after": 3, "state_silent_fail": True}),
                     ("vol-ls-flt-fail", "volume ls filtered lookup failed", {"retained_volumes": [f"{mode_proj}_mega2-postgres"], "state_vol_ls_fail_after": 3}),
                     ("vol-ls-flt-silent", "exit 24", {"retained_volumes": [f"{mode_proj}_mega2-postgres"], "state_vol_ls_fail_after": 3, "state_silent_fail": True}),
                     ("vol-ls-unflt-fail", "volume ls lookup failed", {"unlabeled_volumes": [f"{mode_proj}_mega2-postgres"], "state_vol_ls_unfiltered_fail": True}),
                     ("vol-ls-unflt-silent", "exit 24", {"unlabeled_volumes": [f"{mode_proj}_mega2-postgres"], "state_vol_ls_unfiltered_fail": True, "state_silent_fail": True}),
-                ):
+                ))
+                def volume_only_state_probe_failure(probe_tag, expected_hint, probe_kw):
                     dep_st = root / f"state-fail-{mode_proj}-{probe_tag}"
                     st_fail = run_seq(
                         dep_st,
@@ -1789,15 +1883,23 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         (dep_st / "secrets" / mode_proj / "scope-labels.yml").read_text(encoding="utf-8"),
                     )
 
+            for mode_row in (
+                ("mega2-macos", sto_yml, sto_cfg, "S3_EP", "http://mega2-macos-rustfs.orb.local:9000"),
+                ("mega2-megaui-macos", mui_yml, mui_cfg, "S3_UI_PUB", "http://mega2-megaui-macos-rustfs.orb.local:9000/mega2"),
+            ):
+                register_mode_cases(*mode_row)
+
             # Codex R12 P1-1: apply_stack with VOLUME_ACTION=wipe stops before stamp/down -v on same-project one-off occupants (exact & mixed-case), while regular same-project rustfs passes preflight and run_seq returns 0.
-            for w_tag, w_cname, w_oneoff, exp_rc in (
+            @case(*(
                 ("same-oneoff", "team-a-rustfs", "True", 2),
                 ("same-oneoff-alias", "Team-A-RustFS", "True", 2),
                 ("same-regular", "team-a-rustfs", "False", 0),
-            ):
+            ))
+            def wipe_with_oneoff_occupant(w_tag, w_cname, w_oneoff, exp_rc):
                 dep_oo_w = root / f"wipe-oneoff-{w_tag}"
                 auth_oo_w = dep_oo_w / "secrets" / "team-a"
                 w_log = make_docker(mui_cfg, occupants=[(w_cname, "team-a", "rustfs", w_oneoff)])
+                fake_bin = w_log.parent
                 proc_oo_w = subprocess.run(
                     [
                         _bash(),
@@ -1810,7 +1912,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_oo_w),
@@ -1853,18 +1955,20 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     self.assertIn("RUSTFS=team-a-rustfs\n", reg_seq.stdout)
 
             # Codex R13 P1-1: Seeded rerun with VOLUME_ACTION=wipe fails closed before stamp/down -v on ambiguous regular alias/recreate pairs and one-off alias alongside regular target.
-            for s_tag, s_occ, exp_rc, exp_code in (
+            @case(*(
                 ("seeded-alias-ambig", [("team-a-rustfs", "team-a", "rustfs", "False"), ("Team-A-RustFS", "team-a", "rustfs", "False")], 2, "ORB_CONTAINER_CHECK_FAILED"),
                 ("seeded-recreate-ambig", [("team-a-rustfs", "team-a", "rustfs", "False"), ("0123456789ab_team-a-rustfs", "team-a", "rustfs", "False")], 2, "ORB_CONTAINER_CHECK_FAILED"),
                 ("seeded-regular-plus-oneoff-alias", [("team-a-rustfs", "team-a", "rustfs", "False"), ("Team-A-RustFS", "team-a", "rustfs", "True")], 2, "ORB_CONTAINER_CONFLICT"),
                 ("seeded-single-regular", [("team-a-rustfs", "team-a", "rustfs", "False")], 0, ""),
-            ):
+            ))
+            def seeded_wipe(s_tag, s_occ, exp_rc, exp_code):
                 dep_s_w = root / f"wipe-{s_tag}"
                 seed_ok = run_seq(dep_s_w, mui_yml, mui_cfg, explicit_proj="team-a")
                 self.assertEqual(seed_ok.returncode, 0, seed_ok.stderr)
                 auth_s_w = dep_s_w / "secrets" / "team-a"
                 saved_s_bytes = (auth_s_w / "scope-labels.yml").read_bytes()
                 s_log = make_docker(mui_cfg, occupants=s_occ)
+                fake_bin = s_log.parent
                 proc_s_w = subprocess.run(
                     [
                         _bash(),
@@ -1877,7 +1981,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; ' + _APPLY_BOUNDARY + 'apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_s_w),
@@ -1919,14 +2023,15 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     self.assertIn("RUSTFS=team-a-rustfs\n", s_ctrl.stdout)
 
             # Codex R12 P2-1 & Claude R11 P2-1 sibling variant: explicit mega2 beside volume-only legacy mega2-macos fails closed during diagnostic and silent sibling probe outages, then detects conflict cleanly.
-            for sib_tag, sib_kw in (
+            @case(*(
                 ("sib-ps-aq-fail", {"state_ps_fail_after": 1, "state_fail_proj": "mega2-macos"}),
                 ("sib-ps-aq-silent", {"state_ps_fail_after": 1, "state_fail_proj": "mega2-macos", "state_silent_fail": True}),
                 ("sib-vol-ls-fail", {"state_vol_ls_fail_after": 1, "state_fail_proj": "mega2-macos"}),
                 ("sib-vol-ls-silent", {"state_vol_ls_fail_after": 1, "state_fail_proj": "mega2-macos", "state_silent_fail": True}),
                 ("sib-vol-unflt-fail", {"state_vol_ls_unfiltered_fail": True}),
                 ("sib-vol-unflt-silent", {"state_vol_ls_unfiltered_fail": True, "state_silent_fail": True}),
-            ):
+            ))
+            def sibling_probe_outage(sib_tag, sib_kw):
                 dep_sib_fail = root / f"state-fail-{sib_tag}"
                 vol_kw = (
                     {"unlabeled_volumes": ["mega2-macos_mega2-postgres"]}
@@ -1955,126 +2060,143 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 self.assertEqual(json.loads(sib_conflict.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
 
             # Automatic selection with existing containers and persistent listing failures fails closed during preparation.
-            dep_auto_fail = root / "ps-auto-select-fail"
-            auto_fail = run_seq(
-                dep_auto_fail,
-                mui_yml,
-                mui_cfg,
-                occupants=[("team-a-RustFS", "", "")],
-                ps_fail_count=5,
-                ps_filter_fail_count=5,
-            )
-            self.assertEqual(auto_fail.returncode, 2, auto_fail.stderr)
-            self.assertEqual(json.loads(auto_fail.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
-            self.assertFalse((dep_auto_fail / "secrets" / "mega2" / "scope-labels.yml").exists())
-            self.assertFalse((dep_auto_fail / "secrets" / "mega2-megaui-macos" / "scope-labels.yml").exists())
+
+            @case()
+            def automatic_selection_listing_failure():
+                dep_auto_fail = root / "ps-auto-select-fail"
+                auto_fail = run_seq(
+                    dep_auto_fail,
+                    mui_yml,
+                    mui_cfg,
+                    occupants=[("team-a-RustFS", "", "")],
+                    ps_fail_count=5,
+                    ps_filter_fail_count=5,
+                )
+                self.assertEqual(auto_fail.returncode, 2, auto_fail.stderr)
+                self.assertEqual(json.loads(auto_fail.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CHECK_FAILED")
+                self.assertFalse((dep_auto_fail / "secrets" / "mega2" / "scope-labels.yml").exists())
+                self.assertFalse((dep_auto_fail / "secrets" / "mega2-megaui-macos" / "scope-labels.yml").exists())
 
             # Codex R5 P2-1: Mixed-case Mega2-RustFS saved legacy claim auto-isolates second mode in both orders.
-            leg_case_sto = _macos_storage_fixture()
-            leg_case_sto["services"]["rustfs"]["container_name"] = "Mega2-RustFS"
-            leg_case_sto["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://Mega2-RustFS.orb.local:9000"
-            dep_lc1 = root / "legacy-case-sto-first"
-            sec_lc1 = dep_lc1 / "secrets" / "mega2-macos"
-            sec_lc1.mkdir(parents=True, mode=0o700)
-            (sec_lc1 / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
-            lc1 = run_seq(dep_lc1, sto_yml, leg_case_sto)
-            self.assertEqual(lc1.returncode, 0, lc1.stderr)
-            self.assertIn("RUSTFS=Mega2-RustFS\n", lc1.stdout)
-            lc2 = run_seq(dep_lc1, mui_yml, mui_cfg)
-            self.assertEqual(lc2.returncode, 0, lc2.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", lc2.stdout)
-            self.assertIn("SOURCE=mode-isolated\n", lc2.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", lc2.stdout)
-            lc_exp_conflict = run_seq(dep_lc1, mui_yml, mui_cfg, explicit_proj="mega2")
-            self.assertEqual(lc_exp_conflict.returncode, 2, lc_exp_conflict.stderr)
-            self.assertIn("ORB_CONTAINER_CONFLICT", lc_exp_conflict.stderr)
 
-            leg_case_mui = _macos_megaui_fixture()
-            leg_case_mui["services"]["rustfs"]["container_name"] = "Mega2-RustFS"
-            leg_case_mui["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://Mega2-RustFS.orb.local:9000"
-            leg_case_mui["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://Mega2-RustFS.orb.local:9000/mega2"
-            dep_lc2 = root / "legacy-case-mui-first"
-            sec_lc2 = dep_lc2 / "secrets" / "mega2-megaui-macos"
-            sec_lc2.mkdir(parents=True, mode=0o700)
-            (sec_lc2 / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
-            lm1 = run_seq(dep_lc2, mui_yml, leg_case_mui)
-            self.assertEqual(lm1.returncode, 0, lm1.stderr)
-            self.assertIn("RUSTFS=Mega2-RustFS\n", lm1.stdout)
-            lm2 = run_seq(dep_lc2, sto_yml, sto_cfg)
-            self.assertEqual(lm2.returncode, 0, lm2.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", lm2.stdout)
-            self.assertIn("SOURCE=mode-isolated\n", lm2.stdout)
-            self.assertIn("RUSTFS=mega2-macos-rustfs\n", lm2.stdout)
+            @case()
+            def mixed_case_legacy_storage_first():
+                leg_case_sto = _macos_storage_fixture()
+                leg_case_sto["services"]["rustfs"]["container_name"] = "Mega2-RustFS"
+                leg_case_sto["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://Mega2-RustFS.orb.local:9000"
+                dep_lc1 = root / "legacy-case-sto-first"
+                sec_lc1 = dep_lc1 / "secrets" / "mega2-macos"
+                sec_lc1.mkdir(parents=True, mode=0o700)
+                (sec_lc1 / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
+                lc1 = run_seq(dep_lc1, sto_yml, leg_case_sto)
+                self.assertEqual(lc1.returncode, 0, lc1.stderr)
+                self.assertIn("RUSTFS=Mega2-RustFS\n", lc1.stdout)
+                lc2 = run_seq(dep_lc1, mui_yml, mui_cfg)
+                self.assertEqual(lc2.returncode, 0, lc2.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", lc2.stdout)
+                self.assertIn("SOURCE=mode-isolated\n", lc2.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", lc2.stdout)
+                lc_exp_conflict = run_seq(dep_lc1, mui_yml, mui_cfg, explicit_proj="mega2")
+                self.assertEqual(lc_exp_conflict.returncode, 2, lc_exp_conflict.stderr)
+                self.assertIn("ORB_CONTAINER_CONFLICT", lc_exp_conflict.stderr)
+
+            @case()
+            def mixed_case_legacy_megaui_first():
+                leg_case_mui = _macos_megaui_fixture()
+                leg_case_mui["services"]["rustfs"]["container_name"] = "Mega2-RustFS"
+                leg_case_mui["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://Mega2-RustFS.orb.local:9000"
+                leg_case_mui["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://Mega2-RustFS.orb.local:9000/mega2"
+                dep_lc2 = root / "legacy-case-mui-first"
+                sec_lc2 = dep_lc2 / "secrets" / "mega2-megaui-macos"
+                sec_lc2.mkdir(parents=True, mode=0o700)
+                (sec_lc2 / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
+                lm1 = run_seq(dep_lc2, mui_yml, leg_case_mui)
+                self.assertEqual(lm1.returncode, 0, lm1.stderr)
+                self.assertIn("RUSTFS=Mega2-RustFS\n", lm1.stdout)
+                lm2 = run_seq(dep_lc2, sto_yml, sto_cfg)
+                self.assertEqual(lm2.returncode, 0, lm2.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", lm2.stdout)
+                self.assertIn("SOURCE=mode-isolated\n", lm2.stdout)
+                self.assertIn("RUSTFS=mega2-macos-rustfs\n", lm2.stdout)
 
             # Codex R5 P2-2: ORB_CONTAINER_CONFLICT emits valid JSON even when DEPLOY_DIR contains quotes and backslashes.
-            dep_json_esc = root / 'case"3\\sub'
-            je1 = run_seq(dep_json_esc, sto_yml, mixed_sto)
-            self.assertEqual(je1.returncode, 0, je1.stderr)
-            je2 = run_seq(dep_json_esc, mui_yml, mui_cfg, explicit_proj="my")
-            self.assertEqual(je2.returncode, 2, je2.stderr)
-            je_doc = json.loads(je2.stderr.splitlines()[0])
-            self.assertEqual(je_doc["error"]["code"], "ORB_CONTAINER_CONFLICT")
-            self.assertIn(str(dep_json_esc), je_doc["error"]["message"])
+
+            @case()
+            def conflict_json_escaping():
+                dep_json_esc = root / 'case"3\\sub'
+                je1 = run_seq(dep_json_esc, sto_yml, mixed_sto)
+                self.assertEqual(je1.returncode, 0, je1.stderr)
+                je2 = run_seq(dep_json_esc, mui_yml, mui_cfg, explicit_proj="my")
+                self.assertEqual(je2.returncode, 2, je2.stderr)
+                je_doc = json.loads(je2.stderr.splitlines()[0])
+                self.assertEqual(je_doc["error"]["code"], "ORB_CONTAINER_CONFLICT")
+                self.assertIn(str(dep_json_esc), je_doc["error"]["message"])
 
             # Codex R6 P1-1: Valid custom container_name "NONE" must not collide with absent-rustfs sentinel.
-            sto_none_cfg = _macos_storage_fixture()
-            sto_none_cfg["services"]["rustfs"]["container_name"] = "NONE"
-            sto_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://NONE.orb.local:9000"
-            mui_none_cfg = _macos_megaui_fixture()
-            mui_none_cfg["services"]["rustfs"]["container_name"] = "NONE"
-            mui_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://NONE.orb.local:9000"
-            mui_none_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://NONE.orb.local:9000/mega2"
-            mui_low_none_cfg = _macos_megaui_fixture()
-            mui_low_none_cfg["services"]["rustfs"]["container_name"] = "none"
-            mui_low_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://none.orb.local:9000"
-            mui_low_none_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://none.orb.local:9000/mega2"
 
-            dep_none = root / "seq-custom-none"
-            sec_none = dep_none / "secrets" / "mega2-macos"
-            sec_none.mkdir(parents=True, mode=0o700)
-            (sec_none / "deploy-local.compose.yml").write_text(
-                "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
-                encoding="utf-8",
-            )
-            n1 = run_seq(dep_none, sto_yml, sto_none_cfg)
-            self.assertEqual(n1.returncode, 0, n1.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", n1.stdout)
-            self.assertIn("RUSTFS=NONE\n", n1.stdout)
-            self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n1.stdout)
-            n2 = run_seq(dep_none, sto_yml, sto_none_cfg)
-            self.assertEqual(n2.returncode, 0, n2.stderr)
-            self.assertIn("RUSTFS=NONE\n", n2.stdout)
-            self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n2.stdout)
-            n_exp = run_seq(dep_none, sto_yml, sto_none_cfg, explicit_proj="mega2-macos")
-            self.assertEqual(n_exp.returncode, 0, n_exp.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", n_exp.stdout)
-            self.assertIn("RUSTFS=NONE\n", n_exp.stdout)
-            self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n_exp.stdout)
-            for sibling_cfg in (mui_none_cfg, mui_low_none_cfg):
-                n_conf = run_seq(dep_none, mui_yml, sibling_cfg, explicit_proj="mega2")
-                self.assertEqual(n_conf.returncode, 2, n_conf.stderr)
-                self.assertEqual(json.loads(n_conf.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
-                n_auto_refuse = run_seq(dep_none, mui_yml, sibling_cfg)
-                self.assertEqual(n_auto_refuse.returncode, 2, n_auto_refuse.stderr)
-                self.assertEqual(json.loads(n_auto_refuse.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
-            n_exp_iso = run_seq(dep_none, mui_yml, mui_none_cfg, explicit_proj="mega2-megaui-macos")
-            self.assertEqual(n_exp_iso.returncode, 0, n_exp_iso.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", n_exp_iso.stdout)
-            self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", n_exp_iso.stdout)
-            self.assertIn("S3_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000\n", n_exp_iso.stdout)
+            @case()
+            def custom_name_none():
+                sto_none_cfg = _macos_storage_fixture()
+                sto_none_cfg["services"]["rustfs"]["container_name"] = "NONE"
+                sto_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://NONE.orb.local:9000"
+                mui_none_cfg = _macos_megaui_fixture()
+                mui_none_cfg["services"]["rustfs"]["container_name"] = "NONE"
+                mui_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://NONE.orb.local:9000"
+                mui_none_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://NONE.orb.local:9000/mega2"
+                mui_low_none_cfg = _macos_megaui_fixture()
+                mui_low_none_cfg["services"]["rustfs"]["container_name"] = "none"
+                mui_low_none_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "http://none.orb.local:9000"
+                mui_low_none_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "http://none.orb.local:9000/mega2"
+
+                dep_none = root / "seq-custom-none"
+                sec_none = dep_none / "secrets" / "mega2-macos"
+                sec_none.mkdir(parents=True, mode=0o700)
+                (sec_none / "deploy-local.compose.yml").write_text(
+                    "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
+                    encoding="utf-8",
+                )
+                n1 = run_seq(dep_none, sto_yml, sto_none_cfg)
+                self.assertEqual(n1.returncode, 0, n1.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", n1.stdout)
+                self.assertIn("RUSTFS=NONE\n", n1.stdout)
+                self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n1.stdout)
+                n2 = run_seq(dep_none, sto_yml, sto_none_cfg)
+                self.assertEqual(n2.returncode, 0, n2.stderr)
+                self.assertIn("RUSTFS=NONE\n", n2.stdout)
+                self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n2.stdout)
+                n_exp = run_seq(dep_none, sto_yml, sto_none_cfg, explicit_proj="mega2-macos")
+                self.assertEqual(n_exp.returncode, 0, n_exp.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", n_exp.stdout)
+                self.assertIn("RUSTFS=NONE\n", n_exp.stdout)
+                self.assertIn("S3_EP=http://NONE.orb.local:9000\n", n_exp.stdout)
+                for sibling_cfg in (mui_none_cfg, mui_low_none_cfg):
+                    n_conf = run_seq(dep_none, mui_yml, sibling_cfg, explicit_proj="mega2")
+                    self.assertEqual(n_conf.returncode, 2, n_conf.stderr)
+                    self.assertEqual(json.loads(n_conf.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
+                    n_auto_refuse = run_seq(dep_none, mui_yml, sibling_cfg)
+                    self.assertEqual(n_auto_refuse.returncode, 2, n_auto_refuse.stderr)
+                    self.assertEqual(json.loads(n_auto_refuse.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
+                n_exp_iso = run_seq(dep_none, mui_yml, mui_none_cfg, explicit_proj="mega2-megaui-macos")
+                self.assertEqual(n_exp_iso.returncode, 0, n_exp_iso.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", n_exp_iso.stdout)
+                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", n_exp_iso.stdout)
+                self.assertIn("S3_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000\n", n_exp_iso.stdout)
 
             # Genuinely RustFS-free recorded scope-labels.yml never blocks a separate project on mega2-rustfs.
-            dep_no_rustfs = root / "seq-rustfs-free"
-            sec_no_rustfs = dep_no_rustfs / "secrets" / "mega2-macos"
-            sec_no_rustfs.mkdir(parents=True, mode=0o700)
-            (sec_no_rustfs / "scope-labels.yml").write_text(
-                'services:\n  mega2:\n    container_name: "mega2-macos-mega2"\n',
-                encoding="utf-8",
-            )
-            nr_ok = run_seq(dep_no_rustfs, mui_yml, mui_cfg, explicit_proj="mega2")
-            self.assertEqual(nr_ok.returncode, 0, nr_ok.stderr)
-            self.assertIn("PROJECT=mega2\n", nr_ok.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", nr_ok.stdout)
+
+            @case()
+            def rustfs_free_record():
+                dep_no_rustfs = root / "seq-rustfs-free"
+                sec_no_rustfs = dep_no_rustfs / "secrets" / "mega2-macos"
+                sec_no_rustfs.mkdir(parents=True, mode=0o700)
+                (sec_no_rustfs / "scope-labels.yml").write_text(
+                    'services:\n  mega2:\n    container_name: "mega2-macos-mega2"\n',
+                    encoding="utf-8",
+                )
+                nr_ok = run_seq(dep_no_rustfs, mui_yml, mui_cfg, explicit_proj="mega2")
+                self.assertEqual(nr_ok.returncode, 0, nr_ok.stderr)
+                self.assertIn("PROJECT=mega2\n", nr_ok.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", nr_ok.stdout)
 
             # Codex R6 P2-1 & Codex R7 P1-1/P2-1: Equal-name legacy HTTPS preservation, custom-name retirement,
             # retained-volume controls, and qualified stock-name recovery guidance.
@@ -2082,53 +2204,62 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
             eq_sto_cfg = _macos_storage_fixture()
             eq_sto_cfg["services"]["rustfs"]["container_name"] = "mega2-macos-rustfs"
             eq_sto_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "https://mega2-macos-rustfs.orb.local"
-            dep_eq_sto = root / "seq-equal-name-legacy-sto"
-            sec_eq_sto = dep_eq_sto / "secrets" / "mega2-macos"
-            sec_eq_sto.mkdir(parents=True, mode=0o700)
-            (sec_eq_sto / "deploy-local.compose.yml").write_text(
-                "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
-                encoding="utf-8",
-            )
-            for eq_explicit in ("", "", "mega2-macos"):
-                eq_r = run_seq(dep_eq_sto, sto_yml, eq_sto_cfg, explicit_proj=eq_explicit)
-                self.assertEqual(eq_r.returncode, 0, eq_r.stderr)
-                self.assertIn("PROJECT=mega2-macos\n", eq_r.stdout)
-                self.assertIn("RUSTFS=mega2-macos-rustfs\n", eq_r.stdout)
-                self.assertIn("S3_EP=https://mega2-macos-rustfs.orb.local\n", eq_r.stdout)
+
+            @case()
+            def equal_name_legacy_storage():
+                dep_eq_sto = root / "seq-equal-name-legacy-sto"
+                sec_eq_sto = dep_eq_sto / "secrets" / "mega2-macos"
+                sec_eq_sto.mkdir(parents=True, mode=0o700)
+                (sec_eq_sto / "deploy-local.compose.yml").write_text(
+                    "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
+                    encoding="utf-8",
+                )
+                for eq_explicit in ("", "", "mega2-macos"):
+                    eq_r = run_seq(dep_eq_sto, sto_yml, eq_sto_cfg, explicit_proj=eq_explicit)
+                    self.assertEqual(eq_r.returncode, 0, eq_r.stderr)
+                    self.assertIn("PROJECT=mega2-macos\n", eq_r.stdout)
+                    self.assertIn("RUSTFS=mega2-macos-rustfs\n", eq_r.stdout)
+                    self.assertIn("S3_EP=https://mega2-macos-rustfs.orb.local\n", eq_r.stdout)
 
             eq_mui_cfg = _macos_megaui_fixture()
             eq_mui_cfg["services"]["rustfs"]["container_name"] = "mega2-megaui-macos-rustfs"
             eq_mui_cfg["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = "https://mega2-megaui-macos-rustfs.orb.local"
             eq_mui_cfg["services"]["megaui-next"]["environment"]["S3_PUBLIC_URL"] = "https://mega2-megaui-macos-rustfs.orb.local/mega2"
-            dep_eq_mui = root / "seq-equal-name-legacy-mui"
-            sec_eq_mui = dep_eq_mui / "secrets" / "mega2-megaui-macos"
-            sec_eq_mui.mkdir(parents=True, mode=0o700)
-            (sec_eq_mui / "deploy-local.compose.yml").write_text(
-                "services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n",
-                encoding="utf-8",
-            )
-            for eq_explicit in ("", "", "mega2-megaui-macos"):
-                eq_m = run_seq(dep_eq_mui, mui_yml, eq_mui_cfg, explicit_proj=eq_explicit)
-                self.assertEqual(eq_m.returncode, 0, eq_m.stderr)
-                self.assertIn("PROJECT=mega2-megaui-macos\n", eq_m.stdout)
-                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", eq_m.stdout)
-                self.assertIn("S3_PUB=https://mega2-megaui-macos-rustfs.orb.local\n", eq_m.stdout)
-                self.assertIn("S3_UI_PUB=https://mega2-megaui-macos-rustfs.orb.local/mega2\n", eq_m.stdout)
+
+            @case()
+            def equal_name_legacy_megaui():
+                dep_eq_mui = root / "seq-equal-name-legacy-mui"
+                sec_eq_mui = dep_eq_mui / "secrets" / "mega2-megaui-macos"
+                sec_eq_mui.mkdir(parents=True, mode=0o700)
+                (sec_eq_mui / "deploy-local.compose.yml").write_text(
+                    "services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n",
+                    encoding="utf-8",
+                )
+                for eq_explicit in ("", "", "mega2-megaui-macos"):
+                    eq_m = run_seq(dep_eq_mui, mui_yml, eq_mui_cfg, explicit_proj=eq_explicit)
+                    self.assertEqual(eq_m.returncode, 0, eq_m.stderr)
+                    self.assertIn("PROJECT=mega2-megaui-macos\n", eq_m.stdout)
+                    self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", eq_m.stdout)
+                    self.assertIn("S3_PUB=https://mega2-megaui-macos-rustfs.orb.local\n", eq_m.stdout)
+                    self.assertIn("S3_UI_PUB=https://mega2-megaui-macos-rustfs.orb.local/mega2\n", eq_m.stdout)
 
             # Isolated control: fresh explicit mega2-megaui-macos (no legacy provenance) still rewrites HTTPS custom URL to http://...:9000.
-            dep_iso_ctrl = root / "seq-isolated-equal-name-ctrl"
-            for iso_pass in (1, 2):
-                ic_r = run_seq(dep_iso_ctrl, mui_yml, eq_mui_cfg, explicit_proj="mega2-megaui-macos")
-                self.assertEqual(ic_r.returncode, 0, f"pass {iso_pass}: {ic_r.stderr}")
-                self.assertIn("PROJECT=mega2-megaui-macos\n", ic_r.stdout)
-                self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ic_r.stdout)
-                self.assertIn("S3_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000\n", ic_r.stdout)
-                self.assertIn("S3_UI_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000/mega2\n", ic_r.stdout)
+
+            @case()
+            def isolated_equal_name_control():
+                dep_iso_ctrl = root / "seq-isolated-equal-name-ctrl"
+                for iso_pass in (1, 2):
+                    ic_r = run_seq(dep_iso_ctrl, mui_yml, eq_mui_cfg, explicit_proj="mega2-megaui-macos")
+                    self.assertEqual(ic_r.returncode, 0, f"pass {iso_pass}: {ic_r.stderr}")
+                    self.assertIn("PROJECT=mega2-megaui-macos\n", ic_r.stdout)
+                    self.assertIn("RUSTFS=mega2-megaui-macos-rustfs\n", ic_r.stdout)
+                    self.assertIn("S3_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000\n", ic_r.stdout)
+                    self.assertIn("S3_UI_PUB=http://mega2-megaui-macos-rustfs.orb.local:9000/mega2\n", ic_r.stdout)
 
             # Codex R8 P1-1: Pre-DL-06 and CARD_BASE (no container_name in scope-labels.yml) upgrades WITH live
             # {PROJECT}-rustfs container still preserve custom HTTPS URLs and persist # mega2-orb-project: mega2.
-            for live_tag, seed_card_base_labels in (("live-pre-dl06", False), ("live-card-base", True)):
-                for mode_name, tpl_p, cfg_obj, ov_txt, exp_lines in (
+            def register_live_upgrade_cases(live_tag, seed_card_base_labels):
+                @case(*(
                     (
                         "mega2-macos",
                         sto_yml,
@@ -2147,7 +2278,8 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                             "S3_UI_PUB=https://mega2-megaui-macos-rustfs.orb.local/mega2\n",
                         ),
                     ),
-                ):
+                ))
+                def live_equal_name_upgrade(mode_name, tpl_p, cfg_obj, ov_txt, exp_lines):
                     for upgrade_mode in ("auto", "explicit"):
                         dep_live_eq = root / f"seq-{live_tag}-{mode_name}-{upgrade_mode}"
                         sec_live_eq = dep_live_eq / "secrets" / mode_name
@@ -2189,23 +2321,30 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                             for line_chk in exp_lines:
                                 self.assertIn(line_chk, r_up2.stdout)
 
+            for live_row in (("live-pre-dl06", False), ("live-card-base", True)):
+                register_live_upgrade_cases(*live_row)
+
             # Control for Codex R8 P1-1: live mega2-macos-rustfs with stock sto_cfg stays isolated on port 9000.
-            dep_live_stock_ctrl = root / "seq-live-stock-iso-ctrl"
-            r_stock_ctrl = run_seq(
-                dep_live_stock_ctrl,
-                sto_yml,
-                sto_cfg,
-                explicit_proj="mega2-macos",
-                occupants=[("mega2-macos-rustfs", "mega2-macos", "rustfs")],
-            )
-            self.assertEqual(r_stock_ctrl.returncode, 0, r_stock_ctrl.stderr)
-            self.assertIn("PROJECT=mega2-macos\n", r_stock_ctrl.stdout)
-            self.assertIn("RUSTFS=mega2-macos-rustfs\n", r_stock_ctrl.stdout)
-            self.assertIn("S3_EP=http://mega2-macos-rustfs.orb.local:9000\n", r_stock_ctrl.stdout)
-            self.assertIn("# mega2-orb-project: mega2-macos\n", (dep_live_stock_ctrl / "secrets" / "mega2-macos" / "scope-labels.yml").read_text(encoding="utf-8"))
+
+            @case()
+            def live_stock_isolation_control():
+                dep_live_stock_ctrl = root / "seq-live-stock-iso-ctrl"
+                r_stock_ctrl = run_seq(
+                    dep_live_stock_ctrl,
+                    sto_yml,
+                    sto_cfg,
+                    explicit_proj="mega2-macos",
+                    occupants=[("mega2-macos-rustfs", "mega2-macos", "rustfs")],
+                )
+                self.assertEqual(r_stock_ctrl.returncode, 0, r_stock_ctrl.stderr)
+                self.assertIn("PROJECT=mega2-macos\n", r_stock_ctrl.stdout)
+                self.assertIn("RUSTFS=mega2-macos-rustfs\n", r_stock_ctrl.stdout)
+                self.assertIn("S3_EP=http://mega2-macos-rustfs.orb.local:9000\n", r_stock_ctrl.stdout)
+                self.assertIn("# mega2-orb-project: mega2-macos\n", (dep_live_stock_ctrl / "secrets" / "mega2-macos" / "scope-labels.yml").read_text(encoding="utf-8"))
 
             # Codex R8 P2-1: Blank # mega2-orb-project: header on isolated install never downgrades to default mega2.
-            for blank_tag, blank_cfg in (("stock", sto_cfg), ("custom-https", eq_sto_cfg)):
+            @case(*(("stock", sto_cfg), ("custom-https", eq_sto_cfg)))
+            def blank_orb_header(blank_tag, blank_cfg):
                 dep_blank = root / f"seq-blank-orb-hdr-{blank_tag}"
                 b1 = run_seq(dep_blank, sto_yml, blank_cfg, explicit_proj="mega2-macos")
                 self.assertEqual(b1.returncode, 0, b1.stderr)
@@ -2224,7 +2363,8 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 self.assertIn("# mega2-orb-project: mega2-macos\n", lbl_p.read_text(encoding="utf-8"))
 
             # Codex R7 P2-1: Retired custom recorded claim instructs distinct-project first and archiving scope-labels.yml without volume removal.
-            for custom_name, custom_tag in (("NONE", "none"), ("my-rustfs", "my"), ("case-rustfs", "case")):
+            @case(*(("NONE", "none"), ("my-rustfs", "my"), ("case-rustfs", "case")))
+            def retired_custom_claim(custom_name, custom_tag):
                 c_sto = _macos_storage_fixture()
                 c_sto["services"]["rustfs"]["container_name"] = custom_name
                 c_sto["services"]["mega2"]["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = f"http://{custom_name}.orb.local:9000"
@@ -2262,74 +2402,82 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                 self.assertIn(f"RUSTFS={custom_name}\n", c_ok.stdout)
 
             # Stock mega2-rustfs control with retained mega2-macos volume: qualified backup/distinct guidance, still safely blocked.
-            dep_rec = root / "seq-retired-recovery"
-            sec_rec = dep_rec / "secrets" / "mega2-macos"
-            sec_rec.mkdir(parents=True, mode=0o700)
-            (sec_rec / "deploy-local.compose.yml").write_text(
-                "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
-                encoding="utf-8",
-            )
-            rec_adopt = run_seq(dep_rec, sto_yml, sto_cfg)
-            self.assertEqual(rec_adopt.returncode, 0, rec_adopt.stderr)
-            self.assertIn("RUSTFS=mega2-rustfs\n", rec_adopt.stdout)
-            rec_block1 = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
-            self.assertEqual(rec_block1.returncode, 2, rec_block1.stderr)
-            rec_msg1 = json.loads(rec_block1.stderr.splitlines()[0])["error"]["message"]
-            self.assertIn("Choose a distinct deployment.project_name", rec_msg1)
-            self.assertLess(rec_msg1.index("Choose a distinct deployment.project_name"), rec_msg1.index("move "))
-            self.assertIn(f"move {sec_rec} outside {dep_rec / 'secrets'}/", rec_msg1)
-            self.assertIn("deploy-local.compose.yml", rec_msg1)
-            self.assertIn("backing up", rec_msg1)
-            # Moving aside ONLY scope-labels.yml still rejects safely because deploy-local.compose.yml remains.
-            (sec_rec / "scope-labels.yml").rename(sec_rec / "scope-labels.yml.old")
-            rec_block2 = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
-            self.assertEqual(rec_block2.returncode, 2, rec_block2.stderr)
-            rec_msg2 = json.loads(rec_block2.stderr.splitlines()[0])["error"]["message"]
-            self.assertIn(f"move {sec_rec} outside {dep_rec / 'secrets'}/", rec_msg2)
-            self.assertIn("backing up", rec_msg2)
-            # Option A: keeping both stacks with a distinct project_name succeeds while legacy state stays intact.
-            rec_distinct = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2-ui")
-            self.assertEqual(rec_distinct.returncode, 0, rec_distinct.stderr)
-            self.assertIn("RUSTFS=mega2-ui-rustfs\n", rec_distinct.stdout)
-            # Option B: moving the retired legacy project dir outside secrets/ still stays safely blocked while a mega2-macos volume remains.
-            sec_rec.rename(dep_rec / "retired-mega2-macos")
-            rec_vol_block = run_seq(
-                dep_rec,
-                mui_yml,
-                mui_cfg,
-                explicit_proj="mega2",
-                retained_volumes=["mega2-macos_mega2-postgres"],
-            )
-            self.assertEqual(rec_vol_block.returncode, 2, rec_vol_block.stderr)
-            rec_vol_msg = json.loads(rec_vol_block.stderr.splitlines()[0])["error"]["message"]
-            self.assertEqual(json.loads(rec_vol_block.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
-            self.assertIn("Choose a distinct deployment.project_name", rec_vol_msg)
-            self.assertIn("backing up", rec_vol_msg)
-            # Once no legacy containers or volumes remain, moving the directory outside secrets/ unblocks explicit mega2.
-            rec_unblocked = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
-            self.assertEqual(rec_unblocked.returncode, 0, rec_unblocked.stderr)
-            self.assertIn("PROJECT=mega2\n", rec_unblocked.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", rec_unblocked.stdout)
+
+            @case()
+            def retired_stock_recovery():
+                dep_rec = root / "seq-retired-recovery"
+                sec_rec = dep_rec / "secrets" / "mega2-macos"
+                sec_rec.mkdir(parents=True, mode=0o700)
+                (sec_rec / "deploy-local.compose.yml").write_text(
+                    "services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n",
+                    encoding="utf-8",
+                )
+                rec_adopt = run_seq(dep_rec, sto_yml, sto_cfg)
+                self.assertEqual(rec_adopt.returncode, 0, rec_adopt.stderr)
+                self.assertIn("RUSTFS=mega2-rustfs\n", rec_adopt.stdout)
+                rec_block1 = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
+                self.assertEqual(rec_block1.returncode, 2, rec_block1.stderr)
+                rec_msg1 = json.loads(rec_block1.stderr.splitlines()[0])["error"]["message"]
+                self.assertIn("Choose a distinct deployment.project_name", rec_msg1)
+                self.assertLess(rec_msg1.index("Choose a distinct deployment.project_name"), rec_msg1.index("move "))
+                self.assertIn(f"move {sec_rec} outside {dep_rec / 'secrets'}/", rec_msg1)
+                self.assertIn("deploy-local.compose.yml", rec_msg1)
+                self.assertIn("backing up", rec_msg1)
+                # Moving aside ONLY scope-labels.yml still rejects safely because deploy-local.compose.yml remains.
+                (sec_rec / "scope-labels.yml").rename(sec_rec / "scope-labels.yml.old")
+                rec_block2 = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
+                self.assertEqual(rec_block2.returncode, 2, rec_block2.stderr)
+                rec_msg2 = json.loads(rec_block2.stderr.splitlines()[0])["error"]["message"]
+                self.assertIn(f"move {sec_rec} outside {dep_rec / 'secrets'}/", rec_msg2)
+                self.assertIn("backing up", rec_msg2)
+                # Option A: keeping both stacks with a distinct project_name succeeds while legacy state stays intact.
+                rec_distinct = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2-ui")
+                self.assertEqual(rec_distinct.returncode, 0, rec_distinct.stderr)
+                self.assertIn("RUSTFS=mega2-ui-rustfs\n", rec_distinct.stdout)
+                # Option B: moving the retired legacy project dir outside secrets/ still stays safely blocked while a mega2-macos volume remains.
+                sec_rec.rename(dep_rec / "retired-mega2-macos")
+                rec_vol_block = run_seq(
+                    dep_rec,
+                    mui_yml,
+                    mui_cfg,
+                    explicit_proj="mega2",
+                    retained_volumes=["mega2-macos_mega2-postgres"],
+                )
+                self.assertEqual(rec_vol_block.returncode, 2, rec_vol_block.stderr)
+                rec_vol_msg = json.loads(rec_vol_block.stderr.splitlines()[0])["error"]["message"]
+                self.assertEqual(json.loads(rec_vol_block.stderr.splitlines()[0])["error"]["code"], "ORB_CONTAINER_CONFLICT")
+                self.assertIn("Choose a distinct deployment.project_name", rec_vol_msg)
+                self.assertIn("backing up", rec_vol_msg)
+                # Once no legacy containers or volumes remain, moving the directory outside secrets/ unblocks explicit mega2.
+                rec_unblocked = run_seq(dep_rec, mui_yml, mui_cfg, explicit_proj="mega2")
+                self.assertEqual(rec_unblocked.returncode, 0, rec_unblocked.stderr)
+                self.assertIn("PROJECT=mega2\n", rec_unblocked.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", rec_unblocked.stdout)
 
             # Switching between two existing legacy stacks that both hold a matching claim works by moving only scope-labels.yml.
-            dep_sw = root / "seq-legacy-switch"
-            sec_sw_a = dep_sw / "secrets" / "mega2-macos"
-            sec_sw_b = dep_sw / "secrets" / "mega2-megaui-macos"
-            sec_sw_a.mkdir(parents=True, mode=0o700)
-            sec_sw_b.mkdir(parents=True, mode=0o700)
-            (sec_sw_a / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
-            (sec_sw_b / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
-            sw_a = run_seq(dep_sw, sto_yml, sto_cfg)
-            self.assertEqual(sw_a.returncode, 0, sw_a.stderr)
-            sw_blk = run_seq(dep_sw, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
-            self.assertEqual(sw_blk.returncode, 2, sw_blk.stderr)
-            sw_msg = json.loads(sw_blk.stderr.splitlines()[0])["error"]["message"]
-            self.assertIn(f"moving aside {sec_sw_a / 'scope-labels.yml'}", sw_msg)
-            (sec_sw_a / "scope-labels.yml").rename(sec_sw_a / "scope-labels.yml.old")
-            sw_ok = run_seq(dep_sw, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
-            self.assertEqual(sw_ok.returncode, 0, sw_ok.stderr)
-            self.assertIn("PROJECT=mega2-megaui-macos\n", sw_ok.stdout)
-            self.assertIn("RUSTFS=mega2-rustfs\n", sw_ok.stdout)
+
+            @case()
+            def switch_between_legacy_stacks():
+                dep_sw = root / "seq-legacy-switch"
+                sec_sw_a = dep_sw / "secrets" / "mega2-macos"
+                sec_sw_b = dep_sw / "secrets" / "mega2-megaui-macos"
+                sec_sw_a.mkdir(parents=True, mode=0o700)
+                sec_sw_b.mkdir(parents=True, mode=0o700)
+                (sec_sw_a / "deploy-local.compose.yml").write_text("services:\n  mega2:\n    environment:\n      MEGA_OCI__ENABLED: \"true\"\n", encoding="utf-8")
+                (sec_sw_b / "deploy-local.compose.yml").write_text("services:\n  megaui-next:\n    environment:\n      MEGA2_LEGACY: \"1\"\n", encoding="utf-8")
+                sw_a = run_seq(dep_sw, sto_yml, sto_cfg)
+                self.assertEqual(sw_a.returncode, 0, sw_a.stderr)
+                sw_blk = run_seq(dep_sw, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
+                self.assertEqual(sw_blk.returncode, 2, sw_blk.stderr)
+                sw_msg = json.loads(sw_blk.stderr.splitlines()[0])["error"]["message"]
+                self.assertIn(f"moving aside {sec_sw_a / 'scope-labels.yml'}", sw_msg)
+                (sec_sw_a / "scope-labels.yml").rename(sec_sw_a / "scope-labels.yml.old")
+                sw_ok = run_seq(dep_sw, mui_yml, mui_cfg, explicit_proj="mega2-megaui-macos")
+                self.assertEqual(sw_ok.returncode, 0, sw_ok.stderr)
+                self.assertIn("PROJECT=mega2-megaui-macos\n", sw_ok.stdout)
+                self.assertIn("RUSTFS=mega2-rustfs\n", sw_ok.stdout)
+
+            self._run_cases(cases)
 
 
 if __name__ == "__main__":

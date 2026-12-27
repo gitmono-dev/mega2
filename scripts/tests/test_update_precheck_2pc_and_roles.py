@@ -15,14 +15,20 @@ from deploy_local.py import updater
 
 
 def _isolated_update(argv):
+    # HOME, the preview parent (TMPDIR) and the deployment directory are
+    # sibling private directories: the installer refuses a preview parent that
+    # sits inside the real deployment directory (INSECURE_PREVIEW).
     with tempfile.TemporaryDirectory() as raw:
-        home = Path(raw)
-        os.chmod(home, 0o700)
+        sandbox = Path(raw).resolve()
+        os.chmod(sandbox, 0o700)
+        home, tmp, deploy = sandbox / "home", sandbox / "tmp", sandbox / "deploy"
+        for path in (home, tmp, deploy):
+            path.mkdir(mode=0o700)
         env = os.environ.copy()
         env.update({
             "HOME": str(home),
-            "TMPDIR": str(home),
-            "MEGA2_DEPLOY_DIR": str(home),
+            "TMPDIR": str(tmp),
+            "MEGA2_DEPLOY_DIR": str(deploy),
             "MEGA2_PROJECT": "mega2",
         })
         for key in (

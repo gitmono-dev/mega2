@@ -2960,6 +2960,92 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(bare.returncode, 2, bare.stderr)
         self.assertIn("usage:", bare.stderr)
 
+    def test_dl15_final_tui_run_keeps_the_write_guard(self):
+        """The last tui_run definition must be the guarded one, wrapped once."""
+        src = CARD / "scripts" / "deploy_local"
+        bundle = [CARD / "deploy-local.sh"]
+        modular = [src / name for name in (
+            "sh_00_base.sh", "sh_20_platform.sh", "sh_30_tui.sh", "sh_40_ops.sh", "sh_10_wizard.sh",
+        )]
+        script = (
+            'for part in "$@"; do source "$part"; done; :; '
+            "declare -f tui_run; echo ==ORIG==; declare -f dl15_orig_tui_run; echo ==CALLS==; "
+            'TUI_LOG=""; docker_compose() { :; }; '
+            'dl15_run_guarded() { printf "guard:%s\\n" "$*"; }; '
+            "tui_run docker_compose up -d; tui_run docker_compose down -v; "
+            "tui_run docker_compose down; tui_run docker_compose config --quiet"
+        )
+        for label, parts in (("bundle", bundle), ("modular", modular)):
+            with self.subTest(source=label):
+                proc = subprocess.run(
+                    ["bash", "-c", script, "bash", *map(str, parts)], capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                outer, rest = proc.stdout.split("==ORIG==\n")
+                original, calls = rest.split("==CALLS==\n")
+                self.assertIn('dl15_run_guarded "$op" dl15_orig_tui_run "$@"', outer)
+                self.assertIn("dl28_redact_stream", original)
+                self.assertNotIn("dl15_", original.replace("dl15_orig_tui_run ()", ""))
+                self.assertEqual(calls.splitlines(), [
+                    "guard:deploy dl15_orig_tui_run docker_compose up -d",
+                    "guard:wipe dl15_orig_tui_run docker_compose down -v",
+                ])
+
+    def _run_guarded(self, helper, extra=""):
+        """Run dl15_run_guarded with a stand-in lock helper; a hang fails the test."""
+        sh = CARD / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stub = root / "helper.py"
+            stub.write_text(
+                "import sys, time\nfrom pathlib import Path\n"
+                "ready = Path(sys.argv[sys.argv.index('--ready') + 1])\n" + helper,
+                encoding="utf-8",
+            )
+            script = (
+                'source "$1"; STUB="$2"; PROJECT=alpha; dl15_manifest_py() { printf "%s\\n" "$STUB"; }; '
+                + extra
+                + 'rc=0; dl15_run_guarded deploy echo mutated || rc=$?; echo "rc=$rc"'
+            )
+            env = {**os.environ, "HOME": tmp, "TMPDIR": tmp, "MEGA2_DEPLOY_DIR": str(root / "deploy")}
+            for name in ("DL45_DRY_RUN", "MEGA2_TLS_DRY_RUN", "DEPLOY_DIR"):
+                env.pop(name, None)
+            try:
+                proc = subprocess.run(
+                    ["bash", "-c", script, "bash", str(sh), str(stub)],
+                    capture_output=True, text=True, env=env, timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail("dl15_run_guarded hung on the release fifo")
+            self.assertEqual(list(root.glob("dl15-hold.*")), [])
+            return proc
+
+    def test_dl15_refused_guard_returns_without_fifo_reader(self):
+        silent = self._run_guarded("sys.exit(3)\n")
+        self.assertEqual(silent.stdout, "rc=2\n", silent.stderr)
+        self.assertIn("write-authority session did not start", silent.stderr)
+        refused = self._run_guarded("ready.write_text('LOCK_HELD: busy\\n')\nsys.exit(3)\n")
+        self.assertEqual(refused.stdout, "rc=2\n", refused.stderr)
+        self.assertIn("LOCK_HELD: busy", refused.stderr)
+
+    def test_dl15_unready_live_helper_is_stopped(self):
+        # Skip the 30 s poll delay; the helper never reports and never exits.
+        stuck = self._run_guarded("time.sleep(60)\n", extra="sleep() { :; }; ")
+        self.assertEqual(stuck.stdout, "rc=2\n", stuck.stderr)
+
+    def test_dl15_helper_lost_after_ready_fails_without_hanging(self):
+        lost = self._run_guarded("ready.write_text('ok\\n')\nsys.exit(7)\n")
+        self.assertEqual(lost.stdout, "mutated\nrc=7\n", lost.stderr)
+
+    def test_dl15_granted_guard_releases_the_helper(self):
+        helper = (
+            "ready.write_text('ok\\n')\ntime.sleep(0.2)\n"
+            "text = open(sys.argv[sys.argv.index('--release-fifo') + 1]).read()\n"
+            "sys.exit(0 if text == 'release\\n' else 9)\n"
+        )
+        granted = self._run_guarded(helper)
+        self.assertEqual(granted.stdout, "mutated\nrc=0\n", granted.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

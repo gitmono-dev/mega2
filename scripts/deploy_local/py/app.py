@@ -4102,17 +4102,12 @@ def _migrate_lifecycle_handler(args, err, stdout=None):
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import migrator
-    if args[1] in ("import", "unfreeze"):
-        options = {}
-        _, refusal = _parse_lifecycle(args, migrate_options=options)
-        if refusal:
-            return _write_error(err, *refusal)
-        if args[1] == "unfreeze":
-            command = migrator.revoke_unfreeze_command if "revoke_receipt" in options else migrator.unfreeze_command
-        else:
-            command = migrator.drill_import_command if options["intent"] == "drill" else migrator.cutover_import_command
-        return int(command(options, out=stdout, err=err) or 0)
-    return int(migrator.migrate_cli(args[1:], out=(sys.stdout if stdout is None else stdout), err=err) or 0)
+    # Let the migrator validate required operands before selecting its handler.
+    out = sys.stdout if stdout is None else stdout
+    try:
+        return int(migrator.migrate_cli(args[1:], out=out, err=err) or 0)
+    except migrator.MigrateError as exc:
+        return _write_error(err, exc.code, exc.message)
 
 
 def _migrate_drill_export_handler(args, err, stdout=None, environment=None):

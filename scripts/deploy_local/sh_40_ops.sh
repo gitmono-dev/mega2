@@ -2,7 +2,8 @@
 # Sourceable stand-alone; bundled into deploy-local.sh by build.py.
 # sh_40 is sourced before sh_10_wizard.sh. The wizard later redefines
 # docker_compose, apply_stack and tui_run, so the write guard is installed
-# from a DEBUG trap once those functions exist.
+# from a DEBUG trap once those functions exist. apply_stack must stay the last
+# of the three: redefining a wrapped function afterwards drops its guard.
 
 dl_manifest() {
   local script
@@ -117,7 +118,7 @@ dl15_authority_override_path() {
 dl15_run_guarded() {
   local op="$1"
   shift
-  local project root deploy script scratch ready fifo pid rc hold_rc waited
+  local project root deploy script scratch ready fifo pid rc hold_rc waited release_pid
   project="${PROJECT:-}"
   if [[ -z "$project" ]]; then
     "$@"
@@ -146,7 +147,7 @@ dl15_run_guarded() {
     --release-fifo "$fifo" &
   pid=$!
   waited=0
-  while [[ ! -f "$ready" && "$waited" -lt 300 ]]; do
+  while [[ ! -s "$ready" && "$waited" -lt 300 ]]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
@@ -159,16 +160,22 @@ dl15_run_guarded() {
     else
       printf '%s\n' "AUTHORITY_CONFLICT: write-authority session did not start" >&2
     fi
-    printf 'release\n' >"$fifo" 2>/dev/null || true
+    # The helper may never open the fifo, so a write here could block forever.
+    # A lock left by a killed helper is reclaimed once its owner pid is gone.
+    kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -rf "$scratch"
     return 2
   fi
   rc=0
   "$@" || rc=$?
-  printf 'release\n' >"$fifo" || true
+  # Release from a child: if the helper died, opening the fifo would block.
+  { printf 'release\n' >"$fifo"; } 2>/dev/null &
+  release_pid=$!
   hold_rc=0
   wait "$pid" || hold_rc=$?
+  kill "$release_pid" 2>/dev/null || true
+  wait "$release_pid" 2>/dev/null || true
   rm -rf "$scratch"
   if [[ "$rc" -ne 0 ]]; then
     return "$rc"

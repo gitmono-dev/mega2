@@ -196,6 +196,7 @@ sys.exit(0)
 # process boundary, alongside the existing engine and resource doubles.
 _SCOPE_RUNTIME = (
     'make_tmp; dl_ensure_modules; tui_init; '
+    'dl15_run_guarded() { shift; "$@"; }; '
     'dl_test() { [[ "$#" == 5 && "$1" == --post-deploy && "$2" == --state-dir '
     '&& "$3" == "$AUTHORITY_ROOT" && "$4" == --events '
     '&& "$5" == "$AUTHORITY_ROOT/.post-deploy-events.ndjson" '
