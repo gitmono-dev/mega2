@@ -2745,15 +2745,15 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 #### 只读 `update --check` 漂移报告（DL-32）
 
-**检查已开放，更新仍关闭。** `./deploy-local.sh --non-interactive update --check` 以及带 `--dry-run` 的同一命令都是只读的。检查成功时退出码为 0，标准输出第一行是 `UPDATE_CHECK_READONLY`。非 `--check` 的 `update` 在 DL-77 之前仍以 `UPDATE_NOT_YET_ENABLED` 关闭。重复或未知选项以退出码 2 和 `UNKNOWN_ARGUMENT` 拒绝。先解析项目范围：已保存的 `$MEGA2_DEPLOY_DIR/deploy-state.json` 中的 `deployment.project_name`（默认 `mega2`）选定 `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`，部署目录默认是 `~/.mega2`。被选中的清单必须满足常规清单契约（schema 版本、`deployment_id`、`project`、`authority_root`），且其记录的 `project` 与 `authority_root` 必须与被选中的权威目录一致；校验失败或身份不符的清单以 `UPDATE_CHECK_EVIDENCE` 和退出码 2 拒行，而不是给出结果。只有在未保存项目范围且该权威文件确实不存在时，才回退到部署根目录的旧清单。权威 `pinned_images` 优先于偶然出现的 `services` 列表。
+**检查已开放，更新仍关闭。** `./deploy-local.sh --non-interactive update --check` 以及带 `--dry-run` 的同一命令都是只读的。检查成功时退出码为 0，标准输出第一行是 `UPDATE_CHECK_READONLY`。非 `--check` 的 `update` 在 DL-77 之前仍以 `UPDATE_NOT_YET_ENABLED` 关闭。重复或未知选项以退出码 2 和 `UNKNOWN_ARGUMENT` 拒绝。检查读取项目权威清单 `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`，部署目录默认是 `~/.mega2`。只有该权威文件不存在时才回退到部署根目录的旧清单。权威 `pinned_images` 优先于偶然出现的 `services` 列表。
 
-**输出字段。** 标记之后，报告打印 `update_available`、`compose_drift` 和 `compose_status`（`match`、`drift` 或 `unavailable`），随后每个服务一行，依次是 `name`、本地 `RepoDigest`、远端摘要、`changed`、`status`（`unchanged`、`changed` 或 `unavailable`）、`docker` 和 `reason`，然后是 `override_conflicts`、配对各行、可选的 `concurrent_change` 行、可选的 `evidence` 行，以及承载完整报告的末尾 JSON 行。缺少本地摘要时状态为 `unavailable`，原因为 `local RepoDigest evidence is unavailable`。缺少远端摘要时状态为 `unavailable`，原因为 `remote digest evidence is unavailable`。这两种情况都不会报成未变化；当所有服务行都是 `unavailable` 时，检查打印 `update_available=unavailable` 而不是 `false`；清单缺失时保留标记并给出 `evidence` 原因。只有在可比较的描述符层级上远端与已钉住摘要不同时，同一浮动标签才视为有更新：记录在多架构索引层级的钉住摘要与记录在平台子摘要层级的钉住摘要，都会与远端索引摘要及其记录平台对应的子摘要比较，因此未变化的索引不会被误报为更新。记录的平台来自钉住项或清单；执行检查的主机从不决定镜像架构。当远端是多架构索引而没有记录容器平台时，比较层级无法确立，该行状态为 `unavailable` 并写明该原因。设置 `MEGA2_UPDATE_CHECK_NETWORK=1` 时，检查刷新实时仓库证据，不信任过期的 `registry-digests.json`。未设置该标志时，读取权威根或部署目录旁的 `registry-digests.json`；该文件与 `release-evidence.json` 中的已发布配对属于操作者提供的证据。`MEGA2_UPDATE_CHECK_DOCKER=1` 只追加只读的 `docker image inspect <ref>`，不会打标签、拉取、停止或启动容器。
+**输出字段。** 标记之后，报告打印 `update_available`、`compose_drift` 和 `compose_status`（`match`、`drift` 或 `unavailable`）。每个服务行打印 `name`、本地 `RepoDigest`、远端摘要、`changed`、`status`（`unchanged`、`changed` 或 `unavailable`）以及 `docker`。缺少本地摘要时状态为 `unavailable`，原因为 `local RepoDigest evidence is unavailable`。缺少远端摘要时状态为 `unavailable`，原因为 `remote digest evidence is unavailable`。这两种情况都不会报成未变化。同一浮动标签在远端平台摘要与已钉住的子摘要不同时视为有更新。多架构索引摘要会先解析到记录的平台子摘要再比较。设置 `MEGA2_UPDATE_CHECK_NETWORK=1` 时，检查刷新实时仓库证据，不信任过期的 `registry-digests.json`。未设置该标志时，读取权威根或部署目录旁的 `registry-digests.json`。`MEGA2_UPDATE_CHECK_DOCKER=1` 只追加只读的 `docker image inspect`，不会打标签、拉取、停止或启动容器。
 
-**Compose 漂移与 `!override` 冲突。** 记录的基线来自清单上的 `compose_baseline_sha256`，或 `compose-baseline.sha256`，或部署当时 `official-base-compose.yml` 的 SHA-256。`prepare_first_deploy_pins` 在部署时记录该哈希并把两个旁路文件写入权威根，因此由本仓库流程产生的部署自带基线；只读检查从不写入它。当前模板是该部署模式和平台对应的官方 base Compose 文件：`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml` 或 `macos-orbstack-storage-only-compose.yml`。它从 `MEGA2_OFFICIAL_COMPOSE_DIR`、`MEGA2_COMPOSE_DIR`、`MEGA2_INSTALL_ROOT`、工作目录或随包发布的模板读取——绝不从部署根目录或权威根读取，安装器把部署当时的下载件存放在那里。哈希覆盖文件原始字节。基线或当前官方文件任一无法确立时，`compose_status` 为 `unavailable`，不会编造冲突列表。当前哈希与基线不同时，`compose_drift` 为真，`override_conflicts` 列出本地覆盖里带有真实 `!override` 标签的每个服务。扫描覆盖 `pinned-images-override.yml`、`compose.override.yml`、安装器的 `deploy-local.compose.yml`、其他 `*override*.yml`，以及设置了 `MEGA2_GATEWAY_DIR` 时的该根目录。键所在行、下一行、锚点之后、服务键上的 flow 映射内，以及 flow 写法的 `services: {...}` 映射中的标签都算数。注释、带引号的标量和块标量正文——包括跨空行继续的块标量——都会被忽略，普通标量中的 `#`（如 `http://x#y`）不是注释。
+**Compose 漂移与 `!override` 冲突。** 记录的基线来自清单上的 `compose_baseline_sha256`，或 `compose-baseline.sha256`，或部署当时 `official-base-compose.yml` 的 SHA-256。当前模板是该部署模式和平台对应的官方 base Compose 文件：`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml` 或 `macos-orbstack-storage-only-compose.yml`。哈希覆盖文件原始字节。基线或当前官方文件任一无法确立时，`compose_status` 为 `unavailable`，不会编造冲突列表。当前哈希与基线不同时，`compose_drift` 为真，`override_conflicts` 列出本地覆盖里带有真实 `!override` 标签的每个服务。扫描覆盖 `pinned-images-override.yml`、`compose.override.yml` 以及其他 `*override*.yml`。键所在行、下一行、锚点之后以及 flow 写法中的标签都算数。注释、带引号的标量和块标量正文会被忽略。
 
-**双仓发布配对。** 在公开仓库的 `megaui` 模式下，已部署的 `mega2` 标签和 `megaui` 标签都必须是具体的 `X.Y.Z` 版本，包括摘要钉住的 `repo:X.Y.Z@sha256:...` 引用。`latest`、缺失服务或预发布标签均为 `unpaired`。部署模式来自清单的 `mode`，或来自已部署的服务键 `megaui`、`megaui-next`、`megaui-collab`、`website` 与 `website-db-init`，或来自 `megaui` 镜像仓库；因此标准 MegaUI 栈按 `megaui` 检查，不会被当作 storage-only 绕过。只有两个产品镜像决定发布渠道：Redis 之类旁路服务的私有镜像不会让整个部署变成私有。已发布配对来自清单的 `release_evidence` 或 `release-evidence.json`。同一 `mega2` 版本的歧义记录会在用 `megaui` 标签收窄之前检出。匹配要求同一条记录上的一对版本。与已部署版本不符的历史配对为 `unpaired`。私有仓库返回 `not_applicable`，并写明私有仓库没有公开的发布渠道，因此双仓配对不适用。`storage-only` 返回 `not_applicable`，因为该模式只发布一个仓库。
+**双仓发布配对。** 在公开仓库的 `megaui` 模式下，已部署的 `mega2` 标签和 `megaui` 标签都必须是具体的 `X.Y.Z` 版本，包括摘要钉住的 `repo:X.Y.Z@sha256:...` 引用。`latest`、缺失服务或预发布标签均为 `unpaired`。已发布配对来自清单的 `release_evidence` 或 `release-evidence.json`。同一 `mega2` 版本的歧义记录会在用 `megaui` 标签收窄之前检出。匹配要求同一条记录上的一对版本。与已部署版本不符的历史配对为 `unpaired`。私有仓库返回 `not_applicable`，并写明私有仓库没有公开的发布渠道，因此双仓配对不适用。`storage-only` 返回 `not_applicable`，因为该模式只发布一个仓库。
 
-**零写入。** 检查在读取结束时重新枚举清单、`active-tags.json` 和 `*-fence-state.json`，并比较读取前后取得的有界快照（每个文件最多 1 MiB）。它不改变容器集合，不申请写围栏，不改写权威清单，也不覆盖活跃标签。检查进程自身在部署根下发生的写入以 `UPDATE_CHECK_MUTATED` 拒行；其他进程并发造成的改动在 `concurrent_change` 行和 JSON 报告中列出，而不会归因于检查本身。
+**零写入。** 检查只在读取前后比较清单、`active-tags.json` 和 `*-fence-state.json`。它不改变容器集合，不申请写围栏，不改写权威清单，也不覆盖活跃标签。
 
 #### 任何写入之前的更新预检（DL-21）
 
@@ -2793,9 +2793,9 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 缺少工厂或探测失败时以 `UPDATE_PRECHECK_FAILED` 拒行。`external_admin_urls`
 为空时仍执行该探测，并且不会退回到控制连接上的 `SELECT 1`。不执行迁移。
 
-`CREATEROLE` 属于 Canonical 外置 PG 能力集合，此处先行说明，便于在开放 update
-之前完成授权。本卡尚未因缺少 `CREATEROLE` 而拒绝；该拒绝码
-`BACKUP_CONSISTENCY_UNPROVABLE` 由 DL-137 交付。
+`CREATEROLE` 属于 Canonical 外置 PG 能力集合。DL-137 在同一预检上强制该能力：
+已解析的当前管理身份必须持有 `CREATEROLE`，缺少该位时在纳管之前以
+`BACKUP_CONSISTENCY_UNPROVABLE` 拒行。
 
 Canonical `(3)` 仅在全部只读检查通过后执行。写路径同时持有 `root/.lock` 上的
 排他 `fcntl.flock` 与 Docker 权威锁，在两把锁内复验写权、锚点、事务身份、围栏
@@ -2811,4 +2811,9 @@ Canonical `(4)`–`(5)`（`prepared`、回滚标签与 `rollback-compose-<tx_id>
 Stage A 矩阵属于 DL-90。非检查形态的 `update` CLI 仍以 `UPDATE_NOT_YET_ENABLED`
 关闭。
 
-同名 `update-fence-state.json` 只有在调用方提供匹配的 `resume_tx_id`，且 schema 为 `mega2.update-fence-state.v1`、操作为 `update`、项目匹配、事务 id 等于该恢复身份时才算重入。没有恢复身份时，已有的更新围栏一律视为残留，即使其中的事务 id 只是存在。操作互相矛盾时，包括在更新 schema 下写成 `restore`，一律视为残留。在已证明且匹配的围栏旁边，只允许保留该事务自己的 `rollback-compose-<tx_id>.yml` 与 `candidate-compose-<tx_id>.yml`；其他回滚或候选文件仍是残留。控制角色集合包含可选导出身份；未设置 `external_export_url` 时回退到管理员，并包含已配置的 `external_db_init_admin_url` 身份。这些角色都必须在每个受管库上持有直接 `CONNECT`，并与 `$managed_roles` 互斥。schema `CREATE` 只在每个业务角色各自配置的目标库上核验。缺少 grantor 的数据库 ACL 项，包括 `mega_app=c` 与 `{mega_app=c}`，视为畸形并以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。无关库证明还会读取 `pg_shdepend` 属主与 `pg_db_role_setting`，解析 `array_out` 的带引号角色名以及属于无关角色的设置，并通过 `inherited` 展开 `$managed_roles`。迁库循环检查若无法解析业务 DSN、迁库 DSN 或管理员 URL，以 `UPDATE_PRECHECK_FAILED` 拒行。`root/.lock` 以 `O_NOFOLLOW` 打开。没有 Docker 客户端的演练以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。中断（包括锁释放期间的中断）会先释放两把锁再向外抛出。`update --check` 仍执行 DL-32 只读报告，不会退化成只打印标记。
+同名 `update-fence-state.json` 只有在 schema 为 `mega2.update-fence-state.v1`、操作为 `update`、项目匹配且事务 id 存在时才算重入。操作互相矛盾时，包括在更新 schema 下写成 `restore`，一律视为残留。无关库证明还会读取 `pg_shdepend` 属主与 `pg_db_role_setting`，解析 `array_out` 的带引号角色名，并通过 `inherited` 展开 `$managed_roles`。没有 Docker 客户端的演练以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。中断会先释放两把锁再向外抛出。`update --check` 仍执行 DL-32 只读报告，不会退化成只打印标记。
+
+#### 为一致备份证明 CREATEROLE（DL-137）
+
+在只读写权检查与非超户证明之后，更新预检为已解析的当前管理身份查询
+`pg_catalog.pg_roles.rolcreaterole`，而不是沿用过期的 `control_role` 标签。连接身份必须已经与该管理身份一致。`external_admin_urls` 为空时，在接受任何能力位之前以 `UPDATE_PRECHECK_FAILED` 拒行。该值必须是布尔 `true`。适配器缺失、权限错误、空行或畸形行、字符串 `'f'` 或拒绝位，都在演练成功与纳管之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。同一证明会在 `root/.lock` 与 Docker 权威锁内再执行一次。同一套 Canonical `(1)`–`(3)` 顺序仍然适用：迁库 URL 无循环检验、`$managed_roles ∩ $control_and_migrator_roles == ∅`、控制/迁库角色直接显式 `CONNECT`、`pg_signal_backend`、`pg_auth_members` 加上 SQL 与活跃会话证明库 `B` 非共享，以及 schema `CREATE`。演练不改变清单字节、不取写锁。Canonical `(4)`–`(5)` 与 Stage A 仍属 DL-90。非检查形态的 `update` 仍以 `UPDATE_NOT_YET_ENABLED` 关闭。`update --check` 继续打印 DL-32 只读报告。
