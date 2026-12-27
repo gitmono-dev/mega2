@@ -4482,3 +4482,110 @@ change anything outside the frozen tree. Original modes are captured before
 the first chmod and can be persisted into `pre_freeze_state.json`, and the
 returned `writable` count is recomputed from disk rather than asserted as zero.
 `migrate unfreeze` and both export intents stay closed with exit 78.
+
+#### Persistent Stage 1+2 delivery and the Stage 3 proof (DL-50)
+
+`evaluate_persistent_systemd_mount()` merges the six persistent layers
+(`/etc/systemd/system.control`, `/etc/systemd/system`,
+`/etc/systemd/system.attached`, `/usr/local/lib/systemd/system`,
+`/usr/lib/systemd/system`, `/lib/systemd/system`) with the full `D(unit)`
+drop-in family, and excludes every `/run/systemd/*` path from the persistent
+answer. A present unit fragment, including an empty file or a mask, blocks
+`fstab` fallback. The selected `What` and `Where` must be usable, and `Where`
+must equal the requested mount point. A trailing backslash continues an
+`Options=` value onto the next line; an unfinished continuation is refused.
+Symlinked drop-in directories, symlinked `.conf` files and non-directory
+drop-in paths refuse instead of selecting a lower layer. The original Class A
+`scan_dropin_conflicts()` is reused, so mega2's own `99-mega2-freeze.conf`
+with `Options=ro` is not reported as a conflict.
+
+Linux Stage 1 derives one systemd unit per owned mount. When a persistent unit
+fragment exists, `stage1_linux_native()` writes `99-mega2-freeze.conf` under
+the system drop-in directory. Its `Options=` value is synthesised from the six
+persistent layers' own `D(unit)` evaluation with the same `_swap_ro_token()`
+rule the fstab branch uses, so an existing `subvol=@data,noatime,nofail`
+survives next to `ro` and `rw` never does; it is never the hardcoded `ro`
+literal. Ownership and the previous drop-in's preimage are journaled per unit
+into `pre_freeze_state.json` before publication, and the drop-in is published
+atomically: a same-directory temporary is fully written (a short or failed
+write is an error), synced, renamed with `os.replace` and the directory is
+synced again. A newly created drop-in directory has its parent synced. An
+I/O error therefore never truncates the live file, and the preimage is always
+recoverable. After `daemon-reload`, `LoadState` must be exactly `loaded`,
+`FragmentPath` must equal the evaluated fragment, and the installed drop-in
+must already appear in the unmodified evaluator result before `DropInPaths`
+is compared exactly. No pre-remount `Options` request is made.
+
+Otherwise `stage1_linux_fstab()` locks the existing fstab with `O_NOFOLLOW`
+and a non-blocking `flock`, journals the original owned lines into
+`pre_freeze_state.json` before replacement, swaps only the `rw`/`ro` token,
+and keeps every other option and the original line endings. Foreign lines,
+including two swap records, stay untouched. A symlinked fstab is refused.
+Mixed plans keep both branches' journals: the native and fstab
+`original_lines` are merged, never replaced by whichever branch ran last.
+After `findmnt --fstab --verify`, systemd hosts run `daemon-reload` and
+reconcile `DropInPaths` for every derived unit; the persistent path set,
+stripped of `/run/*`, must equal `matched_dropins` exactly. Live `Options`
+are read only after that remount timing.
+
+Darwin Stage 1 requires every group's Phase 1, rechecks `vifs`, takes the
+fstab lock, commits once, and validates every planned volume. The Apple
+`vifs(8)` warning header is written when mega2 creates the file:
+
+```
+#
+# Warning - this file should only be modified with vifs(8)
+#
+# Failure to do so is unsupported and may be destructive.
+#
+```
+
+`commit_fstab_once()` stages a unique `O_CREAT|O_EXCL|O_NOFOLLOW` file, and an
+existing fstab commit requires the held lock. Creation intent and the staged
+inode are durably journaled before the first byte is written, and the commit
+itself is journaled immediately after the link or replace, so even a failed
+parent sync leaves a recoverable record. A newly created table is normalized
+and validated before publication: `render_fstab()` applies `_swap_ro_token()`
+to every owned row, so an `rw,noauto` group can never be published writable.
+For a new file the publication is a single `os.link()` of the staged temp
+followed by `os.unlink()` of that temp; a target that appeared meanwhile is
+refused with `FSTAB_CREATE_CONFLICT` and the winner is not overwritten. For an
+existing file it is `os.replace()` instead. The replace keeps the prior lock
+and inode revalidation, but it is not a global write barrier: another writer
+that does not take the mega2 fstab lock can still race it, so recovery must
+compare the journaled creation identity against the table on disk.
+`validate_committed_darwin_fstab()` requires the committed inode, one
+unambiguous `ro` row per owned mount and UUID, then two `F_FULLFSYNC` calls,
+and it closes the descriptor on every exit.
+
+`deliver_stages()` requires the persisted Phase 1 record for the transaction
+and durably clears both completion flags on entry, not just in memory, so a
+rerun cannot inherit an older `stage2`/`complete`. A stage must also report
+explicit success, including every per-group result; a missing or negative
+result is routed to the same failure path as an exception. Any Stage 1,
+`DropInPaths` or Stage 2 failure, including `OSError` and an interrupt,
+persists `stage: "freezing_failed"` with those flags cleared and removes any
+older `storage-fence-verified.json`. Stage 2 remounts each group, proves
+`ST_RDONLY`, and for a logical volume proves `lv_attr` and
+`blockdev --getro == 1`; a non-zero host status refuses. `run_stage3()`
+re-reads the on-disk record, requires `stage == "stage2"` with a `tx_id` for
+the same transaction, and refuses a `freezing_failed` record. The required
+mount set is derived from the persisted `mount_groups`, and a caller-supplied
+group list must be a materialized, non-empty, duplicate-free sequence that
+covers exactly that set with matching `source`, `backend` and `unit_name`;
+iterators, subsets, empty lists and unknown mounts are refused. On Linux a
+mount with no native unit is proved from the real `fstab_path` row on disk,
+never from a synthesized `Options=ro` literal, and its `What` must equal the
+planned source; a Linux host without systemd keeps that fstab route instead of
+calling `systemctl`. LVM evidence is keyed by the exact mount and LV from the
+persisted Stage 2 detail, and a read-only `lvs`/`blockdev` re-read is used for
+verification; `lvchange` only ever runs in Stage 2. Only then is
+`storage-fence-verified.json` issued at mode `0600`, and
+`read_storage_fence_verified()` binds the proof to its `tx_id`.
+
+The write-side proof of a closed backend uses `smaps` `VmFlags: mw` on the
+processes holding the mount, plus privileged `lsof` without `-w` (the `ftxt`
+or empty-access case is not a clean pass); that probe is delivered by `DL-146`.
+`migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
+`--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
+is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.

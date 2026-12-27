@@ -3610,3 +3610,80 @@ OID 或标志矛盾，均为 `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。
 文件或悬空的链接都不会改动组外内容。原始模式在第一次 chmod 之前采集，并可写入
 `pre_freeze_state.json`；返回的 `writable` 计数是重新读盘算出的，而不是写死为零。
 `migrate unfreeze` 与两种导出门控保持关闭，退出码均为 78。
+
+#### 持久 Stage 1+2 交付与 Stage 3 证明（DL-50）
+
+`evaluate_persistent_systemd_mount()` 按完整 `D(unit)` 合并六层持久目录
+（`/etc/systemd/system.control`、`/etc/systemd/system`、
+`/etc/systemd/system.attached`、`/usr/local/lib/systemd/system`、
+`/usr/lib/systemd/system`、`/lib/systemd/system`），并把所有 `/run/systemd/*`
+排除在持久结论之外。已存在的单元片段，包括空文件或掩码，都会阻止回退到 `fstab`。
+选出的 `What` 与 `Where` 必须可用，且 `Where` 必须等于请求的挂载点。行尾反斜杠把
+`Options=` 续到下一行；未完成的续行被拒行。符号链接的 drop-in 目录、符号链接的
+`.conf` 以及非目录的 drop-in 路径一律拒行，不会改选更低层。Class A 的
+`scan_dropin_conflicts()` 被复用，因此 mega2 自己的 `99-mega2-freeze.conf`
+且 `Options=ro` 不会被报成冲突。
+
+Linux Stage 1 为每个受管挂载派生一个 systemd 单元。若持久单元片段已存在，
+`stage1_linux_native()` 在系统 drop-in 目录写入 `99-mega2-freeze.conf`。其
+`Options=` 值由六层持久目录自身的 `D(unit)` 求值合成，使用与 fstab 分支相同的
+`_swap_ro_token()` 规则，因此已有的 `subvol=@data,noatime,nofail` 会与 `ro` 并存，
+而 `rw` 绝不保留；绝不是硬编码的 `ro` 字面量。每个单元的归属与 drop-in 前像会在
+发布之前写入 `pre_freeze_state.json`，drop-in 以原子方式发布：先在同目录临时文件中
+完整写入（短写或写失败即报错），再同步、用 `os.replace` 改名，并再次同步目录。
+新建 drop-in 目录时同步其父目录。任何 I/O 错误都不会截断现有文件，前像也始终可恢复。
+`daemon-reload` 之后，`LoadState` 必须恰好为 `loaded`，`FragmentPath` 必须等于求值
+所得片段，且安装的 drop-in 必须已出现在未经修改的求值结果中，之后才精确比对
+`DropInPaths`。不再发出重挂前的 `Options` 请求。
+
+否则 `stage1_linux_fstab()` 用 `O_NOFOLLOW` 与非阻塞 `flock` 锁住已有 fstab，在替换前把
+受管原始行写入 `pre_freeze_state.json`，只替换 `rw`/`ro` 记号，并保留其余选项与原行尾。
+他项目行，包括两条 swap 记录，保持不动。符号链接的 fstab 被拒行。混合计划会保留两个
+分支的日志：native 与 fstab 的 `original_lines` 合并保存，不会被最后执行的分支覆盖。
+`findmnt --fstab --verify` 之后，systemd 主机执行 `daemon-reload`，并对每个派生单元
+对账 `DropInPaths`；剥掉 `/run/*` 后的持久路径集必须与 `matched_dropins` 完全相等。
+实时 `Options` 只在该重挂时序之后读取。
+
+Darwin Stage 1 要求每个组都完成 Phase 1，再次检查 `vifs`，取得 fstab 锁，只提交一次，
+并校验全部计划卷。mega2 新建文件时写入 Apple `vifs(8)` 警告头：
+
+```
+#
+# Warning - this file should only be modified with vifs(8)
+#
+# Failure to do so is unsupported and may be destructive.
+#
+```
+
+`commit_fstab_once()` 暂存唯一的 `O_CREAT|O_EXCL|O_NOFOLLOW` 文件；已有 fstab 的提交
+必须持有该锁。创建意图与暂存 inode 在写入第一个字节之前就已落盘，link 或 replace 完成
+后也立即落盘，因此即使父目录同步失败也留有可恢复记录。新建表在发布前先归一化并校验：
+`render_fstab()` 对每个受管行应用 `_swap_ro_token()`，所以 `rw,noauto` 的组绝不会以可写
+状态发布。新文件的发布是单次 `os.link()` 链接暂存文件，随后 `os.unlink()` 删除该暂存文件；
+若目标在此期间出现，则以 `FSTAB_CREATE_CONFLICT` 拒行，并且不会覆盖先到者。已有文件则
+使用 `os.replace()`。replace 保留了此前的锁与 inode 复核，但它不是全局写屏障：未取得
+mega2 fstab 锁的其他写者仍可能竞争，因此恢复时必须把日志中的创建身份与盘上表逐一比对。
+`validate_committed_darwin_fstab()` 核对提交 inode，要求每个受管挂载点与 UUID 只有一行
+明确的 `ro` 记录，然后执行两次 `F_FULLFSYNC`，并在任何退出路径关闭描述符。
+
+`deliver_stages()` 要求该事务已持久化 Phase 1 记录，并在进入时把两个完成标志落盘清除，
+而不只是内存中清除，因此重跑不会继承旧的 `stage2`/`complete`。每个阶段还必须给出明确
+成功证据，包括每个分组结果；缺失或否定的结果与异常走同一失败路径。任何 Stage 1、
+`DropInPaths` 或 Stage 2 失败，包括 `OSError` 与中断，都会落盘
+`stage: "freezing_failed"` 并清除这些标志，同时删除旧的 `storage-fence-verified.json`。
+Stage 2 重挂每个组并证明 `ST_RDONLY`；逻辑卷还要证明 `lv_attr` 与
+`blockdev --getro == 1`；主机命令非零即拒行。`run_stage3()` 重读磁盘记录，要求同一事务
+的 `stage == "stage2"` 且带有 `tx_id`，并拒绝 `freezing_failed` 记录。所需挂载集合由
+持久化的 `mount_groups` 推导；调用方给出的组列表必须是已物化、非空、无重复的序列，
+恰好覆盖该集合，且 `source`、`backend`、`unit_name` 与记录一致；迭代器、子集、空列表
+与未知挂载一律拒行。Linux 上没有原生单元的挂载由盘上真实 `fstab_path` 行证明，而不是
+合成的 `Options=ro` 字面量，且其 `What` 必须等于计划源；无 systemd 的 Linux 主机保留该
+fstab 路径而不调用 `systemctl`。LVM 证据按持久化 Stage 2 明细中的确切挂载与 LV 索引，
+复核只用只读的 `lvs`/`blockdev`；`lvchange` 只会在 Stage 2 执行。全部通过后才以 `0600`
+签发 `storage-fence-verified.json`，`read_storage_fence_verified()` 会按 `tx_id` 绑定证明。
+
+关闭后端的写侧证明使用进程 `smaps` 的 `VmFlags: mw`，以及不带 `-w` 的特权 `lsof`；
+`ftxt` 或空 access 不算通过。该探针由 `DL-146` 交付。
+`migrate export --intent=cutover` 为 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，
+`--intent=drill` 为 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。

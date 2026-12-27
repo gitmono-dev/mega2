@@ -44046,6 +44046,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
+import secrets
 
 try:
     from . import backup_restore as br
@@ -46816,10 +46817,1353 @@ def export_identity_and_seal(*, pg, managed_dbs, renamed, identity_path, chmod=o
     seal = seal_frozen_groups(renamed, chmod=chmod, authority_root=authority_root, document=document)
     return {"identity": {"path": str(path), "document": document_id}, "seal": seal}
 
+
+
+APPLE_VIFS_HEADER = (
+    "#",
+    "# Warning - this file should only be modified with vifs(8)",
+    "#",
+    "# Failure to do so is unsupported and may be destructive.",
+    "#",
+)
+
+
+MOUNT_OPTION_KEYS = ("What", "Where", "Type", "Options")
+
+
+def full_fsync(fd, *, fcntl_module=fcntl):
+    """`F_FULLFSYNC` on Darwin, `fsync` elsewhere."""
+    mode = getattr(fcntl_module, "F_FULLFSYNC", None)
+    if mode is not None:
+        fcntl_module.fcntl(fd, mode)
+    else:
+        os.fsync(fd)
+
+
+def fstab_source(entry):
+    if entry.get("source"):
+        return str(entry["source"])
+    if entry.get("volume_uuid"):
+        return "UUID=%s" % entry["volume_uuid"]
+    return ""
+
+
+def fstab_line_for(entry):
+    """One `fstab(5)` line: `<source> <mount point> <type> <options>`."""
+    source = fstab_source(entry)
+    if not source:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "an fstab entry carries no source or volume_uuid")
+    return "%s %s %s %s" % (
+        source, entry["mount_point"], entry.get("fs_type", "auto"), entry.get("options", "ro"),
+    )
+
+
+def _validate_owned_entries(owned_entries):
+    """Every owned row must carry a source, a mount point and a normalizable type."""
+    for entry in owned_entries:
+        if not str(entry.get("mount_point") or ""):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "an owned fstab entry has no mount point")
+        if not fstab_source(entry):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "an owned fstab entry carries no source or volume_uuid")
+        fs_type = entry.get("fs_type", "auto")
+        if fs_type is None or str(fs_type).strip() == "":
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "an owned fstab entry has an empty fs_type")
+        _swap_ro_token(entry.get("options", "ro"))
+    return list(owned_entries)
+
+
+def render_fstab(owned_entries, existing_lines=(), *, created_by_mega2=False):
+    """The full fstab text: preserved lines, the Apple header when created, owned `ro` entries."""
+    lines = []
+    if created_by_mega2:
+        lines.extend(APPLE_VIFS_HEADER)
+    lines.extend(list(existing_lines))
+    seen_mounts = set()
+    seen_sources = set()
+    for entry in _validate_owned_entries(owned_entries):
+        mount = str(entry["mount_point"])
+        source = fstab_source(entry)
+        if mount in seen_mounts or source in seen_sources:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "duplicate owned fstab entry for %s" % mount)
+        seen_mounts.add(mount)
+        seen_sources.add(source)
+        lines.append(fstab_line_for(dict(entry, options=_swap_ro_token(entry.get("options", "ro")))))
+    return "\n".join(lines) + "\n"
+
+
+def _replace_options_field(body, new_options):
+    """Replace the fourth fstab field and keep the original separators."""
+    index = 0
+    length = len(body)
+    seen = 0
+    while index < length and seen < 3:
+        while index < length and body[index] in " \t":
+            index += 1
+        while index < length and body[index] not in " \t":
+            index += 1
+        seen += 1
+    while index < length and body[index] in " \t":
+        index += 1
+    start = index
+    while index < length and body[index] not in " \t":
+        index += 1
+    if start == index:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab line has no options field: %r" % body)
+    return body[:start] + new_options + body[index:]
+
+
+def _swap_ro_token(options):
+    """Replace only the `rw`/`ro` token and keep every other mount option."""
+    tokens = [part for part in str(options or "").split(",") if part != ""]
+    swapped = []
+    saw = False
+    for token in tokens:
+        if token in ("rw", "ro"):
+            if not saw:
+                swapped.append("ro")
+                saw = True
+            continue
+        swapped.append(token)
+    if not saw:
+        swapped.insert(0, "ro")
+    if "rw" in swapped:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab options still contain rw: %r" % options)
+    return ",".join(swapped)
+
+
+def _split_keepends(text):
+    if text == "":
+        return []
+    return text.splitlines(keepends=True)
+
+
+def _line_body_and_ending(line):
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    if line.endswith("\r"):
+        return line[:-1], "\r"
+    return line, ""
+
+
+def commit_fstab_once(path, text, *, existed_before, created_by_mega2, lock_handle=None, lstat=os.lstat,
+                      fstat=os.fstat, fullfsync=full_fsync, on_stage=None):
+    """AC3: the single atomic fstab commit after every group's Phase 1."""
+    path = Path(str(path))
+    mode = 0o644
+    if existed_before:
+        try:
+            info = lstat(str(path))
+        except OSError as exc:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot stat %s: %s" % (path, exc)) from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a regular fstab file" % path)
+        mode = stat.S_IMODE(info.st_mode) or 0o644
+        if lock_handle is None:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "an existing fstab commit requires the held lock")
+        verify_darwin_fstab_lock(lock_handle, path=str(path), lstat=lstat, fstat=fstat)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    staged = None
+    fd = None
+    for _attempt in range(16):
+        candidate = path.parent / (".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
+        try:
+            fd = os.open(str(candidate), flags, 0o600)
+        except FileExistsError:
+            continue
+        staged = candidate
+        break
+    if staged is None or fd is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot stage a unique fstab temp for %s" % path)
+    committed = False
+    try:
+        payload = text.encode("utf-8", errors="surrogateescape")
+        if on_stage is not None:
+            # Creation intent and the staged inode are durable before the first
+            # byte is written, so even a failed write stays recoverable.
+            staged_info = fstat(fd)
+            on_stage({
+                "staged": str(staged),
+                "dev": staged_info.st_dev,
+                "ino": staged_info.st_ino,
+                "operation": "replace" if existed_before else "link",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            })
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        fullfsync(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchmod(fd, mode)
+        if existed_before:
+            verify_darwin_fstab_lock(lock_handle, path=str(path), lstat=lstat, fstat=fstat)
+            os.replace(str(staged), str(path))
+            operation = "replace"
+        else:
+            try:
+                os.link(str(staged), str(path))
+            except FileExistsError as exc:
+                raise MigrateError(
+                    "FSTAB_CREATE_CONFLICT", "%s appeared while the freeze committed" % path
+                ) from exc
+            os.unlink(str(staged))
+            operation = "link"
+        info = lstat(str(path))
+        if on_stage is not None:
+            # The link or replace itself is durable progress, even when the
+            # parent directory sync that follows fails.
+            on_stage({
+                "staged": str(staged),
+                "dev": info.st_dev,
+                "ino": info.st_ino,
+                "operation": operation,
+                "committed": True,
+            })
+        parent = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            fullfsync(parent)
+        finally:
+            os.close(parent)
+        committed = True
+        return {
+            "path": str(path),
+            "operation": operation,
+            "fd": fd,
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "existed_before": bool(existed_before),
+            "created_by_mega2": bool(created_by_mega2),
+        }
+    except BaseException:
+        if not committed:
+            _close_quietly(fd)
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
+        raise
+
+
+def _close_committed(committed):
+    if not committed:
+        return
+    fd = committed.get("fd")
+    if fd is not None:
+        _close_quietly(fd)
+        committed["fd"] = None
+
+
+def validate_committed_darwin_fstab(committed, expected_entries, *, lstat=os.lstat, fstat=os.fstat,
+                                    fullfsync=full_fsync):
+    """AC3: identity, unique `ro` entries, then a double `F_FULLFSYNC` and release."""
+    path = committed["path"]
+    fd = committed["fd"]
+    try:
+        held = fstat(fd)
+        now = lstat(path)
+        if (held.st_dev, held.st_ino) != (now.st_dev, now.st_ino) or (
+            now.st_dev, now.st_ino
+        ) != (committed["dev"], committed["ino"]):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not the committed inode" % path)
+        entries = []
+        raw = Path(path).read_bytes().decode("utf-8", errors="surrogateescape")
+        for line in raw.splitlines():
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            fields = text.split()
+            if len(fields) < 4 or len(fields) > 6:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab line is not 4-6 columns: %r" % text)
+            entries.append(fields)
+        owned_mounts = []
+        owned_sources = []
+        for wanted in expected_entries:
+            source = fstab_source(wanted)
+            mount = str(wanted["mount_point"])
+            match = [fields for fields in entries if fields[0] == source and fields[1] == mount]
+            mount_rows = [fields for fields in entries if fields[1] == mount]
+            source_rows = [fields for fields in entries if fields[0] == source]
+DL27d305cb41e4bee9
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL377278bcc44cbb9c'
+            if len(match) != 1 or len(mount_rows) != 1 or len(source_rows) != 1:
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE",
+                    "committed fstab does not have one unambiguous row for %s" % mount,
+                )
+            options = match[0][3].split(",")
+            if "ro" not in options or "rw" in options:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "committed entry for %s is not ro" % mount)
+            owned_mounts.append(mount)
+            owned_sources.append(source)
+        if len(set(owned_mounts)) != len(owned_mounts) or len(set(owned_sources)) != len(owned_sources):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "expected fstab entries are not unique")
+        fullfsync(fd)
+        parent = os.open(str(Path(path).parent), os.O_RDONLY)
+        try:
+            fullfsync(parent)
+            fullfsync(fd)
+            fullfsync(parent)
+        finally:
+            os.close(parent)
+        os.close(fd)
+        committed["fd"] = None
+        return {"validated": True, "entries": len(entries), "path": path, "fullfsync": 2}
+    except BaseException:
+        _close_committed(committed)
+        raise
+
+
+def persistent_mount_ro_proof(mp, unit_name, fstab_entry=None, *, layers=None, extra_roots=None, reader=None):
+    """AC1: the persistent evaluation must yield `Where == mp` and `ro` without `rw`."""
+    try:
+        result = probe.evaluate_persistent_systemd_mount(
+            mp, unit_name, fstab_entry=fstab_entry, layers=layers, extra_roots=extra_roots, reader=reader,
+        )
+    except ValueError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", str(exc)) from exc
+    options = [part.strip() for part in (result["persistent_options"] or "").split(",") if part.strip()]
+    if result["persistent_where"] != str(mp) or "ro" not in options or "rw" in options:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the persistent systemd mount for %s is not ro" % mp)
+    if not result.get("persistent_what"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the persistent systemd mount for %s has no What" % mp)
+    return result
+
+
+def reconcile_systemd_dropins(host, unit_name, matched_dropins, *, reader=None):
+    """AC2: `systemctl show -p DropInPaths` stripped of `/run/*` equals `matched_dropins`."""
+    rc, out, err = host.run(["systemctl", "show", "-p", "DropInPaths", unit_name])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl show failed for %s: %s" % (unit_name, err.strip()))
+    try:
+        paths = probe.parse_dropin_paths(out)
+    except ValueError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", str(exc)) from exc
+    persistent = sorted(path for path in paths if not path.startswith("/run/"))
+    volatile = sorted(path for path in paths if path.startswith("/run/"))
+    if persistent != sorted(str(item) for item in matched_dropins):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "DropInPaths of %s does not match the persistent evaluation" % unit_name,
+        )
+    read = reader or (lambda path: Path(str(path)).read_text(encoding="utf-8"))
+    for path in volatile:
+        try:
+            text = read(path)
+        except OSError as exc:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot read volatile drop-in %s" % path) from exc
+        parsed = probe.parse_mount_dropin(text)
+        keys = [key for key in MOUNT_OPTION_KEYS if key in parsed]
+        if keys:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "volatile drop-in %s changes [Mount] %s" % (path, ",".join(keys)),
+            )
+    return {"unit": str(unit_name), "persistent": persistent, "volatile": volatile, "matched": len(persistent)}
+
+
+def _fstab_fields(line):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    fields = stripped.split()
+    if len(fields) < 4 or len(fields) > 6:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab line is not 4-6 columns: %r" % stripped)
+    return fields
+
+
+def _rewrite_owned_fstab(text, owned_entries):
+    """Swap only the `rw`/`ro` token of owned entries and keep every other byte.
+
+    Duplicate owned mount points are refused. Foreign duplicates, including two
+    swap lines, stay untouched. The original raw line is returned for restore.
+    """
+    owned_by_mount = {}
+    for entry in owned_entries:
+        mount = str(entry["mount_point"])
+        if mount in owned_by_mount:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "duplicate owned mount point %s" % mount)
+        owned_by_mount[mount] = entry
+    originals = {}
+    seen_owned = set()
+    kept = []
+    replaced = set()
+    for raw in _split_keepends(text):
+        body, ending = _line_body_and_ending(raw)
+        fields = _fstab_fields(body)
+        if not fields:
+            kept.append(raw)
+            continue
+        mount_point = fields[1]
+        if mount_point not in owned_by_mount:
+            kept.append(raw)
+            continue
+        if mount_point in seen_owned:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "duplicate fstab entries for mount point %s" % mount_point,
+            )
+        seen_owned.add(mount_point)
+        originals[mount_point] = body
+        entry = owned_by_mount[mount_point]
+        source = fstab_source(entry)
+        if source and fields[0] != source:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "owned fstab source for %s is %s, not %s" % (mount_point, fields[0], source),
+            )
+        options = _swap_ro_token(fields[3])
+        rebuilt = _replace_options_field(body, options)
+        kept.append(rebuilt + ending)
+        replaced.add(mount_point)
+    for entry in owned_entries:
+        mount = str(entry["mount_point"])
+        if mount not in replaced:
+            line = fstab_line_for(dict(entry, options=_swap_ro_token(entry.get("options", "ro"))))
+            ending = "\n" if (not kept or kept[-1].endswith("\n") or text.endswith("\n") or not text) else "\n"
+            if kept and not kept[-1].endswith(("\n", "\r")):
+                kept[-1] = kept[-1] + "\n"
+            kept.append(line + ending)
+    rewritten = "".join(kept)
+    if text.endswith("\n") and rewritten and not rewritten.endswith("\n"):
+        rewritten += "\n"
+    if not text and rewritten and not rewritten.endswith("\n"):
+        rewritten += "\n"
+    return rewritten, originals
+
+
+def _journal_fstab_originals(authority_root, document, originals, *, branch):
+    if authority_root is None or document is None:
+        return document
+    updated = dict(document)
+    fstab = dict(updated.get("fstab") or {})
+    merged = dict(fstab.get("original_lines") or {})
+    merged.update(dict(originals))
+    fstab["original_lines"] = merged
+    branches = dict(fstab.get("stage1_branches") or {})
+    branches[branch] = {"original_lines": dict(originals)}
+    fstab["stage1_branches"] = branches
+    fstab["stage1_branch"] = branch
+    updated["fstab"] = fstab
+    write_pre_freeze_state(authority_root, updated)
+    document.clear()
+    document.update(updated)
+    return document
+
+
+def _journal_fstab_creation(authority_root, document, creation):
+    """Durably record creation intent and the staged inode before publication."""
+    if authority_root is None or document is None:
+        return document
+    updated = dict(document)
+    fstab = dict(updated.get("fstab") or {})
+    intent = dict(fstab.get("creation_intent") or {})
+    intent.update(dict(creation))
+    fstab["creation_intent"] = intent
+    updated["fstab"] = fstab
+    write_pre_freeze_state(authority_root, updated)
+    document.clear()
+    document.update(updated)
+    return document
+
+
+def _journal_native_dropins(authority_root, document, records):
+    """Journal per-unit ownership and preimages before the drop-in is published."""
+    if authority_root is None or document is None:
+        return document
+    updated = dict(document)
+    systemd = dict(updated.get("systemd") or {})
+    dropins = dict(systemd.get("freeze_dropins") or {})
+    for record in records:
+        dropins[str(record["path"])] = {
+            "unit": str(record["unit"]),
+            "owned": True,
+            "existed_before": bool(record.get("existed_before")),
+            "preimage_sha256": record.get("preimage_sha256"),
+            "preimage": record.get("preimage"),
+            "sha256": record.get("sha256"),
+        }
+    systemd["freeze_dropins"] = dropins
+    updated["systemd"] = systemd
+    write_pre_freeze_state(authority_root, updated)
+    document.clear()
+    document.update(updated)
+    return document
+
+
+def _read_locked_fstab(path, handle):
+    if handle and handle.get("existed") and handle.get("fd") is not None:
+        fd = handle["fd"]
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+        return b"".join(chunks).decode("utf-8", errors="surrogateescape")
+    target = Path(str(path))
+    if not target.exists():
+        return ""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open(str(target), flags)
+    try:
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="surrogateescape")
+
+
+def _system_layer_path(layers):
+    chosen = probe.persistent_layers_only(layers)
+    if len(chosen) > 1:
+        return chosen[1]
+    return probe.PERSISTENT_SYSTEMD_LAYERS[1]
+
+
+def _native_unit_present(unit_name, layers):
+    for layer in probe.persistent_layers_only(layers):
+        presence = probe._unit_presence(Path(layer) / str(unit_name))
+        if presence["state"] != "absent":
+            return presence
+    return {"state": "absent"}
+
+
+def freeze_dropin_body(options):
+    """The `[Mount]` body: every existing option preserved, with `ro`, never `rw`."""
+    return "[Mount]\nOptions=%s\n" % _swap_ro_token(options)
+
+
+def install_freeze_dropin(unit_name, *, layers=None, options="ro", lstat=os.lstat, before_publish=None):
+    """Journal the preimage, then publish `99-mega2-freeze.conf` atomically.
+
+    Publication is a same-directory temporary that is fully written, synced,
+    replaced and directory-synced, so an I/O error never truncates the live
+    drop-in. `before_publish` is called with the ownership and preimage record
+    before the first byte is written.
+    """
+    unit = str(unit_name)
+    directory = Path(_system_layer_path(layers)) / ("%s.d" % unit)
+    created_dir = False
+    try:
+        info = lstat(str(directory))
+    except FileNotFoundError:
+        directory.mkdir(parents=True, exist_ok=True)
+        created_dir = True
+        info = lstat(str(directory))
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "drop-in directory %s is not a real directory" % directory)
+    if created_dir:
+        parent = os.open(str(directory.parent), os.O_RDONLY)
+        try:
+            full_fsync(parent)
+        finally:
+            os.close(parent)
+    path = directory / FREEZE_DROPIN_NAME
+    try:
+        existing = lstat(str(path))
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "freeze drop-in %s is not a regular file" % path)
+    preimage = path.read_bytes() if existing is not None else None
+    payload = freeze_dropin_body(options).encode("utf-8")
+    record = {
+        "path": str(path),
+        "unit": unit,
+        "directory": str(directory),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "options": _swap_ro_token(options),
+        "preimage": None if preimage is None else preimage.decode("utf-8", errors="replace"),
+        "preimage_sha256": None if preimage is None else hashlib.sha256(preimage).hexdigest(),
+        "existed_before": existing is not None,
+        "created_directory": created_dir,
+    }
+    if before_publish is not None:
+        before_publish(dict(record))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    staged = None
+    fd = None
+    for _attempt in range(16):
+        candidate = directory / (".%s.%s.tmp" % (FREEZE_DROPIN_NAME, secrets.token_hex(8)))
+        try:
+            fd = os.open(str(candidate), flags, 0o600)
+        except FileExistsError:
+            continue
+        staged = candidate
+        break
+    if staged is None or fd is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot stage a unique freeze drop-in temp")
+    published = False
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write on the freeze drop-in temp")
+            view = view[written:]
+        full_fsync(fd)
+        os.fchmod(fd, 0o644)
+        os.close(fd)
+        fd = None
+        os.replace(str(staged), str(path))
+        parent = os.open(str(directory), os.O_RDONLY)
+        try:
+            full_fsync(parent)
+        finally:
+            os.close(parent)
+        published = True
+    finally:
+        if fd is not None:
+            _close_quietly(fd)
+        if not published:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
+    return record
+
+
+def _show_unit_fields(host, unit_name):
+    rc, out, err = host.run(["systemctl", "show", "-p", "LoadState", "-p", "FragmentPath", unit_name])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl show failed for %s: %s" % (unit_name, err.strip()))
+    fields = {}
+    for line in str(out or "").splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+    if fields.get("LoadState") != "loaded":
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "unit %s LoadState is %r" % (unit_name, fields.get("LoadState")))
+    if not fields.get("FragmentPath"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "unit %s has no FragmentPath" % unit_name)
+    return fields
+
+
+def _entry_unit(entry, unit_name=None):
+    if entry.get("unit_name"):
+        return str(entry["unit_name"])
+    if unit_name and entry.get("_force_unit"):
+        return str(unit_name)
+    return systemd_mount_unit(entry["mount_point"])
+
+
+def _native_current_evaluation(entry, unit, layers, extra_roots, reader):
+    """The six persistent layers' effective definition of one native unit."""
+    try:
+        return probe.evaluate_persistent_systemd_mount(
+            str(entry["mount_point"]), str(unit),
+            fstab_entry={
+                "What": fstab_source(entry),
+                "Where": entry["mount_point"],
+                "Type": entry.get("fs_type", "auto"),
+                "Options": entry.get("options", "ro"),
+            },
+            layers=layers, extra_roots=extra_roots, reader=reader,
+        )
+    except ValueError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", str(exc)) from exc
+
+
+def stage1_linux_native(owned_entries, *, host, layers=None, extra_roots=None, reader=None,
+                        authority_root=None, document=None):
+    """Stage 1 native branch: journal, publish atomically, then reconcile every unit."""
+    planned = []
+    for entry in owned_entries:
+        unit = _entry_unit(entry)
+        presence = _native_unit_present(unit, layers)
+        if presence["state"] in ("mask", "empty", "unusable"):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "native unit %s is masked or unusable" % unit)
+        planned.append((entry, unit))
+    delivered = []
+    originals = {}
+    for entry, unit in planned:
+        current = _native_current_evaluation(entry, unit, layers, extra_roots, reader)
+
+        def journal(record, _mount=str(entry["mount_point"])):
+            originals[_mount] = record["path"]
+            _journal_native_dropins(authority_root, document, [record])
+            _journal_fstab_originals(authority_root, document, originals, branch="native")
+
+        installed = install_freeze_dropin(
+            unit, layers=layers, options=current["persistent_options"], before_publish=journal,
+        )
+        delivered.append({"unit": unit, "dropin": installed, "entry": entry})
+    rc, _out, err = host.run(["systemctl", "daemon-reload"])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl daemon-reload failed: %s" % err.strip())
+    reconciled = []
+    for item in delivered:
+        entry, unit = item["entry"], item["unit"]
+        fields = _show_unit_fields(host, unit)
+        evaluation = persistent_mount_ro_proof(
+            entry["mount_point"], unit,
+            fstab_entry={
+                "What": fstab_source(entry),
+                "Where": entry["mount_point"],
+                "Type": entry.get("fs_type", "auto"),
+                "Options": "ro",
+            },
+            layers=layers, extra_roots=extra_roots, reader=reader,
+        )
+        if evaluation.get("fragment") and str(fields["FragmentPath"]) != str(evaluation["fragment"]):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "unit %s fragment %s is not the evaluated %s"
+                % (unit, fields["FragmentPath"], evaluation["fragment"]),
+            )
+        matched = list(evaluation["matched_dropins"])
+        if item["dropin"]["path"] not in matched:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "the installed freeze drop-in %s is absent from the persistent evaluation"
+                % item["dropin"]["path"],
+            )
+        reconciled.append(reconcile_systemd_dropins(host, unit, matched, reader=reader))
+    return {"branch": "native", "units": [{"unit": item["unit"], "dropin": item["dropin"]} for item in delivered],
+            "reconciled": reconciled, "original_lines": originals, "ok": True}
+
+
+def stage1_linux_fstab(fstab_path, owned_entries, *, host, unit_name=None, layers=None, extra_roots=None,
+                       reader=None, lstat=os.lstat, systemd=True, authority_root=None, document=None,
+                       lock_handle=None):
+    """Stage 1: native drop-in when a persistent unit exists, otherwise locked fstab.
+
+    `unit_name` pins the derived unit of a single owned entry; it is refused
+    when the plan carries more than one entry.
+    """
+    if unit_name and len(owned_entries) > 1:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "unit_name can only pin the unit of a single owned entry",
+        )
+    native_entries = []
+    fstab_entries = []
+    for entry in owned_entries:
+        unit = str(unit_name) if unit_name else entry.get("unit_name") or systemd_mount_unit(entry["mount_point"])
+        if systemd and _native_unit_present(unit, layers)["state"] != "absent":
+            native_entries.append(dict(entry, unit_name=unit))
+        else:
+            fstab_entries.append(dict(entry, unit_name=unit))
+    native = None
+    if native_entries:
+        native = stage1_linux_native(
+            native_entries, host=host, layers=layers, extra_roots=extra_roots, reader=reader,
+            authority_root=authority_root, document=document,
+        )
+    if not fstab_entries:
+        return native
+    path = Path(str(fstab_path))
+    owned_lock = False
+    handle = lock_handle
+    committed = None
+    try:
+        if path.exists() or path.is_symlink():
+            info = lstat(str(path))
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a regular fstab file" % path)
+            if handle is None:
+                handle = acquire_darwin_fstab_lock(str(path), lstat=lstat)
+                owned_lock = True
+            verify_darwin_fstab_lock(handle, path=str(path), lstat=lstat)
+        current = _read_locked_fstab(path, handle)
+        text, originals = _rewrite_owned_fstab(current, fstab_entries)
+        _journal_fstab_originals(authority_root, document, originals, branch="fstab")
+        existed_before = path.exists()
+        created = not existed_before
+        if created:
+            # `render_fstab` validates and normalizes the new rows before
+            # `os.link` can publish them.
+            text = render_fstab(fstab_entries)
+        def record_stage(stage):
+            _journal_fstab_creation(authority_root, document, {
+                "path": str(path),
+                "created_by_mega2": created,
+                "existed_before": existed_before,
+                "staged": stage.get("staged"),
+                "staged_dev": stage.get("dev"),
+                "staged_ino": stage.get("ino"),
+                "operation": stage.get("operation"),
+                "sha256": stage.get("sha256"),
+                "original_lines": originals,
+            })
+        committed = commit_fstab_once(
+            path, text, existed_before=existed_before, created_by_mega2=created,
+            lock_handle=handle, lstat=lstat, on_stage=record_stage,
+        )
+        operation = committed["operation"]
+        validate_committed_darwin_fstab(committed, fstab_entries, lstat=lstat)
+        committed = None
+        rc, out, err = host.run(["findmnt", "--fstab", "--verify"])
+        if rc != 0:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "findmnt --fstab --verify refused: %s" % err.strip())
+        reconciled = []
+        if systemd:
+            rc, _out, err = host.run(["systemctl", "daemon-reload"])
+            if rc != 0:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl daemon-reload failed: %s" % err.strip())
+            for entry in fstab_entries:
+                unit = entry["unit_name"]
+                evaluation = persistent_mount_ro_proof(
+                    entry["mount_point"], unit,
+                    fstab_entry={"What": fstab_source(entry), "Where": entry["mount_point"],
+                                 "Type": entry.get("fs_type", "auto"), "Options": "ro"},
+                    layers=layers, extra_roots=extra_roots, reader=reader,
+                )
+                reconciled.append(reconcile_systemd_dropins(host, unit, evaluation["matched_dropins"], reader=reader))
+        result = {
+            "fstab": str(path),
+            "operation": operation,
+            "reconciled": reconciled[-1] if len(reconciled) == 1 else reconciled,
+            "reconciled_units": reconciled,
+            "original_lines": originals,
+            "branch": "fstab",
+            "native": native,
+            "ok": True,
+        }
+        return result
+    finally:
+        _close_committed(committed)
+        if owned_lock and handle is not None:
+            release_darwin_fstab_lock(handle)
+
+
+def stage1_darwin_fstab(fstab_path, groups, *, host, phase1_complete, lock_handle=None, lstat=os.lstat,
+                        authority_root=None, document=None, fullfsync=full_fsync):
+    """Darwin Stage 1: every group finished Phase 1, one locked commit, full validation."""
+    if not phase1_complete:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Darwin Stage 1 requires every group's Phase 1")
+    planned = list(groups or ())
+    if not planned:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Darwin Stage 1 has no planned mount group")
+    owned = []
+    for group in planned:
+        entries = group.get("fstab_entries") or group.get("owned") or [group]
+        for entry in entries:
+            if not entry.get("mount_point"):
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "a Darwin group has no mount point")
+            owned.append(entry)
+    darwin_vifs_precheck(host)
+    path = Path(str(fstab_path))
+    owned_lock = False
+    handle = lock_handle
+    committed = None
+    try:
+        if handle is None:
+            handle = acquire_darwin_fstab_lock(str(path), lstat=lstat)
+            owned_lock = True
+        if handle.get("existed"):
+            verify_darwin_fstab_lock(handle, path=str(path), lstat=lstat)
+        current = _read_locked_fstab(path, handle)
+        created = not path.exists()
+        if created:
+            # `render_fstab` validates and normalizes every owned row before
+            # `os.link` can publish a writable table.
+            text = render_fstab(owned, created_by_mega2=True)
+            originals = {}
+        else:
+            text, originals = _rewrite_owned_fstab(current, owned)
+        _journal_fstab_originals(authority_root, document, originals, branch="darwin")
+        _journal_fstab_creation(authority_root, document, {
+            "path": str(path),
+            "created_by_mega2": created,
+            "existed_before": not created,
+            "original_lines": originals,
+            "entries": [
+                {"mount_point": str(entry["mount_point"]), "source": fstab_source(entry),
+                 "options": _swap_ro_token(entry.get("options", "ro"))}
+                for entry in owned
+            ],
+        })
+
+        def record_stage(stage):
+            _journal_fstab_creation(authority_root, document, {
+                "staged": stage.get("staged"),
+                "staged_dev": stage.get("dev"),
+                "staged_ino": stage.get("ino"),
+                "operation": stage.get("operation"),
+                "sha256": stage.get("sha256"),
+                "dev": stage.get("dev"),
+                "ino": stage.get("ino"),
+                "committed": bool(stage.get("committed")),
+            })
+
+        committed = commit_fstab_once(
+            path, text, existed_before=path.exists(), created_by_mega2=created,
+            lock_handle=handle, lstat=lstat, on_stage=record_stage, fullfsync=fullfsync,
+        )
+        identity = {"dev": committed["dev"], "ino": committed["ino"], "created_by_mega2": created}
+        # Commit progress is durable even when the validation below refuses.
+        _journal_fstab_creation(authority_root, document, {
+            "dev": committed["dev"], "ino": committed["ino"],
+            "committed": True, "operation": committed["operation"],
+        })
+        validated = validate_committed_darwin_fstab(committed, owned, lstat=lstat)
+        committed = None
+        return {
+            "fstab": str(path),
+            "operation": "link" if created else "replace",
+            "validated": validated,
+            "identity": identity,
+            "original_lines": originals,
+            "groups": len(planned),
+            "ok": True,
+        }
+    finally:
+        _close_committed(committed)
+        if owned_lock and handle is not None:
+            release_darwin_fstab_lock(handle)
+
+
+def mount_is_readonly(mp, *, statvfs=os.statvfs, flag=None):
+    flag = getattr(os, "ST_RDONLY", 1) if flag is None else flag
+    return bool(statvfs(str(mp)).f_flag & flag)
+
+
+def remount_group_ro(mp, *, system="Linux", host, statvfs=os.statvfs):
+    """Stage 2: remount the group `ro` and prove `ST_RDONLY != 0`."""
+    if system == "Darwin":
+        rc, out, err = host.run(["/sbin/mount", "-u", "-o", "rdonly", str(mp)])
+    else:
+        rc, out, err = host.run(["mount", "-o", "remount,ro", str(mp)])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "remount ro failed for %s: %s" % (mp, err.strip()))
+    if not mount_is_readonly(mp, statvfs=statvfs):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not ST_RDONLY after the remount" % mp)
+    return {"mount_point": str(mp), "st_rdonly": True}
+
+
+def lvm_group_verify(lvm, *, host):
+    """Read-only LVM evidence: `lvs lv_attr` and `blockdev --getro`, never `lvchange`."""
+    lv = (lvm or {}).get("lv_path")
+    if not lv:
+        return None
+    rc, out, err = host.run(["lvs", "--noheadings", "-o", "lv_attr", lv])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvs lv_attr failed for %s: %s" % (lv, err.strip()))
+    fields = (out or "").split()
+    if len(fields) != 1:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvs lv_attr for %s is ambiguous" % lv)
+    attr = fields[0]
+    if len(attr) < 2 or attr[1] != "r":
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "logical volume %s is not read-only" % lv)
+    rc, out, err = host.run(["blockdev", "--getro", lv])
+    if rc != 0 or (out or "").strip() != "1":
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "blockdev --getro %s did not report 1" % lv)
+    return {"lv_path": lv, "lv_attr": attr, "getro": 1}
+
+
+def lvm_group_read_only(lvm, *, host):
+    """Stage 2: `lvchange --permission r`, then prove `lv_attr` and `blockdev --getro == 1`."""
+    lv = (lvm or {}).get("lv_path")
+    if not lv:
+        return None
+    rc, out, err = host.run(["lvchange", "--permission", "r", lv])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvchange --permission r failed: %s" % err.strip())
+    return lvm_group_verify(lvm, host=host)
+
+
+def _sync_authority_dir(authority_root, dir_sync):
+    if dir_sync is not None:
+        dir_sync(str(authority_root))
+
+
+def record_freezing_failed(authority_root, document, stage, *, dir_sync=None):
+    """AC4: persist `freezing_failed` with its failed stage and cleared completion flags."""
+    updated = dict(document)
+    updated["stage"] = "freezing_failed"
+    updated["failed_stage"] = stage
+    updated["frozen"] = False
+    updated["stage1"] = {"complete": False}
+    updated["stage2"] = {"complete": False}
+    write_pre_freeze_state(authority_root, updated)
+    # An older proof must never outlive a failed freeze of this transaction.
+    stale = Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME
+    try:
+        os.unlink(str(stale))
+    except FileNotFoundError:
+        pass
+    _sync_authority_dir(authority_root, dir_sync)
+    document.clear()
+    document.update(updated)
+    return updated
+
+
+def _require_phase1_record(document):
+    """Stage 1+2 may only start from the persisted Phase 1 record of this transaction."""
+    tx_id = str((document or {}).get("tx_id") or "")
+    if not tx_id:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 1+2 require a Phase 1 transaction id")
+    if str((document or {}).get("stage") or "") != "phase1":
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "Stage 1+2 require the Phase 1 record, not %r" % (document or {}).get("stage"),
+        )
+    return document
+
+
+def _stage_evidence_ok(result):
+    """Explicit success, including every per-group result a stage reports."""
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return False
+    if result.get("st_rdonly") is False:
+        return False
+    for key in ("groups", "mounts", "units", "reconciled_units"):
+        values = result.get(key)
+        if not isinstance(values, (list, tuple)):
+            continue
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            if item.get("ok") is False or item.get("st_rdonly") is False:
+                return False
+            if "st_rdonly" in item and item.get("st_rdonly") is not True:
+                return False
+    return True
+
+
+def _freeze_failure_identity(document):
+    fstab = (document or {}).get("fstab") or {}
+    intent = fstab.get("creation_intent")
+    return dict(intent) if isinstance(intent, dict) and intent else None
+
+
+def deliver_stages(*, authority_root, document, stage1, stage2, dir_sync=None):
+    """AC4: Stage 1 then Stage 2; any failure becomes a persisted `freezing_failed`.
+
+    Entry requires the Phase 1 record and durably clears both completion flags,
+    so a rerun can never inherit an older `stage2`/`complete` from disk. Every
+    failure, including an interrupt, is recorded before it is surfaced.
+    """
+    try:
+        _require_phase1_record(document)
+        document["stage1"] = {"complete": False}
+        document["stage2"] = {"complete": False}
+        document["stage"] = "stage1"
+        write_pre_freeze_state(authority_root, document)
+        _sync_authority_dir(authority_root, dir_sync)
+        first = stage1()
+        if not _stage_evidence_ok(first):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "Stage 1 returned incomplete or negative evidence",
+            )
+        document["stage1"] = {"complete": True, "detail": first}
+        document["stage"] = "stage1"
+        write_pre_freeze_state(authority_root, document)
+DL377278bcc44cbb9c
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7bb63b2d8551bf7'
+        _sync_authority_dir(authority_root, dir_sync)
+    except BaseException as exc:
+        error = _as_migrate_error(exc)
+        failed = record_freezing_failed(authority_root, document, "stage1:%s" % error.code, dir_sync=dir_sync)
+        if not isinstance(exc, Exception):
+            raise
+        return {"ok": False, "failed_stage": "stage1", "code": error.code, "document": failed,
+                "identity": _freeze_failure_identity(failed)}
+    try:
+        second = stage2()
+        if not _stage_evidence_ok(second):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "Stage 2 returned incomplete or negative evidence",
+            )
+        document["stage2"] = {"complete": True, "detail": second}
+        document["stage"] = "stage2"
+        write_pre_freeze_state(authority_root, document)
+        _sync_authority_dir(authority_root, dir_sync)
+    except BaseException as exc:
+        error = _as_migrate_error(exc)
+        failed = record_freezing_failed(authority_root, document, "stage2:%s" % error.code, dir_sync=dir_sync)
+        if not isinstance(exc, Exception):
+            raise
+        return {"ok": False, "failed_stage": "stage2", "code": error.code, "document": failed,
+                "identity": _freeze_failure_identity(failed)}
+    return {"ok": True, "stage1": first, "stage2": second, "document": document}
+
+
+def _as_migrate_error(exc):
+    if isinstance(exc, MigrateError):
+        return exc
+    return MigrateError("STORAGE_FENCE_UNPROVABLE", "%s: %s" % (type(exc).__name__, exc))
+
+
+def _stage3_expected(persisted):
+    """The persisted transaction's required mount set and its per-mount identities."""
+    expected = {}
+    recorded = persisted.get("mount_groups")
+    if isinstance(recorded, dict):
+        for key, value in recorded.items():
+            if isinstance(value, dict):
+                expected[str(key)] = dict(value, mount_point=value.get("mount_point") or str(key))
+            else:
+                expected[str(key)] = {"mount_point": str(key), "binds": value}
+    for source in (persisted.get("stage3_groups"), (persisted.get("fstab") or {}).get("groups")):
+        if isinstance(source, dict):
+            for key, value in source.items():
+                if isinstance(value, dict):
+                    merged = dict(expected.get(str(key)) or {})
+                    merged.update(dict(value))
+                    merged["mount_point"] = str(value.get("mount_point") or key)
+                    expected[str(key)] = merged
+        elif isinstance(source, (list, tuple)):
+            for value in source:
+                if isinstance(value, dict) and value.get("mount_point"):
+                    key = str(value["mount_point"])
+                    merged = dict(expected.get(key) or {})
+                    merged.update(dict(value))
+                    expected[key] = merged
+    if not expected:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the persisted freeze record has no planned mount group")
+    return expected
+
+
+def _stage3_groups(document, groups):
+    """The required groups, derived from the persisted transaction and exactly matched.
+
+    A caller-supplied group list must be a materialized, non-empty, duplicate
+    free sequence that covers exactly the persisted mount set, and any supplied
+    `source`, `backend` or `unit_name` must equal the persisted identity.
+    """
+    expected = _stage3_expected(document)
+    if groups is None:
+        return [dict(expected[key]) for key in sorted(expected)]
+    if isinstance(groups, (str, bytes)) or not isinstance(groups, (list, tuple, set, frozenset)):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "Stage 3 requires a materialized mount group list",
+        )
+    supplied = list(groups)
+    if not supplied:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires every planned mount group")
+    seen = set()
+    resolved = []
+    for group in supplied:
+        if not isinstance(group, dict):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "a Stage 3 group is not a mapping")
+        mount = str(group.get("mount_point") or "")
+        if not mount:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "a Stage 3 group has no mount point")
+        if mount in seen:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 group %s is supplied twice" % mount)
+        seen.add(mount)
+        if mount not in expected:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "Stage 3 group %s is not a planned mount group" % mount,
+            )
+        wanted = expected[mount]
+        for field in ("source", "backend", "unit_name"):
+            offered = group.get(field)
+            recorded = wanted.get(field)
+            if offered and recorded and str(offered) != str(recorded):
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE",
+                    "Stage 3 %s for %s is %s, the persisted record says %s"
+                    % (field, mount, offered, recorded),
+                )
+        merged = dict(wanted)
+        merged.update(group)
+        resolved.append((mount, merged))
+    if seen != set(expected):
+        missing = sorted(set(expected) - seen)
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "Stage 3 must prove every planned mount group, missing: %s" % ",".join(missing),
+        )
+    by_mount = dict(resolved)
+    return [by_mount[key] for key in sorted(expected)]
+
+
+def _fresh_live_options(host, unit_name):
+    if host is None or not unit_name:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires a fresh host Options read")
+    rc, out, err = host.run(["systemctl", "show", "-p", "Options", unit_name])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "systemctl show Options failed: %s" % err.strip())
+    text = str(out or "").strip()
+    if text.startswith("Options="):
+        text = text.split("=", 1)[1]
+    return text
+
+
+def _linux_fstab_row_for(mount, group, *, fstab_path):
+    """The real, unique owned fstab row of a Linux mount with no native unit."""
+    target = fstab_path or group.get("fstab_path")
+    if not target:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "Linux Stage 3 requires the real fstab path when no native unit exists",
+        )
+    path = Path(str(target))
+    if not path.is_file():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Linux Stage 3 cannot read fstab %s" % path)
+    rows = []
+    for line in path.read_text(encoding="utf-8", errors="surrogateescape").splitlines():
+        fields = _fstab_fields(line)
+        if fields and fields[1] == str(mount):
+            rows.append(fields)
+    if len(rows) != 1:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Linux fstab has no unique owned row for %s" % mount)
+    source = fstab_source(group) or group.get("source")
+    if source and str(rows[0][0]) != str(source):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "Linux fstab What for %s is %s, the planned source is %s" % (mount, rows[0][0], source),
+        )
+    return {"What": rows[0][0], "Where": rows[0][1], "Type": rows[0][2], "Options": rows[0][3]}
+
+
+def _stage3_lvm_evidence(persisted, mount, lvm):
+    """The persisted Stage 2 LV evidence for this exact mount and logical volume."""
+    lv = str((lvm or {}).get("lv_path") or "")
+    if not lv:
+        return None
+    detail = (persisted.get("stage2") or {}).get("detail") or {}
+    evidence = detail.get("lvm")
+    if not isinstance(evidence, dict):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "Stage 2 persisted no LVM evidence for %s" % mount,
+        )
+    record = None
+    if isinstance(evidence.get(mount), dict):
+        record = evidence[mount]
+    elif str(evidence.get("lv_path") or "") == lv and str(evidence.get("mount_point") or mount) == str(mount):
+        record = evidence
+    if not isinstance(record, dict):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "Stage 2 persisted no LVM evidence for %s" % mount,
+        )
+    if str(record.get("lv_path") or "") != lv:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "Stage 2 LV evidence is for %s, not %s" % (record.get("lv_path"), lv),
+        )
+    attr = str(record.get("lv_attr") or "")
+    if len(attr) < 2 or attr[1] != "r":
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 2 LV %s is not read-only" % lv)
+    if int(record.get("getro") or 0) != 1:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 2 LV %s did not report getro=1" % lv)
+    return dict(record)
+
+
+def run_stage3(*, authority_root, document, unit_name=None, frozen_proof=None, host=None,
+               groups=None, system="Linux", layers=None, extra_roots=None, reader=None, statvfs=os.statvfs,
+               fstab_path=None, systemd=True, lvm_host=None):
+    """AC5/AC6: Stage 3 runs only after a persisted Stage 2 and proves every backend."""
+    path = freeze_state_path(authority_root)
+    if not path.is_file():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires the persisted freeze state")
+    persisted = read_pre_freeze_state(authority_root)
+    if persisted.get("stage") != "stage2":
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires persisted stage2, not %r" % persisted.get("stage"))
+    if persisted.get("failed_stage"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 refuses a failed freeze record")
+    if not (persisted.get("stage1") or {}).get("complete") or not (persisted.get("stage2") or {}).get("complete"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires completed Stage 1 and Stage 2 on disk")
+    if not persisted.get("tx_id"):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the persisted freeze record has no tx_id")
+    if document and document.get("tx_id") and str(persisted.get("tx_id")) != str(document.get("tx_id")):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 freeze transaction does not match")
+    if frozen_proof is False:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 3 requires frozen backend evidence")
+    planned = _stage3_groups(persisted, groups)
+    proofs = []
+    for group in planned:
+        mount = str(group.get("mount_point") or "")
+        if not mount:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "a Stage 3 group has no mount point")
+        backend = group.get("backend") or ("darwin" if system == "Darwin" else "linux")
+        if backend == "darwin" or system == "Darwin":
+            target = fstab_path or group.get("fstab_path") or DARWIN_FSTAB_PATH
+            text = Path(str(target)).read_text(encoding="utf-8") if Path(str(target)).is_file() else ""
+            source = fstab_source(group) or group.get("source")
+            rows = []
+            for line in text.splitlines():
+                fields = _fstab_fields(line)
+                if fields and fields[1] == mount:
+                    rows.append(fields)
+            if len(rows) != 1 or (source and rows[0][0] != source):
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Darwin fstab is not uniquely ro for %s" % mount)
+            options = rows[0][3].split(",")
+            if "ro" not in options or "rw" in options:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Darwin fstab for %s is not ro" % mount)
+            if not mount_is_readonly(mount, statvfs=statvfs):
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not ST_RDONLY" % mount)
+            proofs.append({"mount_point": mount, "backend": "darwin", "options": rows[0][3]})
+            continue
+        unit = group.get("unit_name") or unit_name or systemd_mount_unit(mount)
+        native = bool(systemd) and _native_unit_present(unit, layers)["state"] != "absent"
+        fstab_entry = group.get("fstab_entry") if native else None
+        if not native:
+            fstab_entry = _linux_fstab_row_for(mount, group, fstab_path=fstab_path)
+        evaluation = persistent_mount_ro_proof(
+            mount, unit, fstab_entry=fstab_entry,
+            layers=layers, extra_roots=extra_roots, reader=reader,
+        )
+        if systemd:
+            live = _fresh_live_options(host, unit)
+            live_tokens = [part.strip() for part in live.split(",") if part.strip()]
+            if "ro" not in live_tokens or "rw" in live_tokens:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the live systemd Options are not ro: %r" % live)
+        else:
+            live = str(fstab_entry["Options"])
+            live_tokens = [part.strip() for part in live.split(",") if part.strip()]
+            if "ro" not in live_tokens or "rw" in live_tokens:
+                raise MigrateError(
+                    "STORAGE_FENCE_UNPROVABLE", "the persistent fstab options are not ro: %r" % live,
+                )
+        if not mount_is_readonly(mount, statvfs=statvfs):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not ST_RDONLY" % mount)
+        lvm_record = _stage3_lvm_evidence(persisted, mount, group.get("lvm"))
+        if lvm_record and lvm_host is not None:
+            # Re-read only, never mutate: `lvs` and `blockdev`, not `lvchange`.
+            lvm_group_verify({"lv_path": lvm_record["lv_path"]}, host=lvm_host)
+        proof = {
+            "mount_point": mount,
+            "backend": "linux",
+            "unit": unit,
+            "persistent_options": evaluation["persistent_options"],
+            "live_options": live,
+            "matched_dropins": list(evaluation["matched_dropins"]),
+        }
+        if lvm_record:
+            proof["lvm"] = lvm_record
+        proofs.append(proof)
+    proof = {
+        "schema": STORAGE_FENCE_SCHEMA,
+        "tx_id": persisted.get("tx_id"),
+        "groups": proofs,
+        "stage2": persisted.get("stage2"),
+        "frozen": True,
+        "storage_fence_verified": True,
+        "issued_at": br.utc_now(),
+    }
+    out = Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME
+    br.write_private_file(out, json.dumps(proof, indent=2, sort_keys=True) + "\n", mode=0o600)
+    return {"path": str(out), "storage_fence_verified": True, "groups": proofs}
+
+
+def read_storage_fence_verified(authority_root, *, tx_id=None):
+    path = Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME
+    if not path.is_file():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "no %s proof under the authority root" % STORAGE_FENCE_VERIFIED_NAME)
+    proof = json.loads(path.read_text(encoding="utf-8"))
+    if proof.get("storage_fence_verified") is not True:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the storage fence proof is not verified")
+    if tx_id is not None and str(proof.get("tx_id") or "") != str(tx_id):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "the storage fence proof is for %r, not %r" % (proof.get("tx_id"), tx_id),
+        )
+    return proof
+
 if __name__ == "__main__":
     sys.exit(main())
-DL27d305cb41e4bee9
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "d4a62618e9c5eb8158b89555182946b096effa4de2424e6972ca25e61d2e90d3"
+DLf7bb63b2d8551bf7
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "8440294590cbc772566688c791a40300889c09f5dd1fdaecec1986b6a19a2813"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -54324,13 +55668,17 @@ MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
 
 
 def dropin_dir_names(unit_name):
-    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`."""
+    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`.
+
+    Directories are returned most specific first, so a same-named drop-in in
+    `srv-data-.mount.d` is resolved before the one in `srv-.mount.d`.
+    """
     base = str(unit_name)
     if base.endswith(".mount"):
         base = base[: -len(".mount")]
     names = ["%s.mount.d" % base]
     parts = base.split("-")
-    for index in range(1, len(parts)):
+    for index in range(len(parts) - 1, 0, -1):
         names.append("%s-.mount.d" % "-".join(parts[:index]))
     names.append("mount.d")
     unique = []
@@ -54341,11 +55689,31 @@ def dropin_dir_names(unit_name):
 
 
 def parse_mount_dropin(text):
-    """The `[Mount]` keys one drop-in defines."""
+    """The `[Mount]` keys one drop-in defines.
+
+    A trailing backslash continues the value on the next line, matching
+    systemd. An unfinished continuation is refused rather than truncated.
+    """
     section = None
     values = {}
+    pending_key = None
+    pending_value = ""
     for raw in str(text).splitlines():
         line = raw.strip()
+        if pending_key is not None:
+            if line.startswith("#") or line.startswith(";"):
+                # A comment line inside a continuation is ignored, exactly as
+                # systemd.syntax documents, so it cannot swallow the next value.
+                continue
+            continued = line.endswith("\\")
+            piece = line[:-1].rstrip() if continued else line
+            pending_value = (pending_value + " " + piece).strip()
+            if continued:
+                continue
+            values[pending_key] = pending_value
+            pending_key = None
+            pending_value = ""
+            continue
         if not line or line.startswith("#") or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
@@ -54354,7 +55722,15 @@ def parse_mount_dropin(text):
         if section != "Mount" or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        values[key.strip()] = value.strip()
+        key = key.strip()
+        value = value.strip()
+        if value.endswith("\\"):
+            pending_key = key
+            pending_value = value[:-1].rstrip()
+            continue
+        values[key] = value
+    if pending_key is not None:
+        raise ValueError("unterminated Options continuation in mount drop-in")
     return values
 
 
@@ -54402,6 +55778,8 @@ def scan_dropin_conflicts(unit_name, *, layers=PERSISTENT_SYSTEMD_LAYERS, extra_
                     continue
                 path = os.path.join(directory, entry)
                 file_info = os.lstat(path)
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
                 if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
                     conflicts.append({"path": path, "reason": "symlink", "keys": [], "values": {}})
                     continue
@@ -54431,8 +55809,6 @@ def diskutil_info(host, path):
     rc, out, err = host.run(["/usr/sbin/diskutil", "info", "-plist", path])
     if rc != 0:
         raise ValueError("diskutil info failed for %s: %s" % (path, str(err).strip()))
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     payload = out.encode("utf-8") if isinstance(out, str) else out
     try:
         parsed = plistlib.loads(payload)
@@ -54468,6 +55844,146 @@ def vifs_running(host):
     raise OSError("pgrep probe failed with status %s" % rc)
 
 
+# ---------------------------------------------------------------------------
+# Persistent systemd mount evaluation (DL-50)
+# ---------------------------------------------------------------------------
+
+
+def persistent_layers_only(layers=None):
+    """The six persistent layers with every `/run/systemd/*` path removed."""
+    chosen = []
+    for layer in (layers if layers is not None else PERSISTENT_SYSTEMD_LAYERS):
+        text = str(layer).rstrip("/")
+        if text.startswith("/run/systemd"):
+            continue
+        chosen.append(text)
+    return tuple(chosen)
+
+
+def _dropin_text(path, reader):
+    if reader is not None:
+        return reader(str(path))
+    return _read_dropin_nofollow(path)
+
+
+def _unit_presence(unit_path):
+    """Distinguish absence, a mask/symlink, an empty fragment and a usable file."""
+    try:
+        info = os.lstat(str(unit_path))
+    except FileNotFoundError:
+        return {"state": "absent"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"state": "mask", "path": str(unit_path)}
+    if not stat.S_ISREG(info.st_mode):
+        return {"state": "unusable", "path": str(unit_path)}
+    if info.st_size == 0:
+        return {"state": "empty", "path": str(unit_path)}
+    return {"state": "present", "path": str(unit_path), "size": info.st_size}
+
+
+def evaluate_persistent_systemd_mount(mp, unit_name, fstab_entry=None, *, layers=None, extra_roots=None,
+                                      reader=None):
+    """AC1: merge the six persistent layers into one mount definition.
+
+    A present unit fragment, including an empty mask, blocks `fstab` fallback.
+    Symlinked drop-ins and unusable fragments refuse instead of selecting a
+    lower-priority file. The selected `What` and `Where` must be usable and
+    `Where` must equal the requested mount point.
+    """
+    persistent = persistent_layers_only(layers)
+    selected = None
+    selected_path = None
+    for layer in persistent:
+        unit_path = Path(layer) / str(unit_name)
+        presence = _unit_presence(unit_path)
+        if presence["state"] == "absent":
+            continue
+        if presence["state"] in ("mask", "empty", "unusable"):
+            raise ValueError("unit %s is masked or unusable at %s" % (unit_name, unit_path))
+        parsed = parse_mount_dropin(_dropin_text(unit_path, reader))
+        if not parsed or not parsed.get("Where") or not parsed.get("What"):
+            raise ValueError("unit %s at %s is not a usable mount fragment" % (unit_name, unit_path))
+        selected = parsed
+        selected_path = str(unit_path)
+        break
+    if selected is None:
+        if not fstab_entry:
+            raise ValueError("no persistent unit or fstab entry for %s" % unit_name)
+        selected = dict(fstab_entry)
+        if not selected.get("Where") or not selected.get("What"):
+            raise ValueError("fstab entry for %s lacks What or Where" % unit_name)
+    values = {
+        "What": selected.get("What", ""),
+        "Where": selected.get("Where", ""),
+        "Type": selected.get("Type", ""),
+        "Options": selected.get("Options", ""),
+    }
+    by_name = {}
+    for layer in persistent:
+        for directory_name in dropin_dir_names(unit_name):
+            directory = Path(layer) / directory_name
+            try:
+                info = os.lstat(str(directory))
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("drop-in directory %s is not a real directory" % directory)
+            for entry in sorted(os.listdir(str(directory))):
+                if not str(entry).endswith(".conf"):
+                    continue
+                path = directory / entry
+                file_info = os.lstat(str(path))
+                if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
+                    raise ValueError("drop-in %s is a symlink or mask" % path)
+                if path.name not in by_name:
+                    by_name[path.name] = str(path)
+    matched = []
+    for name in sorted(by_name):
+        path = by_name[name]
+        parsed = parse_mount_dropin(_dropin_text(path, reader))
+        for key in ("What", "Where", "Type", "Options"):
+            if key in parsed:
+                values[key] = parsed[key]
+        matched.append(path)
+    if values["Where"] != str(mp):
+        raise ValueError("persistent Where %r does not match mount %s" % (values["Where"], mp))
+    if not values["What"]:
+        raise ValueError("persistent What is empty for %s" % unit_name)
+    volatile = []
+    for root in (extra_roots if extra_roots is not None else RUN_SYSTEMD_LAYERS):
+        text = str(root).rstrip("/")
+        for directory_name in dropin_dir_names(unit_name):
+            directory = Path(text) / directory_name
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.conf")):
+                volatile.append(str(path))
+    return {
+        "unit": str(unit_name),
+        "mount_point": str(mp),
+        "persistent_what": values["What"],
+        "persistent_where": values["Where"],
+        "persistent_options": values["Options"],
+        "matched_dropins": matched,
+        "volatile_dropins": volatile,
+        "fragment": selected_path,
+        "source": "unit" if selected_path else "fstab",
+    }
+
+
+def parse_dropin_paths(show_output):
+    """`systemctl show -p DropInPaths <unit>` output into a list of paths."""
+    text = str(show_output or "").strip()
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) > 1:
+        raise ValueError("DropInPaths output has more than one property line")
+    if text.startswith("DropInPaths="):
+        text = text.split("=", 1)[1]
+    elif "DropInPaths=" in text:
+        raise ValueError("DropInPaths output is ambiguous")
+    return [part for part in text.split() if part]
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
@@ -54477,7 +55993,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "764b0c0bb08e1fab4a872e242a5e8b9857997fe9afe9bbd3c44769a933a6cd41"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "e7207134453c99fa47a6d77957b064529ce30a958ed2d5c6c14c08bb16ff9f27"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'

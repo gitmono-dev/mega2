@@ -1438,13 +1438,17 @@ MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
 
 
 def dropin_dir_names(unit_name):
-    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`."""
+    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`.
+
+    Directories are returned most specific first, so a same-named drop-in in
+    `srv-data-.mount.d` is resolved before the one in `srv-.mount.d`.
+    """
     base = str(unit_name)
     if base.endswith(".mount"):
         base = base[: -len(".mount")]
     names = ["%s.mount.d" % base]
     parts = base.split("-")
-    for index in range(1, len(parts)):
+    for index in range(len(parts) - 1, 0, -1):
         names.append("%s-.mount.d" % "-".join(parts[:index]))
     names.append("mount.d")
     unique = []
@@ -1455,11 +1459,31 @@ def dropin_dir_names(unit_name):
 
 
 def parse_mount_dropin(text):
-    """The `[Mount]` keys one drop-in defines."""
+    """The `[Mount]` keys one drop-in defines.
+
+    A trailing backslash continues the value on the next line, matching
+    systemd. An unfinished continuation is refused rather than truncated.
+    """
     section = None
     values = {}
+    pending_key = None
+    pending_value = ""
     for raw in str(text).splitlines():
         line = raw.strip()
+        if pending_key is not None:
+            if line.startswith("#") or line.startswith(";"):
+                # A comment line inside a continuation is ignored, exactly as
+                # systemd.syntax documents, so it cannot swallow the next value.
+                continue
+            continued = line.endswith("\\")
+            piece = line[:-1].rstrip() if continued else line
+            pending_value = (pending_value + " " + piece).strip()
+            if continued:
+                continue
+            values[pending_key] = pending_value
+            pending_key = None
+            pending_value = ""
+            continue
         if not line or line.startswith("#") or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
@@ -1468,7 +1492,15 @@ def parse_mount_dropin(text):
         if section != "Mount" or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        values[key.strip()] = value.strip()
+        key = key.strip()
+        value = value.strip()
+        if value.endswith("\\"):
+            pending_key = key
+            pending_value = value[:-1].rstrip()
+            continue
+        values[key] = value
+    if pending_key is not None:
+        raise ValueError("unterminated Options continuation in mount drop-in")
     return values
 
 
@@ -1578,6 +1610,146 @@ def vifs_running(host):
     if rc == 1:
         return False
     raise OSError("pgrep probe failed with status %s" % rc)
+
+
+# ---------------------------------------------------------------------------
+# Persistent systemd mount evaluation (DL-50)
+# ---------------------------------------------------------------------------
+
+
+def persistent_layers_only(layers=None):
+    """The six persistent layers with every `/run/systemd/*` path removed."""
+    chosen = []
+    for layer in (layers if layers is not None else PERSISTENT_SYSTEMD_LAYERS):
+        text = str(layer).rstrip("/")
+        if text.startswith("/run/systemd"):
+            continue
+        chosen.append(text)
+    return tuple(chosen)
+
+
+def _dropin_text(path, reader):
+    if reader is not None:
+        return reader(str(path))
+    return _read_dropin_nofollow(path)
+
+
+def _unit_presence(unit_path):
+    """Distinguish absence, a mask/symlink, an empty fragment and a usable file."""
+    try:
+        info = os.lstat(str(unit_path))
+    except FileNotFoundError:
+        return {"state": "absent"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"state": "mask", "path": str(unit_path)}
+    if not stat.S_ISREG(info.st_mode):
+        return {"state": "unusable", "path": str(unit_path)}
+    if info.st_size == 0:
+        return {"state": "empty", "path": str(unit_path)}
+    return {"state": "present", "path": str(unit_path), "size": info.st_size}
+
+
+def evaluate_persistent_systemd_mount(mp, unit_name, fstab_entry=None, *, layers=None, extra_roots=None,
+                                      reader=None):
+    """AC1: merge the six persistent layers into one mount definition.
+
+    A present unit fragment, including an empty mask, blocks `fstab` fallback.
+    Symlinked drop-ins and unusable fragments refuse instead of selecting a
+    lower-priority file. The selected `What` and `Where` must be usable and
+    `Where` must equal the requested mount point.
+    """
+    persistent = persistent_layers_only(layers)
+    selected = None
+    selected_path = None
+    for layer in persistent:
+        unit_path = Path(layer) / str(unit_name)
+        presence = _unit_presence(unit_path)
+        if presence["state"] == "absent":
+            continue
+        if presence["state"] in ("mask", "empty", "unusable"):
+            raise ValueError("unit %s is masked or unusable at %s" % (unit_name, unit_path))
+        parsed = parse_mount_dropin(_dropin_text(unit_path, reader))
+        if not parsed or not parsed.get("Where") or not parsed.get("What"):
+            raise ValueError("unit %s at %s is not a usable mount fragment" % (unit_name, unit_path))
+        selected = parsed
+        selected_path = str(unit_path)
+        break
+    if selected is None:
+        if not fstab_entry:
+            raise ValueError("no persistent unit or fstab entry for %s" % unit_name)
+        selected = dict(fstab_entry)
+        if not selected.get("Where") or not selected.get("What"):
+            raise ValueError("fstab entry for %s lacks What or Where" % unit_name)
+    values = {
+        "What": selected.get("What", ""),
+        "Where": selected.get("Where", ""),
+        "Type": selected.get("Type", ""),
+        "Options": selected.get("Options", ""),
+    }
+    by_name = {}
+    for layer in persistent:
+        for directory_name in dropin_dir_names(unit_name):
+            directory = Path(layer) / directory_name
+            try:
+                info = os.lstat(str(directory))
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("drop-in directory %s is not a real directory" % directory)
+            for entry in sorted(os.listdir(str(directory))):
+                if not str(entry).endswith(".conf"):
+                    continue
+                path = directory / entry
+                file_info = os.lstat(str(path))
+                if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
+                    raise ValueError("drop-in %s is a symlink or mask" % path)
+                if path.name not in by_name:
+                    by_name[path.name] = str(path)
+    matched = []
+    for name in sorted(by_name):
+        path = by_name[name]
+        parsed = parse_mount_dropin(_dropin_text(path, reader))
+        for key in ("What", "Where", "Type", "Options"):
+            if key in parsed:
+                values[key] = parsed[key]
+        matched.append(path)
+    if values["Where"] != str(mp):
+        raise ValueError("persistent Where %r does not match mount %s" % (values["Where"], mp))
+    if not values["What"]:
+        raise ValueError("persistent What is empty for %s" % unit_name)
+    volatile = []
+    for root in (extra_roots if extra_roots is not None else RUN_SYSTEMD_LAYERS):
+        text = str(root).rstrip("/")
+        for directory_name in dropin_dir_names(unit_name):
+            directory = Path(text) / directory_name
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.conf")):
+                volatile.append(str(path))
+    return {
+        "unit": str(unit_name),
+        "mount_point": str(mp),
+        "persistent_what": values["What"],
+        "persistent_where": values["Where"],
+        "persistent_options": values["Options"],
+        "matched_dropins": matched,
+        "volatile_dropins": volatile,
+        "fragment": selected_path,
+        "source": "unit" if selected_path else "fstab",
+    }
+
+
+def parse_dropin_paths(show_output):
+    """`systemctl show -p DropInPaths <unit>` output into a list of paths."""
+    text = str(show_output or "").strip()
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) > 1:
+        raise ValueError("DropInPaths output has more than one property line")
+    if text.startswith("DropInPaths="):
+        text = text.split("=", 1)[1]
+    elif "DropInPaths=" in text:
+        raise ValueError("DropInPaths output is ambiguous")
+    return [part for part in text.split() if part]
 
 
 if __name__ == "__main__":
