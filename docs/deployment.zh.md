@@ -4444,3 +4444,43 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **内网演练可从真实 CLI 完成。** 当归档头部为 `intranet: true` 时，`migrate import --intent=drill` 路由到 `run_intranet_drill()`：同一份已准备、已重写的配置同时驱动隔离探针、返回的 `intranet.compose`，以及启动真实 `outbox_worker` 的克隆。`intranet_probe()` 在克隆自身的 `internal: true` 网络上运行已准备的镜像，要求子网内 RustFS 可达且公网不可达；观测值必须严格为 `public is False` 与 `internal is True`，否则以 `DRILL_NETWORK_NOT_ISOLATED` 拒绝；既无探针也无运行时则以 `DRILL_NETWORK_PROBE_REQUIRED` 拒绝。克隆携带 `MEGA2_OFFLINE=1`、重写后的 endpoint 与恢复出的 `/var/lib/mega2`，要求非空的 `cl_webhook_outbox` 哨兵与至少一个 worker 周期，并在所有路径上停止 worker。
 
 **目标 `external` 私有 CA 续接与可恢复的 397 天 leaf。** `verify_target_external_ca()` 要求 `0700` 的 CA 目录，其 `0600` 的 `ca/key.pem` 必须与 `ca/ca.crt` 配对（`TLS_CA_KEY_MISMATCH`）、证书为有效的 `CA:TRUE`、目录内无第二把私钥（`TLS_CA_KEY_CONFLICT`）、CA 剩余有效期不少于 398 天（以结构化 `TLS_CA_EXPIRY_WARNING` 报告并以 `TLS_CA_RENEWAL_BLOCKED` 拒绝）；配对校验先于任何 leaf 字节写入。随后 `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` 签发上限为 397 天的 leaf（`TARGET_LEAF_DAYS`）；`--days` 超过上限或不是正数均以 `TLS_ARGUMENT_INVALID` 拒绝。DNS 输入只能是单个主机名，不能是 SAN 列表。该操作对输出版本加锁，拒绝 CA 与输出的别名以及非自有文件，校验暂存对，并通过带日志的代换发布：上一代 `server.crt`/`key.pem` 在父目录 `fsync` 提交前始终在线，`fsync` 失败会恢复上一代，两次 rename 之间崩溃则由下一次运行的 `_reconcile_target_leaf_swap()` 收尾。CA 续期阈值与公共信任根切换仍归 `DL-150`；`migrate prepare-target` 仍归 `DL-112`，`migrate revoke-cutover` 与 `migrate cutover` 仍归 `DL-154`。
+
+#### `drill-runs` 账本、`flock` 保活 `drill-cleanup`、`--drill-policy` 与开放的演练 CLI（DL-95）
+
+**创建任何资产之前先落 `0600` 账本。** `drill_runs_dir(config)` 解析 `--print-config` 的 `paths.drill_runs_dir`；该键缺失时回落到 `<paths.project_dir>/drill-runs`；空路径以 `DRILL_RUNS_DIR_REQUIRED` 拒行。`start_drill_run()` 先取得独占 `flock`，避免并发会话覆盖账本，再由 `plan_drill_run()` 通过暂存 `0600` 临时文件、文件 `fsync`、`os.replace` 与父目录 `fsync` 写出 `drill-runs/<run_id>.json`。记录在任何演练资产之前登记 `status: "planned"`、`owner_pid`、`boot_id`、`policy` 与空 `assets` 列表，随后翻为 `active`。同一账本的第二个会话以 `DRILL_RUN_LOCKED` 拒行。不安全的 `run_id` 在任何写入前以 `DRILL_RUN_ID_INVALID` 拒行。缺失归档在创建账本之前应答 `DRILL_ARCHIVE_REQUIRED`。
+
+**并发安全的 `drill-cleanup`。** `migrate drill-cleanup`（可带 `--run-id`）扫描账本：另一活跃会话仍持有 `flock` 时，该行记入 `kept_active`，账本与资产都不触碰；否则 `drill_run_alive()` 复核内核 PID 与 `boot_id`，失效行连同其全部已记资产与锁文件一并清除。资产删除遇到 `PermissionError` 时报 `DRILL_ASSET_REMOVE_FAILED`。再次运行报告 `scanned: 0` 与 `cleaned: []`，清理幂等。
+
+**`--drill-policy destroy|retain`。** `run_drill_import_with_ledger()` 先登记账本、执行演练、把工作区与恢复根记为资产，再经 `finish_drill_run()` 收尾：`destroy` 擦除资产、账本与锁文件；`retain` 保留账本（`status: "done"`、`retained: true`）待后续 `drill-cleanup` 处理。其他策略以 `DRILL_POLICY_INVALID` 拒行。演练失败时销毁账本资产，不留下明文。
+
+**演练 CLI 开放。** `MIGRATE_DRILL_CLI_OPEN` 与 `MIGRATE_DRILL_CLEANUP_CLI_OPEN` 翻为真，`migrate import --intent=drill` 与 `migrate drill-cleanup` 改为分派而非拒行：缺失归档路径现在应答 `DRILL_ARCHIVE_REQUIRED`（绝非 `MIGRATE_DRILL_NOT_YET_ENABLED`），`drill-cleanup` 则针对 `drivers["runs_root"]` 或 `print-config` 路径执行。
+
+#### 跨平台拓扑、同 index 架构重映射、内网演练与目标端 CA 延续（DL-53）
+
+**双向重写实际交付的拓扑字段。** `rewrite_compose_topology()` 更新 `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL`、`MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL`、`S3_ENDPOINT` 与 `S3_PUBLIC_URL`。Linux Docker 的内部与公开端点均为 `http://127.0.0.1:29000`；macOS OrbStack 的内部端点为 `http://rustfs:9000`，公开端点为 `http://{project}-rustfs.orb.local:9000`。MegaUI 的 `/mega2` 等 bucket 路径完整保留。RustFS 服务按目标增删 `{project}-rustfs` 容器名与 `127.0.0.1:29000:9000` 发布端口，结果记入 `x-rustfs-topology`。端点缺失或记录的源平台不符时，在任何演练资产创建前拒行。
+
+**只解析经记录摘要认证的原始 index 字节。** `resolve_index_platform()` 要求格式合法且一致的 index 摘要，并在解析前核对 `sha256(raw_index_bytes)` 等于记录摘要（否则 `MANIFEST_INDEX_MISMATCH`）。它只选择显式标记 Linux 且匹配 `amd64` 或 `arm64` 的子描述符（`x86_64`/`aarch64` 会规约）。目标子 manifest 缺失时，在恢复或克隆前以 `MANIFEST_PLATFORM_MISSING` Fail-Closed。显式回退为 `migrate import --intent=drill ... --map-image <repo>@sha256:<64 位十六进制>`（空格或 `=` 形式）；浮动标签、非法仓库名、尾随换行及其他非钉定引用均以 `MAP_IMAGE_INVALID` 拒行。选中的镜像与重写后的端点环境实际驱动 `verify-clone`，而非仅作为返回证据。普通演练 CLI 会从归档头读取可选的 index/拓扑元数据，`--passphrase-file` 则沿用现有 `0600` 密钥文件通道。
+
+**`internal: true` 子网上的内网演练。** `run_intranet_drill()` 要求探针明确给出 `public is False` 与 `internal is True`；缺探针、非布尔真值或公网连通结果分别以 `DRILL_NETWORK_PROBE_REQUIRED` 或 `DRILL_NETWORK_NOT_ISOLATED` 拒行。拓扑与 index 认证在打开归档之前完成。演练执行与返回的 `intranet.compose` 使用同一份生成配置：`MEGA2_OFFLINE=1`、无发布端口、仅内部网络。策略或平台检查失败会经演练账本收尾，不保留恢复结果。
+
+**目标端 `external` 私有 CA 延续与可恢复叶证书发布。** `verify_target_external_ca()` 要求 `ca/ca.crt` 与 `0600` 的 `ca/key.pem` 配对、证书具备有效 `CA:TRUE`，且目录内没有第二把密钥。随后 `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` 经真实 TLS 分发器签发并校验 397 天 SAN 叶证书。DNS 只接受一个主机名，拒绝 SAN 列表。操作对输出代际加锁、拒绝 CA/输出别名、校验暂存证书对，再以可回滚的目录交换发布；暂存或发布失败均保留既有 `server.crt` 与 `key.pem`。`certificate_remaining_days()` 报告叶证书余期。CA 续期阈值与公网信任根切换由 `DL-150` 交付；`migrate prepare-target` 归 `DL-112`，`migrate revoke-cutover` 与 `migrate cutover` 归 `DL-154`，本卡不开放这些门。
+
+#### 目标 CA 剩余 398 天下限、多密钥冲突与免 `ca.crt` 的系统信任根模式（DL-150）
+
+**续期以 CA 余期 398 天为下限。** `issue_target_leaf_cert()` 在创建叶证书目录之前调用 `target_ca_preflight()`。该钩子先拒行多密钥冲突，再复验配对，然后用 `certificate_remaining_days()` 度量该 CA。余期不足 `TARGET_CA_MIN_DAYS = 398` 天即以 `TLS_CA_RENEWAL_BLOCKED` 拒行，因此 397 天 CA 的叶证书写出字节数为 0。返回状态仍携带 `key`，通过下限的 CA 才能签发 397 天叶证书。
+
+**第二把私钥即硬冲突。** `target_ca_key_conflicts()` 报告 `ca/key.pem` 之旁的任何额外私钥，包括以 `backup.pem`、`extra.pem` 等无关文件名存放的真实密钥、追加在 `key.pem` 内的第二段密钥，以及 `ca.key`、`server.key` 等已识别密钥文件名。检测读取 PEM 私钥块，因此只含证书的 `ca.pem` 不会被当成密钥。冲突在任何叶证书写出前以 `TLS_CA_KEY_CONFLICT` 拒行。`ca/key.pem` 自身仍须为精确 `0600`。
+
+**目标自备公网证书者改走系统信任根。** 目标没有 `ca.crt` 时，`target_external_tls_mode(cert_file=…, key_file=…, bind=…, dns=…)` 校验精确 `0600` 密钥与证书配对、`-checkend 0`、绑定 IP SAN 与 DNS SAN，再对照宿主信任库校验叶证书。完整链 `server.crt` 会先拆分：叶证书参与校验，中间证书经 `-untrusted` 传入，宿主根证书仍是权威。宿主信任库拒收的证书以 `TLS_CHAIN_INVALID` 拒行。已存在但缺少 `ca.crt` 的 CA 目录属于不完整私有 CA，以 `TLS_CA_INCOMPLETE` 拒行，不会回退。返回的 `trust: "system"` 模式不会把私有 CA 的 `-CAfile` 带进校验。
+
+**`migrate prepare-target` 维持禁闭。** 公开入口在 `MIGRATE_TARGET_CLI_OPEN` 为假时由 `migrate_gate_refusal_code()` 以 `MIGRATE_TARGET_NOT_YET_ENABLED` 拒行。`prepare_target_preflight()` 是额外助手，也会在任何目标 TLS 动作之前拒行该禁闭快照；调用方传入 `gate_open=True` 也不能打开它。公开 CLI 并不靠该助手把门。`migrate revoke-cutover` 与 `migrate cutover` 分别维持禁闭至 `DL-112` 与 `DL-154`。跨平台 `.orb.local` 重写、同 index 架构锁定与内网演练仍沿用本卡所依赖的 `DL-53` 契约。
+
+#### Stage 3 committing、单向删除与免 TTL 重入（DL-54）
+
+**重启先校验目标并再同步，再做不可逆动作。** `enter_stage3()` 取得双锁后，先确认清单与锁定的 authority root 属于同一目标，并在再同步或删除前校验现存 secret 的 target 与 challenge。对于已为 `committing` 或 `COMMITTED` 的 schema 清单，使用 `sync_manifest_durable(path, None)` 对账，`authority_tx_id` 不会第二次递增，`generation` 保持不变。随后才单向删除 `revoke_secret`；secret 已不存在时保持幂等。
+
+**先落盘 committing，再删 secret。** 锁内核验授权 TTL 与已持久化 5 元组。旧清单暂存 `authority_tx_id + 1`；schema 清单由 `sync_manifest_durable` 完成这一次递增。只有磁盘确认 `committing`、预期事务号、`generation` 且不存在待同步标记后，才执行单向删除。匹配的后续重入在重新验签后豁免 TTL；绑定或 secret 不匹配则在不改动任何文件的情况下失败关闭。进入 committed 后，`revoke_cutover` 应答 `CUTOVER_COMMITTED`。
+
+**两种写入标记都可恢复。** 目标仍是 `PENDING` 时若 `os.replace` 失败，旧 post-deploy 标记与 `.manifest-sync-pending` 都会清理，旧清单和 secret 保留，`revoke-cutover` 仍可执行。若 `committing` 已落盘而目录同步失败，标记和 secret 留待重启再同步。硬 kill 在 replace 前留下的孤立标记，会在 Stage 3 或 `revoke_cutover` 的权限检查前于双锁内完成恢复，不会创建第二个事务。
+
+**切主 CLI 维持禁闭**，直到 `DL-154`。`migrate authorize-cutover`、`migrate import --intent=cutover` 与 `migrate cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。后续 `promotable` 到 `COMMITTED` 的切换由 `DL-98` 交付。

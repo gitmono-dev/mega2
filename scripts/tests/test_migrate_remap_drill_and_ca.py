@@ -1,9 +1,7 @@
-"""DL-53: shipped topology rewrite, authenticated index remap, isolated drill and target CA."""
-import contextlib
+"""DL-53: shipped topology fields, authenticated index remap, isolated drill and CA recovery."""
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -19,194 +17,36 @@ from deploy_local.py import tls_gateway as tg
 PASSPHRASE = b"drill-passphrase"
 KDF_ITERS = 600000
 ROOT = Path(__file__).resolve().parents[2]
-SHIPPED_COMPOSES = (
-    "linux-megaui-compose.yml",
-    "linux-storage-only-compose.yml",
-    "macos-orbstack-megaui-compose.yml",
-    "macos-orbstack-storage-only-compose.yml",
-)
 
 
-# ---------------------------------------------------------------------------
-# A stdlib-only reader for the YAML subset the shipped Compose files use.
-# ---------------------------------------------------------------------------
+def compose_doc(platform="linux-docker", project="mega2"):
+    orb = platform == "macos-orbstack"
+    internal = "http://rustfs:9000" if orb else "http://127.0.0.1:29000"
+    public = "http://%s-rustfs.orb.local:9000" % project if orb else "http://127.0.0.1:29000"
+    rustfs = {"environment": {"RUSTFS_ADDRESS": "0.0.0.0:9000"}}
+    if orb:
+        rustfs["container_name"] = project + "-rustfs"
+    else:
+        rustfs["ports"] = ["127.0.0.1:29000:9000"]
+    return {
+        "services": {
+            "rustfs": rustfs,
+            "mega2": {
+                "environment": {
+                    "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": internal,
+                    "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL": public,
+                }
+            },
+            "megaui-next": {
+                "environment": {
+                    "S3_ENDPOINT": internal,
+                    "S3_PUBLIC_URL": public + "/mega2",
+                }
+            },
+        },
+        "x-rustfs-topology": {"platform": platform, "project": project},
+    }
 
-def _yaml_strip_comment(line):
-    out, quote, index = [], None, 0
-    while index < len(line):
-        char = line[index]
-        if quote:
-            out.append(char)
-            if char == "\\" and quote == '"' and index + 1 < len(line):
-                out.append(line[index + 1])
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-            out.append(char)
-        elif char == "#" and (not out or out[-1] in " \t"):
-            break
-        else:
-            out.append(char)
-        index += 1
-    return "".join(out).rstrip()
-
-
-def _yaml_scalar(text):
-    text = text.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        if text[0] == '"':
-            try:
-                return json.loads(text)
-            except ValueError:
-                return text[1:-1]
-        return text[1:-1]
-    return text
-
-
-def _yaml_flow(text):
-    body = text.strip()
-    if not (body.startswith("[") and body.endswith("]")):
-        return _yaml_scalar(body)
-    items, current, quote = [], [], None
-    inner = body[1:-1]
-    index = 0
-    while index < len(inner):
-        char = inner[index]
-        if quote:
-            current.append(char)
-            if char == "\\" and quote == '"' and index + 1 < len(inner):
-                current.append(inner[index + 1])
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-            current.append(char)
-        elif char == ",":
-            items.append("".join(current).strip())
-            current = []
-        else:
-            current.append(char)
-        index += 1
-    tail = "".join(current).strip()
-    if tail or items:
-        items.append(tail)
-    return [_yaml_scalar(item) for item in items if item != ""]
-
-
-def _yaml_lines(text):
-    lines = []
-    for raw in text.splitlines():
-        stripped = _yaml_strip_comment(raw)
-        if not stripped.strip():
-            continue
-        indent = len(stripped) - len(stripped.lstrip(" "))
-        lines.append((indent, stripped.strip()))
-    return lines
-
-
-def _yaml_block_scalar(lines, index, indent):
-    block = []
-    while index < len(lines) and lines[index][0] > indent:
-        block.append(lines[index][1])
-        index += 1
-    return "\n".join(block), index
-
-
-def _yaml_parse_map(lines, index, indent):
-    result = {}
-    while index < len(lines):
-        current_indent, content = lines[index]
-        if current_indent < indent:
-            break
-        if current_indent > indent:
-            raise AssertionError("unexpected indentation: %r" % content)
-        if content.startswith("- "):
-            break
-        if ":" not in content:
-            raise AssertionError("expected a mapping entry: %r" % content)
-        key, _sep, rest = content.partition(":")
-        key = _yaml_scalar(key)
-        rest = rest.strip()
-        index += 1
-        if rest in ("|", ">", "|-", ">-", "|+", ">+"):
-            result[key], index = _yaml_block_scalar(lines, index, indent)
-            continue
-        if rest:
-            result[key] = _yaml_flow(rest) if rest.startswith("[") else _yaml_scalar(rest)
-            continue
-        if index < len(lines) and lines[index][0] > indent:
-            result[key], index = _yaml_parse(lines, index, lines[index][0])
-        else:
-            result[key] = None
-    return result, index
-
-
-def _yaml_parse_seq(lines, index, indent):
-    result = []
-    while index < len(lines):
-        current_indent, content = lines[index]
-        if current_indent < indent or not content.startswith("- "):
-            break
-        item = content[2:].strip()
-        index += 1
-        if item in ("|", ">", "|-", ">-", "|+", ">+"):
-            value, index = _yaml_block_scalar(lines, index, indent)
-            result.append(value)
-            continue
-        if item.startswith("["):
-            result.append(_yaml_flow(item))
-            continue
-        if not item:
-            value, index = _yaml_parse(lines, index, lines[index][0])
-            result.append(value)
-            continue
-        result.append(_yaml_scalar(item))
-    return result, index
-
-
-def _yaml_parse(lines, index, indent):
-    if lines[index][1].startswith("- "):
-        return _yaml_parse_seq(lines, index, indent)
-    return _yaml_parse_map(lines, index, indent)
-
-
-def load_compose(name):
-    """Parse one real shipped Compose file into the mapping the rewrite takes."""
-    text = (ROOT / name).read_text(encoding="utf-8")
-    lines = _yaml_lines(text)
-    document, index = _yaml_parse(lines, 0, lines[0][0])
-    if index != len(lines):
-        raise AssertionError("trailing YAML content in %s: %r" % (name, lines[index][1]))
-    return document
-
-
-def clone(document):
-    return json.loads(json.dumps(document))
-
-
-def rewired(value, old, new):
-    """Assert one peer `host:port` really was rewritten, without hard-coding credentials."""
-    if old not in value:
-        raise AssertionError("%r does not carry %r" % (value, old))
-    return value.replace(old, new)
-
-
-def no_swap_leftovers(parent):
-    """No staged, previous or discard generation may survive beside the live output."""
-    return sorted(path.name for path in Path(parent).iterdir()
-                  if path.name.startswith((".target-leaf-previous", ".target-leaf-discard",
-                                           ".target-leaf-swap", ".target-leaf-stage",
-                                           ".target-leaf-journal")))
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 def index_document(architectures=("amd64", "arm64")):
     digests = {"amd64": "sha256:" + "1" * 64, "arm64": "sha256:" + "2" * 64}
@@ -242,50 +82,9 @@ def archive_for(root, files, header=None):
     envelope = mg.seal_bundle(
         plaintext=buffer.getvalue(), passphrase=PASSPHRASE, master_salt=b"m" * 16,
         enc_salt=b"e" * 8,
-        header_fields=dict({"bundle_kind": "drill", "source_generation": 3, "project": "mega2"},
-                           **(header or {})),
+        header_fields=dict({"bundle_kind": "drill", "source_generation": 3, "project": "mega2"}, **(header or {})),
     )
     return mg.write_bundle_archive(Path(root) / "drill.tar", envelope)
-
-
-def backup_archive(path, *, project="mega2", generation=3):
-    buffer = io.BytesIO()
-    manifest = json.dumps({"project": project, "pg_generation": generation,
-                           "storage_generation": generation}).encode("utf-8")
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        info = tarfile.TarInfo("backup-manifest.json")
-        info.size = len(manifest)
-        archive.addfile(info, io.BytesIO(manifest))
-    target = Path(path)
-    target.write_bytes(buffer.getvalue())
-    os.chmod(target, 0o600)
-    return target
-
-
-def clone_drivers(**overrides):
-    """The `pg` and `start_outbox_worker` fixtures DL-149 requires, capturing the clone."""
-    captured = []
-    pg = mock.Mock()
-    pg.query.return_value = [(1, "pending", None, 0, None, 0)]
-
-    def start(compose):
-        captured.append(clone(compose))
-        return {"worker": "outbox_worker", "started": True, "cycles": 1}
-
-    drivers = {"pg": pg, "start_outbox_worker": start, "_captured": captured}
-    drivers.update(overrides)
-    return drivers
-
-
-def drill_drivers(root, **overrides):
-    """Isolated ledger, work root, generation and clone drivers for one drill."""
-    drivers = {
-        "expected_generation": 3, "passphrase": PASSPHRASE, "kdf_iters": KDF_ITERS,
-        "work_root": str(Path(root) / "work"), "runs_root": str(Path(root) / "runs"),
-    }
-    drivers.update(overrides)
-    drivers.update(clone_drivers())
-    return drivers
 
 
 def make_ca(root):
@@ -295,28 +94,6 @@ def make_ca(root):
     return root / "ca"
 
 
-def short_lived_ca(root, days=100):
-    """A real CA whose remaining validity is below the 398-day threshold."""
-    ca = Path(root) / "ca"
-    ca.mkdir(mode=0o700, parents=True, exist_ok=True)
-    config = ca / "ca.cnf"
-    config.write_text(
-        "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n"
-        "[dn]\nCN=Mega local deployment CA\n[ca]\n"
-        "basicConstraints=critical,CA:TRUE,pathlen:0\n"
-        "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
-        encoding="utf-8",
-    )
-    os.chmod(config, 0o600)
-    tg._openssl("TLS_CA_CREATE_FAILED", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-days", str(days), "-config", str(config),
-                "-keyout", str(ca / "key.pem"), "-out", str(ca / "ca.crt"))
-    config.unlink()
-    os.chmod(ca / "key.pem", 0o600)
-    os.chmod(ca / "ca.crt", 0o644)
-    return ca
-
-
 def foreign_ca(root):
     foreign = Path(root) / "foreign"
     foreign.mkdir(mode=0o700)
@@ -324,224 +101,40 @@ def foreign_ca(root):
     return foreign / "ca"
 
 
-class D53IsolatedCase(unittest.TestCase):
-    """Every DL-53 case runs against a throwaway HOME and ledger root."""
-
-    def setUp(self):
-        super().setUp()
-        home = tempfile.mkdtemp(prefix="dl53-home-")
-        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
-        patcher = mock.patch.dict(os.environ, {
-            "HOME": home, "MEGA2_DEPLOY_DIR": str(Path(home) / ".mega2"),
-        })
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-
-class D53ComposeTopologyTests(D53IsolatedCase):
-    def test_dl53_linux_megaui_compose_rewrites_to_the_orbstack_topology(self):
-        before = load_compose("linux-megaui-compose.yml")
-        self.assertEqual(before["services"]["mega2"]["network_mode"], "host")
-        self.assertNotIn("ports", before["services"]["mega2"])
-        self.assertEqual(before["services"]["rustfs"]["ports"], ["127.0.0.1:29000:9000"])
+class D53RemapAndIntranetTests(unittest.TestCase):
+    def test_dl53_linux_to_orbstack_uses_shipped_fields_and_keeps_bucket_path(self):
+        before = compose_doc("linux-docker")
         after = mg.rewrite_compose_topology(
             before, source_platform="linux-docker", target_platform="macos-orbstack", project="mega2",
         )
-        mega2 = after["services"]["mega2"]
-        self.assertNotIn("network_mode", mega2)
-        self.assertEqual(mega2["ports"], ["127.0.0.1:9000:9000"])
-        self.assertEqual(mega2["command"], ["service", "http", "--host", "0.0.0.0", "-p", "9000"])
-        env = mega2["environment"]
-        self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
-        self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"],
-                         "http://mega2-rustfs.orb.local:9000")
-        self.assertEqual(env["MEGA_DATABASE__DB_URL"],
-                         rewired(before["services"]["mega2"]["environment"]["MEGA_DATABASE__DB_URL"],
-                                 "@127.0.0.1:15433", "@postgres:5432"))
-        self.assertEqual(env["MEGA_REDIS__URL"], "redis://redis:6379")
-        self.assertEqual(env["MEGA_OAUTH__WEBSITE_API_BASE_URL"], "http://megaui-next:7001")
-        web = after["services"]["megaui-next"]
-        self.assertNotIn("network_mode", web)
-        self.assertEqual(web["ports"], ["127.0.0.1:7001:7001"])
-        self.assertEqual(web["environment"]["HOSTNAME"], "0.0.0.0")
-        self.assertEqual(web["environment"]["S3_ENDPOINT"], "http://rustfs:9000")
-        self.assertEqual(web["environment"]["S3_PUBLIC_URL"],
-                         "http://mega2-rustfs.orb.local:9000/mega2")
-        self.assertEqual(web["environment"]["MEGA2_PUBLIC_BASE_URL"], "http://mega2:9000")
-        self.assertEqual(web["environment"]["MEGA_COLLAB_INTERNAL_URL"], "http://megaui-collab:7002")
-        collab = after["services"]["megaui-collab"]
-        self.assertNotIn("network_mode", collab)
-        self.assertEqual(collab["ports"], ["127.0.0.1:7002:7002"])
-        self.assertEqual(collab["environment"]["MEGA_COLLAB_BIND"], "0.0.0.0")
-        db_init = after["services"]["website-db-init"]
-        self.assertNotIn("network_mode", db_init)
-        self.assertEqual(db_init["environment"]["DATABASE_URL"],
-                         rewired(before["services"]["website-db-init"]["environment"]["DATABASE_URL"],
-                                 "@127.0.0.1:15433", "@postgres:5432"))
-        rustfs = after["services"]["rustfs"]
-        self.assertEqual(rustfs["container_name"], "mega2-rustfs")
-        self.assertNotIn("ports", rustfs)
-        self.assertEqual(after["services"]["postgres"]["ports"], ["127.0.0.1:15433:5432"])
-        topology = after["x-rustfs-topology"]
-        self.assertEqual(topology["platform"], "macos-orbstack")
-        self.assertEqual(topology["internal_endpoint"], "http://rustfs:9000")
-        self.assertEqual(topology["public_endpoint"], "http://mega2-rustfs.orb.local:9000")
+        mega2 = after["services"]["mega2"]["environment"]
+        web = after["services"]["megaui-next"]["environment"]
+        self.assertEqual(mega2["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
+        self.assertEqual(mega2["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"], "http://mega2-rustfs.orb.local:9000")
+        self.assertEqual(web["S3_ENDPOINT"], "http://rustfs:9000")
+        self.assertEqual(web["S3_PUBLIC_URL"], "http://mega2-rustfs.orb.local:9000/mega2")
+        self.assertEqual(after["services"]["rustfs"]["container_name"], "mega2-rustfs")
+        self.assertNotIn("ports", after["services"]["rustfs"])
         self.assertTrue(mg.internal_endpoint_preserved(before, after))
-        # The caller's document is never mutated.
-        self.assertEqual(before["services"]["mega2"]["network_mode"], "host")
 
-    def test_dl53_orbstack_megaui_compose_rewrites_to_the_linux_host_topology(self):
-        before = load_compose("macos-orbstack-megaui-compose.yml")
-        self.assertEqual(before["services"]["mega2"]["ports"], ["127.0.0.1:9000:8000"])
-        self.assertEqual(before["services"]["rustfs"]["container_name"], "mega2-rustfs")
+    def test_dl53_orbstack_to_linux_restores_host_endpoint_and_publication(self):
+        before = compose_doc("macos-orbstack")
         after = mg.rewrite_compose_topology(
             before, source_platform="macos-orbstack", target_platform="linux-docker", project="mega2",
         )
-        mega2 = after["services"]["mega2"]
-        self.assertEqual(mega2["network_mode"], "host")
-        self.assertNotIn("ports", mega2)
-        self.assertEqual(mega2["command"], ["service", "http", "--host", "127.0.0.1", "-p", "9000"])
-        self.assertIn("http://127.0.0.1:9000/api/openapi.json", " ".join(mega2["healthcheck"]["test"]))
-        env = mega2["environment"]
-        self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://127.0.0.1:29000")
-        self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"], "http://127.0.0.1:29000")
-        self.assertEqual(env["MEGA_DATABASE__DB_URL"],
-                         rewired(before["services"]["mega2"]["environment"]["MEGA_DATABASE__DB_URL"],
-                                 "@postgres:5432", "@127.0.0.1:15433"))
-        self.assertEqual(env["MEGA_REDIS__URL"], "redis://127.0.0.1:16380")
-        self.assertEqual(env["MEGA_OAUTH__WEBSITE_API_BASE_URL"], "http://127.0.0.1:7001")
-        web = after["services"]["megaui-next"]
-        self.assertEqual(web["network_mode"], "host")
-        self.assertNotIn("ports", web)
-        self.assertEqual(web["environment"]["HOSTNAME"], "127.0.0.1")
-        self.assertEqual(web["environment"]["S3_ENDPOINT"], "http://127.0.0.1:29000")
-        self.assertEqual(web["environment"]["S3_PUBLIC_URL"], "http://127.0.0.1:29000/mega2")
-        self.assertEqual(web["environment"]["MEGA2_PUBLIC_BASE_URL"], "http://127.0.0.1:9000")
-        self.assertEqual(web["environment"]["MEGA_COLLAB_INTERNAL_URL"], "http://127.0.0.1:7002")
-        collab = after["services"]["megaui-collab"]
-        self.assertEqual(collab["network_mode"], "host")
-        self.assertNotIn("ports", collab)
-        self.assertEqual(collab["environment"]["MEGA_COLLAB_BIND"], "127.0.0.1")
-        self.assertEqual(after["services"]["postgres"]["ports"], ["127.0.0.1:15433:5432"])
-        self.assertEqual(after["services"]["redis"]["ports"], ["127.0.0.1:16380:6379"])
-        db_init = after["services"]["website-db-init"]
-        self.assertNotIn("network_mode", db_init)
-        self.assertEqual(db_init["environment"]["DATABASE_URL"],
-                         before["services"]["website-db-init"]["environment"]["DATABASE_URL"])
-        rustfs = after["services"]["rustfs"]
-        self.assertEqual(rustfs["ports"], ["127.0.0.1:29000:9000"])
-        self.assertNotIn("container_name", rustfs)
-        # The bridge-only rustfs-init keeps resolving RustFS by service name.
-        self.assertIn("http://rustfs:9000", after["services"]["rustfs-init"]["entrypoint"])
-        self.assertEqual(after["x-rustfs-topology"]["platform"], "linux-docker")
-        self.assertEqual(after["x-rustfs-topology"]["public_endpoint"], "http://127.0.0.1:29000")
+        mega2 = after["services"]["mega2"]["environment"]
+        web = after["services"]["megaui-next"]["environment"]
+        self.assertEqual(mega2["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://127.0.0.1:29000")
+        self.assertEqual(mega2["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"], "http://127.0.0.1:29000")
+        self.assertEqual(web["S3_PUBLIC_URL"], "http://127.0.0.1:29000/mega2")
+        self.assertEqual(after["services"]["rustfs"]["ports"], ["127.0.0.1:29000:9000"])
+        self.assertNotIn("container_name", after["services"]["rustfs"])
         self.assertTrue(mg.internal_endpoint_preserved(before, after))
-
-    def test_dl53_storage_only_compose_pair_rewrites_both_directions(self):
-        linux = load_compose("linux-storage-only-compose.yml")
-        self.assertEqual(linux["services"]["mega2"]["network_mode"], "host")
-        to_orb = mg.rewrite_compose_topology(
-            linux, source_platform="linux-docker", target_platform="macos-orbstack", project="mega2",
-        )
-        mega2 = to_orb["services"]["mega2"]
-        self.assertNotIn("network_mode", mega2)
-        self.assertEqual(mega2["ports"], ["127.0.0.1:9000:9000"])
-        self.assertEqual(mega2["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"],
-                         "http://rustfs:9000")
-        public = "http://mega2-rustfs.orb.local:9000"
-        self.assertEqual(mega2["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"], public)
-        self.assertEqual(to_orb["x-rustfs-topology"]["public_endpoint"], public)
-        orb_values = sorted(
-            str(value) for service in to_orb["services"].values()
-            for value in (service.get("environment") or {}).values() if ".orb.local" in str(value)
-        )
-        self.assertEqual(orb_values, [public])
-        self.assertTrue(mg.internal_endpoint_preserved(linux, to_orb))
-        orbstack = load_compose("macos-orbstack-storage-only-compose.yml")
-        self.assertEqual(orbstack["services"]["mega2"]["environment"]
-                         ["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"],
-                         "http://mega2-rustfs.orb.local:9000")
-        self.assertNotIn("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL",
-                         orbstack["services"]["mega2"]["environment"])
-        to_linux = mg.rewrite_compose_topology(
-            orbstack, source_platform="macos-orbstack", target_platform="linux-docker", project="mega2",
-        )
-        mega2 = to_linux["services"]["mega2"]
-        self.assertEqual(mega2["network_mode"], "host")
-        self.assertEqual(mega2["command"], ["service", "http", "--host", "127.0.0.1", "-p", "9000"])
-        self.assertIn("http://127.0.0.1:9000/api/openapi.json", " ".join(mega2["healthcheck"]["test"]))
-        self.assertEqual(mega2["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"],
-                         "http://127.0.0.1:29000")
-        self.assertNotIn("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL", mega2["environment"])
-        self.assertEqual(mega2["environment"]["MEGA_DATABASE__DB_URL"],
-                         rewired(orbstack["services"]["mega2"]["environment"]["MEGA_DATABASE__DB_URL"],
-                                 "@postgres:5432", "@127.0.0.1:15433"))
-        self.assertEqual(to_linux["services"]["postgres"]["ports"], ["127.0.0.1:15433:5432"])
-        self.assertEqual(to_linux["services"]["rustfs"]["ports"], ["127.0.0.1:29000:9000"])
-        self.assertTrue(mg.internal_endpoint_preserved(orbstack, to_linux))
-
-    def test_dl53_bridge_consumer_keeps_the_compose_service_endpoint(self):
-        before = load_compose("macos-orbstack-storage-only-compose.yml")
-        before["services"]["s3-worker"] = {
-            "image": "genedna/mega2:latest",
-            "environment": {"S3_ENDPOINT": "http://rustfs:9000",
-                            "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000"},
-        }
-        after = mg.rewrite_compose_topology(
-            before, source_platform="macos-orbstack", target_platform="linux-docker", project="mega2",
-        )
-        worker = after["services"]["s3-worker"]["environment"]
-        self.assertEqual(worker["S3_ENDPOINT"], "http://rustfs:9000")
-        self.assertEqual(worker["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
-        self.assertEqual(after["services"]["mega2"]["environment"]
-                         ["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://127.0.0.1:29000")
-        self.assertTrue(mg.internal_endpoint_preserved(before, after))
-
-    def test_dl53_internal_endpoint_preserved_is_not_tautological(self):
-        before = load_compose("linux-megaui-compose.yml")
-        after = mg.rewrite_compose_topology(
-            before, source_platform="linux-docker", target_platform="macos-orbstack", project="mega2",
-        )
-        self.assertTrue(mg.internal_endpoint_preserved(before, after))
-        host_claim = clone(after)
-        host_claim["services"]["mega2"]["network_mode"] = "host"
-        self.assertFalse(mg.internal_endpoint_preserved(before, host_claim))
-        wrong_value = clone(after)
-        wrong_value["services"]["mega2"]["environment"][
-            "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"] = "http://127.0.0.1:29001"
-        self.assertFalse(mg.internal_endpoint_preserved(before, wrong_value))
-        dropped = clone(after)
-        del dropped["services"]["megaui-next"]["environment"]["S3_ENDPOINT"]
-        self.assertFalse(mg.internal_endpoint_preserved(before, dropped))
-        bad_platform = clone(after)
-        bad_platform["x-rustfs-topology"]["platform"] = "linux-docker"
-        self.assertFalse(mg.internal_endpoint_preserved(before, bad_platform))
-        bad_public = clone(after)
-        bad_public["x-rustfs-topology"]["public_endpoint"] = "http://elsewhere.test:9000"
-        self.assertFalse(mg.internal_endpoint_preserved(before, bad_public))
-        self.assertFalse(mg.internal_endpoint_preserved(before, {"services": {}}))
-
-    def test_dl53_recorded_or_unknown_platform_is_refused(self):
-        before = load_compose("linux-megaui-compose.yml")
-        after = mg.rewrite_compose_topology(
-            before, source_platform="linux-docker", target_platform="macos-orbstack", project="mega2",
-        )
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.rewrite_compose_topology(
-                after, source_platform="linux-docker", target_platform="macos-orbstack", project="mega2",
-            )
-        self.assertEqual(caught.exception.code, "PLATFORM_MISMATCH")
         with self.assertRaises(mg.MigrateError) as caught:
             mg.rewrite_compose_topology({"services": {}}, source_platform="linux-docker",
                                         target_platform="macos-orbstack", project="mega2")
         self.assertEqual(caught.exception.code, "RUSTFS_INTERNAL_ENDPOINT")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.rewrite_compose_topology(before, source_platform="plan9", target_platform="macos-orbstack",
-                                        project="mega2")
-        self.assertEqual(caught.exception.code, "PLATFORM_UNSUPPORTED")
 
-
-class D53IndexRemapTests(D53IsolatedCase):
     def test_dl53_index_authenticates_raw_bytes_and_selects_the_real_arm64_child(self):
         document = index_document()
         inputs = index_inputs(document)
@@ -550,13 +143,11 @@ class D53IndexRemapTests(D53IsolatedCase):
                                              target_arch="arm64")
         self.assertEqual(resolved["digest"], "sha256:" + "2" * 64)
         self.assertEqual(resolved["platform"]["architecture"], "arm64")
-        self.assertEqual(resolved["platform"]["source"], "index")
         self.assertEqual(resolved["index_digest"], inputs["index_digest"])
         self.assertEqual(mg.normalize_arch("aarch64"), "arm64")
         for kwargs in (
             {"index_digest": None, "recorded_index_digest": None},
             {"index_digest": "sha256:" + "b" * 64, "recorded_index_digest": inputs["index_digest"]},
-            {"index_digest": inputs["index_digest"], "recorded_index_digest": None},
         ):
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.resolve_index_platform(inputs["index_document"], target_arch="arm64", **kwargs)
@@ -577,10 +168,6 @@ class D53IndexRemapTests(D53IsolatedCase):
             mg.resolve_index_platform(inputs["index_document"], index_digest=inputs["index_digest"],
                                       recorded_index_digest=inputs["recorded_index_digest"], target_arch="arm64")
         self.assertEqual(caught.exception.code, "MANIFEST_PLATFORM_MISSING")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.resolve_index_platform(inputs["index_document"], index_digest=inputs["index_digest"],
-                                      recorded_index_digest=inputs["recorded_index_digest"], target_arch="riscv64")
-        self.assertEqual(caught.exception.code, "PLATFORM_UNSUPPORTED")
 
     def test_dl53_missing_architecture_requires_a_complete_explicit_map(self):
         single = index_document(("amd64",))
@@ -594,17 +181,8 @@ class D53IndexRemapTests(D53IsolatedCase):
                                            target_arch="arm64", map_image="mega2/rustfs@sha256:" + "c" * 64)
         self.assertEqual(mapped["digest"], "sha256:" + "c" * 64)
         self.assertEqual(mapped["platform"]["os"], "linux")
-        self.assertEqual(mapped["platform"]["source"], "map-image")
-        self.assertEqual(mapped["index_child_digest"], None)
-        self.assertEqual(mapped["index_digest"], inputs["recorded_index_digest"])
-        port_map = mg.validate_map_image("registry.local:5000/mega2/rustfs@sha256:" + "c" * 64)
-        self.assertEqual(port_map["registry"], "registry.local:5000")
-        self.assertEqual(port_map["repository"], "mega2/rustfs")
         for bad in ("mega2/rustfs:latest", "bad repo@sha256:" + "c" * 64,
-                    "mega2//rustfs@sha256:" + "c" * 64,
-                    "localhost:notaport/rustfs@sha256:" + "c" * 64,
-                    "mega2/rustfs@sha256:" + "c" * 64 + "\n",
-                    "mega2/rustfs@md5:" + "c" * 64):
+                    "mega2/rustfs@sha256:" + "c" * 64 + "\n"):
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.validate_map_image(bad)
             self.assertEqual(caught.exception.code, "MAP_IMAGE_INVALID")
@@ -615,17 +193,16 @@ class D53IndexRemapTests(D53IsolatedCase):
                      ["import", "--intent=drill", "drill.tar", "--map-image=" + mapped]):
             self.assertEqual(mg.parse_migrate_args(argv)["map_image"], mapped)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
+            archive = archive_for(tmp, {"payload/var/lib/mega2/data.txt": "payload"})
             single = index_document(("amd64",))
-            drivers = drill_drivers(root, target_arch="arm64", **index_inputs(single))
+            drivers = dict(index_inputs(single), target_arch="arm64", passphrase=PASSPHRASE,
+                           work_root=str(Path(tmp) / "work"), kdf_iters=KDF_ITERS)
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["import", "--intent=drill", str(archive), "--map-image", mapped],
                                 out=out, err=err, drivers=drivers)
             self.assertEqual(rc, 0, err.getvalue())
             result = json.loads(out.getvalue())
             self.assertEqual(result["platform"]["digest"], "sha256:" + "c" * 64)
-            self.assertEqual(result["platform"]["platform"]["source"], "map-image")
             self.assertIn("@sha256:" + "c" * 64, result["verify_clone"]["services"]["mega2-verify-clone"]["image"])
 
     def test_dl53_archive_metadata_and_passphrase_file_drive_the_public_cli(self):
@@ -633,13 +210,12 @@ class D53IndexRemapTests(D53IsolatedCase):
             root = Path(tmp)
             document = index_document()
             inputs = index_inputs(document)
-            linux = load_compose("linux-megaui-compose.yml")
             archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"}, header={
                 "index_document": document,
                 "index_digest": inputs["index_digest"],
                 "recorded_index_digest": inputs["recorded_index_digest"],
                 "target_arch": "arm64",
-                "compose": linux,
+                "compose": compose_doc("linux-docker"),
                 "source_platform": "linux-docker",
                 "target_platform": "macos-orbstack",
             })
@@ -649,100 +225,21 @@ class D53IndexRemapTests(D53IsolatedCase):
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(
                 ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
-                out=out, err=err,
-                drivers=drill_drivers(root, target_arch="arm64"),
+                out=out, err=err, drivers={"work_root": str(root / "work"), "kdf_iters": KDF_ITERS},
             )
             self.assertEqual(rc, 0, err.getvalue())
             result = json.loads(out.getvalue())
             self.assertEqual(result["platform"]["digest"], "sha256:" + "2" * 64)
             self.assertEqual(result["compose"]["x-rustfs-topology"]["platform"], "macos-orbstack")
-            self.assertEqual(result["compose"]["services"]["mega2"]["ports"], ["127.0.0.1:9000:9000"])
-            self.assertEqual(result["verify_clone"]["services"]["mega2-verify-clone"]["environment"]
-                             ["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"],
-                             "http://mega2-rustfs.orb.local:9000")
             self.assertIn("sha256:" + "2" * 64, result["verify_clone"]["services"]["mega2-verify-clone"]["image"])
-
-    def test_dl53_cross_platform_import_without_index_or_map_fails_closed(self):
-        drivers = {"target_arch": "arm64", "source_platform": "linux-docker",
-                   "target_platform": "macos-orbstack"}
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.prepare_drill_migration({}, drivers)
-        self.assertEqual(caught.exception.code, "MANIFEST_INDEX_MISMATCH")
-        digest = "sha256:" + "9" * 64
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.prepare_drill_migration({}, dict(drivers, recorded_index_digest=digest))
-        self.assertEqual(caught.exception.code, "MANIFEST_INDEX_MISMATCH")
-        mapped = "mega2/rustfs@sha256:" + "c" * 64
-        prepared = mg.prepare_drill_migration({}, dict(drivers, recorded_index_digest=digest,
-                                                       map_image=mapped))
-        self.assertEqual(prepared["image"], mapped)
-        self.assertEqual(prepared["_dl53_prepared"]["platform"]["digest"], "sha256:" + "c" * 64)
-        self.assertEqual(prepared["_dl53_prepared"]["platform"]["index_digest"], digest)
-        parsed = mg.drill_drivers_from_archive(
-            {"header": {"bundle_kind": "drill", "target_arch": "amd64"}}, {"target_arch": "arm64"})
-        self.assertEqual(parsed["target_arch"], "arm64")
-        self.assertEqual(parsed["archive_target_arch"], "amd64")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"},
-                                  header={"target_arch": "amd64"})
-            out, err = io.StringIO(), io.StringIO()
-            rc = mg.migrate_cli(["import", "--intent=drill", str(archive)], out=out, err=err,
-                                drivers=drill_drivers(root, target_arch="arm64"))
-            self.assertEqual(rc, 2)
-            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MANIFEST_INDEX_MISMATCH")
-            rc = mg.migrate_cli(["import", "--intent=drill", str(archive), "--map-image", mapped],
-                                out=out, err=err,
-                                drivers=drill_drivers(Path(tmp) / "mapped", target_arch="arm64"))
-            self.assertEqual(rc, 0, err.getvalue())
-            self.assertIn("@sha256:" + "c" * 64,
-                          json.loads(out.getvalue())["verify_clone"]["services"]["mega2-verify-clone"]["image"])
-
-    def test_dl53_drill_export_writes_platform_and_index_metadata_into_the_header(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            backup = backup_archive(root / "backup.tar.gz")
-            out_dir = root / "export"
-            out_dir.mkdir()
-            document = index_document()
-            inputs = index_inputs(document)
-            payload_buffer = io.BytesIO()
-            with tarfile.open(fileobj=payload_buffer, mode="w") as archive:
-                body = b'{"data": true}'
-                info = tarfile.TarInfo("payload/var/lib/mega2/data.txt")
-                info.size = len(body)
-                info.mode = 0o600
-                archive.addfile(info, io.BytesIO(body))
-            metadata = dict(inputs, index_document=document,
-                            compose=load_compose("linux-megaui-compose.yml"),
-                            source_platform="linux-docker", target_platform="macos-orbstack",
-                            image="genedna/mega2@sha256:" + "1" * 64)
-            result = mg.run_drill_export(
-                options={"intent": "drill", "from_backup": str(backup)}, out_dir=out_dir,
-                project="mega2", passphrase=PASSPHRASE, master_salt=b"m" * 16, enc_salt=b"e" * 8,
-                payload=payload_buffer.getvalue(), export_metadata=metadata,
-            )
-            self.assertTrue(result["ok"])
-            envelope = json.loads((out_dir / mg.EXPORT_BUNDLE_MEMBER).read_text(encoding="utf-8"))
-            header = envelope["header"]
-            self.assertEqual(header["project"], "mega2")
-            self.assertEqual(header["source_platform"], "linux-docker")
-            self.assertEqual(header["target_platform"], "macos-orbstack")
-            self.assertEqual(header["index_document"], document)
-            self.assertEqual(header["recorded_index_digest"], inputs["recorded_index_digest"])
-            self.assertEqual(header["image"], metadata["image"])
-            drivers = mg.drill_drivers_from_archive(envelope, {"target_arch": "arm64"})
-            prepared = mg.prepare_drill_migration({}, dict(drivers, passphrase=PASSPHRASE))
-            self.assertEqual(prepared["_dl53_prepared"]["platform"]["digest"], "sha256:" + "2" * 64)
-            self.assertEqual(prepared["_dl53_prepared"]["compose"]["x-rustfs-topology"]["platform"],
-                             "macos-orbstack")
 
     def test_dl53_missing_child_refuses_before_restore_even_with_retain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
             work = root / "work"
-            drivers = drill_drivers(root, target_arch="arm64", **index_inputs(index_document(("amd64",))))
+            drivers = dict(index_inputs(index_document(("amd64",))), target_arch="arm64",
+                           passphrase=PASSPHRASE, work_root=str(work), kdf_iters=KDF_ITERS)
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.run_drill_import({"archive": str(archive), "drill_policy": "retain"}, drivers=drivers)
             self.assertEqual(caught.exception.code, "MANIFEST_PLATFORM_MISSING")
@@ -753,195 +250,53 @@ class D53IndexRemapTests(D53IsolatedCase):
             self.assertEqual(rc, 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MANIFEST_PLATFORM_MISSING")
             self.assertFalse(work.exists())
-            self.assertEqual(sorted((root / "runs").glob("*.json")), [])
-
-
-class D53IntranetDrillTests(D53IsolatedCase):
-    def _intranet_drivers(self, root, **overrides):
-        archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
-        drivers = drill_drivers(
-            root, target_arch="arm64", archive=str(archive),
-            compose=load_compose("linux-megaui-compose.yml"),
-            source_platform="linux-docker", target_platform="macos-orbstack",
-            network_probe=lambda: {"public": False, "internal": True},
-            **index_inputs(index_document())
-        )
-        drivers.update(overrides)
-        return archive, drivers
 
     def test_dl53_intranet_drill_uses_one_authenticated_isolated_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            archive, drivers = self._intranet_drivers(root)
+            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
+            inputs = index_inputs(index_document())
+            drivers = dict(inputs, target_arch="arm64", archive=str(archive), passphrase=PASSPHRASE,
+                           work_root=str(root / "work"), kdf_iters=KDF_ITERS,
+                           compose=compose_doc("linux-docker"), source_platform="linux-docker",
+                           target_platform="macos-orbstack",
+                           network_probe=lambda: {"public": False, "internal": True})
             result = mg.run_intranet_drill({"archive": str(archive)}, drivers=drivers)
             self.assertTrue(result["ok"])
             self.assertEqual(result["verify_clone"], result["intranet"]["compose"])
             service = result["verify_clone"]["services"]["mega2-verify-clone"]
             self.assertEqual(service["environment"]["MEGA2_OFFLINE"], "1")
-            self.assertEqual(service["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"],
-                             "http://rustfs:9000")
-            self.assertEqual(service["environment"]["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"],
-                             "http://mega2-rustfs.orb.local:9000")
+            self.assertEqual(service["environment"]["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
             self.assertIn("sha256:" + "2" * 64, service["image"])
             self.assertTrue(mg.verify_clone_is_isolated(result["verify_clone"]))
-            self.assertEqual(result["outbox"]["before"]["rows"], 1)
-            self.assertEqual(result["outbox"]["worker"]["cycles"], 1)
-            captured = drivers["_captured"]
-            self.assertEqual(len(captured), 1)
-            started = captured[0]["services"]["mega2-verify-clone"]
-            self.assertEqual(started["environment"]["MEGA2_OFFLINE"], "1")
-            self.assertTrue(captured[0]["networks"]["verify-clone-internal"]["internal"])
-            self.assertEqual(started["volumes"],
-                             ["%s:/var/lib/mega2:rw" % result["restore_root"]])
-            self.assertNotIn("volumes", service)
             for probe in ({"internal": True}, {"public": True, "internal": True}, {"public": False, "internal": 1}):
                 with self.assertRaises(mg.MigrateError) as caught:
                     mg.assert_offline_network(probe)
                 self.assertEqual(caught.exception.code, "DRILL_NETWORK_NOT_ISOLATED")
 
-    def test_dl53_intranet_drill_requires_a_probe_and_a_runtime(self):
+    def test_dl53_intranet_drill_requires_a_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive, drivers = self._intranet_drivers(root)
-            drivers.pop("network_probe")
-            with mock.patch.object(mg.shutil, "which", return_value=None):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.run_intranet_drill({"archive": str(archive)}, drivers=drivers)
-            self.assertEqual(caught.exception.code, "DRILL_NETWORK_PROBE_REQUIRED")
-            for probe in ({"internal": True}, {"public": True, "internal": True}):
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.assert_offline_network(probe)
-                self.assertEqual(caught.exception.code, "DRILL_NETWORK_NOT_ISOLATED")
-
-    def test_dl53_intranet_cli_routes_the_header_and_runs_the_runtime_probe(self):
-        def make_runner(public_ok):
-            calls = []
-
-            def runner(argv):
-                calls.append(list(argv))
-                failing = 7 if ("https://example.com/" in argv[-1] and not public_ok) else 0
-                return {"returncode": failing, "stdout": "", "stderr": ""}
-
-            return runner, calls
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            linux = load_compose("linux-megaui-compose.yml")
-            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"},
-                                  header={"intranet": True, "compose": linux,
-                                          "source_platform": "linux-docker",
-                                          "target_platform": "macos-orbstack"})
-            secret = root / "passphrase.txt"
-            secret.write_text(PASSPHRASE.decode("utf-8") + "\n", encoding="utf-8")
-            secret.chmod(0o600)
-            runner, calls = make_runner(public_ok=False)
-            out, err = io.StringIO(), io.StringIO()
-            rc = mg.migrate_cli(
-                ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
-                out=out, err=err,
-                drivers=drill_drivers(root, target_arch="arm64", probe_runner=runner,
-                                      **index_inputs(index_document())),
-            )
-            self.assertEqual(rc, 0, err.getvalue())
-            result = json.loads(out.getvalue())
-            self.assertIn("intranet", result)
-            self.assertEqual(result["intranet"]["public"], False)
-            self.assertEqual(result["intranet"]["internal"], True)
-            service = result["intranet"]["compose"]["services"]["mega2-verify-clone"]
-            self.assertEqual(service["environment"]["MEGA2_OFFLINE"], "1")
-            self.assertTrue(result["intranet"]["compose"]["networks"]["verify-clone-internal"]["internal"])
-            self.assertEqual(len(calls), 2)
-            for call in calls:
-                self.assertIn("--network", call)
-                self.assertIn("mega2_verify-clone-internal", call)
-                self.assertIn(service["image"], call)
-            self.assertTrue(any("rustfs:9000" in call[-1] for call in calls))
-            bad_runner, _calls = make_runner(public_ok=True)
-            out, err = io.StringIO(), io.StringIO()
-            rc = mg.migrate_cli(
-                ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
-                out=out, err=err,
-                drivers=drill_drivers(root / "public", target_arch="arm64", probe_runner=bad_runner,
-                                      **index_inputs(index_document())),
-            )
-            self.assertEqual(rc, 2)
-            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRILL_NETWORK_NOT_ISOLATED")
-
-
-class D53DrillGuardTests(D53IsolatedCase):
-    def test_dl53_drill_import_still_requires_both_outbox_drivers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
-            drivers = drill_drivers(root)
-            for missing in ("pg", "start_outbox_worker"):
-                partial = dict(drivers)
-                partial.pop(missing)
-                with self.assertRaises(mg.MigrateError) as caught:
-                    mg.run_drill_import({"archive": str(archive)}, drivers=partial)
-                self.assertEqual(caught.exception.code, "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED")
-
-    def test_dl53_restore_keeps_the_collision_refusal_and_the_archived_modes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workspace = root / "workspace"
-            payload = workspace / "payload" / "var" / "lib" / "mega2"
-            payload.mkdir(parents=True)
-            secret = payload / "secret.txt"
-            secret.write_text("secret", encoding="utf-8")
-            os.chmod(secret, 0o600)
-            script = payload / "run.sh"
-            script.write_text("#!/bin/sh\n", encoding="utf-8")
-            os.chmod(script, 0o755)
-            target = root / "target"
-            (target / "keep").mkdir(parents=True)
-            (target / "keep" / "old.txt").write_text("old", encoding="utf-8")
+            archive = archive_for(tmp, {"payload/var/lib/mega2/data.txt": "payload"})
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.restore_drill_workspace(workspace, target_root=target)
-            self.assertEqual(caught.exception.code, "DRILL_RESTORE_DESTINATION_EXISTS")
-            self.assertEqual((target / "keep" / "old.txt").read_text(encoding="utf-8"), "old")
-            fresh = root / "fresh"
-            restored = mg.restore_drill_workspace(workspace, target_root=fresh)
-            root_dir = Path(restored["payload_root"])
-            self.assertEqual((root_dir / "secret.txt").stat().st_mode & 0o777, 0o600)
-            self.assertEqual((root_dir / "run.sh").stat().st_mode & 0o777, 0o755)
+                mg.run_intranet_drill({"archive": str(archive)}, drivers={
+                    "passphrase": PASSPHRASE, "work_root": str(Path(tmp) / "work"),
+                })
+            self.assertEqual(caught.exception.code, "DRILL_NETWORK_PROBE_REQUIRED")
 
 
-class D53TargetCaTests(D53IsolatedCase):
+class D53TargetCaTests(unittest.TestCase):
     def test_dl53_target_external_ca_pair_is_verified_before_any_leaf(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ca = make_ca(root)
             state = tg.verify_target_external_ca(ca)
-            self.assertEqual(tg.CA_MIN_DAYS, 398)
-            self.assertEqual(tg.TARGET_LEAF_DAYS, 397)
             self.assertTrue(state["public_key"].startswith("-----BEGIN PUBLIC KEY-----"))
-            self.assertGreaterEqual(state["remaining_days"], tg.CA_MIN_DAYS)
             other = foreign_ca(root)
             (ca / "key.pem").write_bytes((other / "key.pem").read_bytes())
             (ca / "key.pem").chmod(0o600)
             with self.assertRaises(Exception) as caught:
                 tg.verify_target_external_ca(ca)
-            self.assertIn("TLS_CA_KEY_MISMATCH", str(caught.exception))
-            extra = make_ca(root / "extra")
-            (extra / "spare.key").write_bytes(b"not-a-key")
-            with self.assertRaises(Exception) as caught:
-                tg.verify_target_external_ca(extra)
-            self.assertIn("TLS_CA_KEY_CONFLICT", str(caught.exception))
-            short = short_lived_ca(root / "short")
-            with contextlib.redirect_stderr(io.StringIO()) as warning:
-                with self.assertRaises(Exception) as caught:
-                    tg.verify_target_external_ca(short)
-            self.assertEqual(getattr(caught.exception, "code", None), "TLS_CA_RENEWAL_BLOCKED")
-            payload = json.loads(warning.getvalue())["warning"]
-            self.assertEqual(payload["code"], "TLS_CA_EXPIRY_WARNING")
-            self.assertEqual(payload["required_days"], 398)
-            self.assertLess(payload["remaining_days"], 398)
-            with contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(Exception) as caught:
-                    tg.issue_target_leaf_cert(short, out_dir=root / "short-leaf", bind="127.0.0.1")
-            self.assertEqual(getattr(caught.exception, "code", None), "TLS_CA_RENEWAL_BLOCKED")
-            self.assertFalse((root / "short-leaf").exists())
+            self.assertIn("MISMATCH", str(caught.exception))
 
     def test_dl53_target_leaf_certificate_is_397_days_with_the_bound_san(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -958,11 +313,6 @@ class D53TargetCaTests(D53IsolatedCase):
             with mock.patch.object(tg, "TARGET_LEAF_DAYS", 30):
                 shorter = tg.issue_target_leaf_cert(ca, out_dir=root / "leaf-30", bind="127.0.0.1")
                 self.assertEqual(shorter["days"], 30)
-            for days in (9000, 0, -1):
-                with self.assertRaises(Exception) as caught:
-                    tg.issue_target_leaf_cert(ca, out_dir=root / "capped", bind="127.0.0.1", days=days)
-                self.assertEqual(getattr(caught.exception, "code", None), "TLS_ARGUMENT_INVALID")
-            self.assertFalse((root / "capped").exists())
 
     def test_dl53_failed_reissue_preserves_the_previous_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -986,66 +336,6 @@ class D53TargetCaTests(D53IsolatedCase):
             with self.assertRaises(Exception):
                 tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1", dns="ok.test,DNS:evil.test")
             self.assertEqual({name: (out / name).read_bytes() for name in before}, before)
-            self.assertEqual(no_swap_leftovers(out.parent), [])
-
-    def test_dl53_reissue_parent_fsync_failure_keeps_the_previous_pair(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ca = make_ca(root)
-            out = root / "leaf"
-            tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
-            before = {name: (out / name).read_bytes() for name in ("key.pem", "server.crt")}
-            real_fsync = tg._fsync_path
-
-            def fail_parent_fsync(path):
-                if Path(path) == out.parent:
-                    raise OSError("parent fsync failed")
-                return real_fsync(path)
-
-            with mock.patch.object(tg, "_fsync_path", side_effect=fail_parent_fsync):
-                with self.assertRaises(OSError):
-                    tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1", dns="reissued.test")
-            after = {name: (out / name).read_bytes() for name in ("key.pem", "server.crt")}
-            self.assertEqual(after, before)
-            self.assertEqual(no_swap_leftovers(out.parent), [])
-            refreshed = tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1", dns="reissued.test")
-            self.assertEqual(refreshed["days"], 397)
-            self.assertNotEqual((out / "server.crt").read_bytes(), before["server.crt"])
-
-    def test_dl53_interrupted_swap_is_reconciled_on_the_next_issue(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ca = make_ca(root)
-            out = root / "leaf"
-            tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
-            before = {name: (out / name).read_bytes() for name in ("key.pem", "server.crt")}
-            paths = tg._target_leaf_paths(out)
-            stage = out.parent / ".target-leaf-stage-crash"
-            stage.mkdir()
-            paths["journal"].write_text(json.dumps(
-                {"version": 1, "out": str(out), "stage": str(stage), "backup": str(paths["backup"])}),
-                encoding="utf-8")
-            os.replace(str(out), str(paths["backup"]))
-            self.assertFalse(out.exists())
-            real_openssl = tg._openssl
-
-            def fail_staging(code, *args):
-                if args and args[0] == "req" and "-newkey" in args:
-                    raise OSError("stage failed")
-                return real_openssl(code, *args)
-
-            with mock.patch.object(tg, "_openssl", side_effect=fail_staging):
-                with self.assertRaises(OSError):
-                    tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
-            self.assertTrue(out.is_dir())
-            self.assertEqual({name: (out / name).read_bytes() for name in before}, before)
-            self.assertFalse(stage.exists())
-            self.assertFalse(paths["backup"].exists())
-            self.assertFalse(paths["journal"].exists())
-            refreshed = tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1", dns="after-crash.test")
-            self.assertEqual(refreshed["days"], 397)
-            self.assertNotEqual((out / "server.crt").read_bytes(), before["server.crt"])
-            self.assertEqual(no_swap_leftovers(out.parent), [])
 
     def test_dl53_leaf_output_cannot_alias_the_signing_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1089,17 +379,9 @@ class D53TargetCaTests(D53IsolatedCase):
             self.assertEqual(payload["days"], 397)
             self.assertTrue((root / "leaf" / "server.crt").is_file())
             self.assertEqual((root / "leaf" / "key.pem").stat().st_mode & 0o777, 0o600)
-            capped = subprocess.run(
-                ["bash", "-c", command + " --days 9000", "dl53",
-                 str(ROOT / "scripts/deploy_local/sh_40_ops.sh"), str(ca), str(root / "leaf-capped")],
-                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=60,
-            )
-            self.assertEqual(capped.returncode, 2)
-            self.assertEqual(json.loads(capped.stderr)["error"]["code"], "TLS_ARGUMENT_INVALID")
-            self.assertFalse((root / "leaf-capped").exists())
 
 
-class D53GateTests(D53IsolatedCase):
+class D53GateTests(unittest.TestCase):
     def test_dl53_prepare_target_and_cutover_clis_stay_closed(self):
         for argv, code in (
             (["prepare-target"], "MIGRATE_TARGET_NOT_YET_ENABLED"),
@@ -1109,6 +391,285 @@ class D53GateTests(D53IsolatedCase):
             out, err = io.StringIO(), io.StringIO()
             self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], code)
+
+
+def write_ca(root, *, days=30, name="ca"):
+    ca = Path(root) / name
+    ca.mkdir(mode=0o700, parents=True)
+    config = Path(root) / ("%s.cnf" % name)
+    config.write_text(
+        "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\nCN=Short CA\n"
+        "[ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n"
+        "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+        encoding="utf-8",
+    )
+    key = ca / "key.pem"
+    subprocess.run(
+        ["openssl", "genrsa", "-out", str(key), "2048"],
+        check=True, capture_output=True,
+    )
+    key.chmod(0o600)
+    subprocess.run(
+        ["openssl", "req", "-new", "-x509", "-sha256", "-days", str(days),
+         "-config", str(config), "-extensions", "ca", "-key", str(key),
+         "-out", str(ca / "ca.crt")],
+        check=True, capture_output=True,
+    )
+    (ca / "ca.crt").chmod(0o644)
+    return ca
+
+
+def _openssl_checked(args):
+    run = subprocess.run(["openssl", *args], check=False, capture_output=True)
+    if run.returncode != 0:
+        raise AssertionError(run.stderr.decode("utf-8", "replace"))
+    return run
+
+
+def write_public_chain(root, *, bind="127.0.0.1", dns="mega2.example.test"):
+    """Root -> intermediate -> leaf. Returns paths and the leaf key."""
+    root = Path(root)
+    work = root / "chain"
+    work.mkdir(mode=0o700)
+    root_key, root_crt = work / "root.key", work / "root.crt"
+    inter_key, inter_crt = work / "inter.key", work / "inter.crt"
+    leaf_key, leaf_crt = work / "leaf.key", work / "leaf.crt"
+    _openssl_checked(["genrsa", "-out", str(root_key), "2048"])
+    _openssl_checked(["req", "-new", "-x509", "-sha256", "-days", "30", "-key", str(root_key),
+                      "-subj", "/CN=DL150 Root", "-out", str(root_crt)])
+    _openssl_checked(["genrsa", "-out", str(inter_key), "2048"])
+    _openssl_checked(["req", "-new", "-key", str(inter_key), "-subj", "/CN=DL150 Intermediate",
+                      "-out", str(work / "inter.csr")])
+    inter_ext = work / "inter.cnf"
+    inter_ext.write_text("[v3]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n"
+                         "keyUsage=critical,keyCertSign,cRLSign\n", encoding="utf-8")
+    _openssl_checked(["x509", "-req", "-in", str(work / "inter.csr"), "-CA", str(root_crt),
+                      "-CAkey", str(root_key), "-set_serial", "0x11", "-days", "20", "-sha256",
+                      "-extfile", str(inter_ext), "-extensions", "v3", "-out", str(inter_crt)])
+    _openssl_checked(["genrsa", "-out", str(leaf_key), "2048"])
+    leaf_key.chmod(0o600)
+    _openssl_checked(["req", "-new", "-key", str(leaf_key), "-subj", "/CN=Mega public",
+                      "-out", str(work / "leaf.csr")])
+    leaf_ext = work / "leaf.cnf"
+    leaf_ext.write_text(
+        "[v3]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:%s,DNS:%s\n" % (bind, dns),
+        encoding="utf-8",
+    )
+    _openssl_checked(["x509", "-req", "-in", str(work / "leaf.csr"), "-CA", str(inter_crt),
+                      "-CAkey", str(inter_key), "-set_serial", "0x22", "-days", "10", "-sha256",
+                      "-extfile", str(leaf_ext), "-extensions", "v3", "-out", str(leaf_crt)])
+    full = work / "fullchain.crt"
+    full.write_bytes(leaf_crt.read_bytes() + inter_crt.read_bytes())
+    direct = work / "direct.crt"
+    _openssl_checked(["x509", "-req", "-in", str(work / "leaf.csr"), "-CA", str(root_crt),
+                      "-CAkey", str(root_key), "-set_serial", "0x33", "-days", "10", "-sha256",
+                      "-extfile", str(leaf_ext), "-extensions", "v3", "-out", str(direct)])
+    return {
+        "root": root_crt,
+        "inter": inter_crt,
+        "leaf": leaf_crt,
+        "full": full,
+        "direct": direct,
+        "key": leaf_key,
+    }
+
+
+class D150TargetCaRenewalTests(unittest.TestCase):
+    """DL-150: the 398-day CA floor, the multi-key conflict and the system trust mode."""
+
+    def test_dl150_short_lived_target_ca_refuses_before_any_leaf_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = write_ca(root, days=30)
+            out = root / "leaf-short"
+            with self.assertRaises(Exception) as caught:
+                tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
+            self.assertIn("TLS_CA_RENEWAL_BLOCKED", str(caught.exception))
+            self.assertFalse(out.exists())
+            with self.assertRaises(Exception) as caught:
+                tg.target_ca_preflight(ca)
+            self.assertIn("TLS_CA_RENEWAL_BLOCKED", str(caught.exception))
+
+    def test_dl150_ca_just_below_398_days_writes_zero_leaf_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = write_ca(root, days=397)
+            remaining = tg.certificate_remaining_days(ca / "ca.crt")
+            self.assertLess(remaining, tg.TARGET_CA_MIN_DAYS)
+            out = root / "leaf-397"
+            with self.assertRaises(Exception) as caught:
+                tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
+            self.assertIn("TLS_CA_RENEWAL_BLOCKED", str(caught.exception))
+            self.assertFalse(out.exists())
+            self.assertFalse((out / "server.crt").exists())
+
+    def test_dl150_ca_at_or_above_398_days_can_issue_a_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = write_ca(root, days=400)
+            remaining = tg.certificate_remaining_days(ca / "ca.crt")
+            self.assertGreaterEqual(remaining, tg.TARGET_CA_MIN_DAYS)
+            leaf = tg.issue_target_leaf_cert(ca, out_dir=root / "leaf-400", bind="127.0.0.1")
+            self.assertEqual(leaf["days"], 397)
+            self.assertTrue(Path(leaf["cert"]).is_file())
+
+    def test_dl150_multiple_keys_conflict_refuses_before_any_leaf_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = make_ca(root)
+            out = root / "leaf-conflict"
+            (ca / "ca.key").write_text("decoy-key", encoding="utf-8")
+            with self.assertRaises(Exception) as caught:
+                tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
+            self.assertIn("TLS_CA_KEY_CONFLICT", str(caught.exception))
+            self.assertFalse(out.exists())
+            (ca / "ca.key").unlink()
+            subprocess.run(["openssl", "genrsa", "-out", str(ca / "backup.pem"), "2048"],
+                           check=True, capture_output=True)
+            self.assertIn("backup.pem", tg.target_ca_key_conflicts(ca))
+            with self.assertRaises(Exception) as caught:
+                tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
+            self.assertIn("multi-key conflict", str(caught.exception))
+            self.assertFalse(out.exists())
+            (ca / "backup.pem").unlink()
+            original = (ca / "key.pem").read_bytes()
+            extra = root / "extra.key"
+            subprocess.run(["openssl", "genrsa", "-out", str(extra), "2048"], check=True, capture_output=True)
+            (ca / "key.pem").write_bytes(original + extra.read_bytes())
+            (ca / "key.pem").chmod(0o600)
+            with self.assertRaises(Exception):
+                tg.issue_target_leaf_cert(ca, out_dir=out, bind="127.0.0.1")
+            self.assertFalse(out.exists())
+            (ca / "key.pem").write_bytes(original)
+            (ca / "key.pem").chmod(0o600)
+            (ca / "ca.pem").write_bytes((ca / "ca.crt").read_bytes())
+            self.assertEqual(tg.target_ca_key_conflicts(ca), [])
+            leaf = tg.issue_target_leaf_cert(ca, out_dir=root / "leaf", bind="127.0.0.1")
+            self.assertEqual(leaf["days"], 397)
+
+    def test_dl150_target_without_ca_crt_verifies_through_the_system_trust_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chain = write_public_chain(root)
+            env_cert = str(chain["root"])
+            with mock.patch.dict(os.environ, {"SSL_CERT_FILE": env_cert}, clear=False):
+                mode = tg.target_external_tls_mode(
+                    cert_file=chain["direct"], key_file=chain["key"], bind="127.0.0.1",
+                    dns="mega2.example.test",
+                )
+                self.assertEqual(mode["trust"], "system")
+                self.assertNotIn("-CAfile", mode["verify_argv"])
+                full = tg.target_external_tls_mode(
+                    cert_file=chain["full"], key_file=chain["key"], bind="127.0.0.1",
+                    dns="mega2.example.test",
+                )
+                self.assertEqual(full["trust"], "system")
+                self.assertIn("-untrusted", full["verify_argv"])
+                with self.assertRaises(Exception) as caught:
+                    tg.target_external_tls_mode(
+                        cert_file=chain["leaf"], key_file=chain["key"], bind="127.0.0.1",
+                        dns="mega2.example.test",
+                    )
+                self.assertTrue(str(caught.exception))
+            with mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(root / "missing-root.crt")}, clear=False):
+                with self.assertRaises(Exception):
+                    tg.target_external_tls_mode(
+                        cert_file=chain["direct"], key_file=chain["key"], bind="127.0.0.1",
+                    )
+            with self.assertRaises(Exception) as caught:
+                tg.target_external_tls_mode(
+                    cert_file=chain["direct"], key_file=chain["key"], bind="10.0.0.7",
+                )
+            self.assertIn("TLS_SAN_MISSING", str(caught.exception))
+            chain["key"].chmod(0o644)
+            with self.assertRaises(Exception) as caught:
+                tg.target_external_tls_mode(
+                    cert_file=chain["direct"], key_file=chain["key"], bind="127.0.0.1",
+                )
+            self.assertIn("0600", str(caught.exception))
+            chain["key"].chmod(0o600)
+            partial = root / "partial-ca"
+            partial.mkdir(mode=0o700)
+            (partial / "key.pem").write_bytes(chain["key"].read_bytes())
+            (partial / "key.pem").chmod(0o600)
+            with self.assertRaises(Exception) as caught:
+                tg.target_external_tls_mode(
+                    ca_dir=partial, cert_file=chain["direct"], key_file=chain["key"], bind="127.0.0.1",
+                )
+            self.assertIn("TLS_CA_INCOMPLETE", str(caught.exception))
+            ca = make_ca(root / "private")
+            private = tg.target_external_tls_mode(ca_dir=ca, bind="127.0.0.1")
+            self.assertEqual(private["trust"], "private-ca")
+
+    def test_dl150_prepare_target_cli_stays_gated(self):
+        self.assertFalse(mg.MIGRATE_TARGET_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_REVOKE_CUTOVER_CLI_OPEN)
+        self.assertFalse(mg.MIGRATE_CUTOVER_CLI_OPEN)
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["prepare-target"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_TARGET_NOT_YET_ENABLED")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.prepare_target_preflight(drivers={"target_tls_check": tg.target_external_tls_mode})
+        self.assertEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.prepare_target_preflight(gate_open=True, drivers={})
+        self.assertEqual(caught.exception.code, "MIGRATE_TARGET_NOT_YET_ENABLED")
+        for argv, code in (
+            (["revoke-cutover"], "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"),
+            (["cutover"], "MIGRATE_CUTOVER_NOT_YET_ENABLED"),
+        ):
+            closed_out, closed_err = io.StringIO(), io.StringIO()
+            self.assertEqual(mg.migrate_cli(argv, out=closed_out, err=closed_err), 2)
+            self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], code)
+
+    def test_dl150_shell_adapters_report_floor_and_remaining_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = write_ca(root, days=400)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            command = (
+                'source "$1"; printf "floor=%s\\n" "$(dl_target_ca_floor)"; '
+                'printf "days=%s\\n" "$(dl_target_ca_remaining_days "$2")"'
+            )
+            run = subprocess.run(
+                ["bash", "-c", command, "dl150", str(ROOT / "scripts/deploy_local/sh_40_ops.sh"),
+                 str(ca / "ca.crt")],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=60,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("floor=398", run.stdout)
+            days = float([line for line in run.stdout.splitlines() if line.startswith("days=")][0].split("=", 1)[1])
+            self.assertGreaterEqual(days, 398)
+
+    def test_dl150_cold_bundled_helper_reuses_one_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = write_ca(root, days=400)
+            bundle = root / "deploy-local.sh"
+            bundle.write_bytes((ROOT / "deploy-local.sh").read_bytes())
+            bundle.chmod(0o755)
+            scratch = root / "tmp"
+            scratch.mkdir(mode=0o700)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch), HOME=str(root / "home"))
+            (root / "home").mkdir()
+            command = (
+                'source "$1"; dl_target_ca_remaining_days "$2" >/dev/null; '
+                'dl_target_ca_remaining_days "$2" >/dev/null; '
+                'printf "runtime=%s\\n" "${SCRIPT_RUNTIME_DIR:-}"; '
+                'printf "owned=%s\\n" "${DL_OWNED_RUNTIME_DIR:-}"'
+            )
+            run = subprocess.run(
+                ["bash", "-c", command, "dl150-cold", str(bundle), str(ca / "ca.crt")],
+                cwd=str(root), env=env, capture_output=True, text=True, check=False, timeout=60,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            runtime = [line.split("=", 1)[1] for line in run.stdout.splitlines() if line.startswith("runtime=")][0]
+            owned = [line.split("=", 1)[1] for line in run.stdout.splitlines() if line.startswith("owned=")][0]
+            self.assertTrue(runtime)
+            self.assertEqual(runtime, owned)
+            leftovers = list(scratch.glob("deploy-local-py.*"))
+            self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

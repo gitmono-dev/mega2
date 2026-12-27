@@ -1027,6 +1027,63 @@ dl_orb_rustfs_endpoint() {
   printf '%s-rustfs.orb.local\n' "${1:-mega2}"
 }
 
+# Drill ledger adapters (DL-95). `--intent=drill` and `drill-cleanup` are open
+# now, so these wrappers route straight to the Python module.
+dl_drill_cleanup() { dl_ops_module migrator drill-cleanup "$@"; }
+
+# dl_drill_runs_dir <print-config-json>: the ledger root from paths.drill_runs_dir
+# or, when that key is absent, <paths.project_dir>/drill-runs.
+dl_drill_runs_dir() {
+  python3 -I -B -c 'import json,sys; from pathlib import Path; doc=json.loads(sys.argv[1]); paths=doc.get("paths") or {}; value=paths.get("drill_runs_dir") or (str(Path(paths.get("project_dir") or paths.get("secrets_dir") or "") / "drill-runs") if (paths.get("project_dir") or paths.get("secrets_dir")) else ""); print(value)' "$1"
+}
+
+# Target CA renewal adapters (DL-150). Runtime extraction stays in the owning
+# shell: a command substitution must not be the first caller of dl_ensure_modules.
+dl_target_ca_module() {
+  local here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    printf '%s\n' "$here/py/tls_gateway.py"
+    return 0
+  fi
+  if declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    printf '%s\n' "$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+    return 0
+  fi
+  printf '%s\n' "$here/py/tls_gateway.py"
+}
+
+# dl_target_ca_remaining_days <cert>: remaining lifetime in days from the certificate.
+dl_target_ca_remaining_days() {
+  local cert="${1:?}" py here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    py="$here/py/tls_gateway.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+  else
+    py="$here/py/tls_gateway.py"
+  fi
+  python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print("%.6f" % tg.certificate_remaining_days(sys.argv[2]))' "$py" "$cert"
+}
+
+# dl_target_ca_floor: the minimum remaining CA lifetime in days, read from the module.
+dl_target_ca_floor() {
+  local py here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    py="$here/py/tls_gateway.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+  else
+    py="$here/py/tls_gateway.py"
+  fi
+  python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then

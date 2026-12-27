@@ -96366,11 +96366,67 @@ def ensure_auto_ca(
 
 TARGET_LEAF_DAYS = LEAF_DAYS
 _TARGET_DNS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+TARGET_CA_MIN_DAYS = CA_MIN_DAYS
+_TARGET_CA_KEY_NAMES = frozenset({
+    "ca.key", "private.key", "cert.key", "server.key", "key.pem.bak", "key.pem.old",
+})
 
 
 def target_ca_paths(ca_dir):
     ca = Path(ca_dir)
     return ca / CA_CERT_NAME, ca / CA_KEY_NAME
+
+
+def _private_key_block_count(raw):
+    """Count PEM private-key blocks, including encrypted and legacy labels."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return 0
+    count = 0
+    labels = tuple(_SUPPORTED_PRIVATE_KEY_LABELS) + (b"ENCRYPTED PRIVATE KEY",)
+    for label in labels:
+        count += raw.count(b"-----BEGIN " + label + b"-----")
+    return count
+
+
+def _looks_like_key_filename(name):
+    lowered = str(name).lower()
+    if lowered == CA_KEY_NAME:
+        return False
+    if lowered in _TARGET_CA_KEY_NAMES or lowered.endswith(".key") or lowered.endswith("key.pem"):
+        return True
+    if lowered.endswith(".key.pem") or lowered in {"ca.key", "private_key", "ca-key.pem"}:
+        return True
+    return False
+
+
+def target_ca_key_conflicts(ca_dir):
+    """Return every second private key beside `ca/key.pem`, by content and by key filename.
+
+    A certificate-only file such as `ca.pem` is not a key conflict. `key.pem`
+    itself conflicts when it holds anything other than exactly one private key.
+    """
+    ca = Path(ca_dir)
+    schema._assert_no_symlink_path(ca)
+    info = os.lstat(ca)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise sm.Refusal("TLS_CA_INVALID", "expected a private ca directory")
+    conflicts = []
+    for path in sorted(ca.iterdir(), key=lambda item: item.name):
+        name = path.name
+        if path.is_symlink():
+            conflicts.append(name)
+            continue
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        blocks = _private_key_block_count(raw)
+        if name == CA_KEY_NAME:
+            if blocks != 1:
+                conflicts.append(name)
+            continue
+        if blocks or _looks_like_key_filename(name):
+            conflicts.append(name)
+    return conflicts
 
 
 def verify_target_external_ca(ca_dir):
@@ -96399,15 +96455,9 @@ def verify_target_external_ca(ca_dir):
         item = os.lstat(path)
         if stat.S_ISLNK(item.st_mode) or not stat.S_ISREG(item.st_mode):
             raise sm.Refusal("TLS_CA_INCOMPLETE")
-    if os.path.lexists(ca / CA_CONFLICT_NAME):
-        raise sm.Refusal("TLS_CA_KEY_CONFLICT")
-    extras = sorted(
-        entry.name for entry in _ca_dir_entries(ca)
-        if entry.name not in (CA_CERT_NAME, CA_KEY_NAME) and entry.name.endswith(".key")
-    )
+    extras = target_ca_key_conflicts(ca)
     if extras:
-        raise sm.Refusal("TLS_CA_KEY_CONFLICT",
-                         "target CA directory carries extra private keys: " + ", ".join(extras))
+        raise sm.Refusal("TLS_CA_KEY_CONFLICT", "target CA multi-key conflict: " + ", ".join(extras))
     _assert_ca_key_mode(key)
     remaining = _validate_existing_ca_crypto(cert, key)
     if "-check_ss_sig" in _openssl_verify_help():
@@ -96415,6 +96465,22 @@ def verify_target_external_ca(ca_dir):
     public = _openssl("TLS_CA_INVALID", "pkey", "-in", str(key), "-passin", "pass:", "-pubout")
     return {"ca_dir": str(ca), "cert": str(cert), "key": str(key),
             "public_key": public.decode("ascii"), "remaining_days": remaining}
+
+
+def target_ca_preflight(ca_dir, *, now=None):
+    """Refuse a multi-key conflict or a CA with fewer than 398 days before any leaf write."""
+    state = verify_target_external_ca(ca_dir)
+    remaining = certificate_remaining_days(state["cert"], now=now)
+    if remaining < TARGET_CA_MIN_DAYS:
+        raise sm.Refusal(
+            "TLS_CA_RENEWAL_BLOCKED",
+            "target CA has %.2f days remaining; renewal needs at least %d days"
+            % (remaining, TARGET_CA_MIN_DAYS),
+        )
+    result = dict(state)
+    result["remaining_days"] = remaining
+    result["min_days"] = TARGET_CA_MIN_DAYS
+    return result
 
 
 def certificate_remaining_days(cert_path, *, now=None):
@@ -96581,7 +96647,7 @@ def issue_target_leaf_cert(ca_dir, *, out_dir, bind, dns=None, days=None):
         raise sm.Refusal("TLS_ARGUMENT_INVALID", "issue-target-leaf needs --out-dir")
     if not str(bind or "").strip():
         raise sm.Refusal("TLS_ARGUMENT_INVALID", "issue-target-leaf needs --bind")
-    state = verify_target_external_ca(ca_dir)
+    state = target_ca_preflight(ca_dir)
     leaf_days = int(TARGET_LEAF_DAYS if days is None else days)
     if leaf_days <= 0 or leaf_days > int(TARGET_LEAF_DAYS):
         raise sm.Refusal("TLS_ARGUMENT_INVALID",
@@ -96675,6 +96741,85 @@ def issue_target_leaf_cert(ca_dir, *, out_dir, bind, dns=None, days=None):
     }
 
 
+# ---------------------------------------------------------------------------
+# DL-150: the `ca.crt`-free system trust mode. The 398-day floor and the
+# multi-key conflict live in `target_ca_preflight()`, which
+# `issue_target_leaf_cert()` calls before the leaf directory is created.
+# ---------------------------------------------------------------------------
+
+
+def target_system_trust_verify_argv(cert, *, intermediates=None):
+    """Gateway verification against the host trust store, with intermediates untrusted."""
+    argv = ["verify", "-purpose", "sslserver"]
+    if intermediates:
+        argv.extend(["-untrusted", str(intermediates)])
+    argv.append(str(cert))
+    return argv
+
+
+def _target_ca_directory_state(ca_dir):
+    """Classify a caller CA path: missing, partial, or carrying `ca.crt`."""
+    if ca_dir is None or ca_dir == "":
+        return "absent"
+    ca = Path(ca_dir)
+    if not os.path.lexists(ca):
+        return "absent"
+    schema._assert_no_symlink_path(ca)
+    info = os.lstat(ca)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise sm.Refusal("TLS_CA_INVALID", "expected a private ca directory")
+    cert = ca / CA_CERT_NAME
+    if cert.is_file() and not cert.is_symlink():
+        return "private-ca"
+    return "partial"
+
+
+def target_external_tls_mode(*, ca_dir=None, cert_file=None, key_file=None, bind=None, dns=None, now=None):
+    """Private CA continuation when `ca.crt` exists, else the host system trust root.
+
+    A CA directory that exists without `ca.crt` is a partial private CA and
+    refuses. A missing CA path with a certificate pair uses system trust.
+    """
+    state_name = _target_ca_directory_state(ca_dir)
+    if state_name == "private-ca":
+        state = target_ca_preflight(ca_dir, now=now)
+        state["trust"] = "private-ca"
+        return state
+    if state_name == "partial":
+        raise sm.Refusal("TLS_CA_INCOMPLETE", "incomplete target CA")
+    if not cert_file or not key_file or bind is None:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID",
+                         "an external target needs either a ca/ directory or a certificate pair")
+    cert = _require_regular_file(cert_file, "TLS_FILE_UNREADABLE")
+    key = _require_regular_file(key_file, "TLS_FILE_UNREADABLE")
+    key_info = os.lstat(key)
+    if stat.S_IMODE(key_info.st_mode) != 0o600:
+        raise sm.Refusal("TLS_KEY_PERMISSIONS", "target key file must be 0600")
+    cert_bytes = Path(cert).read_bytes()
+    key_bytes = Path(key).read_bytes()
+    with tempfile.TemporaryDirectory(prefix="dl150-trust-") as tmp:
+        stage = Path(tmp)
+        os.chmod(stage, 0o700)
+        sans, chain, summary, _clean_cert, _clean_ca = _validate_staged_material(
+            stage, cert_bytes, key_bytes, bind, domain=dns or None, ca_bytes=None,
+        )
+        leaf_path = stage / "leaf.pem"
+        inter_path = stage / "intermediates.pem"
+        argv = target_system_trust_verify_argv(
+            leaf_path, intermediates=inter_path if inter_path.is_file() else None,
+        )
+    if chain != "system":
+        raise sm.Refusal("TLS_CHAIN_INVALID", "target certificate is not trusted by the system trust root")
+    return {
+        "trust": "system",
+        "cert": str(cert),
+        "key": str(key),
+        "verify_argv": argv,
+        "sans": sans,
+        "summary": summary,
+    }
+
+
 def _emit(payload):
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
 
@@ -96703,6 +96848,8 @@ _COMMAND_SPECS = {
         "value_flags": {"gateway-dir", "action", "backup-dir", "install-lock", "install-lock-fd"},
         "bool_flags": {"in-install-lock"},
     },
+DLe552a7fa04aa2638
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe9203d1f46c7c79e'
     "custom-gateway": {
         "value_flags": {
             "config", "dest", "gateway-dir", "bind", "domain",
@@ -96840,8 +96987,6 @@ def main(argv=None):
             )
             _emit(report)
             return 0
-DLe552a7fa04aa2638
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe9203d1f46c7c79e'
         if command == "release-reservation":
             gateway_dir_arg = options.get("gateway-dir", "")
             res_id_arg = options.get("reservation-id", "")
@@ -97375,7 +97520,7 @@ def dispatch(args):
 if __name__ == "__main__":
     raise SystemExit(dispatch(sys.argv[1:]))
 DLe9203d1f46c7c79e
-  dl_verify_sha256 "$root/deploy_local/py/tls_gateway.py" "4d53e978b69f3cef88e3039035922829c3b3ae77a15accf5fc90d374d77e7a66"
+  dl_verify_sha256 "$root/deploy_local/py/tls_gateway.py" "82e9b8f7e2d790da8a02894c8625fec9d28f6fc3df1c21933f3adf2bfce053ee"
   rm -f "$root/deploy_local/py/tui_hub.py"
   if [[ -e "$root/deploy_local/py/tui_hub.py" || -L "$root/deploy_local/py/tui_hub.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tui_hub.py" <<'DLccb4811d7191cda0'
@@ -108047,6 +108192,63 @@ dl_target_leaf_cert() { dl_ops_module tls_gateway "$@"; }
 # dl_orb_rustfs_endpoint <project>: the OrbStack published rustfs host.
 dl_orb_rustfs_endpoint() {
   printf '%s-rustfs.orb.local\n' "${1:-mega2}"
+}
+
+# Drill ledger adapters (DL-95). `--intent=drill` and `drill-cleanup` are open
+# now, so these wrappers route straight to the Python module.
+dl_drill_cleanup() { dl_ops_module migrator drill-cleanup "$@"; }
+
+# dl_drill_runs_dir <print-config-json>: the ledger root from paths.drill_runs_dir
+# or, when that key is absent, <paths.project_dir>/drill-runs.
+dl_drill_runs_dir() {
+  python3 -I -B -c 'import json,sys; from pathlib import Path; doc=json.loads(sys.argv[1]); paths=doc.get("paths") or {}; value=paths.get("drill_runs_dir") or (str(Path(paths.get("project_dir") or paths.get("secrets_dir") or "") / "drill-runs") if (paths.get("project_dir") or paths.get("secrets_dir")) else ""); print(value)' "$1"
+}
+
+# Target CA renewal adapters (DL-150). Runtime extraction stays in the owning
+# shell: a command substitution must not be the first caller of dl_ensure_modules.
+dl_target_ca_module() {
+  local here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    printf '%s\n' "$here/py/tls_gateway.py"
+    return 0
+  fi
+  if declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    printf '%s\n' "$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+    return 0
+  fi
+  printf '%s\n' "$here/py/tls_gateway.py"
+}
+
+# dl_target_ca_remaining_days <cert>: remaining lifetime in days from the certificate.
+dl_target_ca_remaining_days() {
+  local cert="${1:?}" py here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    py="$here/py/tls_gateway.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+  else
+    py="$here/py/tls_gateway.py"
+  fi
+  python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print("%.6f" % tg.certificate_remaining_days(sys.argv[2]))' "$py" "$cert"
+}
+
+# dl_target_ca_floor: the minimum remaining CA lifetime in days, read from the module.
+dl_target_ca_floor() {
+  local py here
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/tls_gateway.py" ]]; then
+    py="$here/py/tls_gateway.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules || return $?
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/tls_gateway.py"
+  else
+    py="$here/py/tls_gateway.py"
+  fi
+  python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
 }
 
 # Direct execution of this file must still reach the updater after the earlier
