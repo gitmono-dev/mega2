@@ -3098,9 +3098,9 @@ def _unregistered(token):
 
 
 def _backup_gate_invocation(args):
-    """Normalize only the closed backup route's leading non-interactive flag."""
+    """Normalize a leading --non-interactive flag on the backup and restore routes."""
     rest = list(args)
-    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] == "backup":
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore"):
         return rest[1:]
     return rest
 

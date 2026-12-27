@@ -3858,9 +3858,9 @@ def _unregistered(token):
 
 
 def _backup_gate_invocation(args):
-    """Normalize only the closed backup route's leading non-interactive flag."""
+    """Normalize a leading --non-interactive flag on the backup and restore routes."""
     rest = list(args)
-    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] == "backup":
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore"):
         return rest[1:]
     return rest
 
@@ -5092,7 +5092,7 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "bad14404d48a3b55b7e2eb39632d81e9c56256d5f19565aee0910e41ccbd273f"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "0960e1429c5dee83f43e814a30003c4f00c8c5c84a590097b087aac1e05c99a2"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -5138,6 +5138,7 @@ import base64
 import subprocess
 import tempfile
 import unicodedata
+import inspect
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -5870,9 +5871,9 @@ def gate_state():
 
 
 def gate_refusal_code(entry):
-    """Refusal code for a CLI entry that is still closed, else ``None``."""
 DL3578e78d203db773
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL03e5c40050a15cfb'
+    """Refusal code for a CLI entry that is still closed, else ``None``."""
     if entry == "backup":
         return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
     if entry == "backup verify":
@@ -6602,9 +6603,9 @@ def _image_tag_state(docker, tag, image_id):
     rc, out, err = _docker_run(docker, "image", "inspect", tag)
     if rc == 0:
         try:
-            payload = json.loads(out)
 DL03e5c40050a15cfb
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLef82d5ebd3b8863f'
+            payload = json.loads(out)
         except (TypeError, ValueError) as exc:
             raise BackupError(
                 "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
@@ -7330,9 +7331,9 @@ def _require_restore_state(state):
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_managed_db_settings does not cover apply_order")
     if not isinstance(objects, dict) or any(db not in objects for db in order):
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_schema_table_acl does not cover apply_order")
-    if not isinstance(limits, dict) or not limits:
 DLef82d5ebd3b8863f
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLabb5f8c382a12f10'
+    if not isinstance(limits, dict) or not limits:
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_role_connlimits is empty")
     if not isinstance(roles, (list, tuple)) or not roles:
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "roles must be a non-empty list")
@@ -8143,9 +8144,9 @@ def isolated_pg_export(docker, image, copy_dir, socket_dir, out_dir, databases, 
     databases = list(databases or [])
     if not databases:
         raise BackupError("PG_DATABASES_EMPTY", "isolated PostgreSQL export requires at least one enabled database")
-    clone = require_frozen_clone(copy_dir, live_dir=live_dir, symlink_code="PGDATA_SYMLINK")
 DLabb5f8c382a12f10
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLf48c96cf0240e58f'
+    clone = require_frozen_clone(copy_dir, live_dir=live_dir, symlink_code="PGDATA_SYMLINK")
     if (clone / "postmaster.pid").exists() or (clone / "postmaster.pid").is_symlink():
         raise BackupError("PGDATA_NOT_FROZEN", "frozen clone still contains postmaster.pid")
     copy_dir = str(clone)
@@ -8958,10 +8959,10 @@ def mega2_write_bits_digest(root):
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "no runtime directory at %s" % root)
-    modes = {}
-    for path in _walk_entries(root):
 DLf48c96cf0240e58f
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL37739610474da0f9'
+    modes = {}
+    for path in _walk_entries(root):
         rel = "." if path == root else path.relative_to(root).as_posix()
         info = os.lstat(path)
         modes[rel] = stat.S_IMODE(info.st_mode) & WRITE_BIT_MASK
@@ -9766,9 +9767,9 @@ def _quote_relation_schema(name):
     """Quote a schema name that may contain a UUID hyphen."""
     text = str(name or "")
     if not text or '"' in text or "\x00" in text or not all(char.isalnum() or char in "_-" for char in text):
-        raise BackupError("UNSAFE_IDENTIFIER", "refusing to quote schema %r" % name)
 DL37739610474da0f9
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL2b92fcd20bcd6e4b'
+        raise BackupError("UNSAFE_IDENTIFIER", "refusing to quote schema %r" % name)
     return '"%s"' % text
 
 
@@ -10548,11 +10549,11 @@ def _stop_pg_server(docker, name, *, container_id=None, owner=None):
     return ref
 
 
+DL2b92fcd20bcd6e4b
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL97bcd605b668e096'
 def _assert_isolated_identity(docker, name, database, captured, user=None):
     if not captured:
         return
-DL2b92fcd20bcd6e4b
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL97bcd605b668e096'
     entry = ((captured.get("databases") or {}).get(database) or {})
     cluster_rc, cluster_out, cluster_err = docker.run(pg_cluster_argv(name, database, user=user))
     oid_rc, oid_out, oid_err = docker.run(pg_database_oid_argv(name, database, user=user))
@@ -11354,10 +11355,10 @@ def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root,
             frozen_pgdata_copy(rustfs_dir, rustfs_copy)
             isolated_rustfs_export(docker, None, rustfs_copy, rustfs_out, objects)
             rustfs_members = directory_members(rustfs_out, "rustfs", mode=ARCHIVE_MODE)
-            if not rustfs_members:
-                raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "RustFS export produced no members")
 DL97bcd605b668e096
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL32ac4ca27e3c413a'
+            if not rustfs_members:
+                raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "RustFS export produced no members")
             freeze_redis_snapshot(redis_dir, redis_snap)
             return default_export_members(
                 bind_root, mega2_root, managed_dbs, identity_path,
@@ -12037,12 +12038,12 @@ def preview_backup_destination(options, drivers=None):
 
 
 def parse_cli_args(argv):
+DL32ac4ca27e3c413a
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL01d430a8249d1f25'
     """Parse the open `backup` command line; retired flags are rejected."""
     options = {
         "verify": False,
         "dry_run": False,
-DL32ac4ca27e3c413a
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL01d430a8249d1f25'
         "archive": None,
         "rejected": [],
     }
@@ -12897,12 +12898,12 @@ class _DeclaredMembers:
             if previous is not None and name == previous:
                 raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats member %s" % name)
             previous = name
+DL01d430a8249d1f25
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLbb609e3bc13df1aa'
         dest_of = [0] * count
         for dest, src in enumerate(order):
             dest_of[src] = dest
         del order
-DL01d430a8249d1f25
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLbb609e3bc13df1aa'
         visited = bytearray(count)
         for start in range(count):
             if visited[start]:
@@ -13744,10 +13745,10 @@ def _parse_pax(payload):
             length = int(payload[offset:space])
         except ValueError:
             raise BackupError("ARCHIVE_CORRUPT", "pax record length is invalid")
-        if length <= 0 or offset + length > len(payload):
-            raise BackupError("ARCHIVE_CORRUPT", "pax record length is invalid")
 DLbb609e3bc13df1aa
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb11619902a823446'
+        if length <= 0 or offset + length > len(payload):
+            raise BackupError("ARCHIVE_CORRUPT", "pax record length is invalid")
         record = payload[offset:offset + length]
         body = record[space - offset + 1:]
         if not body.endswith(b"\n") or b"=" not in body:
@@ -14497,9 +14498,9 @@ def trial_restore(docker, *, work_root, archive=None, vault_probe=None, interrup
                 probe_rc, probe_out = vault_probe(container_id)
                 readable = probe_rc == 0 and probe_out == expected and probe_out != "sealed"
             else:
-                probe_rc, probe_out, probe_err = docker.run(["exec", container_id, "vault", "read"])
 DLb11619902a823446
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL237eeac180cc412f'
+                probe_rc, probe_out, probe_err = docker.run(["exec", container_id, "vault", "read"])
                 readable = probe_rc == 0 and probe_out == expected and "sealed" not in str(probe_out)
             _raise_if_signaled(fence)
             if not readable:
@@ -15267,11 +15268,11 @@ def run_trial_restore(options, record):
 
     def on_ready(trial):
         nonlocal catalog
+DL237eeac180cc412f
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL99590cc1290e52fb'
         if not needs_rebind:
             return
         container_id = trial.get("container_id")
-DL237eeac180cc412f
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL99590cc1290e52fb'
         if not container_id:
             raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "trial container has no verified id")
         url = trial_target["url"]
@@ -19419,6 +19420,840 @@ def cutover_image_precheck(docker, fence_state):
         checked[name] = image_id
     return {"checked": checked, "missing": 0, "ok": True}
 
+
+
+PG_IDENTITY_ARCHIVE_MEMBER = "pg-physical-identity.json"
+
+
+PG_IDENTITY_CANONICAL_MEMBERS = (
+    "pg-physical-identity.json",
+    "runtime/pg-physical-identity.json",
+)
+
+
+PG_IDENTITY_BOOL_FIELDS = (
+    "mst2_metadata_namespace",
+    "mst2_metadata_family_identity",
+    "has_mst2_physical_identity_binding",
+)
+
+
+REBIND_HELP_FLAGS = REBIND_REQUIRED_FLAGS
+
+
+REBIND_HELP_MARKER = "rebind-storage-identity"
+
+
+CLONE_REBIND_PHASE = "clone"
+
+
+PRODUCTION_REBIND_PHASE = "production"
+
+
+DEFAULT_DATABASE_URL_FD = 3
+
+
+CONTAINER_DATABASE_URL_FD = 0
+
+
+SQL_CATALOG_CURRENT_DB_SQL = "SELECT current_database() AS datname"
+
+
+SQL_CATALOG_NAMESPACE_SQL = "SELECT to_regclass(%s) AS namespace_regclass"
+
+
+SQL_CATALOG_DATABASE_OID_SQL = "SELECT oid FROM pg_database WHERE datname = %s"
+
+
+SQL_CATALOG_SCHEMA_OID_SQL = (
+    "SELECT n.oid AS oid FROM pg_namespace n "
+    "JOIN pg_class c ON c.relnamespace = n.oid "
+    "WHERE c.oid = to_regclass(%s)"
+)
+
+
+SQL_CATALOG_FUNCTION_SQL = "SELECT pg_get_functiondef(%s::regprocedure) AS functiondef"
+
+
+SQL_CATALOG_FAMILY_SQL = "SELECT to_regclass(%s) AS family_regclass"
+
+
+SQL_CATALOG_BINDING_SQL = (
+    "SELECT database_oid, core_schema_oid, metadata_schema_oid, server_address, server_port "
+    "FROM mst2_metadata_namespace"
+)
+
+
+SQL_CATALOG_FAMILY_BINDING_SQL = (
+    "SELECT singleton, namespace_uuid, storage_uuid, core_schema_oid, metadata_schema_oid, "
+    "family_identity FROM mst2_metadata_family_identity"
+)
+
+
+SQL_CATALOG_GRANT_SQL = "GRANT CONNECT ON DATABASE project TO PUBLIC"
+
+
+SQL_CATALOG_REVOKE_SQL = "REVOKE CONNECT ON DATABASE project FROM PUBLIC"
+
+
+RESTORE_SQL_ALLOWLIST = frozenset({
+    SQL_CATALOG_CURRENT_DB_SQL,
+    SQL_CATALOG_NAMESPACE_SQL,
+    SQL_CATALOG_DATABASE_OID_SQL,
+    SQL_CATALOG_SCHEMA_OID_SQL,
+    SQL_CATALOG_FUNCTION_SQL,
+    SQL_CATALOG_FAMILY_SQL,
+    SQL_CATALOG_BINDING_SQL,
+    SQL_CATALOG_FAMILY_BINDING_SQL,
+    SQL_CATALOG_GRANT_SQL,
+    SQL_CATALOG_REVOKE_SQL,
+})
+
+
+_RESTORE_CONNECT_SQL = re.compile(
+    r"^(GRANT CONNECT ON DATABASE [A-Za-z0-9_]+ TO PUBLIC|"
+    r"REVOKE CONNECT ON DATABASE [A-Za-z0-9_]+ FROM PUBLIC)$"
+)
+
+
+def _normalize_sql(statement):
+    return " ".join(str(statement).split())
+
+
+def _strict_bool(value, label):
+    if type(value) is not bool:
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "%s must be a JSON boolean" % label,
+        )
+    return value
+
+
+def _strict_identity_document(document):
+    """Refuse identity evidence whose flags are not real booleans."""
+    if not isinstance(document, dict):
+        raise BackupError("PG_IDENTITY_SCHEMA", "pg-physical-identity.json must be an object")
+    validate_pg_identity(document)
+    _strict_bool(document.get("has_mst2_physical_identity_binding"), "has_mst2_physical_identity_binding")
+    databases = document.get("databases") or {}
+    flags = []
+    for database, entry in databases.items():
+        if not isinstance(entry, dict):
+            raise BackupError("PG_IDENTITY_SCHEMA", "database %s identity is not an object" % database)
+        if entry.get("datname") != database:
+            raise BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "database key %r does not match datname %r" % (database, entry.get("datname")),
+            )
+        oid = entry.get("oid")
+        if type(oid) is not int:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "%s.oid must be an integer" % database)
+        for field in PG_IDENTITY_BOOL_FIELDS:
+            flags.append(_strict_bool(entry.get(field), "%s.%s" % (database, field)))
+    aggregate = document.get("has_mst2_physical_identity_binding")
+    if aggregate != any(flags[2::3]):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "archive identity aggregate binding flag disagrees with the per-database flags",
+        )
+    return document
+
+
+def _identity_binding_consistent(document):
+    return _strict_identity_document(document)
+
+
+def read_archive_identity(archive_path, *, member=None):
+    """Read the unique canonical `pg-physical-identity.json` and validate it."""
+    preflight = archive_preflight(archive_path)
+    expected = {item["name"]: item for item in preflight.get("members") or ()}
+    matches = []
+    for name in expected:
+        base = name.rsplit("/", 1)[-1]
+        if base != PG_IDENTITY_ARCHIVE_MEMBER:
+            continue
+        if member is not None and name != member:
+            continue
+        matches.append(name)
+    if not matches:
+        raise BackupError("PG_IDENTITY_MISSING", "no %s in the archive" % PG_IDENTITY_ARCHIVE_MEMBER)
+    if len(matches) != 1:
+        raise BackupError("PG_IDENTITY_AMBIGUOUS", "archive carries more than one identity member")
+    chosen = matches[0]
+    if member is None and chosen not in PG_IDENTITY_CANONICAL_MEMBERS:
+        raise BackupError(
+            "PG_IDENTITY_MISSING",
+            "identity member %s is not the canonical archive path" % chosen,
+        )
+    payload = None
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for entry in archive:
+            if entry.name != chosen:
+                continue
+            handle = archive.extractfile(entry)
+            if handle is None:
+                raise BackupError("PG_IDENTITY_MISSING", "identity member %s has no payload" % chosen)
+            payload = handle.read()
+            break
+    if payload is None:
+        raise BackupError("PG_IDENTITY_MISSING", "no %s in the archive" % chosen)
+    digest = hashlib.sha256(payload).hexdigest()
+    record = expected[chosen]
+    if digest != record.get("sha256") or len(payload) != int(record.get("size")):
+        raise BackupError("RESTORE_ARCHIVE_UNSAFE", "identity member %s changed after admission" % chosen)
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("PG_IDENTITY_SCHEMA", "pg-physical-identity.json is unreadable: %s" % exc)
+    if not isinstance(document, dict):
+        raise BackupError("PG_IDENTITY_SCHEMA", "pg-physical-identity.json must be an object")
+    return _strict_identity_document(document)
+
+
+def verify_archive_identity(document, source_observed):
+    """Compare the archive identity with independent source evidence."""
+    _strict_identity_document(document)
+    if not isinstance(source_observed, dict):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "source identity evidence is missing")
+    _strict_identity_document(source_observed)
+    archived_databases = document.get("databases") or {}
+    seen = source_observed.get("databases") or {}
+    if set(archived_databases) != set(seen):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "archive and source evidence database sets differ",
+        )
+    if document.get("system_identifier") != source_observed.get("system_identifier"):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "archive system identifier does not match the source evidence",
+        )
+    if document.get("has_mst2_physical_identity_binding") is not source_observed.get(
+        "has_mst2_physical_identity_binding"
+    ):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "archive binding flag does not match the source evidence",
+        )
+    for database, entry in sorted(archived_databases.items()):
+        observed = seen.get(database)
+        if not isinstance(observed, dict):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "source evidence lacks database %s" % database)
+        for field in PG_IDENTITY_DATABASE_FIELDS:
+            if entry.get(field) != observed.get(field) or type(entry.get(field)) is not type(observed.get(field)):
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "%s.%s disagrees with the source evidence" % (database, field),
+                )
+    return True
+
+
+def frozen_help_probe(runner, image):
+    """Frozen offline DEP-DL-07 probe against the pinned image."""
+    if not _fixed_image_id(image):
+        raise BackupError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "the DEP-DL-07 probe requires an immutable sha256 image id",
+        )
+    argv = [
+        "run", "--rm", "--network", "none", "--entrypoint", "mega2", str(image),
+        "service", "rebind-storage-identity", "--help",
+    ]
+    rc, out, err = _runner_call(runner, argv)
+    text = (out or "") + (err or "")
+    missing = [
+        flag for flag in REBIND_HELP_FLAGS
+        if not re.search(r"(?<![A-Za-z0-9_-])%s(?![A-Za-z0-9_-])" % re.escape(flag), text)
+    ]
+    advertises = rc == 0 and REBIND_HELP_MARKER in text and not missing
+    return {
+        "image": str(image),
+        "argv": argv,
+        "rc": rc,
+        "advertises_rebind": advertises,
+        "missing_flags": missing,
+        "help": text,
+    }
+
+
+def _runner_accepts_input(runner):
+    run = getattr(runner, "run", None)
+    if run is None:
+        return False
+    try:
+        signature = inspect.signature(run)
+    except (TypeError, ValueError):
+        return True
+    for parameter in signature.parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name == "input":
+            return True
+    return False
+
+
+def _runner_call(runner, argv, *, input=None):
+    if input is None:
+        return runner.run(argv)
+    if not _runner_accepts_input(runner):
+        raise BackupError(
+            "IDENTITY_REBIND_FAILED",
+            "the restore runner does not accept the database URL input channel",
+        )
+    return runner.run(argv, input=input)
+
+
+def _read_database_url_fd(fd):
+    """Read the selected host descriptor. Missing or empty input refuses.
+
+    The caller's descriptor stays open: the payload is read from a duplicate
+    so rewind and a later close of the original fd remain valid.
+    """
+    if type(fd) is not int or fd < 0:
+        raise BackupError(
+            "IDENTITY_REBIND_FAILED",
+            "rebind requires a selected host database URL descriptor",
+        )
+    duplicate = None
+    chunks = []
+    try:
+        duplicate = os.dup(fd)
+        with os.fdopen(duplicate, "rb", closefd=True) as handle:
+            duplicate = None
+            while True:
+                block = handle.read(65536)
+                if not block:
+                    break
+                chunks.append(block)
+    except OSError:
+        if duplicate is not None:
+            try:
+                os.close(duplicate)
+            except OSError:
+                pass
+        raise BackupError(
+            "IDENTITY_REBIND_FAILED",
+            "the selected database URL descriptor is unavailable",
+        )
+    payload = b"".join(chunks)
+    if not payload.strip():
+        raise BackupError(
+            "IDENTITY_REBIND_FAILED",
+            "the selected database URL descriptor carried no input",
+        )
+    return payload
+
+
+def _redact_secret(text, secret):
+    rendered = "" if text is None else str(text)
+    if not secret:
+        return rendered
+    needle = secret.decode("utf-8", "replace") if isinstance(secret, (bytes, bytearray)) else str(secret)
+    if needle:
+        rendered = rendered.replace(needle, "<redacted>")
+        rendered = rendered.replace(needle.strip(), "<redacted>")
+    return rendered
+
+
+def _rebind_argv(image, *, target_server_address, target_server_port, expected_identity, mode, network="host"):
+    return [
+        "run", "--rm", "-i", "--network", str(network or "host"), "--entrypoint", "mega2", str(image),
+        "service", "rebind-storage-identity",
+        "--database-url-fd", str(CONTAINER_DATABASE_URL_FD),
+        "--target-server-address", str(target_server_address),
+        "--target-server-port", str(target_server_port),
+        "--expected-identity-json", json.dumps(expected_identity, sort_keys=True),
+        "--mode", str(mode),
+    ]
+
+
+def restore_identity_rebind(
+    runner,
+    identity_document,
+    target,
+    *,
+    target_server_address,
+    target_server_port=None,
+    database_url_fd=None,
+    image=None,
+    phase=CLONE_REBIND_PHASE,
+    mode="rebind",
+):
+    """DEP-DL-07 rebind on the restore path before `verify-clone`."""
+    document = identity_document or {}
+    if document:
+        _strict_identity_document(document)
+    if not document.get("has_mst2_physical_identity_binding"):
+        return {"required": False, "phase": phase, "rebound": False, "probe": None}
+    if not image:
+        raise BackupError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "a bound archive requires the pinned image for the DEP-DL-07 probe",
+        )
+    probe = frozen_help_probe(runner, image)
+    if not probe["advertises_rebind"]:
+        raise BackupError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "image %s does not advertise the DEP-DL-07 rebind primitive" % image,
+        )
+    if mode not in ("rebind", "verify-only"):
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind mode must be rebind or verify-only")
+    address = target_server_address or (target or {}).get("server_address")
+    port = target_server_port if target_server_port is not None else (target or {}).get("server_port")
+    if not address or port in (None, ""):
+        raise BackupError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "rebind requires a separate target server address and port",
+        )
+    selected_fd = database_url_fd
+    if selected_fd is None:
+        selected_fd = (target or {}).get("database_url_fd", DEFAULT_DATABASE_URL_FD)
+    payload = _read_database_url_fd(selected_fd)
+    argv = _rebind_argv(
+        image,
+        target_server_address=address,
+        target_server_port=port,
+        expected_identity=document,
+        mode=mode,
+        network=(target or {}).get("network") or "host",
+    )
+    joined = " ".join(argv)
+    secret_text = payload.decode("utf-8", "replace")
+    if secret_text and secret_text in joined:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind argv must not carry the database URL")
+    rc, out, err = _runner_call(runner, argv, input=payload)
+    err = _redact_secret(err, payload)
+    out = _redact_secret(out, payload)
+    if rc == 22:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebind refused the expected identity")
+    if rc == 23:
+        raise BackupError("REBIND_PRECONDITION_FAILED", "rebind precondition failed")
+    if rc != 0:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind refused")
+    try:
+        summary = json.loads(out) if out and out.strip() else None
+    except json.JSONDecodeError:
+        summary = None
+    if not isinstance(summary, dict) or not summary:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind returned no JSON summary")
+    return {
+        "required": True,
+        "phase": phase,
+        "rebound": mode == "rebind",
+        "probe": probe,
+        "argv": argv,
+        "target_server_address": address,
+        "target_server_port": int(port),
+        "document": summary,
+        "image": str(image),
+        "database_url_fd": selected_fd,
+        "container_database_url_fd": CONTAINER_DATABASE_URL_FD,
+    }
+
+
+def restore_sql_statements_guard(statements):
+    """Allow only this module's catalogue reads and CONNECT grant/revoke."""
+    checked = []
+    for statement in statements:
+        text = _normalize_sql(statement)
+        if not text or ";" in text or "--" in text or "/*" in text or "*/" in text:
+            raise BackupError("IDENTITY_SQL_BYPASS_FORBIDDEN", "unsafe restore SQL")
+        if text not in RESTORE_SQL_ALLOWLIST and not _RESTORE_CONNECT_SQL.fullmatch(text):
+            raise BackupError(
+                "IDENTITY_SQL_BYPASS_FORBIDDEN",
+                "the restore path must not edit the metadata catalogue",
+            )
+        checked.append(text)
+    return len(checked)
+
+
+def restore_sql_query(pg, sql, params=()):
+    restore_sql_statements_guard([sql])
+DLb650d8ab6f13fb4d
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
+    return pg.query(sql, params)
+
+
+def restore_sql_execute(pg, sql, params=()):
+    restore_sql_statements_guard([sql])
+    return pg.execute(sql, params)
+
+
+def _oracle_query(pg, sql, params):
+    return restore_sql_query(pg, sql, params)
+
+
+def _normalize_inet(value):
+    text = "" if value is None else str(value).strip()
+    if "/" in text:
+        text = text.split("/", 1)[0]
+    return text
+
+
+def _exactly_one_row(rows):
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return None
+    return rows[0]
+
+
+def sql_catalog_oracle(pg, database, *, expected=None):
+    """Read live OIDs and the persisted physical binding for one database."""
+    expected = dict(expected or {})
+    current_rows = _oracle_query(pg, SQL_CATALOG_CURRENT_DB_SQL, ())
+    current = _exactly_one_row(current_rows)
+    current_name = None if current is None else current.get("datname")
+    namespace_rows = _oracle_query(pg, SQL_CATALOG_NAMESPACE_SQL, ("mst2_metadata_namespace",))
+    database_rows = _oracle_query(pg, SQL_CATALOG_DATABASE_OID_SQL, (database,))
+    schema_rows = _oracle_query(pg, SQL_CATALOG_SCHEMA_OID_SQL, ("mst2_metadata_namespace",))
+    function_rows = _oracle_query(pg, SQL_CATALOG_FUNCTION_SQL, ("mst2_route_scope_valid(text)",))
+    family_rows = _oracle_query(pg, SQL_CATALOG_FAMILY_SQL, ("mst2_metadata_family_identity",))
+    namespace = (namespace_rows[0] or {}).get("namespace_regclass") if namespace_rows else None
+    database_oid = (database_rows[0] or {}).get("oid") if database_rows else None
+    schema_oid = (schema_rows[0] or {}).get("oid") if schema_rows else None
+    functiondef = (function_rows[0] or {}).get("functiondef") if function_rows else None
+    family = (family_rows[0] or {}).get("family_regclass") if family_rows else None
+    binding = None
+    family_binding = None
+    if namespace:
+        binding = _exactly_one_row(_oracle_query(pg, SQL_CATALOG_BINDING_SQL, ()))
+    family_required = expected.get("family_required", True) if expected else True
+    if family and family_required:
+        family_binding = _exactly_one_row(_oracle_query(pg, SQL_CATALOG_FAMILY_BINDING_SQL, ()))
+    report = {
+        "database": database,
+        "present": bool(namespace) and database_oid is not None and schema_oid is not None and bool(functiondef),
+        "namespace": namespace,
+        "database_oid": database_oid,
+        "schema_oid": schema_oid,
+        "functiondef": functiondef,
+        "family": family,
+        "binding": binding,
+        "family_binding": family_binding,
+        "server_address": None if binding is None else binding.get("server_address"),
+        "server_port": None if binding is None else binding.get("server_port"),
+        "current_database": current_name,
+    }
+    if current_name != database:
+        report["present"] = False
+    if expected:
+        embedded = expected.get("embedded_oid", expected.get("schema_oid"))
+        required_values = (database_oid, schema_oid, embedded)
+        if any(value is None for value in required_values):
+            report["present"] = False
+        if expected.get("database_oid") is not None and int(database_oid or -1) != int(expected["database_oid"]):
+            report["present"] = False
+        if expected.get("schema_oid") is not None and int(schema_oid or -1) != int(expected["schema_oid"]):
+            report["present"] = False
+        if not isinstance(binding, dict):
+            report["present"] = False
+        else:
+            if binding.get("database_oid") != database_oid or binding.get("core_schema_oid") != schema_oid:
+                report["present"] = False
+            if expected.get("database_oid") is not None and binding.get("database_oid") != expected.get("database_oid"):
+                report["present"] = False
+            if expected.get("schema_oid") is not None and binding.get("core_schema_oid") != expected.get("schema_oid"):
+                report["present"] = False
+            wanted_address = expected.get("server_address")
+            wanted_port = expected.get("server_port")
+            if wanted_address is None or _normalize_inet(binding.get("server_address")) != _normalize_inet(wanted_address):
+                report["present"] = False
+            if wanted_port is None or int(binding.get("server_port") or -1) != int(wanted_port):
+                report["present"] = False
+        if embedded is None or not re.search(
+            r"(?<![0-9])%s(?![0-9])" % re.escape(str(embedded)), str(functiondef or "")
+        ):
+            report["present"] = False
+        metadata_oid = expected.get("metadata_schema_oid", schema_oid)
+        if family_required:
+            if not family or not isinstance(family_binding, dict):
+                report["present"] = False
+            else:
+                if family_binding.get("core_schema_oid") != schema_oid:
+                    report["present"] = False
+                if metadata_oid is not None and family_binding.get("metadata_schema_oid") != metadata_oid:
+                    report["present"] = False
+                if binding and family_binding.get("metadata_schema_oid") != binding.get("metadata_schema_oid"):
+                    report["present"] = False
+    return report
+
+
+def verify_identity_rebind_persisted(pg, database, *, expected=None):
+    """Confirm the rebind through the SQL Catalog Oracle."""
+    required = {"database_oid", "schema_oid", "server_address", "server_port"}
+    if not isinstance(expected, dict) or any(expected.get(field) is None for field in required):
+        raise BackupError("SQL_CATALOG_ORACLE_MISMATCH", "complete expected rebind evidence is required")
+    oracle = sql_catalog_oracle(pg, database, expected=expected)
+    if not oracle["present"]:
+        raise BackupError(
+            "SQL_CATALOG_ORACLE_MISMATCH",
+            "the DEP-DL-07 rebind is not persisted on %s" % database,
+        )
+    return oracle
+
+
+def _restart_update_arg(policy, retry_count):
+    if policy == "on-failure" and retry_count is not None:
+        return "on-failure:%d" % int(retry_count)
+    return policy
+
+
+def _require_bool_running(value, label):
+    if type(value) is not bool:
+        raise BackupError(
+            "ROLLBACK_RUNTIME_MISMATCH",
+            "%s running evidence is not a boolean" % label,
+        )
+    return value
+
+
+def _live_running(raw, name):
+    state = raw.get("State") if isinstance(raw, dict) else None
+    if not isinstance(state, dict) or "Running" not in state:
+        raise BackupError(
+            "ROLLBACK_RUNTIME_MISMATCH",
+            "%s inspect lacks boolean Running evidence" % name,
+        )
+    return _require_bool_running(state.get("Running"), name)
+
+
+def _require_fence_runtime_evidence(fence_state):
+    present = list(_present_services(fence_state))
+    limits = fence_state.get("restart_retry_limits") or {}
+    if limits and not isinstance(limits, dict):
+        raise BackupError("ROLLBACK_RUNTIME_MISMATCH", "restart retry limits are not a mapping")
+    for name in present:
+        snapshot = fence_state["services"][name]
+        _require_bool_running(snapshot.get("running"), name)
+        policy = snapshot.get("restart_policy")
+        if not isinstance(policy, str) or not policy:
+            raise BackupError("ROLLBACK_RUNTIME_MISMATCH", "%s restart policy evidence is incomplete" % name)
+        if policy == "on-failure":
+            retry = limits.get(name)
+            if type(retry) is not int:
+                raise BackupError(
+                    "ROLLBACK_RUNTIME_MISMATCH",
+                    "%s on-failure retry limit is missing" % name,
+                )
+    return present
+
+
+def rollback_restore_runtime(docker, fence_state):
+    """Restore every recorded restart policy, then start only `was_running`."""
+    present = _require_fence_runtime_evidence(fence_state)
+    limits = dict(fence_state.get("restart_retry_limits") or {})
+    policies = {}
+    retries = {}
+    for name in present:
+        policy = fence_state["services"][name]["restart_policy"]
+        retry = limits.get(name)
+        rc, out, err = docker.run(["update", "--restart=%s" % _restart_update_arg(policy, retry), name])
+        if rc != 0:
+            raise BackupError(
+                "ROLLBACK_RESTART_POLICY_FAILED",
+                "restart policy restore failed for %s: %s" % (name, err.strip()),
+            )
+        policies[name] = policy
+        retries[name] = retry
+    started = []
+    left_stopped = []
+    for name in present:
+        wanted = fence_state["services"][name]["running"]
+        current_raw = _inspect_restore_container(docker, name)
+        current_running = _live_running(current_raw, name)
+        if wanted and not current_running:
+            rc, out, err = docker.run(["start", name])
+            if rc != 0:
+                raise BackupError("ROLLBACK_RESTART_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
+            started.append(name)
+        elif (not wanted) and current_running:
+            rc, out, err = docker.run(["stop", name])
+            if rc != 0:
+                raise BackupError("ROLLBACK_REBUILD_FAILED", "docker stop failed for %s: %s" % (name, err.strip()))
+        if not wanted:
+            left_stopped.append(name)
+    failures = 0
+    created = []
+    for name in present:
+        final_raw = _inspect_restore_container(docker, name)
+        final = service_snapshot(final_raw)
+        wanted = fence_state["services"][name]["running"]
+        policy = policies[name]
+        observed_policy = ((final_raw.get("HostConfig") or {}).get("RestartPolicy") or {})
+        if final.get("restart_policy") != policy:
+            failures += 1
+        retry = retries.get(name)
+        if retry is not None and int(observed_policy.get("MaximumRetryCount") or 0) != int(retry):
+            failures += 1
+        if _live_running(final_raw, name) is not wanted:
+            failures += 1
+        if wanted and name not in started and _live_running(final_raw, name) is not True:
+            failures += 1
+    for name in fence_state.get("absent_services") or ():
+        rc, out, err = docker.run(["inspect", name])
+        if rc == 0:
+            created.append(name)
+            failures += 1
+        elif not re.search(r"no such container|container[^\n]*not found|no such object", err or "", re.IGNORECASE):
+            raise BackupError(
+                "ROLLBACK_CONTAINER_MISSING",
+                "cannot prove %s is absent: %s" % (name, (err or "").strip()),
+            )
+    if failures:
+        raise BackupError(
+            "ROLLBACK_RUNTIME_MISMATCH",
+            "rollback runtime subset failures: %d" % failures,
+        )
+    return {
+        "restart_policies": policies,
+        "max_retry_counts": retries,
+        "started": started,
+        "left_stopped": left_stopped,
+        "absent": sorted(fence_state.get("absent_services") or ()),
+        "created": created,
+        "subset_failures": failures,
+    }
+
+
+def current_started_ok(docker, name):
+    return _live_running(_inspect_restore_container(docker, name), name) is True
+
+
+def _expected_oracle_for(expected_oracle, name, databases):
+    if isinstance(expected_oracle, dict) and name in expected_oracle and isinstance(expected_oracle[name], dict):
+        return dict(expected_oracle[name])
+    if len(databases) != 1:
+        raise BackupError(
+            "SQL_CATALOG_ORACLE_MISMATCH",
+            "multi-database restore requires expected oracle evidence for %s" % name,
+        )
+    if not isinstance(expected_oracle, dict):
+        raise BackupError("SQL_CATALOG_ORACLE_MISMATCH", "complete expected rebind evidence is required")
+    return dict(expected_oracle)
+
+
+def _bind_oracle_to_target(expected, target):
+    bound = dict(expected or {})
+    address = (target or {}).get("server_address")
+    port = (target or {}).get("server_port")
+    if not address or port in (None, ""):
+        raise BackupError(
+            "SQL_CATALOG_ORACLE_MISMATCH",
+            "oracle expectations must bind to the actual target endpoint",
+        )
+    if bound.get("server_address") is not None and _normalize_inet(bound.get("server_address")) != _normalize_inet(address):
+        raise BackupError(
+            "SQL_CATALOG_ORACLE_MISMATCH",
+            "expected oracle address does not match the restore target",
+        )
+    if bound.get("server_port") is not None and int(bound.get("server_port")) != int(port):
+        raise BackupError(
+            "SQL_CATALOG_ORACLE_MISMATCH",
+            "expected oracle port does not match the restore target",
+        )
+    bound["server_address"] = address
+    bound["server_port"] = port
+    return bound
+
+
+def _database_client(pg, pg_factory, database):
+    if pg_factory is not None:
+        client = pg_factory(database)
+        if client is None or not hasattr(client, "query"):
+            raise BackupError(
+                "SQL_CATALOG_ORACLE_MISMATCH",
+                "a fresh database-specific client is required for %s" % database,
+            )
+        return client
+    if pg is None or not hasattr(pg, "query"):
+        raise BackupError("SQL_CATALOG_ORACLE_MISMATCH", "SQL Catalog Oracle client is missing")
+    return pg
+
+
+def prepare_restore_before_clone(
+    runner,
+    pg,
+    docker,
+    *,
+    archive_path,
+    source_identity,
+    image,
+    target,
+    clone_kwargs,
+    database,
+    expected_oracle,
+    start_target=None,
+    pg_factory=None,
+):
+    """Rebind and read back the target identity before `verify-clone` starts."""
+    document = read_archive_identity(archive_path)
+    verify_archive_identity(document, source_identity)
+    bound = document.get("has_mst2_physical_identity_binding") is True
+    if bound:
+        if not image:
+            raise BackupError(
+                "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+                "a bound archive requires the pinned image for the DEP-DL-07 probe",
+            )
+        probe = frozen_help_probe(runner, image)
+        if not probe["advertises_rebind"]:
+            raise BackupError(
+                "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+                "image %s does not advertise the DEP-DL-07 rebind primitive" % image,
+            )
+        if start_target is None:
+            raise BackupError(
+                "SQL_CATALOG_ORACLE_MISMATCH",
+                "two target starts and fresh catalog readbacks are required before verify-clone",
+            )
+    rebind = restore_identity_rebind(
+        runner,
+        document,
+        target,
+        target_server_address=(target or {}).get("server_address"),
+        target_server_port=(target or {}).get("server_port"),
+        database_url_fd=(target or {}).get("database_url_fd", DEFAULT_DATABASE_URL_FD),
+        image=image,
+        phase=CLONE_REBIND_PHASE,
+    )
+    first = None
+    second = None
+    first_by_database = {}
+    second_by_database = {}
+    if rebind.get("required"):
+        databases = sorted((document.get("databases") or {}).keys())
+        if not databases:
+            raise BackupError("PG_IDENTITY_EMPTY", "bound archive names no database")
+        if len(databases) > 1 and pg_factory is None:
+            raise BackupError(
+                "SQL_CATALOG_ORACLE_MISMATCH",
+                "multi-database restore requires a fresh client for each database",
+            )
+
+        start_target()
+        for name in databases:
+            expected = _bind_oracle_to_target(_expected_oracle_for(expected_oracle, name, databases), target)
+            first_by_database[name] = verify_identity_rebind_persisted(
+                _database_client(pg, pg_factory, name), name, expected=expected
+            )
+        start_target()
+        for name in databases:
+            expected = _bind_oracle_to_target(_expected_oracle_for(expected_oracle, name, databases), target)
+            second_by_database[name] = verify_identity_rebind_persisted(
+                _database_client(pg, pg_factory, name), name, expected=expected
+            )
+        first = first_by_database.get(database)
+        second = second_by_database.get(database)
+    clone = verify_clone(docker, **clone_kwargs)
+    return {
+        "identity": document,
+        "rebind": rebind,
+        "oracle_first": first,
+        "oracle_second": second,
+        "oracle_first_by_database": first_by_database,
+        "oracle_second_by_database": second_by_database,
+        "clone": clone,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())
 
@@ -19785,8 +20620,6 @@ def _inspect_restore_container(docker, name):
         payload = json.loads(out)
     except json.JSONDecodeError:
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
-DLb650d8ab6f13fb4d
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
     raw = payload[0] if isinstance(payload, list) and payload else payload
     if not isinstance(raw, dict):
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
@@ -19795,6 +20628,8 @@ DLb650d8ab6f13fb4d
 
 def _recovery_service_name(raw, fallback):
     labels = ((raw.get("Config") or {}).get("Labels") or {})
+DLc07e71f3500f26e7
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe112091cb46206ac'
     return str(labels.get("com.docker.compose.service") or fallback)
 
 
@@ -20092,8 +20927,8 @@ def stage_promotable(
             raise staging_error from recovery_error
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
-DLc07e71f3500f26e7
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "8f54731c2d117307193660bc8980bb99f0f5f89916d6e7eca7a25b9e927006df"
+DLe112091cb46206ac
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "d04e4f6e2c1e642d0e7d2dd569e59d133ff1824af6d57ea71818730d41d826de"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
