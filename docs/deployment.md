@@ -2501,3 +2501,44 @@ Both CLI entries stay closed in this card: `backup` refuses with
 `BACKUP_VERIFY_NOT_YET_ENABLED`. `./deploy-local.sh backup` is refused by the
 `cli_main` gate table in `py/app.py`; a direct `backup_restore.main` entry
 returns the same codes while the matching flags stay false.
+
+#### Tail verification and bundle kind (DL-88)
+
+The export is checked before it can be treated as complete. The `0600`
+`.tar.gz` archive includes the Redis persistence snapshot. `dump.rdb` and the
+AOF files are stored as `0600` members even when the source file is wider. An
+empty Redis directory is refused with `REDIS_PERSISTENCE_MISSING`. A symlink
+is refused with `ARCHIVE_SYMLINK` rather than skipped. An AOF manifest that
+names a missing segment is refused with `REDIS_PERSISTENCE_INCOMPLETE`.
+
+Every digest captured as `t0` is read again as `t1`:
+
+- the three-field digest (`id`, `image_id`, `status`) of every controlled
+  container, inspected by the recorded container id, plus a re-check that each
+  service recorded absent is still absent;
+- the bind-tree digest of relative path, entry type, mode, symlink target,
+  size and content hash, including the root directory, directories and
+  symlinks;
+- the POSIX write-bit digest (`0o222`) under `/var/lib/mega2`, including the
+  root itself;
+- the external PostgreSQL `tup_inserted`, `tup_updated` and `tup_deleted`
+  counters for every managed database, and that database's `stats_reset`
+  timestamp. Both samples must cover the same managed set. A commit counter
+  that moves without a tuple change is a read-only commit and is allowed.
+
+Any drift refuses with `BACKUP_CONSISTENCY_VIOLATED`: a changed container
+field, a container that appeared or vanished, a bind mode or content change, a
+flipped write bit, a tuple counter that moved, a missing statistics row, or a
+moved `stats_reset`. `run_consistent_export` runs `t0 -> export -> t1`. On a
+failed capture or a refused tail check it restores the external PostgreSQL
+preimage in reverse `apply_order` before the error propagates. If that restore
+also fails, the original refusal is kept and the restore error is attached.
+An empty `external_pg_lock_state` is refused with
+`EXTERNAL_PG_LOCK_STATE_MISSING` and issues no SQL.
+
+`bundle_kind="backup"` marks an operator backup and `"drill"` marks a drill
+bundle. This card documents that boundary. The formal archive mark, inclusion
+of `/var/lib/mega2`, and deletion of a partial `.tar.gz` after a refused tail
+check are delivered by DL-130. The `backup` CLI stays closed here
+(`BACKUP_NOT_YET_ENABLED`) and opens in DL-131. `backup verify` stays
+`BACKUP_VERIFY_NOT_YET_ENABLED`.

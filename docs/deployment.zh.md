@@ -2030,3 +2030,33 @@ RustFS 服务的拆除会用 `docker rm -f` 核验，包括启动失败或启动
 以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。`./deploy-local.sh backup` 由 `py/app.py` 的
 `cli_main` 门控表拒绝；直接进入 `backup_restore.main` 时，在对应开关仍为 false 的情况
 下返回相同错误码。
+
+#### 尾检与 bundle_kind 界定（DL-88）
+
+导出在被视为完结之前先做核验。`0600` 的 `.tar.gz` 归档纳入 Redis 持久化快照。
+`dump.rdb` 与 AOF 文件即使源文件权限更宽，也以 `0600` 成员存入。空的 Redis 目录以
+`REDIS_PERSISTENCE_MISSING` 拒收。符号链接以 `ARCHIVE_SYMLINK` 拒收，而不是跳过。
+AOF 清单指向缺失分段时以 `REDIS_PERSISTENCE_INCOMPLETE` 拒收。
+
+排空之后采集的每个 `t0` 摘要都会再读成 `t1`：
+
+- 每个受控容器的三字段摘要（`id`、`image_id`、`status`），按记录的容器 id 检查，
+  并复查每个记录为不存在的服务仍然不存在；
+- bind 树摘要，包含相对路径、条目类型、权限位、符号链接目标、大小与内容哈希，
+  以及根目录本身、目录与符号链接；
+- `/var/lib/mega2` 下 POSIX 写位（`0o222`）摘要，含根目录自身；
+- 外置 PostgreSQL 每个受管库的 `tup_inserted`、`tup_updated`、`tup_deleted`
+  计数，以及该库的 `stats_reset` 时间戳。两次采样必须覆盖同一受管集合。只递增
+  提交计数而元组计数不变，属于只读提交，予以放行。
+
+任一漂移都以 `BACKUP_CONSISTENCY_VIOLATED` 拒收：容器字段变化、容器出现或消失、
+bind 权限或内容变化、写位翻转、元组计数变动、统计行缺失，或 `stats_reset` 被改动。
+`run_consistent_export` 执行 `t0 -> export -> t1`。采集失败或尾检拒收时，先按
+`apply_order` 逆序归还外置 PostgreSQL 前像，再抛出错误。若归还也失败，保留原来的
+拒收，并附上归还错误。空的 `external_pg_lock_state` 以
+`EXTERNAL_PG_LOCK_STATE_MISSING` 拒绝，且不执行任何 SQL。
+
+`bundle_kind="backup"` 标记运维备份，`"drill"` 标记演练包。本卡写明这一分界。
+正式归档标记、纳入 `/var/lib/mega2`，以及尾检拒收后删除半成品 `.tar.gz`，由
+DL-130 交付。本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131
+开放。`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。

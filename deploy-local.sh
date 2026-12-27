@@ -8769,10 +8769,324 @@ def write_archive(path, members, *, bundle_kind=BUNDLE_KIND_BACKUP, extra=None, 
         "index": index,
     }
 
+
+
+WRITE_BIT_MASK = 0o222
+
+
+PG_WRITE_COUNTERS = ("tup_inserted", "tup_updated", "tup_deleted")
+
+
+def _inspect_container(docker, ref):
+    rc, out, err = _docker_argv(docker, "inspect", ref)
+    if rc != 0:
+        return None, (err or out or "").strip()
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "inspect of %s returned invalid JSON: %s" % (ref, exc)) from exc
+    raw = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(raw, dict):
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "inspect of %s returned no container object" % ref)
+    return raw, ""
+
+
+def _container_digest_record(raw, service):
+    state = raw.get("State") if isinstance(raw.get("State"), dict) else {}
+    record = {
+        "id": raw.get("Id"),
+        "image_id": raw.get("Image"),
+        "status": state.get("Status"),
+    }
+    missing = [field for field in CONTAINER_DIGEST_FIELDS if not isinstance(record.get(field), str) or not record.get(field)]
+    if missing:
+        raise BackupError(
+            "BACKUP_CONSISTENCY_VIOLATED",
+            "container digest for %s is missing %s" % (service, ",".join(missing)),
+        )
+    return {field: record[field] for field in CONTAINER_DIGEST_FIELDS}
+
+
+def container_digest(docker, fence_state):
+    """Three-field digest of every controlled container, including recorded absences.
+
+    Present services are inspected by the recorded container id. A disappearance,
+    an appearance of a service recorded absent, or a missing digest field is
+    ``BACKUP_CONSISTENCY_VIOLATED``.
+    """
+    validate_fence_state(fence_state)
+    records = {}
+    for service in _present_services(fence_state):
+        snapshot = fence_state["services"][service]
+        raw, detail = _inspect_container(docker, snapshot["cid"])
+        if raw is None:
+            raise BackupError(
+                "BACKUP_CONSISTENCY_VIOLATED",
+                "controlled container %s disappeared: %s" % (service, detail),
+            )
+        records[service] = _container_digest_record(raw, service)
+        if records[service]["id"] != snapshot["cid"]:
+            raise BackupError(
+                "BACKUP_CONSISTENCY_VIOLATED",
+                "controlled container %s changed identity from %s to %s" % (service, snapshot["cid"], records[service]["id"]),
+            )
+    for service in fence_state.get("absent_services") or ():
+        raw, _detail = _inspect_container(docker, service)
+        if raw is not None:
+            raise BackupError(
+                "BACKUP_CONSISTENCY_VIOLATED",
+                "service %s appeared after the baseline although it was recorded absent" % service,
+            )
+        records[service] = {"id": None, "image_id": None, "status": "absent"}
+    digest = hashlib.sha256(json.dumps(records, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"digest": digest, "records": records, "fields": list(CONTAINER_DIGEST_FIELDS)}
+
+
+def _walk_entries(root):
+    root = Path(root)
+    entries = [root]
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_raise_walk_error):
+        base = Path(dirpath)
+        for name in list(dirnames):
+            candidate = base / name
+            entries.append(candidate)
+            if candidate.is_symlink():
+                dirnames.remove(name)
+        for name in filenames:
+            entries.append(base / name)
+    return entries
+
+
+def bind_tree_digest(root):
+    """Digest bind paths, types, modes, symlink targets, sizes and content.
+
+    The root itself is included, so a root chmod or a new empty directory is drift.
+    """
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "no bind tree at %s" % root)
+    entries = []
+    for path in sorted(_walk_entries(root), key=lambda item: "." if item == root else item.relative_to(root).as_posix()):
+        rel = "." if path == root else path.relative_to(root).as_posix()
+        if path.is_symlink():
+            info = os.lstat(path)
+            entries.append({
+                "path": rel,
+                "type": "link",
+                "target": os.readlink(path),
+                "mode": stat.S_IMODE(info.st_mode),
+            })
+        elif path.is_dir():
+            entries.append({"path": rel, "type": "dir", "mode": mode_of(path)})
+        elif path.is_file():
+            digest, _ = file_sha256(path)
+            entries.append({
+                "path": rel,
+                "type": "file",
+                "mode": mode_of(path),
+                "size": os.path.getsize(path),
+                "sha256": digest,
+            })
+        else:
+            raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "unsupported bind entry %s" % rel)
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"digest": digest, "entries": entries}
+
+
+def mega2_write_bits_digest(root):
+    """Digest POSIX write bits (``0o222``) under ``/var/lib/mega2``, including the root."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "no runtime directory at %s" % root)
+    modes = {}
+    for path in _walk_entries(root):
+DLf48c96cf0240e58f
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL37739610474da0f9'
+        rel = "." if path == root else path.relative_to(root).as_posix()
+        info = os.lstat(path)
+        modes[rel] = stat.S_IMODE(info.st_mode) & WRITE_BIT_MASK
+    digest = hashlib.sha256(json.dumps(modes, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"digest": digest, "modes": modes}
+
+
+def _require_managed_dbs(managed_dbs):
+    databases = list(managed_dbs or [])
+    if not databases or any(not isinstance(name, str) or not name for name in databases):
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "managed database set is empty or invalid")
+    if len(set(databases)) != len(databases):
+        raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "managed database set contains duplicates")
+    return databases
+
+
+def pg_stats_snapshot(pg, managed_dbs):
+    """Sample tuple write counters and ``stats_reset`` for every managed database.
+
+    ``xact_commit`` is recorded for diagnosis only. Writes are the tuple counters.
+    """
+    databases = {}
+    for database in _require_managed_dbs(managed_dbs):
+        rows = pg.query(
+            "SELECT datname, xact_commit, tup_inserted, tup_updated, tup_deleted, "
+            "stats_reset::text AS stats_reset FROM pg_stat_database WHERE datname = %s",
+            (database,),
+        )
+        if not rows:
+            raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "no statistics row for %s" % database)
+        row = rows[0]
+        if row.get("datname") != database:
+            raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "statistics row is for another database")
+        sample = {"stats_reset": row.get("stats_reset"), "xact_commit": row.get("xact_commit")}
+        if sample["stats_reset"] in (None, ""):
+            raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "stats_reset is missing for %s" % database)
+        for field in PG_WRITE_COUNTERS:
+            value = row.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "%s for %s is not a nonnegative integer" % (field, database))
+            sample[field] = value
+        databases[database] = sample
+    return {"databases": databases, "managed_dbs": list(databases)}
+
+
+def pg_stats_delta(t0, t1, managed_dbs=None):
+    """Compare tuple counters and ``stats_reset``. Both samples must be complete."""
+    before = (t0 or {}).get("databases") or {}
+    after = (t1 or {}).get("databases") or {}
+    expected = list(managed_dbs or (t0 or {}).get("managed_dbs") or [])
+    drift = []
+    reset_changed = []
+    write_delta = 0
+    if not expected:
+        drift.append("managed_dbs")
+    if set(before) != set(expected) or set(after) != set(expected):
+        drift.append("database_set")
+    for database in expected:
+        if database not in before or database not in after:
+            drift.append(database)
+            continue
+        for field in PG_WRITE_COUNTERS:
+            delta = int(after[database].get(field) or 0) - int(before[database].get(field) or 0)
+            write_delta += abs(delta)
+            if delta != 0:
+                drift.append("%s.%s" % (database, field))
+        if after[database].get("stats_reset") != before[database].get("stats_reset"):
+            reset_changed.append(database)
+    return {
+        "write_delta": write_delta,
+        "reset_changed": reset_changed,
+        "drift": drift,
+        "ok": write_delta == 0 and not reset_changed and not drift,
+    }
+
+
+def tail_verification(before, after):
+    """Refuse any t0 to t1 digest drift with ``BACKUP_CONSISTENCY_VIOLATED``."""
+    drift = []
+    for key in ("containers", "bind_tree", "mega2_write_bits"):
+        if key not in before or key not in after or before[key].get("digest") != after[key].get("digest"):
+            drift.append(key)
+    stats = pg_stats_delta(before.get("pg_stats") or {}, after.get("pg_stats") or {}, before.get("managed_dbs"))
+    if not stats["ok"]:
+        drift.append("pg_stats")
+    if drift:
+        raise BackupError(
+            "BACKUP_CONSISTENCY_VIOLATED",
+            "tail check found digest drift in: %s" % ",".join(drift),
+        )
+    return {
+        "ok": True,
+        "checked": ["containers", "bind_tree", "mega2_write_bits", "pg_stats"],
+        "pg_stats": stats,
+    }
+
+
+def capture_tail_baseline(docker, fence_state, *, bind_root, mega2_root, pg, managed_dbs):
+    """Capture the t0 digests that the tail check re-reads before export completes."""
+    databases = _require_managed_dbs(managed_dbs)
+    return {
+        "containers": container_digest(docker, fence_state),
+        "bind_tree": bind_tree_digest(bind_root),
+        "mega2_write_bits": mega2_write_bits_digest(mega2_root),
+        "pg_stats": pg_stats_snapshot(pg, databases),
+        "managed_dbs": databases,
+    }
+
+
+def _aof_manifest_targets(redis_dir):
+    manifest = Path(redis_dir) / "appendonlydir" / "appendonly.aof.manifest"
+    if not manifest.is_file() or manifest.is_symlink():
+        return []
+    targets = []
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "file":
+            targets.append(parts[1])
+    return targets
+
+
+def redis_persistence_members(redis_dir):
+    """Archive members for a complete Redis persistence snapshot, stored ``0600``."""
+    root = Path(redis_dir)
+    members = directory_members(root, "redis", mode=ARCHIVE_MODE)
+    names = [Path(spec["path"]).relative_to(root).as_posix() for spec in members]
+    has_rdb = any(name == "dump.rdb" or name.endswith(".rdb") for name in names)
+    has_aof = any(name.endswith(".aof") or name.endswith(".manifest") or ".aof." in Path(name).name for name in names)
+    if not has_rdb and not has_aof:
+        raise BackupError("REDIS_PERSISTENCE_MISSING", "no RDB or AOF persistence artifact under %s" % root)
+    for target in _aof_manifest_targets(root):
+        candidate = root / "appendonlydir" / target
+        if candidate.is_symlink() or not candidate.is_file():
+            raise BackupError(
+                "REDIS_PERSISTENCE_INCOMPLETE",
+                "AOF manifest references missing segment %s" % target,
+            )
+    return members
+
+
+def restore_external_pg_after_tail_failure(pg, fence_state):
+    """Return the external PG preimage in reverse apply_order after a tail failure."""
+    state = fence_state.get("external_pg_lock_state") if isinstance(fence_state, dict) else None
+    if not isinstance(state, dict) or not state:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no external_pg_lock_state")
+    if state.get("topology") == "internal":
+        return {"restored": [], "order": [], "topology": "internal"}
+    return restore_external_pg_lock_state(pg, state)
+
+
+def run_consistent_export(docker, fence_state, *, bind_root, mega2_root, pg, managed_dbs, export_phase):
+    """Run ``t0 -> export -> t1`` and restore the PG preimage before any failure escapes."""
+    before = None
+    try:
+        before = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=managed_dbs
+        )
+        exported = export_phase()
+        after = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=managed_dbs
+        )
+        return {"export": exported, "tail": tail_verification(before, after), "baseline": before}
+    except Exception as primary:
+        try:
+            restored = restore_external_pg_after_tail_failure(pg, fence_state)
+        except Exception as restore_exc:
+            evidence = {
+                "primary": getattr(primary, "code", type(primary).__name__),
+                "restore": getattr(restore_exc, "code", type(restore_exc).__name__),
+                "restore_error": str(restore_exc),
+            }
+            raise BackupError(
+                getattr(primary, "code", "BACKUP_CONSISTENCY_VIOLATED"),
+                "%s; external PG restore failed: %s" % (primary, restore_exc),
+                cleanup=evidence,
+            ) from primary
+        if isinstance(primary, BackupError):
+            primary.cleanup = {"restored": restored}
+            raise
+        raise
+
 if __name__ == "__main__":
     sys.exit(main())
-DLf48c96cf0240e58f
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "a5d560e8e2a6debc2f047856f6f7a982cb460ec5ab57369bca6aa462be238efe"
+DL37739610474da0f9
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "a1d61afc75ef1cdeffafa18226b571beb83ea53c8fa78a2be88bf218dc222223"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
