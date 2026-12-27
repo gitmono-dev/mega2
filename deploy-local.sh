@@ -18791,6 +18791,617 @@ def drain_managed_services(docker, fence_state):
         raise BackupError("RESTORE_BARRIER_OPEN", "stop barrier does not cover every persisted service")
     return {"stopped": stopped, "barrier": barrier, "barrier_failures": barrier_failure_count(barrier)}
 
+
+
+CLONE_PROJECT_PREFIX = "dltest-verify-clone-"
+
+
+CLONE_NETWORK_NAME = "verify-clone"
+
+
+CLONE_OWNER_NAME = "verify-clone.owner"
+
+
+CLONE_LIVE_CORE_TARGET = "http://127.0.0.1:9000"
+
+
+CLONE_IMAGE_ID_LEN = 71
+
+
+CLONE_READY_ATTEMPTS = 8
+
+
+CLONE_READY_INTERVAL = 0.05
+
+
+CLONE_NOTIFY_ENV = {
+    "MEGA_NOTIFICATION__ENABLED": "false",
+    "MEGA_CEDAR__ENFORCEMENT": "off",
+}
+
+
+CLONE_OUTBOX_FIELDS = ("id", "state", "lease_epoch", "attempt_count", "updated_at")
+
+
+CLONE_OUTBOX_SQL = (
+    "SELECT id, state, lease_epoch, attempt_count, updated_at "
+    "FROM cl_webhook_outbox ORDER BY id"
+)
+
+
+def _readonly_module():
+    try:
+        from . import test_readonly as module
+    except ImportError:
+        import test_readonly as module
+    return module
+
+
+def _fixed_image_id(image):
+    """True only for an immutable `sha256:` image id, never a floating name."""
+    text = str(image or "")
+    if len(text) != CLONE_IMAGE_ID_LEN or not text.startswith("sha256:"):
+        return False
+    return all(char in "0123456789abcdef" for char in text[7:])
+
+
+def _require_fixed_image(service, image):
+    if not _fixed_image_id(image):
+        raise BackupError(
+            "CLONE_IMAGE_NOT_FIXED",
+            "%s is not pinned to a sha256 image id: %r" % (service, image),
+        )
+    if ":latest" in str(image):
+        raise BackupError("SHARED_LATEST_MUTATION", "%s must not use the shared :latest tag" % service)
+    return str(image)
+
+
+def clone_probe_port(token):
+    """Host port published only for this clone; never the live core port 9000."""
+    digest = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+    port = 20000 + (int(digest[:4], 16) % 20000)
+    if port == 9000:
+        port = 19001
+    return port
+
+
+def clone_probe_target(token):
+    """The only core URL the clone probes may contact."""
+    return "http://127.0.0.1:%d" % clone_probe_port(token)
+
+
+def clone_network_spec(project="mega2", token=None):
+    """The clone network spec: `internal: true` blocks every egress path."""
+    suffix = ("-%s" % token) if token else ""
+    return {"name": "%s-%s%s" % (project, CLONE_NETWORK_NAME, suffix), "internal": True}
+
+
+def clone_service_environment(env=None):
+    """Environment of a clone service: notification suppression is non-optional."""
+    merged = dict(env or {})
+    merged.update(CLONE_NOTIFY_ENV)
+    return merged
+
+
+def _clone_data_root(work_root, token):
+    return Path(work_root) / ("verify-clone-data-%s" % token)
+
+
+def render_clone_compose(images, *, project="mega2", token="clone", data_root=None):
+    """Render a complete disposable clone, not just a container with two env flags."""
+    if not images:
+        raise BackupError("CLONE_IMAGES_MISSING", "no fixed images recorded for the verify clone")
+    if not token:
+        raise BackupError("CLONE_TOKEN_MISSING", "verify clone needs a per-run token")
+    if "mega2" not in images:
+        raise BackupError("CLONE_CORE_MISSING", "verify clone requires the mega2 core service")
+    data_root = Path(data_root) if data_root is not None else _clone_data_root(".", token)
+    network = clone_network_spec(project, token)
+    port = clone_probe_port(token)
+    lines = ["services:"]
+    for service, image in sorted(images.items()):
+        pinned = _require_fixed_image(service, image)
+        lines.append("  %s:" % service)
+        lines.append("    image: %s" % pinned)
+        lines.append("    networks: [%s]" % CLONE_NETWORK_NAME)
+        lines.append("    environment:")
+        env = clone_service_environment()
+        if service == "mega2":
+            env.update({
+                "MEGA_DATABASE__DB_URL": "postgresql://mega2:mega2@postgres:5432/mega2",
+                "MEGA_REDIS__URL": "redis://redis:6379/0",
+                "MEGA_BASE_DIR": "/var/lib/mega2",
+                "MEGA_S3__ENDPOINT_URL": "http://rustfs:9000",
+            })
+        elif service == "rustfs":
+            env.update({
+                "RUSTFS_ACCESS_KEY": "clone-access",
+                "RUSTFS_SECRET_KEY": "clone-secret",
+                "RUSTFS_ADDRESS": ":9000",
+            })
+        elif service == "postgres":
+            env.update({
+                "POSTGRES_USER": "mega2",
+                "POSTGRES_PASSWORD": "mega2",
+                "POSTGRES_DB": "mega2",
+            })
+        for key in sorted(env):
+            lines.append('      %s: "%s"' % (key, env[key]))
+        if service == "mega2":
+            lines.append("    volumes:")
+            lines.append("      - %s" % _dl_yaml_scalar("%s:/var/lib/mega2" % (data_root / "var-lib-mega2")))
+            lines.append("    ports:")
+            lines.append("      - %s" % _dl_yaml_scalar("127.0.0.1:%d:9000" % port))
+            lines.append('    command: ["service", "http", "--host", "0.0.0.0", "-p", "9000"]')
+        elif service == "rustfs":
+            lines.append("    volumes:")
+            lines.append("      - %s" % _dl_yaml_scalar("%s:/data" % (data_root / "rustfs")))
+        elif service == "postgres":
+            lines.append("    volumes:")
+            lines.append("      - %s" % _dl_yaml_scalar("%s:/var/lib/postgresql/data" % (data_root / "postgres")))
+    lines.append("networks:")
+    lines.append("  %s:" % CLONE_NETWORK_NAME)
+    lines.append("    internal: true")
+    lines.append("    name: %s" % network["name"])
+    return "\n".join(lines) + "\n"
+
+
+def _copy_promotable_for_clone(promotable_root, data_root):
+    """Copy the staged payload into a newly owned clone directory."""
+    source = Path(promotable_root)
+    if source.is_symlink() or not source.is_dir():
+        raise BackupError("CLONE_PROMOTABLE_MISSING", "verify clone needs the staged promotable directory")
+    payload = source / "var-lib-mega2"
+    if payload.is_symlink() or not payload.is_dir():
+        raise BackupError("CLONE_PROMOTABLE_MISSING", "promotable payload directory is missing")
+    data_root = Path(data_root)
+    if data_root.exists() or data_root.is_symlink():
+        raise BackupError("CLONE_DATA_RESIDUE", "clone data directory already exists")
+    data_root.mkdir(mode=0o700)
+    destination = data_root / "var-lib-mega2"
+    shutil.copytree(payload, destination, symlinks=False)
+    for extra in ("rustfs", "postgres"):
+        candidate = source / "payload" / extra
+        if not candidate.is_dir():
+            candidate = source / extra
+        if candidate.is_dir() and not candidate.is_symlink():
+            shutil.copytree(candidate, data_root / extra, symlinks=False)
+        else:
+            ensure_private_dir(data_root / extra)
+    return {"owned": True, "path": destination, "postgres": data_root / "postgres", "rustfs": data_root / "rustfs"}
+
+
+_CLONE_ENGINE_OWNERS = set()
+
+
+_CLONE_ENGINE_GUARD = threading.Lock()
+
+
+def _clone_engine_key(docker, clone_project):
+    target = getattr(docker, "daemon_id", None) or getattr(docker, "base_url", None) or "default"
+    return (str(target), str(clone_project))
+
+
+def _claim_clone_owner(work_root, token, clone_project, network_name, docker=None):
+    """Reserve both the local owner file and the engine-scoped project name."""
+    key = _clone_engine_key(docker, clone_project)
+    with _CLONE_ENGINE_GUARD:
+        if key in _CLONE_ENGINE_OWNERS:
+            raise BackupError("CLONE_OWNERSHIP_CONFLICT", "verify clone project is already active on this Docker target")
+        _CLONE_ENGINE_OWNERS.add(key)
+    path = Path(work_root) / CLONE_OWNER_NAME
+    payload = (json.dumps({
+        "token": token,
+        "clone_project": clone_project,
+        "network": network_name,
+        "pid": os.getpid(),
+    }, sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        handle = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        with _CLONE_ENGINE_GUARD:
+            _CLONE_ENGINE_OWNERS.discard(key)
+        raise BackupError("CLONE_OWNERSHIP_CONFLICT", "verify clone ownership is already held under %s" % work_root)
+    try:
+        os.write(handle, payload)
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    os.chmod(path, ARCHIVE_MODE)
+    return path
+
+
+def _read_clone_owner(work_root):
+    path = Path(work_root) / CLONE_OWNER_NAME
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("CLONE_OWNERSHIP_MISSING", "verify clone ownership record is missing")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("CLONE_OWNERSHIP_MISSING", "verify clone ownership record is unreadable: %s" % exc)
+    if not isinstance(document, dict) or not document.get("token") or not document.get("clone_project"):
+        raise BackupError("CLONE_OWNERSHIP_MISSING", "verify clone ownership record is incomplete")
+    return document
+
+
+def _require_clone_owner(work_root, token, clone_project):
+    owner = _read_clone_owner(work_root)
+    if owner.get("token") != token or owner.get("clone_project") != clone_project:
+        raise BackupError(
+            "CLONE_OWNERSHIP_MISMATCH",
+            "verify clone teardown refused: owner %s/%s does not match %s/%s"
+            % (owner.get("token"), owner.get("clone_project"), token, clone_project),
+        )
+    return owner
+
+
+def wait_clone_ready(docker, clone_project, services, *, compose_path, attempts=CLONE_READY_ATTEMPTS, interval=CLONE_READY_INTERVAL, transport=None, target=None):
+    """Wait for process state and the real HTTP status endpoint."""
+    if compose_path is None:
+        raise BackupError("CLONE_COMPOSE_MISSING", "clone readiness requires the private compose file")
+    wanted = sorted(services)
+    tries = max(1, int(attempts))
+    for index in range(tries):
+        healthy = False
+        rc, out, err = docker.run([
+            "compose", "-p", clone_project, "-f", str(compose_path),
+            "ps", "--services", "--filter", "status=running",
+        ])
+        if rc == 0:
+            running = sorted(line.strip() for line in out.splitlines() if line.strip())
+            healthy = set(wanted) <= set(running)
+        if healthy and transport is not None and target is not None:
+DL95a697442a5184cf
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb650d8ab6f13fb4d'
+            try:
+                response = transport("GET", target.rstrip("/") + "/api/v1/status", {}, None)
+                status = response.get("status") if isinstance(response, dict) else getattr(response, "status", None)
+                healthy = status == 200
+            except Exception:
+                healthy = False
+        if healthy:
+            return True
+        if index + 1 < tries and interval:
+            time.sleep(interval)
+    return False
+
+
+def remove_clone_stack(docker, clone_project, compose_path, *, work_root=None, token=None, data_root=None, data_root_owned=False):
+    """Teardown only after owner verification; keep retry artifacts on failure."""
+    if work_root is not None and token is not None:
+        _require_clone_owner(work_root, token, clone_project)
+    rc, out, err = docker.run(
+        ["compose", "-p", clone_project, "-f", str(compose_path), "down", "-v", "--remove-orphans"]
+    )
+    if rc != 0:
+        raise BackupError(
+            "CLONE_CLEANUP_FAILED",
+            "verify clone down failed and the retry file was kept: %s" % (err.strip() or out.strip()),
+        )
+    if data_root_owned and data_root is not None:
+        root = Path(data_root)
+        try:
+            if root.is_dir() and not root.is_symlink():
+                shutil.rmtree(root)
+        except OSError as exc:
+            raise BackupError("CLONE_CLEANUP_FAILED", "clone data cleanup failed: %s" % exc) from exc
+    path = Path(compose_path)
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError as exc:
+        raise BackupError("CLONE_CLEANUP_FAILED", "clone compose cleanup failed: %s" % exc) from exc
+    if work_root is not None:
+        owner = Path(work_root) / CLONE_OWNER_NAME
+        if owner.is_file() and not owner.is_symlink():
+            owner.unlink()
+    with _CLONE_ENGINE_GUARD:
+        _CLONE_ENGINE_OWNERS.discard(_clone_engine_key(docker, clone_project))
+    return not path.exists()
+
+
+def webhook_outbox_rows(pg):
+    """`cl_webhook_outbox` evidence of the promotable database, in row order."""
+    if pg is None:
+        raise BackupError("CLONE_OUTBOX_UNCHECKED", "verify clone requires a promotable outbox observer")
+    rows = pg.query(CLONE_OUTBOX_SQL, ())
+    evidence = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise BackupError("CLONE_OUTBOX_EVIDENCE", "cl_webhook_outbox row is not a mapping")
+        missing = [field for field in CLONE_OUTBOX_FIELDS if field not in row]
+        if missing:
+            raise BackupError(
+                "CLONE_OUTBOX_EVIDENCE",
+                "cl_webhook_outbox row is missing %s" % ",".join(missing),
+            )
+        evidence.append(tuple(row.get(field) for field in CLONE_OUTBOX_FIELDS))
+    return evidence
+
+
+def outbox_unchanged(before, after):
+    """True only when every observed outbox field stayed identical."""
+    return list(before) == list(after)
+
+
+def _clone_plan(plan, clone_target):
+    bound = dict(plan or {})
+    targets = dict(bound.get("targets") or {})
+    targets["core"] = clone_target
+    bound["targets"] = targets
+    return bound
+
+
+def _require_clone_target(clone_target):
+    target = str(clone_target or "").rstrip("/")
+    if not target:
+        raise BackupError("CLONE_TARGET_MISSING", "verify clone probes need a clone-derived target")
+    if target == CLONE_LIVE_CORE_TARGET or target.endswith(":9000"):
+        raise BackupError("CLONE_LIVE_TARGET", "verify clone probes must not contact the live instance")
+    return target
+
+
+def run_clone_probes(plan, transport, probes=None, *, clone_target=None):
+    """The DL-16 core read-only probes, run against the verify clone only."""
+    if clone_target is None:
+        clone_target = ((plan or {}).get("targets") or {}).get("core")
+    target = _require_clone_target(clone_target)
+    if transport is None:
+        raise BackupError("CLONE_TRANSPORT_REQUIRED", "verify clone probes require a clone-bound transport")
+    bound = _clone_plan(plan, target)
+    if probes is not None:
+        results = list(probes(bound, transport))
+    else:
+        results = list(_readonly_module().clone_core_probes(bound, transport))
+    wanted = list(_readonly_module().clone_probe_names())
+    if not results:
+        raise BackupError("CLONE_PROBES_INCOMPLETE", "verify clone reported no read-only probe results")
+    names = [item.get("case") for item in results]
+    if names != wanted:
+        raise BackupError(
+            "CLONE_PROBES_INCOMPLETE",
+            "verify clone probes %s do not match %s" % (names, wanted),
+        )
+    failed = [item.get("case") for item in results if item.get("status") != "pass"]
+    if failed:
+        raise BackupError("CLONE_PROBES_FAILED", "verify clone probes failed: %s" % ",".join(failed))
+    return results
+
+
+def verify_clone(
+    docker,
+    *,
+    work_root,
+    images,
+    promotable_root,
+    project="mega2",
+    plan=None,
+    transport=None,
+    probes=None,
+    pg=None,
+    token=None,
+    ready_attempts=CLONE_READY_ATTEMPTS,
+    ready_interval=CLONE_READY_INTERVAL,
+):
+    """Run an isolated clone with owned data and engine-scoped ownership."""
+    if pg is None:
+        raise BackupError("CLONE_OUTBOX_UNCHECKED", "verify clone requires a promotable outbox observer")
+    if "mega2" not in (images or {}):
+        raise BackupError("CLONE_CORE_MISSING", "verify clone requires the mega2 core service")
+    work = ensure_private_dir(work_root)
+    token = token or os.urandom(8).hex()
+    clone_project = "%s%s" % (CLONE_PROJECT_PREFIX, token)
+    network = clone_network_spec(project, token)
+    clone_target = _require_clone_target(clone_probe_target(token))
+    compose_path = work / ("verify-clone-%s.yml" % token)
+    data_root = _clone_data_root(work, token)
+    report = {
+        "clone_project": clone_project,
+        "network": network,
+        "compose": str(compose_path),
+        "compose_document": "",
+        "notifications": dict(CLONE_NOTIFY_ENV),
+        "services": sorted(images or {}),
+        "clone_target": clone_target,
+        "data_root": str(data_root),
+        "ready": False,
+        "probes": [],
+        "outbox_unchanged": False,
+        "temp_stack_removed": False,
+    }
+    owner_file = Path(work) / CLONE_OWNER_NAME
+    if owner_file.exists():
+        previous = _read_clone_owner(work)
+        if previous.get("token") != token or previous.get("clone_project") != clone_project:
+            raise BackupError("CLONE_OWNERSHIP_CONFLICT", "verify clone ownership token does not match")
+        remove_clone_stack(docker, clone_project, compose_path, work_root=work, token=token, data_root=data_root, data_root_owned=True)
+    owner_claimed = False
+    compose_written = False
+    started = False
+    data_root_preexisting = data_root.exists()
+    primary = None
+    cleanup_error = None
+    before = None
+    try:
+        _claim_clone_owner(work, token, clone_project, network["name"], docker=docker)
+        owner_claimed = True
+        _copy_promotable_for_clone(promotable_root, data_root)
+        compose_document = render_clone_compose(images, project=project, token=token, data_root=data_root)
+        write_private_file(compose_path, compose_document, mode=ARCHIVE_MODE)
+        compose_written = True
+        report["compose_document"] = compose_document
+        before = webhook_outbox_rows(pg)
+        argv = ["compose", "-p", clone_project, "-f", str(compose_path), "up", "-d", "--pull", "never"]
+        argv.extend(sorted(images))
+        rc, out, err = docker.run(argv)
+        started = True
+        if rc != 0:
+            raise BackupError("CLONE_START_FAILED", "verify clone did not start: %s" % err.strip())
+        report["ready"] = wait_clone_ready(
+            docker, clone_project, list(images), compose_path=compose_path,
+            attempts=ready_attempts, interval=ready_interval, transport=transport, target=clone_target,
+        )
+        if not report["ready"]:
+            raise BackupError("CLONE_NOT_READY", "verify clone never reported every service ready")
+        report["probes"] = run_clone_probes(plan or {}, transport, probes, clone_target=clone_target)
+        after = webhook_outbox_rows(pg)
+        report["outbox_unchanged"] = outbox_unchanged(before, after)
+        if not report["outbox_unchanged"]:
+            raise BackupError("CLONE_OUTBOX_MUTATED", "verify clone changed cl_webhook_outbox evidence on the promotable database")
+    except BaseException as exc:
+        primary = exc
+    finally:
+        owner_claimed = owner_claimed or owner_file.is_file()
+        compose_written = compose_written or compose_path.is_file()
+        if owner_claimed or compose_written or started:
+            try:
+                if compose_written or started:
+                    report["temp_stack_removed"] = remove_clone_stack(
+                        docker, clone_project, compose_path,
+                        work_root=work, token=token, data_root=data_root,
+                        data_root_owned=not data_root_preexisting,
+                    )
+                else:
+                    if owner_file.is_file() and not owner_file.is_symlink():
+                        owner_file.unlink()
+                    if not data_root_preexisting and data_root.is_dir() and not data_root.is_symlink():
+                        shutil.rmtree(data_root)
+                    with _CLONE_ENGINE_GUARD:
+                        _CLONE_ENGINE_OWNERS.discard(_clone_engine_key(docker, clone_project))
+                    report["temp_stack_removed"] = True
+            except Exception as exc:
+                cleanup_error = exc
+                report["temp_stack_removed"] = False
+        if before is not None and pg is not None:
+            try:
+                final_rows = webhook_outbox_rows(pg)
+                report["outbox_unchanged"] = outbox_unchanged(before, final_rows)
+                if not report["outbox_unchanged"] and primary is None:
+                    primary = BackupError("CLONE_OUTBOX_MUTATED", "verify clone changed cl_webhook_outbox evidence during teardown")
+            except Exception as exc:
+                if primary is None:
+                    primary = exc
+                report["outbox_unchanged"] = False
+    if cleanup_error is not None and primary is not None:
+        raise primary from cleanup_error
+    if cleanup_error is not None:
+        raise cleanup_error
+    if primary is not None:
+        raise primary
+    if not report["temp_stack_removed"]:
+        raise BackupError("CLONE_CLEANUP_FAILED", "verify clone stack was not removed")
+    if not report["outbox_unchanged"]:
+        raise BackupError("CLONE_OUTBOX_UNCHECKED", "verify clone did not confirm the promotable outbox")
+    return report
+
+
+def _require_recorded_rollback_images(fence_state):
+    for name in _present_services(fence_state):
+        image_id = (fence_state.get("services") or {}).get(name, {}).get("image_id")
+        if not image_id or ":latest" in str(image_id) or str(image_id).endswith("/latest"):
+            raise BackupError(
+                "SHARED_LATEST_MUTATION",
+                "recovery must use the recorded image id, never :latest: %r" % image_id,
+            )
+        if not _fixed_image_id(image_id):
+            raise BackupError(
+                "SHARED_LATEST_MUTATION",
+                "recovery must use the recorded sha256 image id, never a floating name: %r" % image_id,
+            )
+    return fence_state
+
+
+def repair_restore_rollback_tags(docker, fence_state, tx_id, *, project="mega2"):
+    """Repair only missing private tags; uncertain inspection never means absent."""
+    tags = {}
+    for name in _present_services(fence_state):
+        recorded = fence_state["services"][name]["image_id"]
+        tag = restore_rollback_tag(project, name, tx_id)
+        status, current = _inspect_image_id(docker, tag)
+        if status == "uncertain":
+            raise BackupError("ROLLBACK_TAG_INSPECT_UNCERTAIN", "rollback tag %s could not be inspected" % tag)
+        if status == "present" and current != recorded:
+            raise BackupError("ROLLBACK_TAG_FAILED", "rollback tag %s already points at %s" % (tag, current))
+        if status == "absent":
+            local_status, local = _inspect_image_id(docker, recorded)
+            if local_status == "present" and local == recorded:
+                rc, out, err = docker.run(["tag", recorded, tag])
+                if rc != 0:
+                    raise BackupError("ROLLBACK_TAG_FAILED", "docker tag failed for %s: %s" % (name, err.strip()))
+        tags[name] = tag
+    fence_state["rollback_tags"] = tags
+    return tags
+
+
+def cutover_failure_recovery(docker, pg, authority_root, fence_state, tx_id, *, project="mega2", maintenance_db=None):
+    """Return the PG preimage before attempting any Docker recovery work."""
+    stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+    if stored.get("tx_id") != tx_id:
+        raise BackupError("RESTORE_FENCE_TX_MISMATCH", "persisted restore fence tx_id does not match %s" % tx_id)
+    lock_state = dict(stored.get("external_pg_lock_state") or {})
+    _require_complete_pg_preimages(lock_state)
+    recorded_maintenance = lock_state.get("maintenance_db")
+    if not recorded_maintenance:
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_MISMATCH", "recorded maintenance database identity is required")
+    if maintenance_db is not None and maintenance_db != recorded_maintenance:
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_MISMATCH", "maintenance database %s does not match the recorded %s" % (maintenance_db, recorded_maintenance))
+    _require_recorded_rollback_images(stored)
+    errors = []
+    restored = None
+    rebuild = None
+    try:
+        restored = restore_external_pg_lock_state(pg, lock_state, maintenance_db=recorded_maintenance)
+    except Exception as exc:
+        errors.append(exc)
+    try:
+        repair_restore_rollback_tags(docker, stored, tx_id, project=project)
+        _require_fixed_rollback_compose(authority_root, stored, tx_id, project=project)
+        rebuild = rebuild_restore_containers(docker, authority_root, stored, tx_id, project=project)
+    except Exception as exc:
+        errors.append(exc)
+    if len(errors) == 1 and isinstance(errors[0], BackupError):
+        raise errors[0]
+    if errors:
+        detail = "; ".join(str(item) for item in errors)
+        raise BackupError("RESTORE_CUTOVER_RECOVERY_FAILED", detail) from errors[0]
+    touched = [item["db"] for item in restored["restored"] if recorded_maintenance and item["db"] == recorded_maintenance]
+    return {
+        "stage": "cutover-failure-recovery",
+        "rebuilt": rebuild["rebuilt"],
+        "images": rebuild["images"],
+        "compose": rebuild["compose"],
+        "recovery_compose": rebuild["recovery_compose"],
+        "restored": restored["restored"],
+        "order": restored["order"],
+        "maintenance_untouched": restored["maintenance_untouched"],
+        "maintenance_acl_touched": bool(touched),
+        "shared_latest_touched": False,
+        "fence_tx_id": stored["tx_id"],
+        "project": project,
+    }
+
+
+def run_cutover_with_recovery(action, docker, pg, authority_root, fence_state, tx_id, *, project="mega2"):
+    """Internal wrapper: a cutover failure always runs the fixed recovery.
+
+    The public `restore` CLI stays closed; this helper is the same recovery
+    boundary `stage_promotable` already uses for a staging failure.
+    """
+    try:
+        return action()
+    except BaseException as cutover_error:
+        recovery_error = None
+        try:
+            cutover_failure_recovery(docker, pg, authority_root, fence_state, tx_id, project=project)
+        except Exception as exc:
+            recovery_error = exc
+        if recovery_error is not None:
+            raise cutover_error from recovery_error
+        raise
+
 if __name__ == "__main__":
     sys.exit(main())
 
@@ -19044,8 +19655,6 @@ def extract_promotable(archive_path, authority_root, *, chunk=STREAM_CHUNK, admi
                     if digest != record.get("sha256") or size != int(record.get("size")):
                         raise BackupError(
                             RESTORE_ARCHIVE_UNSAFE,
-DL95a697442a5184cf
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb650d8ab6f13fb4d'
                             "member %s changed after admission" % member.name,
                         )
                     if kind == "quarantine":
@@ -19185,6 +19794,8 @@ def _recovery_ports(host):
             binding = binding or {}
             host_port = binding.get("HostPort")
             if not host_port:
+DLb650d8ab6f13fb4d
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
                 continue
             host_ip = binding.get("HostIp") or ""
             prefix = host_ip + ":" if host_ip else ""
@@ -19464,9 +20075,8 @@ def stage_promotable(
             raise staging_error from recovery_error
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
-
-DLb650d8ab6f13fb4d
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "7f34d10fdcd6ce636cd4871fa71bb09dc773aac9c0333bb9036134ac080f562a"
+DLc07e71f3500f26e7
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "43ed7755d8dec66a262dbb8d7cba3e63cc196a54ccae20974d529bd93fbbb04a"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -62068,8 +62678,55 @@ def snapshot_from_effective(values, environ=None):
         return _read_postgres_snapshot(url, values, runtime)
 
     return source
+# Clone liveness probes (DL-47). `verify-clone` runs only these read-only
+# cases against the isolated clone, never against the live instance.
+# ---------------------------------------------------------------------------
+
+CLONE_CORE_PROBES = ("http.health", "http.openapi", "api.repos", "git.capabilities")
+CLONE_LIVE_CORE_TARGET = "http://127.0.0.1:9000"
+
+
+def _require_clone_probe_target(plan, transport):
+    target = str(((plan or {}).get("targets") or {}).get("core") or "").rstrip("/")
+    if not target:
+        raise ProbeError("CLONE_TARGET_MISSING", "clone probes need a clone-derived core target")
+    if target == CLONE_LIVE_CORE_TARGET or target.endswith(":9000"):
+        raise ProbeError("CLONE_LIVE_TARGET", "clone probes must not contact the live instance")
+    if transport is None:
+        raise ProbeError("CLONE_TRANSPORT_REQUIRED", "clone probes require a clone-bound transport")
+    return target
+
+
+def clone_core_probes(plan, transport, *, names=CLONE_CORE_PROBES):
+    """Run the four read-only probes against real mega2 routes on the clone."""
+    _require_clone_probe_target(plan, transport)
+    wanted = list(names)
+    client = client_for(plan, transport)
+    results = []
+    for name in wanted:
+        if name == "http.health":
+            require_status(client.request("GET", "/api/v1/status"), 200)
+        elif name == "http.openapi":
+            document = require_status(client.request("GET", "/api/openapi.json"), 200).json()
+            if not isinstance(document, dict) or "paths" not in document:
+                raise AssertionError("OpenAPI document is missing paths")
+        elif name == "api.repos":
+            project = str(plan.get("project") or "project")
+            require_status(client.request("GET", "/api/v1/repos/%s/artifacts/discovery" % project), 200)
+        elif name == "git.capabilities":
+            capability_advertisement(client, str(plan.get("project") or "project"))
+        else:
+            raise ProbeError("CLONE_PROBES_INCOMPLETE", "unknown clone probe %s" % name)
+        results.append({"case": name, "group": "clone", "module": "core", "status": "pass"})
+    client.assert_read_only()
+    return results
+
+
+def clone_probe_names():
+    """The ordered names of the core read-only probes `verify-clone` runs."""
+    return list(CLONE_CORE_PROBES)
 DL0c5de621f86d2ba2
-  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "ffbacc66c28fa3384256a3f9c46588074254790cf2c816f95b51d584e8e079fb"
+  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "8a55fdf75350054ddbe39abb40c78a607db3c61df6a51913074b2580f503605f"
   rm -f "$root/deploy_local/py/test_reversible.py"
   if [[ -e "$root/deploy_local/py/test_reversible.py" || -L "$root/deploy_local/py/test_reversible.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_reversible.py" <<'DLf0e07cf012c2ab5b'

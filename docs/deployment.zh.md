@@ -2618,3 +2618,7 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 #### promotable 暂存与中止复原（DL-121）
 
 暂存先原子占用新的 `promotable/` 目录，并在解包前核对已准入归档的 SHA-256。载荷保留所有者写位；源 `.mega2-authority.json` 只读隔离且不被采用。中止按逆 `apply_order` 归还持久化的 PG 前像，并以 `pull_policy: never` 用本地回滚标签重建。复原保留挂载、只读标志、宿主 IP/UDP 端口、环境、用户、健康检查与别名，只替换镜像。已停止的服务用 `--no-start` 重建。替换归档或容器均拒绝。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；`restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。
+
+#### 演练克隆与切代复原（DL-47）
+
+`verify-clone` 使用暂存载荷的一次性副本、唯一的 `internal: true` 网络、固定镜像 ID，且不运行通知 worker。Mega2 在 `0.0.0.0:9000` 监听并配置数据库、Redis、S3 与基础目录；就绪等待 HTTP 健康，而不只是进程运行。核心探针在克隆目标上使用 `/api/v1/status`、OpenAPI、制品发现与 Git 能力。清理跟踪本次拥有的数据与 Compose 文件，保留既有数据，拆除前核验引擎级所有权。切代复原先按逆 `apply_order` 归还 PG 前像，再处理 Docker 标签与重建；维护库 ACL 不触碰。

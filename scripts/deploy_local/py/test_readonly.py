@@ -1320,3 +1320,50 @@ def snapshot_from_effective(values, environ=None):
         return _read_postgres_snapshot(url, values, runtime)
 
     return source
+# Clone liveness probes (DL-47). `verify-clone` runs only these read-only
+# cases against the isolated clone, never against the live instance.
+# ---------------------------------------------------------------------------
+
+CLONE_CORE_PROBES = ("http.health", "http.openapi", "api.repos", "git.capabilities")
+CLONE_LIVE_CORE_TARGET = "http://127.0.0.1:9000"
+
+
+def _require_clone_probe_target(plan, transport):
+    target = str(((plan or {}).get("targets") or {}).get("core") or "").rstrip("/")
+    if not target:
+        raise ProbeError("CLONE_TARGET_MISSING", "clone probes need a clone-derived core target")
+    if target == CLONE_LIVE_CORE_TARGET or target.endswith(":9000"):
+        raise ProbeError("CLONE_LIVE_TARGET", "clone probes must not contact the live instance")
+    if transport is None:
+        raise ProbeError("CLONE_TRANSPORT_REQUIRED", "clone probes require a clone-bound transport")
+    return target
+
+
+def clone_core_probes(plan, transport, *, names=CLONE_CORE_PROBES):
+    """Run the four read-only probes against real mega2 routes on the clone."""
+    _require_clone_probe_target(plan, transport)
+    wanted = list(names)
+    client = client_for(plan, transport)
+    results = []
+    for name in wanted:
+        if name == "http.health":
+            require_status(client.request("GET", "/api/v1/status"), 200)
+        elif name == "http.openapi":
+            document = require_status(client.request("GET", "/api/openapi.json"), 200).json()
+            if not isinstance(document, dict) or "paths" not in document:
+                raise AssertionError("OpenAPI document is missing paths")
+        elif name == "api.repos":
+            project = str(plan.get("project") or "project")
+            require_status(client.request("GET", "/api/v1/repos/%s/artifacts/discovery" % project), 200)
+        elif name == "git.capabilities":
+            capability_advertisement(client, str(plan.get("project") or "project"))
+        else:
+            raise ProbeError("CLONE_PROBES_INCOMPLETE", "unknown clone probe %s" % name)
+        results.append({"case": name, "group": "clone", "module": "core", "status": "pass"})
+    client.assert_read_only()
+    return results
+
+
+def clone_probe_names():
+    """The ordered names of the core read-only probes `verify-clone` runs."""
+    return list(CLONE_CORE_PROBES)

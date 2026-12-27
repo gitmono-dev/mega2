@@ -3325,3 +3325,7 @@ After `REVOKE CONNECT`, the drain uses the persisted full container ID for `upda
 #### Promotable staging and abort recovery (DL-121)
 
 Staging claims a fresh `promotable/` directory and verifies the archive's admitted SHA-256 before extracting. Payload keeps owner write bits; source `.mega2-authority.json` is quarantined read-only and never adopted. Abort returns the persisted PG preimage in reverse `apply_order` and rebuilds from local rollback tags with `pull_policy: never`. Recovery preserves mounts, read-only flags, host-IP/UDP ports, environment, user, health checks and aliases; only the image changes. Stopped services are recreated with `--no-start`. A replacement archive or container refuses. Public `restore <archive>` returns `UNKNOWN_SUBCOMMAND`; `restore --confirm-destroy` is `RESTORE_NOT_YET_ENABLED` exit 78.
+
+#### Verify clone and cutover recovery (DL-47)
+
+`verify-clone` uses a disposable copy of the staged payload, a unique `internal: true` network, fixed image IDs, and no notification worker. Mega2 listens on `0.0.0.0:9000` with database, Redis, S3 and base-directory settings; readiness waits for HTTP health, not only process state. Core probes use `/api/v1/status`, OpenAPI, artifact discovery and Git capabilities on the clone target. Cleanup tracks owned data and Compose files, preserves pre-existing data, and verifies engine-scoped ownership before teardown. Cutover recovery returns the PG preimage in reverse `apply_order` before any Docker tag or rebuild attempt; maintenance ACL stays untouched.
