@@ -825,3 +825,23 @@ dl_backup_verify_cli() { dl_ops_module backup_restore verify "$@"; }
 # `restore --confirm-destroy FILE`. This helper forwards every argument to the
 # opened Python entry. A missing archive answers RESTORE_ARCHIVE_MISSING.
 dl_restore() { dl_ops_module backup_restore restore "$@"; }
+
+# Update adapters (DL-32). Credential handling stays on its existing front door.
+dl_update() { dl_ops_module updater "$@"; }
+
+_dl32_update_invocation() {
+  local first="${1:-}"
+  if [[ "$first" == "--non-interactive" ]]; then
+    first="${2:-}"
+  fi
+  [[ "$first" == "update" ]]
+}
+
+# Direct execution of this file must still reach the updater after the earlier
+# manifest/status/authority/image-check entry has declined the argument.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if _dl32_update_invocation "$@"; then
+    dl_update "$@"
+    exit $?
+  fi
+fi

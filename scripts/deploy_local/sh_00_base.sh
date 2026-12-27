@@ -2133,6 +2133,15 @@ raise SystemExit(0)
 PY
 }
 
+# `update --check --dry-run` is a read-only lifecycle check, not a deploy preview.
+dl_update_invocation() {
+  local first="${1:-}"
+  if [[ "$first" == "--non-interactive" ]]; then
+    first="${2:-}"
+  fi
+  [[ "$first" == "update" ]]
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
   unset DL_SH40_DISPATCH || true
@@ -2192,11 +2201,11 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     fi
     reset_runtime_state
     dl44_oci_size_precheck "$@" || exit $?
-    if dl45_has_dry_run "$@"; then
+    if dl45_has_dry_run "$@" && ! dl_update_invocation "$@"; then
       dl45_run_dry "$@"
       exit $?
     fi
-    if dl45_may_be_dry_run "$@"; then
+    if dl45_may_be_dry_run "$@" && ! dl_update_invocation "$@"; then
       dl45_prepare_indirect_dry_run "$@" || exit $?
     fi
     dl_cli_rc=0

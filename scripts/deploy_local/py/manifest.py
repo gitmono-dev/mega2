@@ -3919,6 +3919,9 @@ def pin_services(
             "digest_ref": digest_ref,
             "repo_digests": [digest_ref],
             "current_tag": tag,
+            # The container platform the digest was resolved for. A read-only
+            # comparison must never fall back to the checking host's platform.
+            "platform": platform,
         }
     return pinned, report
 
@@ -3963,6 +3966,23 @@ def _reload_manifest_for_pin(authority_root, manifest_doc, project):
     return current
 
 
+def record_compose_baseline(authority_root, base_compose, *, fsync_parent=fsync_dir):
+    """Persist the deploy-time base Compose bytes and their SHA-256.
+
+    `update --check` compares the current official template against this
+    recorded baseline. Only deployment-time code writes it; the read-only
+    check never does.
+    """
+    data = Path(base_compose).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    root = Path(authority_root)
+    write_private_atomic(root / "official-base-compose.yml", data, mode=0o600, fsync_parent=fsync_parent)
+    write_private_atomic(
+        root / "compose-baseline.sha256", (digest + "\n").encode("utf-8"), mode=0o600, fsync_parent=fsync_parent
+    )
+    return digest
+
+
 def prepare_first_deploy_pins(
     image_refs,
     *,
@@ -3975,6 +3995,9 @@ def prepare_first_deploy_pins(
     policy="missing",
     tx_id="tx",
     base_compose=None,
+    mode=None,
+    registry_kind=None,
+    release_evidence=None,
     now=None,
     fsync_parent=fsync_dir,
     already_locked=False,
@@ -4007,6 +4030,17 @@ def prepare_first_deploy_pins(
         override = write_pinned_override(authority_root, project, services, fsync_parent=fsync_parent)
         updated = copy.deepcopy(current)
         updated["pinned_images"] = pinned
+        updated["platform"] = platform
+        if mode is not None:
+            updated["mode"] = mode
+        if registry_kind is not None:
+            updated["registry_kind"] = registry_kind
+        if release_evidence is not None:
+            updated["release_evidence"] = list(release_evidence)
+        if base_compose:
+            updated["compose_baseline_sha256"] = record_compose_baseline(
+                authority_root, base_compose, fsync_parent=fsync_parent
+            )
         written = sync_manifest_durable(
             manifest_path(authority_root), updated, fsync_parent=fsync_parent, now=now,
             ownership_guard=ownership_guard,
@@ -5606,6 +5640,39 @@ def activate_generation(path, *, dir_sync=None, tx_id=None, candidate_sha256=Non
 def candidate_digest(document):
     payload = json.dumps(document or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def services_from_pinned_images(pinned):
+    """Read-only rows for `update --check`. Does not change manifest durability."""
+    rows = []
+    if not isinstance(pinned, dict):
+        return rows
+    for name in sorted(pinned):
+        entry = pinned.get(name)
+        if not isinstance(entry, dict):
+            continue
+        digest = entry.get("digest")
+        if not digest:
+            for item in entry.get("repo_digests") or []:
+                digest = item
+                break
+        if isinstance(digest, str):
+            text = digest.strip()
+            if "@sha256:" in text:
+                text = "sha256:" + text.split("@sha256:", 1)[1]
+            elif len(text) == 64 and all(ch in "0123456789abcdef" for ch in text):
+                text = "sha256:" + text
+            digest = text if text.startswith("sha256:") and len(text) == 71 else None
+        else:
+            digest = None
+        rows.append({
+            "name": name,
+            "tag": entry.get("image_ref"),
+            "repo_digest": digest,
+            "image_id": entry.get("image_id"),
+            "platform": entry.get("platform"),
+        })
+    return rows
 
 
 if __name__ == "__main__":

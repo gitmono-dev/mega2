@@ -2932,7 +2932,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115, 136})
+DELIVERED_CLOSURES = frozenset({131, 115, 136, 32})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3102,7 +3102,7 @@ def _unregistered(token):
 def _backup_gate_invocation(args):
     """Normalize a leading --non-interactive flag on the backup and restore routes."""
     rest = list(args)
-    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore"):
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore", "update"):
         return rest[1:]
     return rest
 
@@ -3211,11 +3211,16 @@ def _parse_lifecycle(args):
         return ("RESTORE_NOT_YET_ENABLED" if seen_confirm else None, None)
     if head == "update":
         seen_check = False
+        seen_dry = False
         for token in rest:
             if token == "--check":
                 if seen_check:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_check = True
+            elif token == "--dry-run":
+                if seen_dry:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_dry = True
             else:
                 return (None, _unregistered(token))
         return ("UPDATE_CHECK_NOT_YET_ENABLED" if seen_check else "UPDATE_NOT_YET_ENABLED", None)
@@ -3853,7 +3858,18 @@ def _restore_lifecycle_handler(args, err, stdout=None):
 
 
 LIFECYCLE_HANDLERS["BACKUP_VERIFY_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+def _update_lifecycle_handler(args, err):
+    """Lifecycle handler for the opened public `update --check` gate (DL-32)."""
+    if __package__:
+        from . import updater
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import updater
+    return int(updater.cli(list(args)) or 0)
+
+
 LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
+LIFECYCLE_HANDLERS["UPDATE_CHECK_NOT_YET_ENABLED"] = _update_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
