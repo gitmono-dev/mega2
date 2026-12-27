@@ -2614,3 +2614,7 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 #### 按容器 ID 钉死的停服围栏（DL-134）
 
 `REVOKE CONNECT` 之后，排空用持久化的完整容器 ID 执行 `update --restart=no`、`stop` 与 `inspect`。inspect 结果必须恰好是一个对象，且 ID 与服务名都吻合；重命名或替换容器是 `RESTORE_CONTAINER_MISMATCH`。畸形 inspect 输出是 `RESTORE_BARRIER_EVIDENCE`。`running=false`、`status=exited`、`restart=no` 分别独立要求；任一服务未停稳即以 `RESTORE_BARRIER_OPEN` 拒行，之后不会调用 `pg_terminate_backend`。
+
+#### promotable 暂存与中止复原（DL-121）
+
+暂存先原子占用新的 `promotable/` 目录，并在解包前核对已准入归档的 SHA-256。载荷保留所有者写位；源 `.mega2-authority.json` 只读隔离且不被采用。中止按逆 `apply_order` 归还持久化的 PG 前像，并以 `pull_policy: never` 用本地回滚标签重建。复原保留挂载、只读标志、宿主 IP/UDP 端口、环境、用户、健康检查与别名，只替换镜像。已停止的服务用 `--no-start` 重建。替换归档或容器均拒绝。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；`restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。

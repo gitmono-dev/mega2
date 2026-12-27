@@ -3321,3 +3321,7 @@ The drain emits `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`, 
 #### ID-pinned stop barrier (DL-134)
 
 After `REVOKE CONNECT`, the drain uses the persisted full container ID for `update --restart=no`, `stop`, and `inspect`. The inspect result must be exactly one object with that ID and the persisted service name; a renamed or replacement container is `RESTORE_CONTAINER_MISMATCH`. Malformed inspect output is `RESTORE_BARRIER_EVIDENCE`. `running=false`, `status=exited`, and `restart=no` are independently required; any open service refuses with `RESTORE_BARRIER_OPEN` before `pg_terminate_backend`.
+
+#### Promotable staging and abort recovery (DL-121)
+
+Staging claims a fresh `promotable/` directory and verifies the archive's admitted SHA-256 before extracting. Payload keeps owner write bits; source `.mega2-authority.json` is quarantined read-only and never adopted. Abort returns the persisted PG preimage in reverse `apply_order` and rebuilds from local rollback tags with `pull_policy: never`. Recovery preserves mounts, read-only flags, host-IP/UDP ports, environment, user, health checks and aliases; only the image changes. Stopped services are recreated with `--no-start`. A replacement archive or container refuses. Public `restore <archive>` returns `UNKNOWN_SUBCOMMAND`; `restore --confirm-destroy` is `RESTORE_NOT_YET_ENABLED` exit 78.

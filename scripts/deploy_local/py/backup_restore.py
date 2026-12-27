@@ -12997,6 +12997,12 @@ def open_restore_fence_after_preflight(admission, authority_root, document):
         raise BackupError("RESTORE_ADMISSION_INCOMPLETE", "the restore fence state needs a read-only admission first")
     if not isinstance(document, dict) or document.get("op") != RESTORE_OP:
         raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence state must carry op=restore")
+    document = dict(document)
+    archive = admission.get("archive") or {}
+    document["admitted_archive"] = {
+        "sha256": archive.get("sha256"),
+        "identity": dict(archive.get("identity") or {}),
+    }
     return open_restore_fence_state(authority_root, document)
 
 
@@ -13655,3 +13661,673 @@ def drain_managed_services(docker, fence_state):
 
 if __name__ == "__main__":
     sys.exit(main())
+
+# --- DL-121 promotable staging (rebased) ---
+
+def _dl_yaml_scalar(value):
+    text = "" if value is None else str(value)
+    if text == "" or any(char in text for char in ":#{}[],&*?|>!%@`'\"\\ \t"):
+        return json.dumps(text)
+    return text
+
+DRAIN_SQL_PREDICATES = (
+    "datname = ANY(%s)",
+    "usename = ANY(%s)",
+    "pid <> pg_backend_pid()",
+)
+
+
+def _drain_sql_is_scoped(sql):
+    """The terminate statement must keep the managed database, role and self predicates."""
+    if not isinstance(sql, str):
+        return False
+    if " IN (" in sql or "<> ALL" in sql or "datname <>" in sql:
+        return False
+    return all(predicate in sql for predicate in DRAIN_SQL_PREDICATES)
+
+
+def _inspected_image_id(docker, ref):
+    rc, out, err = docker.run(["image", "inspect", ref])
+    if rc != 0:
+        return None
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    raw = payload[0] if isinstance(payload, list) and payload else payload
+    if isinstance(raw, dict):
+        return raw.get("Id") or raw.get("id") or raw.get("image_id")
+    return None
+
+
+PROMOTABLE_PAYLOAD_PREFIX = "runtime/var-lib-mega2"
+
+
+QUARANTINE_DIR = ".quarantine"
+
+
+STAGING_FILE_FLOOR = 0o600
+
+
+STAGING_FAILED_PREFIX = "promotable-failed-"
+
+
+ROLLBACK_RECOVERY_PREFIX = "rollback-recovery-"
+
+
+def promotable_root(authority_root):
+    return Path(authority_root) / PROMOTABLE_DIR
+
+
+def staging_relative(member_name):
+    """Map a canonical archive member name onto a relative staging path.
+
+    Names are already canonical after admission. Leading dots are part of the
+    name: `.env` stays `.env` and is never collapsed onto `env`.
+    """
+    name = str(member_name).replace("\\", "/")
+    if name.startswith("/") or _drive_prefix(name) or ".." in name.split("/"):
+        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "member %s leaves the staging root" % name)
+    if not _member_name_is_canonical(name):
+        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "member %s is not canonical" % name)
+    return name
+
+
+def is_authority_artifact_member(member_name):
+    """True for the archive source `.mega2-authority.json` and its provenance copy."""
+    name = str(member_name).replace("\\", "/")
+    base = name.rsplit("/", 1)[-1]
+    return base == AUTHORITY_ARTIFACT or name == PROVENANCE_DIR or name.startswith(PROVENANCE_DIR + "/")
+
+
+def staging_mode(mode):
+    """Preserve the recorded POSIX bits and keep the owner write bit for staging."""
+    return (int(mode) & 0o777) | STAGING_FILE_FLOOR
+
+
+def _staging_open_flags():
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return flags
+
+
+def _refuse_symlink_path(path, stop_at):
+    """Refuse a symlink on `path` or any parent up to and including `stop_at`."""
+    current = Path(path)
+    stop = Path(stop_at)
+    while True:
+        if current.is_symlink():
+            raise BackupError("UNSAFE_PATH", "staging refuses a symlink at %s" % current)
+        if current == stop or current.parent == current:
+            break
+        current = current.parent
+
+
+def _write_staging_bytes(target, blocks, mode, *, stop_at):
+    """Create one staging file without following or replacing an existing path."""
+    target = Path(target)
+    _refuse_symlink_path(target.parent, stop_at)
+    ensure_private_dir(target.parent)
+    _refuse_symlink_path(target, stop_at)
+    digest = hashlib.sha256()
+    size = 0
+    handle = os.open(str(target), _staging_open_flags(), 0o600)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            for block in blocks:
+                stream.write(block)
+                digest.update(block)
+                size += len(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(target, mode)
+    except Exception:
+        try:
+            if target.exists() and not target.is_symlink():
+                target.unlink()
+        except OSError:
+            pass
+        raise
+    return digest.hexdigest(), size
+
+
+def _archive_still_admitted(archive_path, preflight):
+    """Refuse when the admitted archive path or digest changed after preflight."""
+    identity = preflight.get("identity") or {}
+    try:
+        current = os.lstat(archive_path)
+    except OSError:
+        raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive path changed after admission")
+    if current.st_dev != identity.get("dev") or current.st_ino != identity.get("ino"):
+        raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive was replaced after admission")
+    digest, _peak = file_sha256(archive_path)
+    if digest != preflight.get("sha256"):
+        raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive digest changed after admission")
+    return current
+
+
+def _promotable_has_residue(root):
+    root = Path(root)
+    if root.is_symlink():
+        raise BackupError("UNSAFE_PATH", "promotable must not be a symlink")
+    if not root.exists():
+        return False
+    if not root.is_dir():
+        raise BackupError("STAGING_RESIDUE", "promotable path is not a directory")
+    return any(root.iterdir())
+
+
+def quarantine_failed_promotable(authority_root, tx_id):
+    """Move a failed staging tree aside so the next attempt starts clean."""
+    root = promotable_root(authority_root)
+    if not root.exists() and not root.is_symlink():
+        return None
+    if root.is_symlink():
+        raise BackupError("UNSAFE_PATH", "promotable must not be a symlink")
+    dest = Path(authority_root) / ("%s%s" % (STAGING_FAILED_PREFIX, tx_id))
+    if dest.exists() or dest.is_symlink():
+        dest = Path(authority_root) / ("%s%s-%s" % (STAGING_FAILED_PREFIX, tx_id, os.urandom(4).hex()))
+    os.rename(root, dest)
+    return str(dest)
+
+
+def _staging_destination(root, payload_root, quarantine, member_name):
+    rel = staging_relative(member_name)
+    if is_authority_artifact_member(member_name):
+        return quarantine / rel, "quarantine"
+    if member_name == PROMOTABLE_PAYLOAD_PREFIX or member_name.startswith(PROMOTABLE_PAYLOAD_PREFIX + "/"):
+        local = member_name[len(PROMOTABLE_PAYLOAD_PREFIX):].lstrip("/")
+        target = payload_root / local if local else payload_root
+        return target, "payload"
+    return root / "payload" / rel, "other"
+
+
+def extract_promotable(archive_path, authority_root, *, chunk=STREAM_CHUNK, admitted=None):
+    """Stage the archive payload into `promotable/` and isolate the source anchor.
+
+    Extraction is bound to the archive admitted by `archive_preflight`: the
+    path identity, file digest and every streamed member digest must still
+    match that admission before the staging tree is published. A non-empty
+    `promotable/` refuses with `STAGING_RESIDUE` instead of mixing generations.
+    """
+    preflight = archive_preflight(archive_path)
+    if admitted and preflight.get("sha256") != admitted.get("sha256"):
+        raise BackupError("ARCHIVE_IDENTITY_CHANGED", "archive digest differs from the admitted archive")
+    _archive_still_admitted(archive_path, preflight)
+    expected = {item["name"]: item for item in preflight.get("members") or ()}
+    root = promotable_root(authority_root)
+    if _promotable_has_residue(root):
+        raise BackupError("STAGING_RESIDUE", "promotable already holds a previous staging attempt")
+    root = ensure_private_dir(root)
+    payload_root = ensure_private_dir(root / "var-lib-mega2")
+    quarantine = ensure_private_dir(root / QUARANTINE_DIR)
+    host_anchor = Path(authority_root) / AUTHORITY_ARTIFACT
+    host_before = host_anchor.read_bytes() if host_anchor.is_file() else None
+    planned = {}
+    files = []
+    quarantined = []
+    seen = set()
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(archive_path), flags)
+    try:
+        opened = os.fstat(fd)
+        identity = preflight.get("identity") or {}
+        if opened.st_dev != identity.get("dev") or opened.st_ino != identity.get("ino"):
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive changed before extraction")
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            with tarfile.open(fileobj=handle, mode="r:gz") as archive:
+                for member in archive:
+                    if member.name == "manifest.json":
+                        continue
+                    if member.name in seen:
+                        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "duplicate member %s" % member.name)
+                    seen.add(member.name)
+                    record = expected.get(member.name)
+                    if record is None:
+                        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "member %s was not admitted" % member.name)
+                    target, kind = _staging_destination(root, payload_root, quarantine, member.name)
+                    key = str(target)
+                    if key in planned:
+                        raise BackupError(
+                            RESTORE_ARCHIVE_UNSAFE,
+                            "members %s and %s map to the same staging path" % (planned[key], member.name),
+                        )
+                    planned[key] = member.name
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "member %s has no payload" % member.name)
+
+                    def _blocks(stream=extracted):
+                        while True:
+                            block = stream.read(chunk)
+                            if not block:
+                                break
+                            yield block
+
+                    mode = READ_ONLY_MEMBER_MODE if kind == "quarantine" else staging_mode(member.mode)
+                    digest, size = _write_staging_bytes(target, _blocks(), mode, stop_at=authority_root)
+                    if digest != record.get("sha256") or size != int(record.get("size")):
+                        raise BackupError(
+                            RESTORE_ARCHIVE_UNSAFE,
+                            "member %s changed after admission" % member.name,
+                        )
+                    if kind == "quarantine":
+                        quarantined.append({
+                            "member": member.name,
+                            "target": str(target),
+                            "classification": PROVENANCE_ONLY,
+                            "adopted": False,
+                        })
+                    else:
+                        files.append({"member": member.name, "target": str(target), "mode": mode})
+        finished = os.fstat(fd)
+        if (finished.st_dev, finished.st_ino, finished.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive changed during extraction")
+    finally:
+        os.close(fd)
+    if seen != set(expected):
+        raise BackupError(RESTORE_ARCHIVE_UNSAFE, "extracted members do not match the admitted archive")
+    _archive_still_admitted(archive_path, preflight)
+    host_after = host_anchor.read_bytes() if host_anchor.is_file() else None
+    if host_before != host_after:
+        raise BackupError("HOST_AUTHORITY_MUTATED", "staging must never write the host authority anchor")
+    return {
+        "root": str(root),
+        "promotable": str(payload_root),
+        "quarantine": str(quarantine),
+        "files": files,
+        "quarantined": quarantined,
+        "source_anchor_isolated": bool(quarantined),
+        "host_authority_anchor": str(host_anchor),
+        "host_authority_untouched": host_before == host_after,
+        "archive_members": preflight["member_count"],
+        "archive_sha256": preflight["sha256"],
+    }
+
+
+def _require_complete_pg_preimages(lock_state):
+    """Refuse a lock state whose reverse order cannot restore every preimage."""
+    if not isinstance(lock_state, dict) or not lock_state:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no external_pg_lock_state")
+    order = list(lock_state.get("apply_order") or ())
+    if not order:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no apply_order")
+    preimage = lock_state.get("preimage")
+    if not isinstance(preimage, dict):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_MISSING", "the fence state carries no PG preimage")
+    if len(order) != len(set(order)) or set(order) != set(preimage):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_MISSING", "apply_order and preimage keys must match exactly")
+    for db in order:
+        entry = preimage.get(db)
+        if not isinstance(entry, dict) or type(entry.get("public_connect")) is not bool:
+            raise BackupError(
+                "EXTERNAL_PG_PREIMAGE_MISSING",
+                "database %s has no recorded CONNECT preimage" % db,
+            )
+    return lock_state
+
+
+def load_persisted_restore_fence(authority_root, tx_id, fence_state=None):
+    """Load the durable restore fence and refuse a caller override."""
+    stored = read_restore_fence_state(authority_root)
+    if stored.get("tx_id") != tx_id:
+        raise BackupError(
+            "RESTORE_FENCE_TX_MISMATCH",
+            "persisted restore fence tx_id %s does not match %s" % (stored.get("tx_id"), tx_id),
+        )
+    if fence_state is not None:
+        if not isinstance(fence_state, dict) or fence_state.get("tx_id") not in (None, tx_id):
+            raise BackupError("RESTORE_FENCE_TX_MISMATCH", "caller fence tx_id does not match %s" % tx_id)
+        if _fence_inventory(stored) != _fence_inventory(fence_state):
+            raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "caller fence diverges from the persisted fence")
+        if (stored.get("external_pg_lock_state") or {}).get("apply_order") != (fence_state.get("external_pg_lock_state") or {}).get("apply_order"):
+            raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "caller fence apply_order diverges from the persisted fence")
+    _require_complete_pg_preimages(stored.get("external_pg_lock_state") or {})
+    return stored
+
+
+def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, project="mega2"):
+    path = rollback_compose_path(authority_root, tx_id)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
+    text = path.read_text(encoding="utf-8")
+    if ":latest" in text:
+        raise BackupError("SHARED_LATEST_MUTATION", "rollback compose must not reference the shared :latest tag")
+    pinned = parse_rollback_compose(text)
+    present = list(_present_services(fence_state))
+    if sorted(name for name, ref in pinned.items() if ref) != sorted(present):
+        raise BackupError(
+            "ROLLBACK_COMPOSE_DRIFT",
+            "rollback compose service set %s does not match the fence %s" % (sorted(pinned), present),
+        )
+    tags = fence_state.get("rollback_tags") or {}
+    for name in present:
+        expected = tags.get(name) or restore_rollback_tag(project, name, tx_id)
+        ref = pinned.get(name)
+        if ref != expected:
+            raise BackupError(
+                "ROLLBACK_COMPOSE_DRIFT",
+                "%s pins %s but the recorded rollback tag is %s" % (name, ref, expected),
+            )
+        if not ref or ":latest" in ref or ref.endswith("/latest"):
+            raise BackupError("SHARED_LATEST_MUTATION", "rollback image must not be the shared :latest tag")
+    return path, pinned
+
+
+def _inspect_restore_container(docker, name):
+    rc, out, err = docker.run(["inspect", name])
+    if rc != 0:
+        raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect failed for %s: %s" % (name, err.strip()))
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError:
+        raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
+    raw = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(raw, dict):
+        raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
+    return raw
+
+
+def _recovery_service_name(raw, fallback):
+    labels = ((raw.get("Config") or {}).get("Labels") or {})
+    return str(labels.get("com.docker.compose.service") or fallback)
+
+
+def _recovery_env_value(value):
+    return str(value).replace("$", "$$")
+
+
+def _recovery_ports(host):
+    lines = []
+    for container_port, bindings in sorted((host.get("PortBindings") or {}).items()):
+        protocol = "tcp"
+        port = container_port
+        if "/" in container_port:
+            port, protocol = container_port.split("/", 1)
+        for binding in bindings or ():
+            binding = binding or {}
+            host_port = binding.get("HostPort")
+            if not host_port:
+                continue
+            host_ip = binding.get("HostIp") or ""
+            prefix = host_ip + ":" if host_ip else ""
+            lines.append("      - %s" % _dl_yaml_scalar("%s%s:%s/%s" % (prefix, host_port, port, protocol)))
+    return lines
+
+
+def _recovery_volumes(raw):
+    lines = []
+    for mount in raw.get("Mounts") or ():
+        source = mount.get("Source") or mount.get("Name")
+        destination = mount.get("Destination")
+        if not source or not destination:
+            continue
+        suffix = ":ro" if mount.get("RW") is False else ""
+        lines.append("      - %s" % _dl_yaml_scalar("%s:%s%s" % (source, destination, suffix)))
+    return lines
+
+
+def _recovery_healthcheck(config):
+    health = config.get("Healthcheck")
+    if not isinstance(health, dict):
+        return None
+    result = {}
+    for key in ("Test", "Interval", "Timeout", "Retries", "StartPeriod"):
+        if key in health:
+            result[key.lower()] = health[key]
+    return result or None
+
+
+def render_restore_recovery_compose(fence_state, tx_id, inspected, *, project="mega2"):
+    """Keep the inspected definition; only the image is replaced by the rollback tag."""
+    lines = [
+        "# %s%s.yml" % (ROLLBACK_RECOVERY_PREFIX, tx_id),
+        "# old-generation definition; only image is pinned",
+        "services:",
+    ]
+    for name in _present_services(fence_state):
+        raw = inspected[name]
+        snapshot = fence_state["services"][name]
+        tag = (fence_state.get("rollback_tags") or {}).get(name) or restore_rollback_tag(project, name, tx_id)
+        if tag.endswith(":latest") or tag.endswith("/latest"):
+            raise BackupError("SHARED_LATEST_MUTATION", "rollback image must not be the shared :latest tag")
+        config = raw.get("Config") or {}
+        host = raw.get("HostConfig") or {}
+        service = _recovery_service_name(raw, name)
+        lines.append("  %s:" % service)
+        lines.append("    container_name: %s" % _dl_yaml_scalar(_container_name(raw)))
+        lines.append("    image: %s" % tag)
+        lines.append("    restart: %s" % _dl_yaml_scalar(snapshot.get("restart_policy") or "no"))
+        network_mode = host.get("NetworkMode") or ""
+        if network_mode and network_mode not in ("default", "bridge"):
+            lines.append("    network_mode: %s" % _dl_yaml_scalar(network_mode))
+        volumes = _recovery_volumes(raw)
+        if volumes:
+            lines.append("    volumes:")
+            lines.extend(volumes)
+        env = config.get("Env") or []
+        if env:
+            lines.append("    environment:")
+            for item in env:
+                lines.append("      - %s" % _dl_yaml_scalar(_recovery_env_value(item)))
+        if config.get("User"):
+            lines.append("    user: %s" % _dl_yaml_scalar(config["User"]))
+        if config.get("WorkingDir"):
+            lines.append("    working_dir: %s" % _dl_yaml_scalar(config["WorkingDir"]))
+        if config.get("Hostname"):
+            lines.append("    hostname: %s" % _dl_yaml_scalar(config["Hostname"]))
+        if config.get("Domainname"):
+            lines.append("    domainname: %s" % _dl_yaml_scalar(config["Domainname"]))
+        if config.get("Cmd"):
+            lines.append("    command: %s" % json.dumps(list(config["Cmd"])))
+        if config.get("Entrypoint"):
+            lines.append("    entrypoint: %s" % json.dumps(list(config["Entrypoint"])))
+        health = _recovery_healthcheck(config)
+        if health:
+            lines.append("    healthcheck: %s" % json.dumps(health, sort_keys=True))
+        ports = _recovery_ports(host)
+        if ports:
+            lines.append("    ports:")
+            lines.extend(ports)
+        networks = (raw.get("NetworkSettings") or {}).get("Networks") or {}
+        if networks and not network_mode:
+            lines.append("    networks:")
+            for network_name, network in sorted(networks.items()):
+                aliases = (network or {}).get("Aliases") or []
+                lines.append("      %s:" % network_name)
+                if aliases:
+                    lines.append("        aliases: %s" % json.dumps(list(aliases)))
+    return "\n".join(lines) + "\n"
+
+
+def _require_local_rollback_image(docker, name, ref, recorded):
+    status, current = _inspect_image_id(docker, ref)
+    if status == "uncertain":
+        raise BackupError("ROLLBACK_TAG_INSPECT_UNCERTAIN", "rollback image %s could not be inspected" % ref)
+    if status != "present":
+        raise BackupError("ROLLBACK_IMAGE_MISSING", "missing local rollback image for %s: %s" % (name, ref))
+    if current != recorded:
+        raise BackupError("ROLLBACK_IMAGE_MISSING", "rollback tag %s points at %s, fence recorded %s" % (ref, current, recorded))
+
+
+def _restore_recorded_runtime(docker, name, snapshot):
+    """Restore restart policy and recorded running state without starting stopped services."""
+    policy = snapshot.get("restart_policy") or "no"
+    rc, out, err = docker.run(["update", "--restart=%s" % policy, name])
+    if rc != 0:
+        raise BackupError("ROLLBACK_RESTART_POLICY_FAILED", "restart policy restore failed for %s: %s" % (name, err.strip()))
+    wanted_running = bool(snapshot.get("running"))
+    current = service_snapshot(_inspect_restore_container(docker, name))
+    if wanted_running and not current.get("running"):
+        rc, out, err = docker.run(["start", name])
+        if rc != 0:
+            raise BackupError("ROLLBACK_REBUILD_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
+    if not wanted_running and current.get("running"):
+        rc, out, err = docker.run(["stop", name])
+        if rc != 0:
+            raise BackupError("ROLLBACK_REBUILD_FAILED", "docker stop failed for %s: %s" % (name, err.strip()))
+    final = service_snapshot(_inspect_restore_container(docker, name))
+    if final.get("restart_policy") != policy:
+        raise BackupError("ROLLBACK_RESTART_POLICY_FAILED", "%s restart policy is %s, recorded %s" % (name, final.get("restart_policy"), policy))
+    if bool(final.get("running")) != wanted_running:
+        raise BackupError("ROLLBACK_REBUILD_FAILED", "%s running state is %s, recorded %s" % (name, final.get("running"), wanted_running))
+    return {"restart_policy": policy, "running": wanted_running}
+
+
+def rebuild_restore_containers(docker, authority_root, fence_state, tx_id, *, project="mega2"):
+    """Recreate old containers from pinned images without changing shared :latest."""
+    stored = fence_state
+    path, pinned = _require_fixed_rollback_compose(authority_root, stored, tx_id, project=project)
+    present = list(_present_services(stored))
+    inspected = {}
+    for name in present:
+        ref = pinned[name]
+        recorded = stored["services"][name]["image_id"]
+        _require_local_rollback_image(docker, name, ref, recorded)
+        inspected[name] = _inspect_restore_container(docker, name)
+    recovery = Path(authority_root) / ("%s%s.yml" % (ROLLBACK_RECOVERY_PREFIX, tx_id))
+    write_private_file(recovery, render_restore_recovery_compose(stored, tx_id, inspected, project=project))
+    rebuilt = []
+    images = {}
+    runtime = {}
+    for name in sorted(present):
+        ref = pinned[name]
+        recorded = stored["services"][name]["image_id"]
+        snapshot = stored["services"][name]
+        raw = inspected[name]
+        old_id = raw.get("Id") or snapshot.get("id")
+        service = _recovery_service_name(raw, name)
+        argv = ["compose", "-f", str(recovery), "-p", project, "up", "-d", "--force-recreate", "--pull", "never"]
+        if not snapshot.get("running"):
+            argv.append("--no-start")
+        argv.append(service)
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise BackupError("ROLLBACK_REBUILD_FAILED", "compose rebuild failed for %s: %s" % (name, err.strip()))
+        verify_container_image(docker, name, recorded)
+        current = _inspect_restore_container(docker, name)
+        if current.get("Id") == old_id:
+            raise BackupError("ROLLBACK_REBUILD_FAILED", "container %s was not recreated" % name)
+        runtime[name] = _restore_recorded_runtime(docker, name, snapshot)
+        rebuilt.append(name)
+        images[name] = ref
+    return {
+        "rebuilt": rebuilt,
+        "images": images,
+        "compose": path.name,
+        "recovery_compose": recovery.name,
+        "runtime": runtime,
+        "pull": "never",
+        "shared_latest_touched": False,
+    }
+
+
+def abort_restore_staging(docker, pg, authority_root, fence_state, tx_id, *, project="mega2", apply_order=None):
+    """Staged abort: return the persisted PG preimage, then rebuild the old generation.
+
+    The reverse `apply_order` and every CONNECT preimage come only from the
+    persisted `restore-fence-state.json`. A caller override is refused. Both
+    recovery halves are attempted, and a failure in either half is reported.
+    """
+    if apply_order is not None:
+        raise BackupError(
+            "RESTORE_APPLY_ORDER_OVERRIDE",
+            "staging abort uses only the persisted restore fence apply_order",
+        )
+    stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+    lock_state = dict(stored.get("external_pg_lock_state") or {})
+    errors = []
+    restored = None
+    rebuild = None
+    try:
+        restored = restore_external_pg_lock_state(pg, lock_state)
+    except Exception as exc:
+        errors.append(exc)
+    try:
+        rebuild = rebuild_restore_containers(docker, authority_root, stored, tx_id, project=project)
+    except Exception as exc:
+        errors.append(exc)
+    if len(errors) == 1 and isinstance(errors[0], BackupError):
+        raise errors[0]
+    if errors:
+        detail = "; ".join(str(item) for item in errors)
+        raise BackupError("RESTORE_STAGING_RECOVERY_FAILED", detail) from errors[0]
+    return {
+        "stage": "promotable-staging-abort",
+        "restored": restored["restored"],
+        "order": restored["order"],
+        "maintenance_untouched": restored["maintenance_untouched"],
+        "rebuilt": rebuild["rebuilt"],
+        "images": rebuild["images"],
+        "compose": rebuild["compose"],
+        "recovery_compose": rebuild["recovery_compose"],
+        "runtime": rebuild["runtime"],
+        "promotable": str(promotable_root(authority_root)),
+        "shared_latest_touched": False,
+        "fence_tx_id": stored["tx_id"],
+    }
+
+
+def _claim_promotable_root(authority_root):
+    """Atomically claim this attempt's staging directory; never rename another attempt's tree."""
+    root = promotable_root(authority_root)
+    if root.is_symlink():
+        raise BackupError("UNSAFE_PATH", "promotable must not be a symlink")
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError:
+        raise BackupError("STAGING_RESIDUE", "promotable already holds a previous staging attempt")
+    os.chmod(root, 0o700)
+    return True
+
+
+def stage_promotable(
+    docker,
+    pg,
+    authority_root,
+    fence_state,
+    tx_id,
+    archive_path,
+    *,
+    payload_phase=None,
+    project="mega2",
+    apply_order=None,
+):
+    """Unpack into `promotable`; any staging failure rolls the old generation back.
+
+    Extraction, the final identity checks and the optional `payload_phase`
+    callback share one recovery boundary. A failure returns the persisted PG
+    preimage, rebuilds the old generation and moves the failed staging tree
+    aside before the original error is re-raised.
+    """
+    if apply_order is not None:
+        raise BackupError(
+            "RESTORE_APPLY_ORDER_OVERRIDE",
+            "staging uses only the persisted restore fence apply_order",
+        )
+    stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+    claimed = _claim_promotable_root(authority_root)
+    try:
+        staged = extract_promotable(archive_path, authority_root, admitted=stored.get("admitted_archive"))
+        if payload_phase is not None:
+            payload_phase(staged)
+    except BaseException as staging_error:
+        recovery_error = None
+        try:
+            abort_restore_staging(docker, pg, authority_root, fence_state, tx_id, project=project)
+        except Exception as exc:
+            recovery_error = exc
+        try:
+            if claimed:
+                quarantine_failed_promotable(authority_root, tx_id)
+        except Exception as exc:
+            if recovery_error is None:
+                recovery_error = exc
+        if recovery_error is not None:
+            raise staging_error from recovery_error
+        raise
+    return {"staged": staged, "aborted": False, "recovery": None}
+
