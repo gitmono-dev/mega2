@@ -5121,6 +5121,11 @@ import tarfile
 import time
 import errno
 import urllib.parse
+import bisect
+import gc
+import math
+import signal
+import zlib
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -5855,10 +5860,10 @@ def gate_state():
 def gate_refusal_code(entry):
     """Refusal code for a CLI entry that is still closed, else ``None``."""
     if entry == "backup":
-        return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
-    if entry == "backup verify":
 DL3578e78d203db773
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL03e5c40050a15cfb'
+        return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
+    if entry == "backup verify":
         return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
     raise BackupError("UNKNOWN_BACKUP_ENTRY", "unknown backup entry %r" % entry)
 
@@ -6587,9 +6592,9 @@ def _image_tag_state(docker, tag, image_id):
         try:
             payload = json.loads(out)
         except (TypeError, ValueError) as exc:
-            raise BackupError(
 DL03e5c40050a15cfb
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLef82d5ebd3b8863f'
+            raise BackupError(
                 "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
             ) from exc
         raw = payload[0] if isinstance(payload, list) and payload else payload
@@ -12362,10 +12367,2174 @@ def cli(argv, *, out=None, err=None, drivers=None, dispatch=None):
         print(json.dumps(failure.as_dict()), file=err)
         return 2
 
+
+
+STREAM_VERIFY_CHUNK = 64 * 1024
+
+
+ARCHIVE_ANCHOR_SCHEMA = "mega2.backup-archive-anchor.v1"
+
+
+ARCHIVE_INDEX_LIMIT = 8 * 1024 * 1024
+
+
+ARCHIVE_ANCHOR_LIMIT = 64 * 1024
+
+
+IDENTITY_MEMBER_LIMIT = 1024 * 1024
+
+
+VAULT_MARKER_MEMBER = "vault/trial-marker"
+
+
+VAULT_MARKER_LIMIT = 4096
+
+
+VAULT_TRIAL_VALUE = "mega2-unbound-trial-marker"
+
+
+LIVE_DATA_VOLUME = "mega2_mega2-data"
+
+
+TRIAL_RUN_LABEL = "mega2.trial-run"
+
+
+JSON_OBJECT_COST = 48
+
+
+JSON_NESTING_LIMIT = 64
+
+
+TAR_EXTENSION_LIMIT = 64 * 1024
+
+
+ARCHIVE_INTEGRITY_UNKNOWN = "ARCHIVE_INTEGRITY_UNKNOWN"
+
+
+def _fsync_file(path):
+    handle = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def archive_anchor_path(path):
+    """Sidecar written beside the archive; it covers the index bytes."""
+    return Path(str(path) + ".sha256")
+
+
+def normalized_rss_bytes(raw):
+    """Convert `ru_maxrss` to bytes on every supported platform."""
+    value = int(raw)
+    if sys.platform == "darwin":
+        return value
+    return value * 1024
+
+
+def _owned_pair_token(archive_name, name, suffix):
+    prefix = ".%s." % archive_name
+    if not name.startswith(prefix) or not name.endswith(suffix):
+        return False
+    token = name[len(prefix):-len(suffix)]
+    return len(token) == 16 and all(char in "0123456789abcdef" for char in token)
+
+
+def _pair_recovery_paths(path):
+    parent = path.parent
+    saved_archives = []
+    saved_anchors = []
+    if parent.is_dir():
+        for child in parent.iterdir():
+            name = child.name
+            if child.is_symlink() or not child.is_file():
+                continue
+            if _owned_pair_token(path.name, name, ".prev-anchor"):
+                saved_anchors.append(child)
+            elif _owned_pair_token(path.name, name, ".prev"):
+                saved_archives.append(child)
+    return saved_archives, saved_anchors
+
+
+def _restore_published_pair(path, anchor_path, saved_archive, saved_anchor, had_archive, had_anchor):
+    """Restore the previous public pair from on-disk names, not in-memory flags."""
+    if saved_archive.exists() and not saved_archive.is_symlink():
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+        os.replace(saved_archive, path)
+    elif not had_archive and path.exists() and not path.is_symlink():
+        path.unlink()
+    if saved_anchor.exists() and not saved_anchor.is_symlink():
+        if anchor_path.exists() and not anchor_path.is_symlink():
+            anchor_path.unlink()
+        os.replace(saved_anchor, anchor_path)
+    elif not had_anchor and anchor_path.exists() and not anchor_path.is_symlink():
+        anchor_path.unlink()
+
+
+def _recover_interrupted_publication(path, anchor_path):
+    """Restore or finish a pair after an abrupt exit, using on-disk names."""
+    saved_archives, saved_anchors = _pair_recovery_paths(path)
+    parent = path.parent
+    if parent.is_dir():
+        for child in list(parent.iterdir()):
+            name = child.name
+            if child.is_symlink() or not child.is_file():
+                continue
+            if _owned_pair_token(path.name, name, ".partial") or _owned_pair_token(path.name, name, ".anchor"):
+                child.unlink()
+    if not saved_archives and not saved_anchors:
+        return
+    public_ok = path.is_file() and not path.is_symlink() and anchor_path.is_file() and not anchor_path.is_symlink()
+    if public_ok:
+        try:
+            verify_archive(path)
+        except BackupError:
+            public_ok = False
+        except Exception:
+            public_ok = False
+    if public_ok:
+        for leftover in saved_archives + saved_anchors:
+            if leftover.exists() and not leftover.is_symlink():
+                leftover.unlink()
+        _fsync_dir(parent)
+        return
+    if saved_archives:
+        saved = saved_archives[0]
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+        os.replace(saved, path)
+    if saved_anchors:
+        saved = saved_anchors[0]
+        if anchor_path.exists() and not anchor_path.is_symlink():
+            anchor_path.unlink()
+        os.replace(saved, anchor_path)
+    for leftover in saved_archives[1:] + saved_anchors[1:]:
+        if leftover.exists() and not leftover.is_symlink():
+            leftover.unlink()
+    _fsync_dir(parent)
+
+
+def _publish_archive_pair(path, anchor_path, members, records, index, payload):
+    parent = path.parent
+    _recover_interrupted_publication(path, anchor_path)
+    nonce = secrets.token_hex(8)
+    stage_archive = parent / (".%s.%s.partial" % (path.name, nonce))
+    stage_anchor = parent / (".%s.%s.anchor" % (path.name, nonce))
+    saved_archive = parent / (".%s.%s.prev" % (path.name, nonce))
+    saved_anchor = parent / (".%s.%s.prev-anchor" % (path.name, nonce))
+    had_archive = path.exists()
+    had_anchor = anchor_path.exists()
+    committed = False
+    digest = None
+    index_digest = None
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                previous[signum] = signal.signal(signum, signal.SIG_IGN)
+            except (ValueError, OSError):
+                continue
+        fd = os.open(str(stage_archive), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, ARCHIVE_MODE)
+        os.close(fd)
+        with tarfile.open(stage_archive, "w:gz") as archive:
+            header = tarfile.TarInfo("manifest.json")
+            header.size = len(payload)
+            header.mode = ARCHIVE_MODE
+            header.mtime = 0
+            archive.addfile(header, io.BytesIO(payload))
+            for spec, record in zip(members, records):
+                info = tarfile.TarInfo(record["name"])
+                info.size = record["size"]
+                info.mode = record["mode"]
+                info.mtime = 0
+                if spec.get("path"):
+                    with open(spec["path"], "rb") as handle:
+                        archive.addfile(info, handle)
+                else:
+                    body = spec.get("data")
+                    raw = body.encode("utf-8") if isinstance(body, str) else (body or b"")
+                    archive.addfile(info, io.BytesIO(raw))
+        os.chmod(stage_archive, ARCHIVE_MODE)
+        _fsync_file(stage_archive)
+        digest, _ = file_sha256(stage_archive)
+        index_digest = hashlib.sha256(payload).hexdigest()
+        anchor = {
+            "schema": ARCHIVE_ANCHOR_SCHEMA,
+            "archive_sha256": digest,
+            "index_sha256": index_digest,
+        }
+        anchor_bytes = (json.dumps(anchor, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        handle = os.open(str(stage_anchor), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, ARCHIVE_MODE)
+        try:
+            _write_all(handle, anchor_bytes)
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+        os.chmod(stage_anchor, ARCHIVE_MODE)
+        if path.exists():
+            os.replace(path, saved_archive)
+        os.replace(stage_archive, path)
+        if anchor_path.exists():
+            os.replace(anchor_path, saved_anchor)
+        os.replace(stage_anchor, anchor_path)
+        _fsync_dir(parent)
+        committed = True
+    except BaseException:
+        if not committed:
+            _restore_published_pair(path, anchor_path, saved_archive, saved_anchor, had_archive, had_anchor)
+            _fsync_dir(parent)
+        raise
+    finally:
+        for signum, handler in previous.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError):
+                continue
+        if committed:
+            for saved in (saved_archive, saved_anchor):
+                if saved.exists() and not saved.is_symlink():
+                    saved.unlink()
+            _fsync_dir(parent)
+        for leftover in (stage_archive, stage_anchor):
+            if leftover.exists() and not leftover.is_symlink():
+                leftover.unlink()
+    return {
+        "path": str(path),
+        "sha256": digest,
+        "size": os.path.getsize(path),
+        "mode": mode_of(path),
+        "members": records,
+        "index": index,
+        "anchor": str(anchor_path),
+        "index_sha256": index_digest,
+    }
+
+
+def validate_pg_dump_payload(payload, database):
+    """A managed export must be a real dump, not a database-name placeholder."""
+    if not payload:
+        raise BackupError("BACKUP_OUTPUT_INCOMPLETE", "managed export for %s is empty" % database)
+    if payload.lstrip().startswith(b"{") and b"managed-export" in payload:
+        raise BackupError("BACKUP_OUTPUT_INCOMPLETE", "managed export for %s is a placeholder" % database)
+    header = payload[:4096]
+    if not (payload.startswith(b"PGDMP") or any(marker in header for marker in PG_DUMP_HEADER_MARKERS)):
+        raise BackupError("BACKUP_OUTPUT_INCOMPLETE", "managed export for %s is not a PostgreSQL dump" % database)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def preflight_archive_index_budget(bind_root, mega2_root, managed_dbs, *, redis_dir=None, rustfs_dir=None):
+    """Refuse an export whose compact index cannot be verified, before any stop."""
+    names = ["manifest.json"]
+    bind = Path(bind_root)
+    if bind.is_dir():
+        for path in bind.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                names.append("bind/%s" % path.relative_to(bind).as_posix())
+    runtime = Path(mega2_root)
+    if (runtime / "config.toml").is_file():
+        names.append("runtime/config.toml")
+    if runtime.is_dir():
+        for path in runtime.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                names.append("runtime/var-lib-mega2/%s" % path.relative_to(runtime).as_posix())
+    for database in managed_dbs or ():
+        names.append(managed_export_name(database))
+    if redis_dir is not None and Path(redis_dir).is_dir():
+        for path in Path(redis_dir).rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                names.append("redis/%s" % path.relative_to(redis_dir).as_posix())
+    if rustfs_dir is not None and Path(rustfs_dir).is_dir():
+        for path in Path(rustfs_dir).rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                names.append("rustfs/%s" % path.relative_to(rustfs_dir).as_posix())
+    names.extend([PG_IDENTITY_FILE, VAULT_MARKER_MEMBER])
+    records = [{
+        "name": name,
+        "size": 10 ** 18,
+        "sha256": "0" * 64,
+        "mode": ARCHIVE_MODE,
+        "classification": "payload",
+    } for name in names if name != "manifest.json"]
+    index = {
+        "schema": ARCHIVE_SCHEMA,
+        "bundle_kind": BUNDLE_KIND_BACKUP,
+        "created_at": "2026-01-01T00:00:00Z",
+        "members": records,
+        "extra": {},
+    }
+    payload = (json.dumps(index, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    refuse_unusable_archive_index(payload)
+    return len(payload)
+
+
+def live_pg_export(docker, container_id, out_dir, databases, user="postgres", captured=None):
+    """Dump a running built-in server without copying its live PGDATA."""
+    ensure_private_dir(out_dir)
+    dumps = []
+    for database in databases:
+        ident_rc, ident_out, ident_err = docker.run([
+            "exec", container_id, "psql", "-U", user, "-d", database, "-tAc", "SELECT current_database()",
+        ])
+        if ident_rc != 0 or (ident_out or "").strip() != database:
+            raise BackupError(
+                "PG_EXPORT_FAILED",
+                "live postgres identity mismatch for %s: %s" % (database, (ident_err or ident_out or "").strip()),
+            )
+        if captured:
+            cluster_rc, cluster_out, cluster_err = docker.run([
+                "exec", container_id, "psql", "-U", user, "-d", database,
+                "-tAc", "SELECT system_identifier::text FROM pg_control_system()",
+            ])
+            oid_rc, oid_out, oid_err = docker.run([
+                "exec", container_id, "psql", "-U", user, "-d", database,
+                "-tAc", "SELECT oid FROM pg_database WHERE datname = current_database()",
+            ])
+            entry = ((captured.get("databases") or {}).get(database) or {})
+            expected_cluster = str(captured.get("system_identifier") or entry.get("system_identifier") or "")
+            expected_oid = str(entry.get("database_oid") or entry.get("oid") or "")
+            if (
+                cluster_rc != 0 or oid_rc != 0
+                or (cluster_out or "").strip() != expected_cluster
+                or (oid_out or "").strip() != expected_oid
+            ):
+                raise BackupError(
+                    "PG_EXPORT_IDENTITY_MISMATCH",
+                    "live postgres for %s is not the frozen source cluster: %s"
+                    % (database, (cluster_err or oid_err or cluster_out or oid_out or "").strip()),
+                )
+        dump_rc, dump_out, dump_err = docker.run([
+            "exec", container_id, "pg_dump", "-U", user, "-d", database,
+        ])
+        dump = Path(out_dir) / ("%s.sql" % database)
+        if dump_rc != 0 or not (dump_out or ""):
+            raise BackupError("PG_EXPORT_FAILED", "live pg_dump failed for %s: %s" % (database, (dump_err or "").strip()))
+        dump.write_text(dump_out, encoding="utf-8")
+        os.chmod(dump, ARCHIVE_MODE)
+        dumps.append({"database": database, "dump": str(dump)})
+    return {"databases": list(databases), "dumps": dumps, "network": "live", "name": container_id}
+
+
+def refuse_unusable_archive_index(raw):
+    """Shared writer/verifier acceptance for the compact archive index."""
+    if len(raw) > ARCHIVE_INDEX_LIMIT:
+        raise BackupError(
+            "ARCHIVE_INDEX_TOO_LARGE",
+            "archive index is %d bytes; the verifier refuses more than %d" % (len(raw), ARCHIVE_INDEX_LIMIT),
+        )
+    return _refuse_if_metadata_expands(raw, "manifest.json")
+
+
+def _utf8_profile(raw):
+    """Return `(chars, width, structural)` without allocating a decoded string."""
+    chars = 0
+    structural = 0
+    max_cp = 0
+    index = 0
+    size = len(raw)
+    in_string = False
+    escape = False
+    while index < size:
+        byte = raw[index]
+        if in_string:
+            if escape:
+                escape = False
+            elif byte == 0x5C:
+                escape = True
+            elif byte == 0x22:
+                in_string = False
+            if byte < 0x80:
+                max_cp = max(max_cp, byte)
+                index += 1
+                chars += 1
+                continue
+        if byte == 0x22:
+            in_string = not in_string
+        elif not in_string and byte in (0x7B, 0x5B, 0x2C):
+            structural += 1
+        if byte < 0x80:
+            max_cp = max(max_cp, byte)
+            index += 1
+            chars += 1
+            continue
+        if 0xC0 <= byte <= 0xDF and index + 1 < size and 0x80 <= raw[index + 1] <= 0xBF:
+            codepoint = ((byte & 0x1F) << 6) | (raw[index + 1] & 0x3F)
+            width = 2
+        elif (
+            0xE0 <= byte <= 0xEF
+            and index + 2 < size
+            and 0x80 <= raw[index + 1] <= 0xBF
+            and 0x80 <= raw[index + 2] <= 0xBF
+        ):
+            codepoint = ((byte & 0x0F) << 12) | ((raw[index + 1] & 0x3F) << 6) | (raw[index + 2] & 0x3F)
+            width = 3
+        elif (
+            0xF0 <= byte <= 0xF7
+            and index + 3 < size
+            and 0x80 <= raw[index + 1] <= 0xBF
+            and 0x80 <= raw[index + 2] <= 0xBF
+            and 0x80 <= raw[index + 3] <= 0xBF
+        ):
+            codepoint = (
+                ((byte & 0x07) << 18)
+                | ((raw[index + 1] & 0x3F) << 12)
+                | ((raw[index + 2] & 0x3F) << 6)
+                | (raw[index + 3] & 0x3F)
+            )
+            width = 4
+        else:
+            return None
+        if codepoint < 0x80 or (width == 2 and codepoint < 0x80):
+            return None
+        max_cp = max(max_cp, codepoint)
+        index += width
+        chars += 1
+    if max_cp > 0xFFFF:
+        unit = 4
+    elif max_cp > 0xFF:
+        unit = 2
+    else:
+        unit = 1
+    return chars, unit, structural
+
+
+def _json_budget(raw):
+    """Bytes of raw + decoded UCS string + parsed tree if all were alive at once."""
+    profile = _utf8_profile(raw)
+    if profile is None:
+        return None
+    chars, unit, structural = profile
+    decoded = chars * unit
+    tree = decoded + structural * JSON_OBJECT_COST
+    simultaneous = len(raw) + decoded + tree
+    phased = max(len(raw) + decoded, decoded + tree)
+    return simultaneous, phased
+
+
+def _refuse_if_metadata_expands(raw, label):
+    budget = _json_budget(raw)
+    if budget is None:
+        raise BackupError("ARCHIVE_METADATA_EXPANSION", "%s is not valid utf-8" % label)
+    simultaneous, phased = budget
+    estimate = max(simultaneous, phased)
+    if estimate >= STREAM_MEMORY_LIMIT or len(raw) >= STREAM_MEMORY_LIMIT:
+        raise BackupError(
+            "ARCHIVE_METADATA_EXPANSION",
+            "%s would expand to %d bytes, which is not strictly below %d"
+            % (label, estimate, STREAM_MEMORY_LIMIT),
+        )
+    return estimate
+
+
+def _refuse_deep_json(raw, label, code):
+    depth = 0
+    in_string = False
+    escape = False
+    for byte in raw:
+        if in_string:
+            if escape:
+                escape = False
+            elif byte == 0x5C:
+                escape = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):
+            depth += 1
+            if depth > JSON_NESTING_LIMIT:
+                raise BackupError(code, "%s exceeds the JSON nesting limit" % label)
+        elif byte in (0x7D, 0x5D):
+            depth -= 1
+            if depth < 0:
+                raise BackupError(code, "%s has unbalanced JSON nesting" % label)
+
+
+class _NeedMore(Exception):
+    pass
+
+
+class _DeclaredMembers:
+    """Sorted compact index so a large archive does not keep a name dict."""
+
+    def __init__(self):
+        self._names = []
+        self._sizes = []
+        self._modes = []
+        self._digests = bytearray()
+        self._verified = bytearray()
+        self._frozen = False
+
+    def add(self, name, size, mode, digest):
+        if self._frozen:
+            raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index is already frozen")
+        self._names.append(name)
+        self._sizes.append(size)
+        self._modes.append(mode)
+        self._digests.extend(digest)
+
+    def freeze(self):
+        if self._frozen:
+            return
+        count = len(self._names)
+        order = sorted(range(count), key=self._names.__getitem__)
+        previous = None
+        for idx in order:
+            name = self._names[idx]
+            if previous is not None and name == previous:
+                raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats member %s" % name)
+            previous = name
+        dest_of = [0] * count
+        for dest, src in enumerate(order):
+            dest_of[src] = dest
+        del order
+DL01d430a8249d1f25
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLbb609e3bc13df1aa'
+        visited = bytearray(count)
+        for start in range(count):
+            if visited[start]:
+                continue
+            current = start
+            saved_name = self._names[start]
+            saved_size = self._sizes[start]
+            saved_mode = self._modes[start]
+            saved_digest = bytes(self._digests[start * 32:start * 32 + 32])
+            while True:
+                visited[current] = 1
+                dest = dest_of[current]
+                if dest == start:
+                    self._names[dest] = saved_name
+                    self._sizes[dest] = saved_size
+                    self._modes[dest] = saved_mode
+                    self._digests[dest * 32:dest * 32 + 32] = saved_digest
+                    break
+                next_name = self._names[dest]
+                next_size = self._sizes[dest]
+                next_mode = self._modes[dest]
+                next_digest = bytes(self._digests[dest * 32:dest * 32 + 32])
+                self._names[dest] = saved_name
+                self._sizes[dest] = saved_size
+                self._modes[dest] = saved_mode
+                self._digests[dest * 32:dest * 32 + 32] = saved_digest
+                saved_name = next_name
+                saved_size = next_size
+                saved_mode = next_mode
+                saved_digest = next_digest
+                current = dest
+        del dest_of
+        del visited
+        self._verified = bytearray(count)
+        self._frozen = True
+
+    def lookup(self, name):
+        if not self._frozen:
+            self.freeze()
+        idx = bisect.bisect_left(self._names, name)
+        if idx >= len(self._names) or self._names[idx] != name:
+            return None
+        return idx
+
+    def check(self, idx, size, mode, digest):
+        if self._verified[idx]:
+            raise BackupError("ARCHIVE_MEMBER_MISMATCH", "duplicate member %s" % self._names[idx])
+        if self._sizes[idx] != size or self._modes[idx] != mode:
+            raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s does not match the index header" % self._names[idx])
+        start = idx * 32
+        if bytes(self._digests[start:start + 32]) != digest:
+            raise BackupError("ARCHIVE_TAMPERED", "member %s does not match its recorded digest" % self._names[idx])
+        self._verified[idx] = 1
+
+    def missing_name(self):
+        if not self._frozen:
+            self.freeze()
+        for idx, flag in enumerate(self._verified):
+            if not flag:
+                return self._names[idx]
+        return None
+
+    def row(self, idx):
+        start = idx * 32
+        return {
+            "name": self._names[idx],
+            "size": self._sizes[idx],
+            "sha256": bytes(self._digests[start:start + 32]).hex(),
+            "mode": self._modes[idx],
+        }
+
+
+class _MemberRecords:
+    """Tar-order view over the frozen declared index."""
+
+    def __init__(self, declared=None, order=None):
+        self._declared = declared if declared is not None else _DeclaredMembers()
+        self._order = list(order or ())
+
+    def append_slot(self, slot):
+        self._order.append(slot)
+
+    def __len__(self):
+        return len(self._order)
+
+    def _row(self, index):
+        return self._declared.row(self._order[index])
+
+    def __iter__(self):
+        for index in range(len(self._order)):
+            yield self._row(index)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return [self._row(index) for index in range(*key.indices(len(self._order)))]
+        if key < 0:
+            key += len(self._order)
+        return self._row(key)
+
+
+class _Utf8Guard:
+    def __init__(self):
+        self.chars = 0
+        self.structural = 0
+        self.max_cp = 0
+        self.in_string = False
+        self.escape = False
+        self.depth = 0
+        self.pending = bytearray()
+        self.invalid = False
+        self.bytes = 0
+
+    def feed(self, block):
+        self.bytes += len(block)
+        data = bytes(self.pending) + block
+        self.pending = bytearray()
+        index = 0
+        size = len(data)
+        while index < size:
+            byte = data[index]
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                elif byte == 0x5C:
+                    self.escape = True
+                elif byte == 0x22:
+                    self.in_string = False
+            elif byte == 0x22:
+                self.in_string = True
+            elif byte in (0x7B, 0x5B):
+                self.structural += 1
+                self.depth += 1
+                if self.depth > JSON_NESTING_LIMIT:
+                    raise BackupError("ARCHIVE_CORRUPT", "manifest.json exceeds the JSON nesting limit")
+            elif byte in (0x7D, 0x5D):
+                self.depth -= 1
+                if self.depth < 0:
+                    raise BackupError("ARCHIVE_CORRUPT", "manifest.json has unbalanced JSON nesting")
+            elif byte == 0x2C and not self.in_string:
+                self.structural += 1
+            if byte < 0x80:
+                self.max_cp = max(self.max_cp, byte)
+                self.chars += 1
+                index += 1
+                continue
+            need = 2 if 0xC0 <= byte <= 0xDF else 3 if 0xE0 <= byte <= 0xEF else 4 if 0xF0 <= byte <= 0xF7 else 0
+            if need == 0:
+                self.invalid = True
+                return
+            if index + need > size:
+                self.pending = bytearray(data[index:])
+                return
+            chunk = data[index:index + need]
+            try:
+                codepoint = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                self.invalid = True
+                return
+            self.max_cp = max(self.max_cp, ord(codepoint))
+            self.chars += 1
+            index += need
+
+    def finish(self, label):
+        if self.pending or self.invalid or self.in_string or self.depth != 0:
+            raise BackupError("ARCHIVE_METADATA_EXPANSION", "%s is not valid utf-8" % label)
+        if self.max_cp > 0xFFFF:
+            unit = 4
+        elif self.max_cp > 0xFF:
+            unit = 2
+        else:
+            unit = 1
+        decoded = self.chars * unit
+        tree = decoded + self.structural * JSON_OBJECT_COST
+        simultaneous = self.bytes + decoded + tree
+        phased = max(self.bytes + decoded, decoded + tree)
+        estimate = max(simultaneous, phased)
+        if estimate >= STREAM_MEMORY_LIMIT or self.bytes >= STREAM_MEMORY_LIMIT:
+            raise BackupError(
+                "ARCHIVE_METADATA_EXPANSION",
+                "%s would expand to %d bytes, which is not strictly below %d"
+                % (label, estimate, STREAM_MEMORY_LIMIT),
+            )
+        if self.bytes > ARCHIVE_INDEX_LIMIT:
+            raise BackupError(
+                "ARCHIVE_INDEX_TOO_LARGE",
+                "archive index is %d bytes; the verifier refuses more than %d" % (self.bytes, ARCHIVE_INDEX_LIMIT),
+            )
+        return estimate
+
+    def current_estimate(self):
+        if self.max_cp > 0xFFFF:
+            unit = 4
+        elif self.max_cp > 0xFF:
+            unit = 2
+        else:
+            unit = 1
+        decoded = self.chars * unit
+        tree = decoded + self.structural * JSON_OBJECT_COST
+        simultaneous = self.bytes + decoded + tree
+        phased = max(self.bytes + decoded, decoded + tree)
+        return max(simultaneous, phased)
+
+    def refuse_if_over_budget(self, label):
+        """Refuse as soon as the streamed prefix cannot stay under the bound."""
+        if self.bytes > ARCHIVE_INDEX_LIMIT:
+            raise BackupError(
+                "ARCHIVE_INDEX_TOO_LARGE",
+                "archive index is %d bytes; the verifier refuses more than %d" % (self.bytes, ARCHIVE_INDEX_LIMIT),
+            )
+        estimate = self.current_estimate()
+        if estimate >= STREAM_MEMORY_LIMIT or self.bytes >= STREAM_MEMORY_LIMIT:
+            raise BackupError(
+                "ARCHIVE_METADATA_EXPANSION",
+                "%s would expand to %d bytes, which is not strictly below %d"
+                % (label, estimate, STREAM_MEMORY_LIMIT),
+            )
+        return estimate
+
+
+class _StreamingIndexParser:
+    """Parse manifest.json from a rolling window; never keep the whole document."""
+
+    START = 0
+    KEY_OR_END = 1
+    COLON = 2
+    VALUE = 3
+    MEMBERS_OPEN = 4
+    MEMBERS = 5
+    DONE = 6
+    KEEP = ("schema", "bundle_kind", "created_at")
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.pos = 0
+        self.fields = {}
+        self.declared = _DeclaredMembers()
+        self.saw_members = False
+        self.done = False
+        self.started = False
+        self.phase = self.START
+        self.current_key = None
+        self.skip_mode = None
+        self.skip_escape = False
+        self.skip_in_string = False
+        self.skip_depth = 0
+        self.skip_opener = None
+        self.skip_closer = None
+
+    def feed(self, block):
+        self.buf.extend(block)
+        self._consume(final=False)
+        if self.pos:
+            del self.buf[:self.pos]
+            self.pos = 0
+
+    def finish(self):
+        self._consume(final=True)
+        if not self.done:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: truncated object")
+        if not self.saw_members:
+            self.declared = _DeclaredMembers()
+            self.fields["members"] = []
+        if self.fields.get("schema") != ARCHIVE_SCHEMA:
+            raise BackupError("ARCHIVE_INDEX_SCHEMA", "unexpected archive index schema")
+        self.declared.freeze()
+        gc.collect()
+        return self.fields, self.declared
+
+    def _avail(self):
+        return len(self.buf) - self.pos
+
+    def _peek(self, final):
+        self._skip_ws(final)
+        if self.pos >= len(self.buf):
+            if final:
+                raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: truncated object")
+            raise _NeedMore()
+        return self.buf[self.pos]
+
+    def _skip_ws(self, final):
+        while self.pos < len(self.buf) and self.buf[self.pos] in (0x20, 0x09, 0x0D, 0x0A):
+            self.pos += 1
+        if self.pos >= len(self.buf) and not final:
+            raise _NeedMore()
+
+    def _consume(self, final):
+        try:
+            while True:
+                if self.phase == self.START:
+                    if self._peek(final) != 0x7B:
+                        raise BackupError("ARCHIVE_INDEX_SCHEMA", "unexpected archive index schema")
+                    self.pos += 1
+                    self.started = True
+                    self.phase = self.KEY_OR_END
+                    continue
+                if self.phase == self.DONE:
+                    self._skip_ws(final)
+                    if self.pos < len(self.buf):
+                        raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: trailing data")
+                    self.done = True
+                    return
+                if self.phase == self.KEY_OR_END:
+                    char = self._peek(final)
+                    if char == 0x7D:
+                        self.pos += 1
+                        self.phase = self.DONE
+                        continue
+                    if char == 0x2C:
+                        self.pos += 1
+                        continue
+                    self.current_key = self._read_string(final)
+                    self.phase = self.COLON
+                    continue
+                if self.phase == self.COLON:
+                    if self._peek(final) != 0x3A:
+                        raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: expected ':'")
+                    self.pos += 1
+                    if self.current_key == "members":
+                        self.phase = self.MEMBERS_OPEN
+                    else:
+                        self.phase = self.VALUE
+                    continue
+                if self.phase == self.VALUE:
+                    if self.current_key in self.KEEP:
+                        self.fields[self.current_key] = self._read_value(final)
+                    else:
+                        self._skip_value(final)
+                    self.current_key = None
+                    self.phase = self.KEY_OR_END
+                    continue
+                if self.phase == self.MEMBERS_OPEN:
+                    if self.saw_members:
+                        raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index repeats members")
+                    if self._peek(final) != 0x5B:
+                        raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive members index must be a list")
+                    self.pos += 1
+                    self.saw_members = True
+                    self.phase = self.MEMBERS
+                    continue
+                if self.phase == self.MEMBERS:
+                    char = self._peek(final)
+                    if char == 0x5D:
+                        self.pos += 1
+                        self.phase = self.KEY_OR_END
+                        continue
+                    if char == 0x2C:
+                        self.pos += 1
+                        continue
+                    name, size, mode, digest_bytes = self._read_member_entry(final)
+                    self.declared.add(sys.intern(name), size, mode, digest_bytes)
+                    continue
+                raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: parser state")
+        except _NeedMore:
+            if final:
+                raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: truncated object")
+            return
+
+    def _read_string(self, final):
+        self._skip_ws(final)
+        start = self.pos
+        if self.pos >= len(self.buf):
+            raise _NeedMore()
+        if self.buf[self.pos] != 0x22:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: expected a string")
+        self.pos += 1
+        escape = False
+        while self.pos < len(self.buf):
+            byte = self.buf[self.pos]
+            self.pos += 1
+            if escape:
+                escape = False
+                continue
+            if byte == 0x5C:
+                escape = True
+                continue
+            if byte == 0x22:
+                try:
+                    return json.loads(bytes(self.buf[start:self.pos]).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: %s" % exc)
+        self.pos = start
+        raise _NeedMore()
+
+    def _read_member_entry(self, final):
+        """Read one members[] object without building a dict."""
+        self._skip_ws(final)
+        start = self.pos
+        try:
+            if self.pos >= len(self.buf):
+                raise _NeedMore()
+            if self.buf[self.pos] != 0x7B:
+                raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index member entry is invalid")
+            self.pos += 1
+            name = None
+            size = None
+            mode = None
+            digest = None
+            while True:
+                char = self._peek(final)
+                if char == 0x7D:
+                    self.pos += 1
+                    break
+                if char == 0x2C:
+                    self.pos += 1
+                    continue
+                key = self._read_string(final)
+                if self._peek(final) != 0x3A:
+                    raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: expected ':'")
+                self.pos += 1
+                if key == "name":
+                    name = self._read_string(final)
+                elif key == "size":
+                    size = self._read_value(final)
+                elif key == "mode":
+                    mode = self._read_value(final)
+                elif key == "sha256":
+                    digest = self._read_string(final)
+                else:
+                    self._skip_value(final)
+            if not isinstance(name, str) or not name:
+                raise BackupError("ARCHIVE_INDEX_SCHEMA", "archive index member entry is invalid")
+            size = _require_index_int(size if size is not None else -1, name, "size")
+            mode = _require_index_int(mode if mode is not None else -1, name, "mode")
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s sha256 is not a digest" % name)
+            try:
+                digest_bytes = bytes.fromhex(digest)
+            except ValueError:
+                raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s sha256 is not a digest" % name)
+            if len(digest_bytes) != 32:
+                raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s sha256 is not a digest" % name)
+            return name, size, mode, digest_bytes
+        except _NeedMore:
+            # The entry is re-read from its start, so a partial skip must not resume.
+            self.skip_mode = None
+            self.skip_escape = False
+            self.skip_in_string = False
+            self.skip_depth = 0
+            self.pos = start
+            raise
+
+    def _read_value(self, final):
+        self._skip_ws(final)
+        start = self.pos
+        if self.pos >= len(self.buf):
+            raise _NeedMore()
+        char = self.buf[self.pos]
+        if char == 0x22:
+            return self._read_string(final)
+        if char in (0x7B, 0x5B):
+            self._retain_container(final)
+            raw = bytes(self.buf[start:self.pos])
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: %s" % exc)
+        while self.pos < len(self.buf) and self.buf[self.pos] not in (0x2C, 0x5D, 0x7D, 0x20, 0x09, 0x0D, 0x0A):
+            self.pos += 1
+        if self.pos == start:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: empty value")
+        if self.pos >= len(self.buf) and not final:
+            self.pos = start
+            raise _NeedMore()
+        try:
+            return json.loads(bytes(self.buf[start:self.pos]).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: %s" % exc)
+
+    def _skip_value(self, final):
+        if self.skip_mode == "string":
+            self._skip_string(final)
+            return
+        if self.skip_mode == "container":
+            self._skip_container(final)
+            return
+        self._skip_ws(final)
+        start = self.pos
+        if self.pos >= len(self.buf):
+            raise _NeedMore()
+        char = self.buf[self.pos]
+        if char == 0x22:
+            self._skip_string(final)
+            return
+        if char in (0x7B, 0x5B):
+            self._skip_container(final)
+            return
+        while self.pos < len(self.buf) and self.buf[self.pos] not in (0x2C, 0x5D, 0x7D, 0x20, 0x09, 0x0D, 0x0A):
+            self.pos += 1
+        if self.pos == start:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: empty value")
+        if self.pos >= len(self.buf) and not final:
+            self.pos = start
+            raise _NeedMore()
+
+    def _skip_string(self, final):
+        """Skip a JSON string without retaining its bytes across chunks."""
+        if self.skip_mode != "string":
+            self._skip_ws(final)
+            if self.pos >= len(self.buf):
+                raise _NeedMore()
+            if self.buf[self.pos] != 0x22:
+                raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: expected a string")
+            self.pos += 1
+            self.skip_mode = "string"
+            self.skip_escape = False
+        while self.pos < len(self.buf):
+            byte = self.buf[self.pos]
+            self.pos += 1
+            if self.skip_escape:
+                self.skip_escape = False
+                continue
+            if byte == 0x5C:
+                self.skip_escape = True
+                continue
+            if byte == 0x22:
+                self.skip_mode = None
+                return
+        if final:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: truncated object")
+        raise _NeedMore()
+
+    def _retain_container(self, final):
+        """Advance across one container, keeping its bytes until it closes."""
+        start = self.pos
+        opener = self.buf[self.pos]
+        closer = 0x7D if opener == 0x7B else 0x5D
+        depth = 0
+        in_string = False
+        escape = False
+        while self.pos < len(self.buf):
+            byte = self.buf[self.pos]
+            self.pos += 1
+            if in_string:
+                if escape:
+                    escape = False
+                elif byte == 0x5C:
+                    escape = True
+                elif byte == 0x22:
+                    in_string = False
+                continue
+            if byte == 0x22:
+                in_string = True
+            elif byte == opener:
+                depth += 1
+            elif byte == closer:
+                depth -= 1
+                if depth == 0:
+                    return
+        self.pos = start
+        raise _NeedMore()
+
+    def _skip_container(self, final):
+        """Skip a JSON object or array without retaining its bytes across chunks."""
+        if self.skip_mode != "container":
+            if self.pos >= len(self.buf):
+                raise _NeedMore()
+            opener = self.buf[self.pos]
+            self.skip_mode = "container"
+            self.skip_opener = opener
+            self.skip_closer = 0x7D if opener == 0x7B else 0x5D
+            self.skip_depth = 0
+            self.skip_in_string = False
+            self.skip_escape = False
+        while self.pos < len(self.buf):
+            byte = self.buf[self.pos]
+            self.pos += 1
+            if self.skip_in_string:
+                if self.skip_escape:
+                    self.skip_escape = False
+                elif byte == 0x5C:
+                    self.skip_escape = True
+                elif byte == 0x22:
+                    self.skip_in_string = False
+                continue
+            if byte == 0x22:
+                self.skip_in_string = True
+            elif byte == self.skip_opener:
+                self.skip_depth += 1
+            elif byte == self.skip_closer:
+                self.skip_depth -= 1
+                if self.skip_depth == 0:
+                    self.skip_mode = None
+                    return
+        if final:
+            raise BackupError("ARCHIVE_CORRUPT", "manifest.json is unreadable: truncated object")
+        raise _NeedMore()
+
+
+def _loads_bounded(raw, label, *, corrupt_code):
+    """Decode and parse JSON without holding bytes, str and tree over budget."""
+    estimate = _refuse_if_metadata_expands(raw, label)
+    _refuse_deep_json(raw, label, corrupt_code)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BackupError(corrupt_code, "%s is unreadable: %s" % (label, exc))
+    del raw
+    try:
+        document = json.loads(text)
+    except (json.JSONDecodeError, RecursionError, ValueError, MemoryError) as exc:
+        raise BackupError(corrupt_code, "%s is unreadable: %s" % (label, exc))
+    del text
+    return document, estimate
+
+
+class _HashingReader:
+    """Hash every compressed byte read from one opened archive descriptor."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.digest = hashlib.sha256()
+        self.bytes_read = 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            raise BackupError("ARCHIVE_CHUNK_INVALID", "compressed reads must use a positive chunk")
+        block = self._raw.read(size)
+        if block:
+            self.digest.update(block)
+            self.bytes_read += len(block)
+        return block
+
+
+def _read_regular_bounded(path, limit, *, missing_code, unsafe_code, oversize_code):
+    """Read at most `limit` bytes from an `O_NOFOLLOW` descriptor."""
+    if os.path.islink(path):
+        raise BackupError(unsafe_code, "refusing to follow a symlink: %s" % path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise BackupError(missing_code, "no index anchor beside %s" % path)
+    except OSError as exc:
+        raise BackupError(unsafe_code, "cannot open %s: %s" % (path, exc))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BackupError(unsafe_code, "not a regular file: %s" % path)
+        if stat.S_IMODE(info.st_mode) != ARCHIVE_MODE:
+            raise BackupError(unsafe_code, "index anchor must be 0600")
+        if info.st_size > limit:
+            raise BackupError(
+                oversize_code,
+                "refusing to read %d bytes from %s; limit is %d" % (info.st_size, path, limit),
+            )
+        buf = bytearray()
+        remaining = info.st_size
+        while remaining > 0:
+            block = os.read(fd, min(remaining, 65536))
+            if not block:
+                break
+            if len(buf) + len(block) > limit:
+                raise BackupError(oversize_code, "read past the bound for %s" % path)
+            buf.extend(block)
+            remaining -= len(block)
+        if len(buf) != info.st_size:
+            raise BackupError(missing_code, "short read of %s" % path)
+        return bytes(buf)
+    finally:
+        os.close(fd)
+
+
+def _load_archive_anchor(path):
+    anchor_path = archive_anchor_path(path)
+    if os.path.islink(anchor_path):
+        raise BackupError("ARCHIVE_ANCHOR_UNSAFE", "index anchor must not be a symlink")
+    if not os.path.exists(anchor_path):
+        raise BackupError("ARCHIVE_ANCHOR_MISSING", "no index anchor beside %s" % path)
+    raw = _read_regular_bounded(
+        anchor_path,
+        ARCHIVE_ANCHOR_LIMIT,
+        missing_code="ARCHIVE_ANCHOR_MISSING",
+        unsafe_code="ARCHIVE_ANCHOR_UNSAFE",
+        oversize_code="ARCHIVE_ANCHOR_TOO_LARGE",
+    )
+    try:
+        anchor, _estimate = _loads_bounded(raw, "archive anchor", corrupt_code="ARCHIVE_ANCHOR_UNREADABLE")
+    finally:
+        del raw
+    if not isinstance(anchor, dict) or anchor.get("schema") != ARCHIVE_ANCHOR_SCHEMA:
+        raise BackupError("ARCHIVE_ANCHOR_SCHEMA", "unexpected index anchor schema")
+    index_sha = anchor.get("index_sha256")
+    archive_sha = anchor.get("archive_sha256")
+    if not isinstance(index_sha, str) or len(index_sha) != 64:
+        raise BackupError("ARCHIVE_ANCHOR_SCHEMA", "index anchor lacks index_sha256")
+    if not isinstance(archive_sha, str) or len(archive_sha) != 64:
+        raise BackupError("ARCHIVE_ANCHOR_SCHEMA", "index anchor lacks archive_sha256")
+    return anchor
+
+
+def _require_chunk(chunk):
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk <= 0 or chunk > STREAM_CHUNK:
+        raise BackupError("ARCHIVE_CHUNK_INVALID", "chunk must be an integer from 1 to %d" % STREAM_CHUNK)
+    return chunk
+
+
+def _require_index_int(value, name, field):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s %s is not an integer" % (name, field))
+    return value
+
+
+class _GzipPlainReader:
+    """Inflate a gzip stream while keeping only a small decompressed window."""
+
+    def __init__(self, source):
+        self._source = source
+        self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self._plain = bytearray()
+        self._pending = b""
+        self._source_eof = False
+        self._finished = False
+
+    def read_exact(self, size):
+        if size < 0:
+            raise BackupError("ARCHIVE_CHUNK_INVALID", "plain reads must use a non-negative size")
+        while len(self._plain) < size and not self._finished:
+            self._pump(size - len(self._plain))
+        if len(self._plain) < size:
+            raise BackupError("ARCHIVE_CORRUPT", "truncated tar stream")
+        out = bytes(self._plain[:size])
+        del self._plain[:size]
+        return out
+
+    def _pump(self, need):
+        window = max(need, 65536)
+        if self._pending:
+            data = self._pending
+            self._pending = b""
+        elif self._decoder.unconsumed_tail:
+            data = self._decoder.unconsumed_tail
+        elif not self._source_eof:
+            data = self._source.read(STREAM_VERIFY_CHUNK)
+            if not data:
+                self._source_eof = True
+                data = b""
+        elif self._decoder.eof:
+            self._finished = True
+            return
+        else:
+            data = b""
+        try:
+            produced = self._decoder.decompress(data, window)
+        except zlib.error as exc:
+            raise BackupError("ARCHIVE_CORRUPT", "cannot inflate backup archive: %s" % exc)
+        self._plain.extend(produced)
+        if self._decoder.unconsumed_tail:
+            self._pending = self._decoder.unconsumed_tail
+        if self._decoder.eof:
+            if self._decoder.unused_data:
+                self._pending = self._decoder.unused_data + self._pending
+            # Trailing compressed bytes stay on the hashing reader and change the digest.
+            self._finished = True
+        elif self._source_eof and not produced and not self._decoder.unconsumed_tail and not data:
+            try:
+                tail = self._decoder.flush()
+            except zlib.error as exc:
+                raise BackupError("ARCHIVE_CORRUPT", "cannot inflate backup archive: %s" % exc)
+            if len(tail) > window:
+                raise BackupError("ARCHIVE_MEMORY_LIMIT", "gzip flush exceeded the stream window")
+            self._plain.extend(tail)
+            if not self._decoder.eof:
+                raise BackupError("ARCHIVE_CORRUPT", "gzip stream ended before the decoder finished")
+            self._finished = True
+
+    def finish(self):
+        """Require gzip decoder EOF; a missing trailer is ARCHIVE_CORRUPT."""
+        guard = 0
+        while not self._decoder.eof:
+            before = (len(self._plain), self._pending, self._source_eof, bool(self._decoder.unconsumed_tail))
+            self._pump(65536)
+            after = (len(self._plain), self._pending, self._source_eof, bool(self._decoder.unconsumed_tail))
+            guard += 1
+            if before == after or guard > 1000000:
+                break
+        if not self._decoder.eof:
+            raise BackupError("ARCHIVE_CORRUPT", "gzip stream ended before the decoder finished")
+        self._finished = True
+
+    def take_remaining_plain(self):
+        leftover = bytes(self._plain)
+        self._plain.clear()
+        return leftover
+
+
+def _tar_octal(field, label):
+    text = field.split(b"\0", 1)[0].strip()
+    if not text:
+        return 0
+    if text[:1] and text[0] & 0x80:
+        raise BackupError("ARCHIVE_CORRUPT", "%s uses a base-256 tar field" % label)
+    try:
+        return int(text, 8)
+    except ValueError:
+        raise BackupError("ARCHIVE_CORRUPT", "%s is not an octal tar field" % label)
+
+
+def _tar_text(field):
+    raw = field.split(b"\0", 1)[0]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BackupError("ARCHIVE_CORRUPT", "tar name is not utf-8")
+
+
+def _parse_tar_header(block):
+    if block == b"\0" * 512:
+        return None
+    stored = block[148:156]
+    checksum = sum(block[:148]) + (32 * 8) + sum(block[156:])
+    try:
+        expected = int(stored.split(b"\0", 1)[0].strip() or b"0", 8)
+    except ValueError:
+        raise BackupError("ARCHIVE_CORRUPT", "tar header checksum is unreadable")
+    if checksum != expected:
+        raise BackupError("ARCHIVE_CORRUPT", "tar header checksum mismatch")
+    name = _tar_text(block[0:100])
+    magic = block[257:263]
+    if magic.startswith(b"ustar"):
+        prefix = _tar_text(block[345:500])
+        if prefix:
+            name = prefix + "/" + name
+    return {
+        "name": name,
+        "mode": _tar_octal(block[100:108], "mode"),
+        "size": _tar_octal(block[124:136], "size"),
+        "mtime": _tar_octal(block[136:148], "mtime"),
+        "type": block[156:157],
+    }
+
+
+def _parse_pax(payload):
+    fields = {}
+    offset = 0
+    while offset < len(payload):
+        space = payload.find(b" ", offset)
+        if space < 0:
+            raise BackupError("ARCHIVE_CORRUPT", "pax record is truncated")
+        try:
+            length = int(payload[offset:space])
+        except ValueError:
+            raise BackupError("ARCHIVE_CORRUPT", "pax record length is invalid")
+        if length <= 0 or offset + length > len(payload):
+            raise BackupError("ARCHIVE_CORRUPT", "pax record length is invalid")
+DLbb609e3bc13df1aa
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLb11619902a823446'
+        record = payload[offset:offset + length]
+        body = record[space - offset + 1:]
+        if not body.endswith(b"\n") or b"=" not in body:
+            raise BackupError("ARCHIVE_CORRUPT", "pax record is malformed")
+        key, _, value = body[:-1].partition(b"=")
+        try:
+            fields[key.decode("utf-8")] = value.decode("utf-8")
+        except UnicodeDecodeError:
+            raise BackupError("ARCHIVE_CORRUPT", "pax record is not utf-8")
+        offset += length
+    return fields
+
+
+def _pax_exact_int(text, label):
+    """Accept only a finite exact integer. Truncation and overflow are refusals."""
+    raw = str(text).strip()
+    if not raw:
+        raise BackupError("ARCHIVE_CORRUPT", "pax %s is not numeric" % label)
+    try:
+        if raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit()):
+            return int(raw, 10)
+        value = float(raw)
+    except (ValueError, OverflowError):
+        raise BackupError("ARCHIVE_CORRUPT", "pax %s is not numeric" % label)
+    if not math.isfinite(value):
+        raise BackupError("ARCHIVE_CORRUPT", "pax %s is not a finite number" % label)
+    if value != int(value):
+        raise BackupError("ARCHIVE_CORRUPT", "pax %s is not an exact integer" % label)
+    return int(value)
+
+
+def _unsafe_member_name(name):
+    if "\x00" in name or name.startswith("/") or name.startswith("\\"):
+        return True
+    return ".." in name.replace("\\", "/").split("/")
+
+
+def _iter_tar_members(plain, chunk):
+    """Yield logical regular-file members, refusing oversized extension headers."""
+    pending_name = None
+    pending_size = None
+    pending_mtime = None
+    zeros = 0
+    while True:
+        block = plain.read_exact(512)
+        header = _parse_tar_header(block)
+        if header is None:
+            zeros += 1
+            if zeros >= 2:
+                return
+            continue
+        zeros = 0
+        kind = header["type"]
+        size = header["size"]
+        if size < 0:
+            raise BackupError("ARCHIVE_MEMBER_MISMATCH", "negative size for %s" % header["name"])
+        if kind in (b"x", b"g", b"L", b"K"):
+            if size > TAR_EXTENSION_LIMIT:
+                raise BackupError(
+                    "ARCHIVE_EXTENSION_TOO_LARGE",
+                    "tar extension header is %d bytes; limit is %d" % (size, TAR_EXTENSION_LIMIT),
+                )
+            payload = plain.read_exact(size) if size else b""
+            pad = (512 - (size % 512)) % 512
+            if pad:
+                plain.read_exact(pad)
+            if kind == b"L":
+                pending_name = payload.split(b"\0", 1)[0].decode("utf-8")
+            elif kind in (b"x", b"g"):
+                fields = _parse_pax(payload)
+                if "path" in fields:
+                    pending_name = fields["path"]
+                if "size" in fields:
+                    pending_size = _pax_exact_int(fields["size"], "size")
+                if "mtime" in fields:
+                    pending_mtime = _pax_exact_int(fields["mtime"], "mtime")
+            continue
+        name = pending_name if pending_name is not None else header["name"]
+        size = pending_size if pending_size is not None else size
+        mtime = pending_mtime if pending_mtime is not None else header["mtime"]
+        pending_name = None
+        pending_size = None
+        pending_mtime = None
+        if _unsafe_member_name(name):
+            raise BackupError("ARCHIVE_MEMBER_UNSAFE", "unsafe member path %r" % name)
+        if kind not in (b"0", b"\0", b""):
+            raise BackupError("ARCHIVE_MEMBER_TYPE", "unexpected member type for %s" % name)
+        yield {"name": sys.intern(name), "mode": header["mode"], "size": size, "mtime": mtime, "reader": plain}
+        # The caller must drain the payload before the next header is read.
+        # Drain happens in verify_archive; leftover bytes are a caller bug.
+        pad = (512 - (size % 512)) % 512
+        # Payload drain is the caller's job. After the caller returns, skip padding
+        # only if the caller left the stream positioned at the end of the payload.
+        # verify_archive drains exactly `size` bytes, then this generator skips pad
+        # on the next loop by reading it here after yield resumes.
+        if pad:
+            plain.read_exact(pad)
+
+
+def _check_writer_header(member, *, expect_mode=None):
+    if member["mtime"] != 0:
+        raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s mtime is not the writer contract" % member["name"])
+    if expect_mode is not None and member["mode"] != expect_mode:
+        raise BackupError(
+            "ARCHIVE_MEMBER_MISMATCH",
+            "member %s mode is %o, expected %o" % (member["name"], member["mode"], expect_mode),
+        )
+
+
+def _identity_from_member(raw):
+    document, estimate = _loads_bounded(raw, PG_IDENTITY_FILE, corrupt_code="PG_IDENTITY_UNREADABLE")
+    if not isinstance(document, dict):
+        raise BackupError("PG_IDENTITY_UNREADABLE", "pg-physical-identity.json is not an object")
+    validate_pg_identity(document)
+    databases = document.get("databases")
+    if not isinstance(databases, dict):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "databases must be an object")
+    for database, entry in databases.items():
+        if not isinstance(entry, dict) or entry.get("datname") != database:
+            found = entry.get("datname") if isinstance(entry, dict) else None
+            raise BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "database key %r does not match datname %r" % (database, found),
+            )
+    return document, estimate
+
+
+def verify_archive(archive_path, *, chunk=STREAM_VERIFY_CHUNK):
+    """Verify every `.tar.gz` member header and its streaming SHA-256.
+
+    Extension headers are bounded before their bodies are read. Payload bytes
+    stream in caller-sized blocks that must stay within the 1 MiB chunk. The
+    accounted working set stays strictly below 32 MiB over the bytes this
+    verifier itself retains.
+    """
+    chunk = _require_chunk(chunk)
+    if archive_path is None:
+        raise BackupError("BACKUP_ARCHIVE_MISSING", "no archive path was supplied")
+    path = Path(archive_path)
+    if path.is_symlink():
+        raise BackupError("UNSAFE_PATH", "archive path must not be a symlink")
+    if not path.is_file():
+        raise BackupError("BACKUP_ARCHIVE_MISSING", "no archive at %s" % archive_path)
+    if mode_of(path) != ARCHIVE_MODE:
+        raise BackupError("ARCHIVE_MODE_UNSAFE", "archive must be 0600, found %o" % mode_of(path))
+    anchor = _load_archive_anchor(path)
+    peak = 0
+    index = None
+    records = _MemberRecords()
+    declared_by_name = _DeclaredMembers()
+    declared_by_name.freeze()
+    identity = None
+    vault_marker = None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        reader = _HashingReader(os.fdopen(fd, "rb", closefd=False))
+        plain = _GzipPlainReader(reader)
+        try:
+            position = 0
+            for member in _iter_tar_members(plain, chunk):
+                name = member["name"]
+                if position == 0:
+                    if name != "manifest.json":
+                        raise BackupError("ARCHIVE_INDEX_MISSING", "the archive index is not the first member")
+                    _check_writer_header(member, expect_mode=ARCHIVE_MODE)
+                    if member["size"] > ARCHIVE_INDEX_LIMIT:
+                        raise BackupError("ARCHIVE_INDEX_TOO_LARGE", "archive index exceeds the shared limit")
+                elif name == "manifest.json":
+                    raise BackupError("ARCHIVE_INDEX_DUPLICATE", "the archive carries more than one manifest.json")
+                else:
+                    if index is None:
+                        raise BackupError("ARCHIVE_INDEX_MISSING", "payload appeared before the archive index")
+                    _check_writer_header(member)
+                digest = hashlib.sha256()
+                size = 0
+                buffered = None
+                index_parser = None
+                index_guard = None
+                if name == "manifest.json":
+                    index_parser = _StreamingIndexParser()
+                    index_guard = _Utf8Guard()
+                elif name == PG_IDENTITY_FILE:
+                    if member["size"] > IDENTITY_MEMBER_LIMIT:
+                        raise BackupError("PG_IDENTITY_UNREADABLE", "pg-physical-identity.json exceeds the bound")
+                    buffered = bytearray()
+                elif name == VAULT_MARKER_MEMBER:
+                    if member["size"] > VAULT_MARKER_LIMIT:
+                        raise BackupError("ARCHIVE_MEMBER_MISMATCH", "vault marker exceeds the bound")
+                    buffered = bytearray()
+                remaining = member["size"]
+                while remaining > 0:
+                    want = min(chunk, remaining)
+                    block = member["reader"].read_exact(want)
+                    held = len(block)
+                    if buffered is not None:
+                        held += len(buffered)
+                    peak = max(peak, held)
+                    if peak >= STREAM_MEMORY_LIMIT:
+                        raise BackupError("ARCHIVE_MEMORY_LIMIT", "verifier working set is not strictly below 32 MiB")
+                    digest.update(block)
+                    size += len(block)
+                    remaining -= len(block)
+                    if index_parser is not None:
+                        index_guard.feed(block)
+                        index_guard.refuse_if_over_budget("manifest.json")
+                        index_parser.feed(block)
+                    elif buffered is not None:
+                        buffered.extend(block)
+                if size != member["size"]:
+                    raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s size does not match its header" % name)
+                member_digest = digest.digest()
+                member_sha = member_digest.hex()
+                if name == "manifest.json":
+                    if member_sha != anchor["index_sha256"]:
+                        raise BackupError("ARCHIVE_INDEX_TAMPERED", "manifest.json does not match the sidecar index digest")
+                    index_cost = index_guard.finish("manifest.json")
+                    index, declared_by_name = index_parser.finish()
+                    del index_parser
+                    del index_guard
+                    peak = max(peak, index_cost)
+                    if peak >= STREAM_MEMORY_LIMIT:
+                        raise BackupError("ARCHIVE_MEMORY_LIMIT", "verifier working set is not strictly below 32 MiB")
+                    position += 1
+                    continue
+                slot = declared_by_name.lookup(name)
+                if slot is None:
+                    raise BackupError("ARCHIVE_MEMBER_MISMATCH", "member %s is not listed in the index" % name)
+                declared_by_name.check(slot, size, member["mode"], member_digest)
+                records.append_slot(slot)
+                if name == PG_IDENTITY_FILE:
+                    identity_raw = bytes(buffered)
+                    buffered.clear()
+                    identity, identity_cost = _identity_from_member(identity_raw)
+                    del identity_raw
+                    peak = max(peak, identity_cost)
+                elif name == VAULT_MARKER_MEMBER:
+                    marker_raw = bytes(buffered)
+                    buffered.clear()
+                    try:
+                        vault_marker = marker_raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise BackupError("VAULT_MARKER_UNREADABLE", "vault marker is not utf-8: %s" % exc)
+                    del marker_raw
+                position += 1
+            plain.finish()
+            padding = plain.take_remaining_plain()
+            if padding.strip(b"\0"):
+                raise BackupError("ARCHIVE_CORRUPT", "tar padding after the end-of-archive marker is not zero")
+            while True:
+                rest = reader.read(STREAM_VERIFY_CHUNK)
+                if not rest:
+                    break
+        except BackupError:
+            raise
+        except (EOFError, OSError, UnicodeDecodeError, json.JSONDecodeError, zlib.error, RecursionError, OverflowError, ValueError) as exc:
+            raise BackupError("ARCHIVE_CORRUPT", "cannot read backup archive: %s" % exc)
+        finished = os.fstat(fd)
+        if (finished.st_ino, finished.st_dev, finished.st_size, finished.st_mtime_ns) != (
+            opened.st_ino, opened.st_dev, opened.st_size, opened.st_mtime_ns
+        ):
+            raise BackupError("ARCHIVE_REPLACED", "archive changed while it was being verified")
+        try:
+            current = os.lstat(path)
+        except OSError:
+            raise BackupError("ARCHIVE_REPLACED", "archive path disappeared during verification")
+        if current.st_ino != opened.st_ino or current.st_dev != opened.st_dev:
+            raise BackupError("ARCHIVE_REPLACED", "archive path no longer names the verified file")
+        archive_sha = reader.digest.hexdigest()
+    finally:
+        os.close(fd)
+    if index is None:
+        raise BackupError("ARCHIVE_INDEX_MISSING", "the archive carries no manifest.json index")
+    missing = declared_by_name.missing_name()
+    if missing is not None:
+        raise BackupError("ARCHIVE_MEMBER_MISMATCH", "index member %s is absent from the archive" % missing)
+    if archive_sha != anchor["archive_sha256"]:
+        raise BackupError("ARCHIVE_ANCHOR_MISMATCH", "archive digest does not match the sidecar anchor")
+    peak = max(peak, chunk)
+    if peak >= STREAM_MEMORY_LIMIT:
+        raise BackupError("ARCHIVE_MEMORY_LIMIT", "verifier working set is not strictly below 32 MiB")
+    return {
+        "ok": True,
+        "path": str(path),
+        "sha256": archive_sha,
+        "index_sha256": anchor["index_sha256"],
+        "member_count": len(records),
+        "members": _MemberRecords(declared_by_name, records._order),
+        "index": index,
+        "bundle_kind": index.get("bundle_kind"),
+        "peak_buffer": peak,
+        "memory_limited": peak < STREAM_MEMORY_LIMIT,
+        "identity": identity,
+        "vault_marker": vault_marker,
+    }
+
+
+def archive_integrity_classification(identity_document):
+    """Offline tar verification cannot prove a physically bound archive restores.
+
+    A missing identity document leaves the binding unknown. A present document
+    with `has_mst2_physical_identity_binding` true is `ARCHIVE_INTEGRITY_ONLY`.
+    """
+    if identity_document is None:
+        return {
+            "classification": ARCHIVE_INTEGRITY_UNKNOWN,
+            "rollback_proven": False,
+            "detail": "identity document absent: physical binding is unknown",
+        }
+    if not isinstance(identity_document, dict):
+        raise BackupError("PG_IDENTITY_UNREADABLE", "identity document is not an object")
+    bound = identity_document.get("has_mst2_physical_identity_binding") is True
+    databases = identity_document.get("databases", {})
+    if not isinstance(databases, dict):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "databases must be an object")
+    if not bound:
+        bound = any(
+            isinstance(entry, dict) and entry.get("has_mst2_physical_identity_binding") is True
+            for entry in databases.values()
+        )
+    if bound:
+        return {
+            "classification": ARCHIVE_INTEGRITY_ONLY,
+            "rollback_proven": False,
+            "detail": "physical identity binding present: only archive integrity was verified",
+        }
+    return {
+        "classification": "ARCHIVE_INTEGRITY",
+        "rollback_proven": False,
+        "detail": "no physical identity binding: the archive itself verified",
+    }
+
+
+def verify_command(options, out=None, err=None):
+    """Offline `backup verify`: stream every member, classify, print the verdict."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        archive = options.get("archive")
+        if not archive:
+            raise BackupError("BACKUP_ARCHIVE_MISSING", "backup verify requires an archive path")
+        record = verify_archive(archive)
+        assert_bundle_kind(record)
+    except BackupError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    verdict = archive_integrity_classification(record.get("identity"))
+    payload = {
+        "archive": str(archive),
+        "sha256": record["sha256"],
+        "members": record["member_count"],
+        "peak_buffer": record["peak_buffer"],
+        "memory_limited": record["memory_limited"],
+        "bundle_kind": record["bundle_kind"],
+    }
+    payload.update(verdict)
+    print(json.dumps(payload, sort_keys=True), file=out)
+    return 0
+
+
+_DOCKER_ABSENCE_MARKERS = (
+    "no such container",
+    "no such volume",
+    "no such object",
+)
+
+
+def _docker_text_is_absence(out, err):
+    """True only for a definitive not-found. Transport failures are not absence."""
+    text = ("%s\n%s" % (out or "", err or "")).lower()
+    if "daemon" in text and (
+        "unavailable" in text
+        or "connection refused" in text
+        or "cannot connect" in text
+        or "is the docker daemon running" in text
+    ):
+        return False
+    return any(marker in text for marker in _DOCKER_ABSENCE_MARKERS)
+
+
+def _parse_inspect(out):
+    try:
+        payload = json.loads(out)
+    except (TypeError, json.JSONDecodeError, RecursionError) as exc:
+        raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "docker inspect returned malformed output: %s" % exc)
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    if not isinstance(payload, dict):
+        raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "docker inspect did not return an object")
+    return payload
+
+
+def _inspect_labels(record):
+    labels = record.get("Labels")
+    if isinstance(labels, dict):
+        return labels
+    config = record.get("Config")
+    if isinstance(config, dict) and isinstance(config.get("Labels"), dict):
+        return config["Labels"]
+    return {}
+
+
+def _docker_probe(docker, kind, ref):
+    argv = ["inspect", ref] if kind == "container" else ["volume", "inspect", ref]
+    rc, out, err = docker.run(argv)
+    if rc == 0:
+        return _parse_inspect(out)
+    if _docker_text_is_absence(out, err):
+        return None
+    raise BackupError(
+        "TRIAL_DOCKER_UNAVAILABLE",
+        "docker %s inspect failed for %s: %s" % (kind, ref, (err or out or "").strip()),
+    )
+
+
+def _require_trial_absent(docker, kind, name):
+    if _docker_probe(docker, kind, name) is not None:
+        raise BackupError("TRIAL_NAME_COLLISION", "trial %s already exists: %s" % (kind, name))
+
+
+def _owned_by_run(record, run_id):
+    return _inspect_labels(record).get(TRIAL_RUN_LABEL) == run_id
+
+
+def _live_surface_digest(docker, services):
+    """Digest of live containers plus the live data volume inspect record.
+
+    Trial restore must not call the backup consistency digest: a daemon
+    failure there is BACKUP_CONSISTENCY_VIOLATED, while this core reports
+    TRIAL_DOCKER_UNAVAILABLE.
+    """
+    records = {}
+    for name in list(services or ()):
+        rc, out, err = docker.run(["inspect", name])
+        if rc != 0:
+            raise BackupError(
+                "TRIAL_DOCKER_UNAVAILABLE",
+                "cannot inspect live container %s: %s" % (name, (err or out or "").strip()),
+            )
+        records[name] = out
+    rc, out, err = docker.run(["volume", "inspect", LIVE_DATA_VOLUME])
+    if rc != 0 and not _docker_text_is_absence(out, err):
+        raise BackupError(
+            "TRIAL_DOCKER_UNAVAILABLE",
+            "cannot inspect live volume %s: %s" % (LIVE_DATA_VOLUME, (err or out or "").strip()),
+        )
+    payload = {
+        "containers": records,
+        "volumes": {LIVE_DATA_VOLUME: out if rc == 0 else ""},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _require_trial_data_mount(record, volume):
+    """The trial container may have only the fresh volume at /var/lib/mega2."""
+    mounts = record.get("Mounts")
+    if not isinstance(mounts, list) or len(mounts) != 1 or not isinstance(mounts[0], dict):
+        raise BackupError("TRIAL_MOUNT_MISMATCH", "trial container must have exactly one data mount")
+    item = mounts[0]
+    destination = item.get("Destination") or item.get("Target")
+    name = item.get("Name")
+    if destination != "/var/lib/mega2" or item.get("Type") != "volume" or name != volume:
+        raise BackupError("TRIAL_MOUNT_MISMATCH", "trial container is not mounted on the fresh trial volume")
+    if item.get("RW") is False:
+        raise BackupError("TRIAL_MOUNT_MISMATCH", "trial data mount must be writable")
+    if name == LIVE_DATA_VOLUME or item.get("Source") == LIVE_DATA_VOLUME:
+        raise BackupError("TRIAL_LIVE_VOLUME", "trial restore must not mount the live data volume")
+
+
+def _resolve_live_services(docker, live_services):
+    """Use the caller list, or resolve the live container names from the driver."""
+    if live_services is not None:
+        return tuple(live_services)
+    rc, out, err = docker.run(["ps", "-a", "--format", "{{.Names}}"])
+    if rc != 0:
+        raise BackupError(
+            "TRIAL_DOCKER_UNAVAILABLE",
+            "cannot list live containers: %s" % ((err or out or "").strip()),
+        )
+    names = []
+    for line in (out or "").splitlines():
+        name = line.strip().lstrip("/")
+        if name:
+            names.append(name)
+    return tuple(names)
+
+
+class _SignalFence:
+    """Defer SIGINT, SIGTERM and SIGHUP until owned trial resources are cleaned."""
+
+    def __init__(self):
+        self.pending = []
+        self._previous = {}
+
+    def __enter__(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                self._previous[signum] = signal.signal(signum, self._capture)
+            except (ValueError, OSError):
+                continue
+        return self
+
+    def _capture(self, signum, _frame):
+        if signum not in self.pending:
+            self.pending.append(signum)
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        for signum, previous in self._previous.items():
+            try:
+                signal.signal(signum, previous)
+            except (ValueError, OSError):
+                continue
+        return False
+
+
+class _TrialSignal(Exception):
+    def __init__(self, signum):
+        super().__init__("trial interrupted by signal %s" % signum)
+        self.signum = signum
+
+
+def _raise_if_signaled(fence):
+    if not fence.pending:
+        return
+    signum = fence.pending[0]
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt("operator cancelled")
+    raise _TrialSignal(signum)
+
+
+def _docker_call(docker, argv, interrupted):
+    """Run one docker command, retrying a single KeyboardInterrupt once."""
+    for _attempt in (1, 2):
+        try:
+            return docker.run(argv)
+        except KeyboardInterrupt:
+            if signal.SIGINT not in interrupted:
+                interrupted.append(signal.SIGINT)
+            if _attempt == 2:
+                return None
+    return None
+
+
+def _confirm_absent(docker, kind, ref, interrupted):
+    argv = ["inspect", ref] if kind == "container" else ["volume", "inspect", ref]
+    probed = _docker_call(docker, argv, interrupted)
+    if probed is None:
+        return False
+    rc, out, err = probed
+    if rc != 0 and _docker_text_is_absence(out, err):
+        return True
+    return False
+
+
+def _cleanup_owned(docker, kind, name, ident, run_id, removed, residue, interrupted):
+    for _attempt in (1, 2):
+        try:
+            probe_ref = ident if kind == "container" and ident else name
+            record = _docker_probe(docker, kind, probe_ref)
+            if record is None and kind == "container" and ident:
+                record = _docker_probe(docker, kind, name)
+        except KeyboardInterrupt:
+            if signal.SIGINT not in interrupted:
+                interrupted.append(signal.SIGINT)
+            continue
+        except BackupError as exc:
+            residue.append("%s:%s:%s" % (kind, name, exc.code))
+            return
+        if record is None:
+            return
+        if not _owned_by_run(record, run_id):
+            residue.append("%s:%s:not-owned" % (kind, name))
+            return
+        if kind == "container":
+            ident = record.get("Id") or record.get("ID") or ""
+            if not ident:
+                residue.append("container:%s:no-id" % name)
+                return
+            argv = ["rm", "-f", "-v", ident]
+            probe_ref = ident
+        else:
+            argv = ["volume", "rm", "-f", name]
+            probe_ref = name
+        removed_call = _docker_call(docker, argv, interrupted)
+        if removed_call is None:
+            continue
+        if _confirm_absent(docker, kind, probe_ref, interrupted):
+            removed.append(name)
+            return
+    residue.append("%s:%s" % (kind, name))
+
+
+def _cleanup_work(work_child, residue, interrupted):
+    if work_child is None:
+        return
+    path = Path(work_child)
+    for _attempt in (1, 2):
+        try:
+            if path.is_symlink():
+                residue.append("work:%s:symlink" % path)
+                return
+            if path.exists():
+                shutil.rmtree(path)
+            if path.exists():
+                residue.append("work:%s" % path)
+            return
+        except KeyboardInterrupt:
+            if signal.SIGINT not in interrupted:
+                interrupted.append(signal.SIGINT)
+            continue
+        except OSError as exc:
+            residue.append("work:%s:%s" % (path, exc))
+            return
+    if path.exists():
+        residue.append("work:%s" % path)
+
+
+def _trial_cleanup(docker, owned, work_child, run_id):
+    """Remove only resources this run labeled, then require confirmed absence."""
+    removed = []
+    residue = []
+    interrupted = []
+    for kind, name, ident in reversed(owned):
+        _cleanup_owned(docker, kind, name, ident, run_id, removed, residue, interrupted)
+    _cleanup_work(work_child, residue, interrupted)
+    return removed, residue, interrupted
+
+
+def _propagate_trial_interrupt(failure, interrupted):
+    if isinstance(failure, KeyboardInterrupt) or signal.SIGINT in interrupted:
+        if failure is not None and not isinstance(failure, KeyboardInterrupt):
+            raise KeyboardInterrupt("trial cleanup was interrupted") from failure
+        raise KeyboardInterrupt("operator cancelled")
+    if isinstance(failure, _TrialSignal):
+        raise SystemExit(128 + int(failure.signum))
+    for signum in interrupted:
+        raise SystemExit(128 + int(signum))
+    if failure is not None:
+        raise failure
+
+
+def trial_restore(docker, *, work_root, archive=None, vault_probe=None, interrupt=None, token=None, live_services=None):
+    """Unbound trial restore core.
+
+    The archive Vault marker is placed into a fresh isolated volume and read
+    back from the verified container id. Cleanup covers the whole trial,
+    including a create that fails after the resource exists.
+    """
+    if archive is None:
+        raise BackupError("TRIAL_ARCHIVE_REQUIRED", "trial restore requires a verified unbound archive")
+    record = verify_archive(archive)
+    assert_bundle_kind(record)
+    if record.get("identity") is None:
+        raise BackupError("TRIAL_IDENTITY_UNKNOWN", "trial restore requires a known unbound identity document")
+    verdict = archive_integrity_classification(record.get("identity"))
+    if verdict["classification"] == ARCHIVE_INTEGRITY_ONLY:
+        raise BackupError("TRIAL_BOUND_ARCHIVE", "DL-46 trial restore accepts only an unbound archive")
+    if verdict["classification"] != "ARCHIVE_INTEGRITY":
+        raise BackupError("TRIAL_IDENTITY_UNKNOWN", "trial restore requires a known unbound identity document")
+    marker = record.get("vault_marker")
+    if not isinstance(marker, str) or marker == "":
+        raise BackupError("VAULT_VALUE_ABSENT", "the unbound archive carries no known Vault value")
+    expected = marker
+    root = Path(work_root)
+    if root.is_symlink():
+        raise BackupError("UNSAFE_PATH", "trial work root must not be a symlink")
+    if root.exists():
+        if not root.is_dir():
+            raise BackupError("UNSAFE_PATH", "trial work root is not a directory")
+        preserved_mode = mode_of(root)
+    else:
+        root.mkdir(parents=True, exist_ok=False)
+        os.chmod(root, PRIVATE_DIR_MODE)
+        preserved_mode = mode_of(root)
+    token = token or secrets.token_hex(8)
+    run_id = token
+    volume = "dltest-trial-%s-data" % token
+    container = "dltest-trial-%s-core" % token
+    if volume == LIVE_DATA_VOLUME:
+        raise BackupError("TRIAL_LIVE_VOLUME", "trial restore must not mount the live data volume")
+    child = root / ("dltest-trial-%s" % token)
+    if child.exists() or child.is_symlink():
+        raise BackupError("TRIAL_NAME_COLLISION", "trial work directory already exists: %s" % child)
+    live_services = _resolve_live_services(docker, live_services)
+    before = _live_surface_digest(docker, live_services)
+    _require_trial_absent(docker, "volume", volume)
+    _require_trial_absent(docker, "container", container)
+    os.mkdir(child, PRIVATE_DIR_MODE)
+    owned = []
+    result = {
+        "work_root": str(child),
+        "volume": volume,
+        "container": container,
+        "vault_readable": False,
+        "vault_value": None,
+        "rollback_proven": False,
+        "live_digest_before": before,
+        "live_digest_after": None,
+        "live_untouched": False,
+        "removed": [],
+        "archive_sha256": record["sha256"],
+        "run_id": run_id,
+    }
+    failure = None
+    label = "%s=%s" % (TRIAL_RUN_LABEL, run_id)
+    with _SignalFence() as fence:
+        try:
+            owned.append(("volume", volume, volume))
+            rc, out, err = docker.run(["volume", "create", "--label", label, volume])
+            _raise_if_signaled(fence)
+            if rc != 0:
+                raise BackupError("TRIAL_VOLUME_FAILED", "cannot create the trial volume: %s" % (err or "").strip())
+            volume_record = _docker_probe(docker, "volume", volume)
+            _raise_if_signaled(fence)
+            if volume_record is None or not _owned_by_run(volume_record, run_id):
+                raise BackupError("TRIAL_NAME_COLLISION", "refusing to adopt volume %s" % volume)
+            argv = [
+                "run", "-d", "--name", container, "--label", label, "--network", "none",
+                "-v", "%s:/var/lib/mega2" % volume,
+                "--entrypoint", "mega2", "mega2-trial-image",
+                "service", "vault-serve",
+            ]
+            if LIVE_DATA_VOLUME in argv or any(LIVE_DATA_VOLUME in str(part) for part in argv):
+                raise BackupError("TRIAL_LIVE_VOLUME", "trial restore must not mount the live data volume")
+            owned.append(("container", container, None))
+            rc, out, err = docker.run(argv)
+            _raise_if_signaled(fence)
+            container_record = _docker_probe(docker, "container", container)
+            _raise_if_signaled(fence)
+            if container_record is not None and _owned_by_run(container_record, run_id):
+                container_id = container_record.get("Id") or container_record.get("ID")
+                if container_id:
+                    owned[-1] = ("container", container, container_id)
+            if rc != 0:
+                raise BackupError("TRIAL_START_FAILED", "cannot start the trial stack: %s" % (err or "").strip())
+            if container_record is None or not _owned_by_run(container_record, run_id):
+                raise BackupError("TRIAL_NAME_COLLISION", "refusing to adopt container %s" % container)
+            container_id = container_record.get("Id") or container_record.get("ID")
+            if not container_id:
+                raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "trial container %s has no id" % container)
+            _require_trial_data_mount(container_record, volume)
+            rc, out, err = docker.run(["exec", container_id, "vault", "restore", expected])
+            _raise_if_signaled(fence)
+            if rc != 0:
+                raise BackupError("VAULT_RESTORE_FAILED", "cannot restore the known Vault value: %s" % (err or "").strip())
+            if vault_probe is not None:
+                probe_rc, probe_out = vault_probe(container_id)
+                readable = probe_rc == 0 and probe_out == expected and probe_out != "sealed"
+            else:
+                probe_rc, probe_out, probe_err = docker.run(["exec", container_id, "vault", "read"])
+DLb11619902a823446
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL237eeac180cc412f'
+                readable = probe_rc == 0 and probe_out == expected and "sealed" not in str(probe_out)
+            _raise_if_signaled(fence)
+            if not readable:
+                raise BackupError("VAULT_UNREADABLE", "restored Vault value is absent, sealed or unreadable")
+            result["vault_readable"] = True
+            result["vault_value"] = expected
+            if interrupt is not None:
+                interrupt()
+        except BaseException as exc:
+            failure = exc
+        for signum in fence.pending:
+            if failure is None:
+                if signum == signal.SIGINT:
+                    failure = KeyboardInterrupt("operator cancelled")
+                else:
+                    failure = _TrialSignal(signum)
+        removed, residue, interrupted = _trial_cleanup(docker, owned, child, run_id)
+        for signum in fence.pending:
+            if signum not in interrupted:
+                interrupted.append(signum)
+    result["removed"] = removed
+    try:
+        after = _live_surface_digest(docker, live_services)
+    except BackupError as exc:
+        after = None
+        residue.append("live-digest:%s" % exc.code)
+    result["live_digest_after"] = after
+    result["live_untouched"] = after is not None and before == after
+    if after is not None and before != after and failure is None and not residue:
+        failure = BackupError("TRIAL_LIVE_CHANGED", "live data changed during the trial restore")
+    if mode_of(root) != preserved_mode:
+        residue.append("work-root-mode")
+    if residue:
+        cleanup_error = BackupError(
+            "TRIAL_CLEANUP_FAILED",
+            "trial cleanup left residue: %s" % ",".join(residue),
+        )
+        if failure is None:
+            raise cleanup_error
+        raise cleanup_error from failure
+    _propagate_trial_interrupt(failure, interrupted)
+    return result
+
 if __name__ == "__main__":
     sys.exit(main())
-DL01d430a8249d1f25
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "a9e0853e49a83143e2330d4368a7c74c8e4a43e5c3b60ffccc249798f94e5e92"
+DL237eeac180cc412f
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "8d5ee6a9120158472be83ce52a68f7eb69b930aac86f35eb67e743c9d5ea1e97"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -54326,7 +56495,46 @@ def cases(plan):
             name + "-disabled",
         ))
     entries.extend(external_cases(plan))
+    entries.extend(backup_cases(plan))
     return entries
+
+
+def _backup_module():
+    if __package__:
+        from . import backup_restore
+        return backup_restore
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import backup_restore
+    return backup_restore
+
+
+def _case_backup_archive(plan, transport):
+    """Offline archive verification is read-only: it never dials the instance."""
+    archive = (plan.get("backup") or {}).get("archive")
+    if not archive:
+        raise ProbeError(
+            "BACKUP_ARCHIVE_UNCONFIGURED",
+            "no archive configured for the read-only backup case",
+        )
+    module = _backup_module()
+    record = module.verify_archive(archive)
+    module.assert_bundle_kind(record)
+    return record
+
+
+BACKUP_SPECS = (
+    ("backup.archive", "backup.archive", "backup",
+     "offline archive verification stays read-only", _case_backup_archive),
+)
+
+
+def backup_cases(plan):
+    """Offline archive verification, only when an archive path is configured."""
+    reason = "" if (plan.get("backup") or {}).get("archive") else "no-archive-configured"
+    return [
+        ReadOnlyCase(case, group, module, title, run, reason)
+        for case, group, module, title, run in BACKUP_SPECS
+    ]
 
 
 def _tls_module():
@@ -54461,6 +56669,8 @@ def _compose_default_conf(root):
 
 def _discover_gateway_config(values):
     """Resolve the active gateway default.conf from the live Compose mount."""
+DL2e9cc91132bc9f3c
+  cat >> "$root/deploy_local/py/test_readonly.py" <<'DL0c5de621f86d2ba2'
     root = _authority_root(values)
     if root is None or not root.is_dir():
         return None
@@ -54492,8 +56702,6 @@ def resolve_gateway(plan):
     ca_file = plan.get("ca_file") or targets.get("ca_file")
     sni = targets.get("gateway_sni")
     host_header = targets.get("gateway_host_header")
-DL2e9cc91132bc9f3c
-  cat >> "$root/deploy_local/py/test_readonly.py" <<'DL0c5de621f86d2ba2'
     web_port = targets.get("gateway_web") or targets.get("gateway_https")
     object_port = targets.get("gateway_object")
     values = {}
@@ -54929,7 +57137,7 @@ def snapshot_from_effective(values, environ=None):
 
     return source
 DL0c5de621f86d2ba2
-  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "06c46ae92ad0959bff9e54971951182ff9cb2d653b39115405dec5810a2e9fe8"
+  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "ffbacc66c28fa3384256a3f9c46588074254790cf2c816f95b51d584e8e079fb"
   rm -f "$root/deploy_local/py/test_reversible.py"
   if [[ -e "$root/deploy_local/py/test_reversible.py" || -L "$root/deploy_local/py/test_reversible.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_reversible.py" <<'DLf0e07cf012c2ab5b'
@@ -70511,9 +72719,133 @@ dl_sh40_handoff() {
   exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh40-entry "$dl_self" "$@"
 }
 
+# DL-46 offline streaming verifier. This entry must stay below the 32 MiB
+# RSS bound, so it never unpacks the Python runtime and never imports
+# backup_restore or app. sh_40_ops.sh is concatenated after this file and is
+# not defined yet when a direct ./deploy-local.sh invocation dispatches.
+dl_stream_verify() {
+  local dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -z "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
+    printf '%s\n' '{"error":{"code":"BACKUP_ARCHIVE_MISSING","message":"stream-verify needs the deploy-local script path"}}' >&2
+    return 2
+  fi
+  python3 -I -B - "$dl_self" "${1:-}" <<'PY'
+import hashlib, json, os, re, resource, sys
+from pathlib import Path
+
+script = Path(sys.argv[1])
+archive = sys.argv[2] if len(sys.argv) > 2 else ""
+
+def extract_backup_restore(path):
+    """Stream the bundled backup_restore.py out of deploy-local.sh."""
+    cat_re = re.compile(r'^  cat (>|>>) "\$root/deploy_local/py/backup_restore\.py" <<\'([A-Za-z0-9]+)\'\Z')
+    chunks = []
+    mode = None
+    delim = None
+    buf = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if delim is not None:
+                if line == delim + "\n" or line.rstrip("\n") == delim:
+                    chunk = "".join(buf)
+                    if mode == ">":
+                        chunks = [chunk]
+                    else:
+                        chunks.append(chunk)
+                    mode = None
+                    delim = None
+                    buf = []
+                    continue
+                buf.append(line)
+                continue
+            match = cat_re.match(line.rstrip("\n"))
+            if match:
+                mode, delim = match.group(1), match.group(2)
+                buf = []
+    if not chunks:
+        raise SystemExit(2)
+    return "".join(chunks)
+
+source = extract_backup_restore(script)
+label = str(script)
+
+def cut(text, begin, finish):
+    left = text.rindex(begin)
+    right = text.index(finish, left)
+    return text[left:right]
+
+prelude = """
+import bisect, gc, hashlib, io, json, math, os, stat, sys, zlib
+from pathlib import Path
+PG_IDENTITY_FILE = "pg-physical-identity.json"
+ARCHIVE_MODE = 0o600
+STREAM_CHUNK = 1024 * 1024
+STREAM_VERIFY_CHUNK = 64 * 1024
+STREAM_MEMORY_LIMIT = 32 * 1024 * 1024
+BUNDLE_KIND_BACKUP = "backup"
+ARCHIVE_INTEGRITY_ONLY = "ARCHIVE_INTEGRITY_ONLY"
+PG_IDENTITY_SCHEMA = "mega2.pg-physical-identity.v1"
+ARCHIVE_SCHEMA = "mega2.backup-archive.v1"
+ARCHIVE_ANCHOR_SCHEMA = "mega2.backup-archive-anchor.v1"
+ARCHIVE_INDEX_LIMIT = 8 * 1024 * 1024
+ARCHIVE_ANCHOR_LIMIT = 64 * 1024
+IDENTITY_MEMBER_LIMIT = 1024 * 1024
+VAULT_MARKER_MEMBER = "vault/trial-marker"
+VAULT_MARKER_LIMIT = 4096
+JSON_OBJECT_COST = 48
+JSON_NESTING_LIMIT = 64
+TAR_EXTENSION_LIMIT = 64 * 1024
+ARCHIVE_INTEGRITY_UNKNOWN = "ARCHIVE_INTEGRITY_UNKNOWN"
+"""
+pieces = [
+    prelude,
+    cut(source, "class BackupError", "\ndef utc_now"),
+    cut(source, "def mode_of", "\ndef ensure_private_dir"),
+    cut(source, "def archive_anchor_path", "\ndef write_archive"),
+    cut(source, "def bundle_kind_of", "\ndef delete_partial_archive"),
+    cut(source, "PG_IDENTITY_DATABASE_FIELDS = (", "\ndef collect_pg_physical_identity"),
+    cut(source, "# DL46_VERIFY_BEGIN\n", "# DL46_STREAM_CORE_END\n"),
+]
+namespace = {"__name__": "dl46_stream_verify"}
+exec(compile("\n".join(pieces), label, "exec"), namespace)
+del source, pieces
+import gc
+gc.collect()
+code = "OK"
+record = None
+try:
+    record = namespace["verify_archive"](archive)
+    namespace["assert_bundle_kind"](record)
+except namespace["BackupError"] as exc:
+    code = exc.code
+raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+rss = int(raw) if sys.platform == "darwin" else int(raw) * 1024
+print(json.dumps({
+    "code": code,
+    "rss": rss,
+    "platform": sys.platform,
+    "ok": bool(record and record.get("ok")),
+    "peak": None if record is None else record.get("peak_buffer"),
+    "sha256": None if record is None else record.get("sha256"),
+    "member_count": None if record is None else record.get("member_count"),
+    "members": None if record is None else record.get("member_count"),
+}, sort_keys=True))
+raise SystemExit(0)
+PY
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
   unset DL_SH40_DISPATCH || true
+  if [[ "${1:-}" == "--stream-verify" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+      exit 2
+    fi
+    dl_cli_rc=0
+    dl_stream_verify "${2:-}" || dl_cli_rc=$?
+    exit "$dl_cli_rc"
+  fi
   if dl_sh30_subcommand "$@" && dl_sh30_handoff "$@"; then
     exit 0
   fi

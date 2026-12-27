@@ -2290,3 +2290,73 @@ inspect 失败会拒行。dry-run 不 inspect 容器。Docker 超时或其他非
 成功备份之后，以及完整复原的失败之后，围栏、回滚组合文件、回滚标签、锁状态文件、暂存目录和导出目录
 都不残留。服务重启与 PostgreSQL 前像归还仍是分开的步骤：服务启动失败不会跳过 `GRANT`/`REVOKE`
 归还，归还失败也不会跳过对记录为 `was_running == True` 的服务的重启。
+
+#### `backup verify` 流式定内存校验与空卷试还原核心（DL-46）
+
+`backup verify` 只打开一次 `.tar.gz`。解析任何成员之前，必须存在模式为 `0600` 的旁路文件
+`<archive>.sha256`，并以 `O_NOFOLLOW` 打开。旁路文件大小取自该描述符，读出正文之前即检查。
+缺失旁路文件以 `ARCHIVE_ANCHOR_MISSING` 拒收。大于 64 KiB 的旁路文件以
+`ARCHIVE_ANCHOR_TOO_LARGE` 拒收，且不会把正文读入内存。JSON 嵌套超过 64 层，包括数千个括号
+组成的旁路文件，以结构化错误拒收，而不是抛出 `RecursionError`。Python 入口的每一次拒收都以
+退出码 2 结束。`bundle_kind` 不是 `backup` 时，在给出结论之前以 `BUNDLE_KIND_MISMATCH` 拒收。
+
+校验器不把 gzip 流交给 `tarfile`。它按 64 KiB 窗口解压，并自行读取每个 512 字节头。
+读完两个 tar 结束块之后，必须等到 gzip 解码器到达 EOF，并且只接受全零填充。即使旁路文件里的
+归档摘要已按截断后的字节刷新，缺少 gzip 尾标仍以 `ARCHIVE_CORRUPT` 拒收。大于 64 KiB
+的 PAX 或 GNU 扩展头，包括 40 MiB 的注释，在分配该正文之前即以
+`ARCHIVE_EXTENSION_TOO_LARGE` 拒收。PAX 的 `size` 与 `mtime` 必须是有限的精确整数：`0.5`
+会被拒收，`inf` 或 `1e999` 以结构化错误拒收，而不是抛出 `OverflowError`。第一个逻辑成员必须是
+唯一的 `manifest.json` 索引，模式 `0600`，mtime 为 `0`。旁路文件记录索引摘要与归档摘要。
+`manifest.json` 被改动一个字节即以 `ARCHIVE_INDEX_TAMPERED` 拒收。每个载荷成员在流式读完时
+立即对照索引核验。索引中的 `size` 与 `mode` 必须是整数；`1.5` 是 `ARCHIVE_MEMBER_MISMATCH`，
+不会被截断后当作匹配。载荷被篡改即以 `ARCHIVE_TAMPERED` 拒收。gzip 流之后的尾随字节会改变
+归档摘要，并以 `ARCHIVE_ANCHOR_MISMATCH` 拒收。读取期间替换文件 inode 则以 `ARCHIVE_REPLACED`
+拒收。`chunk` 必须是 1 到 1 MiB 的整数。默认校验块大小是 64 KiB。
+
+写入器与校验器共用同一套索引验收。紧凑索引大于 8 MiB 时以 `ARCHIVE_INDEX_TOO_LARGE` 拒收。
+在信任索引之前，统计 UTF-8 字符数、CPython 字符串宽度，以及引号外的 JSON 结构。字符串里的
+逗号不按结构计费。拒收码是 `ARCHIVE_METADATA_EXPANSION`。`run_backup` 在停止屏障之前执行同一
+检查，因此不可校验的索引不会先造成停机。载荷分块流动，不会整段留下。清单从滚动窗口解析，
+不会整份缓存。
+
+本卡交付的离线入口是 `./deploy-local.sh --stream-verify <archive>`。该进程不导入
+`backup_restore` 或 `app`，也不编译完整备份模块。它打印一份 JSON，其中包含归一化后的绝对
+高水位常驻内存；在 Darwin 与 Linux 上，大载荷、接近上限的元数据，以及多成员索引与载荷同时
+存在时，该 RSS 都严格低于 32 MiB。公开的 `backup verify` 保持关闭；`--stream-verify` 是本卡
+的离线测量入口。
+归档与旁路文件使用独占名称暂存、fsync，并作为一对发布；同一目录上的发布者互相串行。发布
+过程根据磁盘上的 `.prev` 与 `.prev-anchor` 名称，在中断或突然退出后恢复，包括第一次改名之后
+的中断。恢复只处理本次拥有的 `.<archive>.<nonce>.partial`、`.anchor`、`.prev` 与
+`.prev-anchor` 名称。暂存旁路文件存在时，`publish_staged_archive` 先校验这一对，再发布两个
+名称，串行化目标发布，fsync 目标目录，并且只回滚本次发布自己创建的文件。没有旁路文件的
+暂存归档仍走 DL-131 的发布路径。
+
+正式导出写入 `vault/trial-marker`，值为已知的未绑定标记 `mega2-unbound-trial-marker`。
+`default_export_members` 包含该成员，因此产品写出的未绑定归档可以进入试还原。校验器按
+DL-105 的文档契约读取 `pg-physical-identity.json`。身份文件不可读即拒收。当
+`has_mst2_physical_identity_binding` 为真时，离线结论为 `ARCHIVE_INTEGRITY_ONLY`，且
+`rollback_proven: false`。已给出且未绑定的文档输出 `ARCHIVE_INTEGRITY`。缺失身份文档时输出
+`ARCHIVE_INTEGRITY_UNKNOWN`：绑定状态未知，而不是“没有绑定”。
+
+DL-46 的试还原核心把归档中的 Vault 标记放入全新隔离卷，再按已核实的容器 ID 读回。这次读回
+是针对注入驱动的试还原核心契约：标记写入全新卷，并由 `vault read` 返回。真实 Vault 仍属于
+DL-132。它用占位镜像 `mega2-trial-image` 启动一次性容器（`--network none`，入口点 `mega2`，
+参数 `service vault-serve`，这不是当前 mega2 的命令面）。容器必须只有一个可写卷挂载，名称是
+试验卷，目标是 `/var/lib/mega2`。任何其他挂载，包括试验卷挂在别处同时又出现现役 bind，都会在
+写入 Vault 之前以 `TRIAL_MOUNT_MISMATCH` 拒收。现役卷 `mega2_mega2-data` 不会被挂载。Vault 为 sealed、缺失、不匹配或返回非零即失败。真正的固定镜像启动、真实
+Vault 以及 `rollback_proven` 属于 DL-132。物理重绑定和开放 `backup verify` CLI 属于 DL-115。
+试还原要求已知且未绑定的身份文档。调用方目录的权限保持不变。已存在的名称会被拒绝。每次
+创建都在 Docker 调用之前登记；启动失败但容器已经建出时，仍按已核实的 ID 和本次运行标签
+清理。信号处理覆盖整个试还原的 SIGINT、SIGTERM 与 SIGHUP，而不只是清理阶段。调用方省略
+现役服务名单时，核心从驱动解析当前容器名并比较这些摘要。运行前后比较现役容器摘要与现役卷的
+inspect 记录。观察到现役数据变化即以 `TRIAL_LIVE_CHANGED` 拒收。
+现役卷不会被挂载或删除。这次比较覆盖 inspect 元数据，以及驱动返回的内容摘要；它不会挂载
+现役卷去哈希其中的文件。
+
+只读矩阵包含 `backup.archive`。未配置归档的计划记录 `SKIP(no-archive-configured)`。未给路径
+的直接调用抛出 `BACKUP_ARCHIVE_UNCONFIGURED`。配置了路径时，该用例调用离线校验器，并拒绝
+非 backup 的 `bundle_kind`。该用例可通过直接 Python 计划到达。`test_runner.plan_from_config`
+尚未传递 `backup`，因此在 runner 进入范围之前，已配置的归档不会经该 runner 可见。
+
+本卡 `backup verify` CLI 入口保持关闭（`BACKUP_VERIFY_NOT_YET_ENABLED`；Python 门控退出码
+为 2，`deploy-local.sh` 退出码为 78）。`backup --dry-run` 仍是 DL-131 已开放的入口。

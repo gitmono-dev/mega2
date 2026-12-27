@@ -2864,3 +2864,111 @@ file, stage directory and export directory are gone. Service restart and the
 PostgreSQL preimage restore remain separate steps: a failed service start
 does not skip the `GRANT`/`REVOKE` restore, and a failed restore does not
 skip restarting the services recorded `was_running == True`.
+
+#### Streaming `backup verify` and trial restore core (DL-46)
+
+`backup verify` opens the `.tar.gz` once. Before any member is parsed it
+requires the sidecar `<archive>.sha256`, mode `0600`, opened with
+`O_NOFOLLOW`. The sidecar size is taken from that descriptor before a byte is
+read. A missing sidecar refuses with `ARCHIVE_ANCHOR_MISSING`. A sidecar
+larger than 64 KiB refuses with `ARCHIVE_ANCHOR_TOO_LARGE` and is not loaded.
+JSON deeper than 64 levels, including a sidecar of thousands of brackets,
+refuses with a structured error instead of `RecursionError`. Every refusal
+from the Python entry exits 2. A `bundle_kind` other than `backup` refuses
+with `BUNDLE_KIND_MISMATCH` before a verdict.
+
+The verifier does not hand the gzip stream to `tarfile`. It inflates the
+archive in 64 KiB windows and reads each 512-byte header itself. After the
+two tar end-of-archive blocks it requires gzip decoder EOF and accepts only
+zero padding. A missing gzip trailer refuses with `ARCHIVE_CORRUPT` even
+when the sidecar archive digest was refreshed to match the truncated bytes. A PAX or
+GNU extension header larger than 64 KiB, including a 40 MiB comment, refuses
+with `ARCHIVE_EXTENSION_TOO_LARGE` before that body is allocated. PAX `size`
+and `mtime` must be finite exact integers: `0.5` is refused, and `inf` or
+`1e999` is a structured refusal rather than `OverflowError`. The first
+logical member must be the unique `manifest.json` index, mode `0600`, mtime
+`0`. The sidecar records the index digest and the archive digest. A
+single-byte change to `manifest.json` refuses with `ARCHIVE_INDEX_TAMPERED`.
+Each payload member is checked against the index as soon as that member
+finishes streaming. Index `size` and `mode` must be integers; `1.5` is
+`ARCHIVE_MEMBER_MISMATCH`, not a truncated match. A payload tamper refuses
+with `ARCHIVE_TAMPERED`. Trailing bytes after the gzip stream change the
+archive digest and refuse with `ARCHIVE_ANCHOR_MISMATCH`. Replacing the file
+inode during the read refuses with `ARCHIVE_REPLACED`. `chunk` must be an
+integer from 1 through 1 MiB. The default verify chunk is 64 KiB.
+
+The writer and the verifier share one index acceptance check. The compact
+index is refused above 8 MiB with `ARCHIVE_INDEX_TOO_LARGE`. Before the
+index is trusted, UTF-8 characters, CPython string width and JSON structure
+outside quoted strings are counted. Commas inside strings are not charged as
+structure. The refusal is `ARCHIVE_METADATA_EXPANSION`. `run_backup` runs
+the same check before the stop barrier, so an unverifiable index does not
+take the outage first. Payload bytes stream and are not retained. The
+manifest is parsed from a rolling window rather than buffered whole.
+
+The shipped offline entry is `./deploy-local.sh --stream-verify <archive>`.
+That process never imports `backup_restore` or `app` and never compiles the
+full backup module. It prints one JSON object that includes the normalized
+absolute high-water RSS, and that RSS stays strictly below 32 MiB on Darwin
+and Linux for a large payload, a near-limit metadata document, and a
+many-member index together with payload. Public `backup verify` stays
+closed; `--stream-verify` is the offline measurement entry for this card. The archive and its
+sidecar are staged under exclusive names, fsynced, and published as one pair
+while publishers of that directory are serialized. Publication recovers from
+on-disk `.prev` and `.prev-anchor` names after an interrupt or abrupt exit,
+including an interrupt after the first rename. Recovery touches only the
+owned `.<archive>.<nonce>.partial`, `.anchor`, `.prev` and `.prev-anchor`
+names. When a staged sidecar is present, `publish_staged_archive` verifies
+that pair, publishes both names, serializes destination publication, fsyncs
+the destination directory, and unwinds only the files that publication
+itself created. A staged archive with no sidecar keeps the DL-131
+publication path.
+
+The formal export writes `vault/trial-marker` with the known unbound value
+`mega2-unbound-trial-marker`. `default_export_members` includes that member,
+so an unbound archive produced by the product can enter trial restore. The
+verifier reads `pg-physical-identity.json` with the DL-105 document
+contract. An unreadable identity document is refused. When
+`has_mst2_physical_identity_binding` is true, the offline verdict is
+`ARCHIVE_INTEGRITY_ONLY` with `rollback_proven: false`. A present unbound
+document reports `ARCHIVE_INTEGRITY`. A missing identity document reports
+`ARCHIVE_INTEGRITY_UNKNOWN`: the binding is unknown, not absent.
+
+The DL-46 trial-restore core places the archive Vault marker into a fresh
+isolated volume and reads that value back from the verified container id.
+That readback is the trial-core contract against the injected driver: the
+marker is stored on the fresh volume and returned by `vault read`. A real
+Vault remains DL-132. It starts a disposable container from the placeholder
+image `mega2-trial-image` (`--network none`, entrypoint `mega2`, arguments
+`service vault-serve`, which is not a current mega2 command surface). The
+container must have exactly one writable volume mount, named for the trial
+volume, at `/var/lib/mega2`. Any other mount, including the trial volume at
+another destination beside a live bind, refuses with `TRIAL_MOUNT_MISMATCH`
+before Vault is written. The live volume `mega2_mega2-data` is never mounted.
+A sealed, absent, mismatched or nonzero read fails. Real fixed-image
+startup, a real Vault, and `rollback_proven` are DL-132. Physical rebind
+and opening the `backup verify` CLI are DL-115. Trial restore requires a
+known unbound identity document. The caller's directory mode is preserved.
+Names that already exist are refused. Each create is recorded before the
+Docker call, and a failed start that still created a container is cleaned
+up by the verified id and the per-run label. Signal handling covers SIGINT,
+SIGTERM and SIGHUP for the whole trial, not only cleanup. When the caller
+omits the live service list, the core resolves the current container names
+from the driver and compares those digests. Before and after the run, live
+container digests and the live volume inspect record are compared. Observed
+live drift refuses with `TRIAL_LIVE_CHANGED`. The live
+volume is never mounted or removed. The comparison covers inspect metadata,
+including any content digest the driver returns; it does not mount the live
+volume to hash its files.
+
+The read-only matrix includes `backup.archive`. An unconfigured plan records
+`SKIP(no-archive-configured)`. A direct call with no path raises
+`BACKUP_ARCHIVE_UNCONFIGURED`. When a path is set, the case calls the
+offline verifier and rejects a non-backup `bundle_kind`. The case is
+reachable through a direct Python plan. `test_runner.plan_from_config` does
+not yet carry `backup`, so a configured archive is not visible through that
+runner until the runner is in scope.
+
+The `backup verify` CLI entry stays closed in this card
+(`BACKUP_VERIFY_NOT_YET_ENABLED`, exit 2 from the Python gate and exit 78
+from `deploy-local.sh`). `backup --dry-run` remains the DL-131 open entry.

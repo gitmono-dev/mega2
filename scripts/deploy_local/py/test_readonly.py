@@ -681,7 +681,46 @@ def cases(plan):
             name + "-disabled",
         ))
     entries.extend(external_cases(plan))
+    entries.extend(backup_cases(plan))
     return entries
+
+
+def _backup_module():
+    if __package__:
+        from . import backup_restore
+        return backup_restore
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import backup_restore
+    return backup_restore
+
+
+def _case_backup_archive(plan, transport):
+    """Offline archive verification is read-only: it never dials the instance."""
+    archive = (plan.get("backup") or {}).get("archive")
+    if not archive:
+        raise ProbeError(
+            "BACKUP_ARCHIVE_UNCONFIGURED",
+            "no archive configured for the read-only backup case",
+        )
+    module = _backup_module()
+    record = module.verify_archive(archive)
+    module.assert_bundle_kind(record)
+    return record
+
+
+BACKUP_SPECS = (
+    ("backup.archive", "backup.archive", "backup",
+     "offline archive verification stays read-only", _case_backup_archive),
+)
+
+
+def backup_cases(plan):
+    """Offline archive verification, only when an archive path is configured."""
+    reason = "" if (plan.get("backup") or {}).get("archive") else "no-archive-configured"
+    return [
+        ReadOnlyCase(case, group, module, title, run, reason)
+        for case, group, module, title, run in BACKUP_SPECS
+    ]
 
 
 def _tls_module():

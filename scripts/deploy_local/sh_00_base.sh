@@ -2018,9 +2018,133 @@ dl_sh40_handoff() {
   exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh40-entry "$dl_self" "$@"
 }
 
+# DL-46 offline streaming verifier. This entry must stay below the 32 MiB
+# RSS bound, so it never unpacks the Python runtime and never imports
+# backup_restore or app. sh_40_ops.sh is concatenated after this file and is
+# not defined yet when a direct ./deploy-local.sh invocation dispatches.
+dl_stream_verify() {
+  local dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -z "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
+    printf '%s\n' '{"error":{"code":"BACKUP_ARCHIVE_MISSING","message":"stream-verify needs the deploy-local script path"}}' >&2
+    return 2
+  fi
+  python3 -I -B - "$dl_self" "${1:-}" <<'PY'
+import hashlib, json, os, re, resource, sys
+from pathlib import Path
+
+script = Path(sys.argv[1])
+archive = sys.argv[2] if len(sys.argv) > 2 else ""
+
+def extract_backup_restore(path):
+    """Stream the bundled backup_restore.py out of deploy-local.sh."""
+    cat_re = re.compile(r'^  cat (>|>>) "\$root/deploy_local/py/backup_restore\.py" <<\'([A-Za-z0-9]+)\'\Z')
+    chunks = []
+    mode = None
+    delim = None
+    buf = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if delim is not None:
+                if line == delim + "\n" or line.rstrip("\n") == delim:
+                    chunk = "".join(buf)
+                    if mode == ">":
+                        chunks = [chunk]
+                    else:
+                        chunks.append(chunk)
+                    mode = None
+                    delim = None
+                    buf = []
+                    continue
+                buf.append(line)
+                continue
+            match = cat_re.match(line.rstrip("\n"))
+            if match:
+                mode, delim = match.group(1), match.group(2)
+                buf = []
+    if not chunks:
+        raise SystemExit(2)
+    return "".join(chunks)
+
+source = extract_backup_restore(script)
+label = str(script)
+
+def cut(text, begin, finish):
+    left = text.rindex(begin)
+    right = text.index(finish, left)
+    return text[left:right]
+
+prelude = """
+import bisect, gc, hashlib, io, json, math, os, stat, sys, zlib
+from pathlib import Path
+PG_IDENTITY_FILE = "pg-physical-identity.json"
+ARCHIVE_MODE = 0o600
+STREAM_CHUNK = 1024 * 1024
+STREAM_VERIFY_CHUNK = 64 * 1024
+STREAM_MEMORY_LIMIT = 32 * 1024 * 1024
+BUNDLE_KIND_BACKUP = "backup"
+ARCHIVE_INTEGRITY_ONLY = "ARCHIVE_INTEGRITY_ONLY"
+PG_IDENTITY_SCHEMA = "mega2.pg-physical-identity.v1"
+ARCHIVE_SCHEMA = "mega2.backup-archive.v1"
+ARCHIVE_ANCHOR_SCHEMA = "mega2.backup-archive-anchor.v1"
+ARCHIVE_INDEX_LIMIT = 8 * 1024 * 1024
+ARCHIVE_ANCHOR_LIMIT = 64 * 1024
+IDENTITY_MEMBER_LIMIT = 1024 * 1024
+VAULT_MARKER_MEMBER = "vault/trial-marker"
+VAULT_MARKER_LIMIT = 4096
+JSON_OBJECT_COST = 48
+JSON_NESTING_LIMIT = 64
+TAR_EXTENSION_LIMIT = 64 * 1024
+ARCHIVE_INTEGRITY_UNKNOWN = "ARCHIVE_INTEGRITY_UNKNOWN"
+"""
+pieces = [
+    prelude,
+    cut(source, "class BackupError", "\ndef utc_now"),
+    cut(source, "def mode_of", "\ndef ensure_private_dir"),
+    cut(source, "def archive_anchor_path", "\ndef write_archive"),
+    cut(source, "def bundle_kind_of", "\ndef delete_partial_archive"),
+    cut(source, "PG_IDENTITY_DATABASE_FIELDS = (", "\ndef collect_pg_physical_identity"),
+    cut(source, "# DL46_VERIFY_BEGIN\n", "# DL46_STREAM_CORE_END\n"),
+]
+namespace = {"__name__": "dl46_stream_verify"}
+exec(compile("\n".join(pieces), label, "exec"), namespace)
+del source, pieces
+import gc
+gc.collect()
+code = "OK"
+record = None
+try:
+    record = namespace["verify_archive"](archive)
+    namespace["assert_bundle_kind"](record)
+except namespace["BackupError"] as exc:
+    code = exc.code
+raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+rss = int(raw) if sys.platform == "darwin" else int(raw) * 1024
+print(json.dumps({
+    "code": code,
+    "rss": rss,
+    "platform": sys.platform,
+    "ok": bool(record and record.get("ok")),
+    "peak": None if record is None else record.get("peak_buffer"),
+    "sha256": None if record is None else record.get("sha256"),
+    "member_count": None if record is None else record.get("member_count"),
+    "members": None if record is None else record.get("member_count"),
+}, sort_keys=True))
+raise SystemExit(0)
+PY
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
   unset DL_SH40_DISPATCH || true
+  if [[ "${1:-}" == "--stream-verify" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+      exit 2
+    fi
+    dl_cli_rc=0
+    dl_stream_verify "${2:-}" || dl_cli_rc=$?
+    exit "$dl_cli_rc"
+  fi
   if dl_sh30_subcommand "$@" && dl_sh30_handoff "$@"; then
     exit 0
   fi
