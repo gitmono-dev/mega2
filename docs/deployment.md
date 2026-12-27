@@ -4667,3 +4667,37 @@ restored: modes are applied on the live source, and the parent directory is
 `fsync`ed again on retry. The canonical `.mega2-owner-*` marker beside the
 bind stays in the mount root. `migrate unfreeze` stays
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, as do both export intents.
+
+#### Drop-in removal residue and the parent `fsync` refusal (DL-145)
+
+A failed directory `fsync` refuses. The `.d` directory `fsync` after the unlink
+is unconditional: when it raises `OSError`, `safe_fsync_dir()` maps the failure
+to `STORAGE_FENCE_UNPROVABLE` and the persisted `dropin_unfreeze_phase` stays at
+`unlinking`. The upper-directory target is the parent of the validated `.d`
+directory. A caller `systemd_dir` that is not that parent refuses with
+`UNIT_DROPIN_CONFLICT` before unlink. The later upper-directory `fsync`, which
+makes the `rmdir` durable, uses the same refusal; that failure leaves the phase
+at `unlinked` and does not run `systemctl`. The next run resumes from the
+persisted phase.
+
+Zero residue. `cleanup_freeze_dropin()` records `dropin_dir_created_by_mega2` on
+the per-unit journal before the first phase commit. After a successful
+`systemctl show -p DropInPaths`, it calls `assert_dropin_residue_clear()` with
+that checked observation. A resumed `reloaded` entry issues a fresh show and
+does not reuse a saved `dropin_paths_on_host` value. The show must return
+exactly one `DropInPaths=` line; a missing host, a failed show, or a malformed
+or multiple property line refuses with `STORAGE_FENCE_UNPROVABLE` and does not
+treat the path as gone. `dropin_residue()` counts four leftovers: an empty `.d`
+directory that mega2 created and that is still present, an upper systemd
+directory that was never `fsync`ed (`systemd_dir_fsynced`), a missing
+`daemon-reload` (phase below `reloaded`), and the removed path still listed by
+`DropInPaths`. Ownership for the empty-directory counter comes from the
+per-unit record, and falls back to the matching top-level journal field when
+that record has not stored it. A pre-existing directory, or a directory that
+still holds an unrelated file, is not counted as empty residue. A complete
+unfreeze reports all four counters as `0`. Any non-zero counter refuses with
+`UNIT_DROPIN_CONFLICT`. The public installer CLI stays closed: after argument
+parsing, `migrate export --intent=cutover` answers
+`MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers
+`MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.

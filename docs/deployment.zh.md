@@ -3744,3 +3744,28 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 复原：模式写回实时源路径，续跑时再次 `fsync` 父目录。bind 旁边的规范
 `.mega2-owner-*` 标记留在挂载根。`migrate unfreeze` 保持
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，两种导出意图同样关闭。
+
+#### Drop-in 卸除残留与父目录 `fsync` 拒行（DL-145）
+
+目录 `fsync` 失败即拒行。unlink 之后的 `.d` 目录 `fsync` 是无条件执行的：一旦抛出
+`OSError`，`safe_fsync_dir()` 把失败映射为 `STORAGE_FENCE_UNPROVABLE`，已持久化的
+`dropin_unfreeze_phase` 停在 `unlinking`。上级目录目标是已校验 `.d` 目录的父目录。
+调用方给出的 `systemd_dir` 若不是该父目录，则在 `unlink` 前以 `UNIT_DROPIN_CONFLICT`
+拒行。随后使 `rmdir` 持久化的上级目录 `fsync` 使用同一拒行；该失败把阶段留在
+`unlinked`，并且不执行 `systemctl`。下一次运行从已持久化的阶段继续。
+
+零残留。`cleanup_freeze_dropin()` 在第一次阶段提交前，把
+`dropin_dir_created_by_mega2` 记到该 unit 的日志上。`systemctl show -p DropInPaths`
+成功后，用这次已核对的观察调用 `assert_dropin_residue_clear()`。续跑已处于
+`reloaded` 的记录时重新执行 show，不复用已保存的 `dropin_paths_on_host`。show 必须
+恰好返回一行 `DropInPaths=`；主机缺失、show 失败，或属性行残缺、重复，都以
+`STORAGE_FENCE_UNPROVABLE` 拒行，不会把路径当成已经消失。`dropin_residue()` 统计四类
+残留：mega2 自建且仍存在的空 `.d` 目录、从未 `fsync` 的上级 systemd 目录
+（`systemd_dir_fsynced`）、缺失的 `daemon-reload`（阶段低于 `reloaded`），以及
+`DropInPaths` 仍列出的已卸路径。空目录计数的归属来自该 unit 记录；该记录尚未保存时，
+回退到匹配的顶层日志字段。预先存在的目录，或仍留有无关文件的目录，不计为空目录残留。
+完整解冻后四项均为 `0`。任一计数非零时以 `UNIT_DROPIN_CONFLICT` 拒行。公共安装 CLI
+仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出
+`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出
+`MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`。

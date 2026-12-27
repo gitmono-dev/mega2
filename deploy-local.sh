@@ -49073,10 +49073,87 @@ def restore_unfrozen_mount_group(authority_root, document, group, *, host, syste
     steps["rename"] = restore_frozen_renames(renamed, fsync_dir=fsync_dir)
     return steps
 
+
+
+def _observe_dropin_paths(host, unit):
+    if host is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "DropInPaths evidence is missing")
+    rc, out, err = host.run(["systemctl", "show", "-p", "DropInPaths", unit])
+    if rc != 0:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "systemctl show DropInPaths failed for %s: %s" % (unit, (err or out or "").strip()),
+        )
+    return _parse_dropin_paths(out)
+
+
+def _dropin_residue_record(document, dropin_path, unit_name=None):
+    systemd = document.get("systemd") or {}
+    units = systemd.get("dropin_units") or {}
+    if unit_name:
+        record = units.get(_dropin_unit_key(unit_name, dropin_path))
+        if record:
+            return record
+    for record in units.values():
+        if str(record.get("dropin_path") or "") == str(dropin_path):
+            return record
+    return systemd
+
+
+def dropin_residue(document, dropin_path, dropin_dir, *, dropin_paths_on_host,
+                   dropin_dir_created_by_mega2=None, unit_name=None):
+    """The four residue counters after the drop-in removal."""
+    if dropin_paths_on_host is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "DropInPaths evidence is missing")
+    record = _dropin_residue_record(document, dropin_path, unit_name)
+    created = dropin_dir_created_by_mega2
+    if created is None:
+        if "dropin_dir_created_by_mega2" in record:
+            created = bool(record.get("dropin_dir_created_by_mega2"))
+        else:
+            systemd = document.get("systemd") or {}
+            if (
+                _legacy_dropin_identity(systemd, unit_name or record.get("unit_name"), dropin_path)
+                and "dropin_dir_created_by_mega2" in systemd
+            ):
+                created = bool(systemd.get("dropin_dir_created_by_mega2"))
+            else:
+                created = False
+    directory = Path(str(dropin_dir))
+    empty = False
+    if created and directory.is_dir():
+        empty = not any(directory.iterdir())
+    paths = list(dropin_paths_on_host)
+    phase = record.get("dropin_unfreeze_phase") or (document.get("systemd") or {}).get("dropin_unfreeze_phase")
+    return {
+        "empty_dir": int(empty),
+        "unfsynced": int(record.get("systemd_dir_fsynced") is not True),
+        "unreloaded": int(phase != "reloaded"),
+        "dropin_paths_left": int(str(dropin_path) in paths),
+    }
+
+
+def dropin_residue_total(residue):
+    return sum(int(value) for value in residue.values())
+
+
+def assert_dropin_residue_clear(document, dropin_path, dropin_dir, *, dropin_paths_on_host,
+                                dropin_dir_created_by_mega2=None, unit_name=None):
+    """Zero leftovers: no empty self-created dir, upper directory fsynced, daemon-reloaded, path gone."""
+    residue = dropin_residue(
+        document, dropin_path, dropin_dir,
+        dropin_paths_on_host=dropin_paths_on_host,
+        dropin_dir_created_by_mega2=dropin_dir_created_by_mega2,
+        unit_name=unit_name,
+    )
+    if dropin_residue_total(residue):
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "drop-in residue remains: %s" % residue)
+    return residue
+
 if __name__ == "__main__":
     sys.exit(main())
 DLd1663a1a3af3fe4b
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "5d850a4bb678b1d3da03004a9a5a90e78016784dd5baeb5386c8abcfaea3b6c5"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "bde55a4a062c5e44b7b931ec0341d13797e3c9f4cfbffcf910d9369f35659114"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
