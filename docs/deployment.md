@@ -4927,3 +4927,38 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - Each export attempt owns one exclusive `0700` staging directory. Cleanup removes only that directory. `SIGTERM` (exit 143), `SIGINT` (130) and `SIGHUP` (129) wipe that attempt, restore echo and the previous handlers, and exit. A sealing failure leaves zero residue for that attempt.
 - The internal source check is separate from the public gate. A bare drill export without `--from-backup` or `--quiesce-briefly` is `DRILL_CONSISTENT_SOURCE_REQUIRED` at helper level. While this snapshot's public export gate stays closed, a valid `0600` file or an open descriptor is validated and then `migrate export --intent=drill` exits 78 with `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `--intent=cutover` exits 78 with `MIGRATE_CUTOVER_NOT_YET_ENABLED`. An invalid `0644` file exits 2 with `PASSPHRASE_FILE_PERMISSIONS` before that closed gate. `migrate unfreeze` exits 2 with `MIGRATE_DRIVERS_REQUIRED`. `migrate unfreeze --revoke-receipt` exits 78 with `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`. `restore --confirm-destroy` exits 2 with `RESTORE_ARCHIVE_MISSING`. `update --check` prints `UPDATE_CHECK_READONLY` and exits 0. Bare `update` exits 2 with `UPDATE_PRECHECK_FAILED`. Sibling migrate routes that are still closed keep exit 78 and their existing `*_NOT_YET_ENABLED` codes.
 - Trust boundary: the outer MAC proves the bundle was sealed with the same key and passphrase. It cannot detect substitution of a different valid bundle produced with that same key and passphrase. Independently compare the intended snapshot identity, generation and deployment id before import. Cutover export, authorize, revoke and import stay closed.
+
+## Drill export identity, tail 2PC and cross-generation guard (DL-114)
+
+- A drill export seals `pg-physical-identity.json` inside the archive. Each
+  managed database carries a `qualified_metadata_family` binding with
+  `bound: true`. A missing or unbound family is
+  `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`.
+- After the last source read, and again before success is reported, the
+  export rechecks managed `pg_prepared_xacts == 0`. A pending prepared
+  transaction is `EXTERNAL_PG_PREPARED_XACTS_PRESENT` and publishes no file.
+- `--from-backup` accepts only a verified `bundle_kind=backup` archive written
+  with the producer index `manifest.json`. Member digests, project, bound
+  identity, independent `pg_generation` and `storage_generation`, and
+  `prepared_xacts == 0` are checked before any output. A corrupt, truncated,
+  symlink or manifest-only archive is `DRILL_BACKUP_INVALID`. A foreign
+  project is `DRILL_BACKUP_PROJECT_MISMATCH`. A valid same-project archive
+  yields `bundle_kind="drill"`, and the sealed payload is built from that
+  verified archive rather than from an unrelated caller buffer.
+- `--quiesce-briefly` records PG, Redis and RustFS sentinels, takes the
+  snapshot, and restores those sentinels on every abort. A changed sentinel
+  is `DRILL_STORAGE_SENTINEL_CHANGED`. The export directory keeps no new file
+  after a failed attempt.
+- A same-project torn snapshot (`PG=N` versus `RustFS=N-1`), or missing
+  generation evidence, is `DRILL_CROSS_GENERATION_MISMATCH`. The header
+  generation is taken from the verified evidence. After refusal the export
+  directory is unchanged.
+- This card opens only `migrate export --intent=drill`. A bare drill call
+  returns `DRILL_CONSISTENT_SOURCE_REQUIRED` and never
+  `MIGRATE_EXPORT_NOT_YET_ENABLED`. `--intent=cutover` returns
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`. Metadata limits stay
+  separate from snapshot size; ciphertext is not capped at 32 MiB.
+- Trust boundary: the outer MAC proves the drill bundle was sealed with the
+  same key and passphrase. It cannot detect substitution of a different valid
+  bundle produced with that same key and passphrase. Independently compare
+  the snapshot identity, generation and deployment id before import.

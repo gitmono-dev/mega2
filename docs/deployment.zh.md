@@ -3970,3 +3970,33 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - 每次导出独占一个 `0700` 暂存目录。清理只删除该目录。`SIGTERM`（退出码 143）、`SIGINT`（130）与 `SIGHUP`（129）会擦除该次尝试，并在恢复 echo 和先前处理器后退出。封装失败后，该次尝试的明文残留为 0。
 - 内部来源检查与公共门控分开。未传 `--from-backup` 且未传 `--quiesce-briefly` 的裸演练导出，在辅助函数层报 `DRILL_CONSISTENT_SOURCE_REQUIRED`。本快照公共导出仍关闭时，合法的 `0600` 文件或已打开的描述符会先被校验，然后 `migrate export --intent=drill` 以退出码 78 返回 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`--intent=cutover` 以退出码 78 返回 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。非法的 `0644` 文件在该关闭门控之前以退出码 2 返回 `PASSPHRASE_FILE_PERMISSIONS`。`migrate unfreeze` 以退出码 2 返回 `MIGRATE_DRIVERS_REQUIRED`。`migrate unfreeze --revoke-receipt` 以退出码 78 返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。`restore --confirm-destroy` 以退出码 2 返回 `RESTORE_ARCHIVE_MISSING`。`update --check` 打印 `UPDATE_CHECK_READONLY` 并退出 0。裸 `update` 以退出码 2 返回 `UPDATE_PRECHECK_FAILED`。仍关闭的兄弟 migrate 路由保持退出码 78 及其原有 `*_NOT_YET_ENABLED` 代码。
 - 信任边界：外层 MAC 只能证明该包由同一密钥和同一口令密封，不能发现用同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的快照身份、代际和部署标识。切主导出、授权、撤销和导入保持关闭。
+
+## 演练导包身份、尾部 2PC 与跨代际守卫（DL-114）
+
+- 演练导出把 `pg-physical-identity.json` 封进归档。每个受管库都带
+  `qualified_metadata_family` 绑定且 `bound: true`。缺失或未绑定时报
+  `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。
+- 最后一次读取来源之后、以及报告成功之前，导出复核受管库
+  `pg_prepared_xacts == 0`。仍有预备事务时报
+  `EXTERNAL_PG_PREPARED_XACTS_PRESENT`，且不发布任何文件。
+- `--from-backup` 只接受经生产者索引 `manifest.json` 校验通过的
+  `bundle_kind=backup` 归档。写出任何文件之前核验成员摘要、项目、已绑定身份、
+  彼此独立的 `pg_generation` 与 `storage_generation`，以及
+  `prepared_xacts == 0`。损坏、截断、符号链接或只有清单的归档报
+  `DRILL_BACKUP_INVALID`。异项目报 `DRILL_BACKUP_PROJECT_MISMATCH`。
+  同项目且校验通过的归档产出 `bundle_kind="drill"`，密封载荷来自该归档，
+  而不是调用方另给的无关缓冲。
+- `--quiesce-briefly` 记录 PG、Redis 与 RustFS 哨兵，取得快照，并在每次中止时
+  复原这些哨兵。哨兵变化报 `DRILL_STORAGE_SENTINEL_CHANGED`。失败后导出目录
+  不留下新文件。
+- 同项目撕裂快照（`PG=N` 对 `RustFS=N-1`）或缺少代际证据时报
+  `DRILL_CROSS_GENERATION_MISMATCH`。头部代际取自已核验证据。拒绝后导出目录
+  保持不变。
+- 本卡只开放 `migrate export --intent=drill`。裸演练调用返回
+  `DRILL_CONSISTENT_SOURCE_REQUIRED`，绝不返回
+  `MIGRATE_EXPORT_NOT_YET_ENABLED`。`--intent=cutover` 返回
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-154`。元数据上限与快照大小分开；
+  密文不以 32 MiB 为上限。
+- 信任边界：外层 MAC 只能证明该演练包由同一密钥和同一口令密封，不能发现用
+  同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的
+  快照身份、代际和部署标识。

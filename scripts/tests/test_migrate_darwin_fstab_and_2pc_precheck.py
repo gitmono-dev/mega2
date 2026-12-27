@@ -299,7 +299,7 @@ class DarwinFstabAnd2PCPrecheckTests(unittest.TestCase):
     def test_dl109_cli_keeps_export_and_unfreeze_closed(self):
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(mg.migrate_cli(["export", "--intent=drill"], out=out, err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_EXPORT_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRILL_CONSISTENT_SOURCE_REQUIRED")
         with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
             err = io.StringIO()
             self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
@@ -322,8 +322,8 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), "--non-interactive", "migrate", "export", "--intent=drill"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
 
     def test_dl109_deploy_local_migrate_unfreeze_is_wired(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
@@ -331,6 +331,6 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), "--non-interactive", "migrate", "unfreeze"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)

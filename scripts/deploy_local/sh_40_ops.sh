@@ -887,20 +887,65 @@ dl_update() { dl_ops_module updater "$@"; }
 # Migrate adapters (DL-22). The `migrate export` and `migrate unfreeze` CLI
 # entries stay closed until their unlock cards, so every reachable path goes
 # through the Python module and its `*_NOT_YET_ENABLED` gate codes.
-# DL-72: drop passphrase source options before the module child. The shell
-# adapter does not read the secret; Python validates the source.
+# DL-72 / DL-114: drop passphrase source options before the module child is launched.
+dl_migrate_passphrase_file_fd() {
+  local value="$1"
+  if [[ ! -f "$value" || ! -r "$value" || -L "$value" ]]; then
+    printf '%s\n' '{"error":{"code":"PASSPHRASE_FILE_UNREADABLE","message":"passphrase file must be a regular readable non-symlink file"}}' >&2
+    return 2
+  fi
+  exec 8<"$value" || return 2
+  if ! python3 -I -B -c 'import os,stat,sys; info=os.fstat(8); sys.exit(0 if stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode)==0o600 else 1)'; then
+    exec 8<&-
+    printf '%s\n' '{"error":{"code":"PASSPHRASE_FILE_PERMISSIONS","message":"passphrase file must be mode 0600"}}' >&2
+    return 2
+  fi
+  export MEGA2_EXPORT_PASSPHRASE_FD=8
+}
+
 dl_migrate_strip_passphrase_sources() {
   local -a kept=()
-  local tok
+  local tok value="" seen=0
   while [[ $# -gt 0 ]]; do
     tok="$1"
     case "$tok" in
-      --passphrase-file|--passphrase-fd)
-        shift
-        if [[ $# -gt 0 && "$1" != -* ]]; then shift; fi
-        ;;
-      --passphrase-file=*|--passphrase-fd=*)
-        shift
+      --passphrase-file|--passphrase-file=*|--passphrase-fd|--passphrase-fd=*)
+        if [[ "$seen" == 1 ]]; then
+          printf '%s\n' '{"error":{"code":"PASSPHRASE_SOURCE_CONFLICT","message":"use one passphrase source only"}}' >&2
+          return 2
+        fi
+        seen=1
+        case "$tok" in
+          --passphrase-file)
+            shift
+            if [[ $# -eq 0 || "$1" == -* ]]; then
+              printf '%s\n' '{"error":{"code":"MISSING_VALUE","message":"--passphrase-file needs a value"}}' >&2
+              return 2
+            fi
+            value="$1"
+            shift
+            ;;
+          --passphrase-file=*)
+            value="${tok#--passphrase-file=}"
+            shift
+            ;;
+          --passphrase-fd)
+            shift
+            if [[ $# -eq 0 || "$1" == -* ]]; then
+              printf '%s\n' '{"error":{"code":"MISSING_VALUE","message":"--passphrase-fd needs a value"}}' >&2
+              return 2
+            fi
+            export MEGA2_EXPORT_PASSPHRASE_FD="$1"
+            shift
+            ;;
+          --passphrase-fd=*)
+            export MEGA2_EXPORT_PASSPHRASE_FD="${tok#--passphrase-fd=}"
+            shift
+            ;;
+        esac
+        if [[ "$tok" == --passphrase-file* ]]; then
+          dl_migrate_passphrase_file_fd "$value" || return $?
+        fi
         ;;
       *)
         kept+=("$tok")

@@ -8608,5 +8608,806 @@ def drill_consistency_source(options):
         )
     return "from_backup" if from_backup else "quiesce_briefly"
 
+
+
+def _storage_write_refused(exc):
+    """True only for a structured freeze refusal, never for a filename or transport error."""
+    errno = getattr(exc, "errno", None)
+    if isinstance(exc, OSError) and errno is not None:
+        return errno in (
+            getattr(os, "EROFS", 30),
+            getattr(os, "EACCES", 13),
+            getattr(os, "EPERM", 1),
+        )
+    message = str(exc)
+    return any(token in message for token in ("READONLY", "read-only", "read only", "AccessDenied", "EROFS"))
+
+
+MIGRATE_DRILL_EXPORT_CLI_OPEN = True
+
+
+MIGRATE_CUTOVER_CLI_OPEN = False
+
+
+EXPORT_IDENTITY_MEMBER = "pg-physical-identity.json"
+
+
+EXPORT_HEADER_MEMBER = "bundle-header.json"
+
+
+EXPORT_BUNDLE_MEMBER = "bundle.json"
+
+
+DRILL_METADATA_LIMIT = 4 * 1024 * 1024
+
+
+EXPORT_MEMBER_MODE = 0o600
+
+
+def _strict_generation(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MigrateError("DRILL_BACKUP_INVALID", "%s must be a non-negative integer" % label)
+    return value
+
+
+def assert_generation_consistent(*, pg_generation, storage_generation, project="mega2"):
+    """Refuse a torn snapshot. Missing evidence is not filled in from the other side."""
+    pg = _strict_generation(pg_generation, "pg_generation")
+    storage = _strict_generation(storage_generation, "storage_generation")
+    if pg != storage:
+        raise MigrateError(
+            "DRILL_CROSS_GENERATION_MISMATCH",
+            "project %s has PG generation %d and storage generation %d" % (project, pg, storage),
+        )
+    return pg
+
+
+def export_destination_state(out_dir):
+    """Byte identity of every regular file currently in the export directory."""
+    root = Path(str(out_dir))
+    state = {}
+    if not root.is_dir():
+        return state
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            state[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return state
+
+
+def _backup_invalid(message):
+    raise MigrateError("DRILL_BACKUP_INVALID", message)
+
+
+def _family_bound(family, database, entry=None):
+    entry = entry or {}
+    if not isinstance(family, dict):
+        raise MigrateError(
+            "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+            "database %s carries no qualified_metadata_family binding" % database,
+        )
+    for key in ("database", "database_oid", "table", "trigger", "bound"):
+        if key not in family:
+            raise MigrateError(
+                "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+                "database %s qualified_metadata_family lacks %s" % (database, key),
+            )
+    if (family.get("bound") is not True
+            or family.get("database") != database
+            or family.get("table") != "storage_route_metadata_family"
+            or family.get("trigger") != "mst2_metadata_family_identity_binding"
+            or entry.get("datname") != database
+            or entry.get("has_mst2_physical_identity_binding") is not True
+            or entry.get("mst2_metadata_family_identity") is not True):
+        raise MigrateError(
+            "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+            "database %s has a contradictory qualified_metadata_family binding" % database,
+        )
+    try:
+        oid = int(family.get("database_oid"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "database_oid is invalid") from exc
+    if oid != int(entry.get("oid") or 0):
+        raise MigrateError(
+            "PG_IDENTITY_QUALIFIED_FAMILY_MISSING",
+            "database %s qualified_metadata_family OID does not match its catalog entry" % database,
+        )
+    return family
+
+
+def _identity_from_backup(document):
+    try:
+        validate_freeze_pg_identity(document)
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError("DRILL_BACKUP_INVALID", "pg-physical-identity.json is not usable") from exc
+    databases = document.get("databases") or {}
+    if not databases:
+        _backup_invalid("pg-physical-identity.json names no database")
+    for database, entry in databases.items():
+        _family_bound((entry or {}).get("qualified_metadata_family"), database, entry)
+    return document
+
+
+def _archive_member_bytes(archive_path):
+    bodies = {}
+    try:
+        with tarfile.open(str(archive_path), "r:gz") as archive:
+            for member in archive:
+                if not member.isfile():
+                    _backup_invalid("archive member is not a regular file")
+                handle = archive.extractfile(member)
+                if handle is None:
+                    _backup_invalid("archive member could not be read")
+                bodies[member.name] = handle.read()
+    except MigrateError:
+        raise
+    except (tarfile.TarError, EOFError, OSError, EOFError) as exc:
+        raise MigrateError("DRILL_BACKUP_INVALID", "the backup archive could not be read") from exc
+    return bodies
+
+
+def validate_drill_backup(archive_path, *, project="mega2", expected_generation=None):
+    """Verify a producer backup archive before any drill export output is written."""
+    path = Path(str(archive_path))
+    if path.is_symlink() or not path.is_file():
+        _backup_invalid("backup archive must be a regular file")
+    try:
+        record = br.verify_archive(path)
+    except br.BackupError as exc:
+        raise MigrateError("DRILL_BACKUP_INVALID", "the backup archive failed verification") from exc
+    except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
+        raise MigrateError("DRILL_BACKUP_INVALID", "the backup archive could not be verified") from exc
+    if record.get("bundle_kind") != br.BUNDLE_KIND_BACKUP:
+        _backup_invalid("drill export accepts only a bundle_kind=backup archive")
+    index = record.get("index") or {}
+    extra = index.get("extra") or {}
+    if not isinstance(extra, dict):
+        _backup_invalid("backup archive extra metadata is missing")
+    archive_project = extra.get("project")
+    if archive_project != project:
+        raise MigrateError(
+            "DRILL_BACKUP_PROJECT_MISMATCH",
+            "backup archive project does not match the deployment",
+        )
+    if "pg_generation" not in extra or "storage_generation" not in extra:
+        raise MigrateError("DRILL_CROSS_GENERATION_MISMATCH", "backup archive lacks independent generation evidence")
+    generation = assert_generation_consistent(
+        pg_generation=extra.get("pg_generation"),
+        storage_generation=extra.get("storage_generation"),
+        project=project,
+    )
+    if expected_generation is not None and generation != _strict_generation(expected_generation, "expected_generation"):
+        raise MigrateError("DRILL_CROSS_GENERATION_MISMATCH", "backup generation does not match the deployment")
+    prepared = extra.get("prepared_xacts")
+    if isinstance(prepared, bool) or not isinstance(prepared, int) or prepared != 0:
+        raise MigrateError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "backup archive does not prove pg_prepared_xacts == 0",
+        )
+    bodies = _archive_member_bytes(path)
+    recorded_members = record.get("members") or []
+    if len(recorded_members) + 1 != len(bodies):
+        _backup_invalid("archive member set changed during verification")
+    for expected in recorded_members:
+        name = expected.get("name")
+        body = bodies.get(name)
+        if body is None or hashlib.sha256(body).hexdigest() != expected.get("sha256"):
+            _backup_invalid("archive bytes differ from the verified member digest for %s" % name)
+    if EXPORT_IDENTITY_MEMBER not in bodies:
+        raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "backup archive has no pg-physical-identity.json")
+    if len(bodies[EXPORT_IDENTITY_MEMBER]) > DRILL_METADATA_LIMIT:
+        _backup_invalid("pg-physical-identity.json exceeds the metadata limit")
+    try:
+        identity = json.loads(bodies[EXPORT_IDENTITY_MEMBER].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("DRILL_BACKUP_INVALID", "pg-physical-identity.json is not valid JSON") from exc
+    _identity_from_backup(identity)
+    data_names = [name for name in bodies if name not in ("manifest.json", EXPORT_IDENTITY_MEMBER)]
+    if not data_names:
+        _backup_invalid("backup archive carries no snapshot data")
+    return {
+        "project": project,
+        "generation": generation,
+        "pg_generation": extra.get("pg_generation"),
+        "storage_generation": extra.get("storage_generation"),
+        "identity": identity,
+        "members": bodies,
+        "deployment_id": extra.get("deployment_id") or "drill-export",
+        "record": record,
+    }
+
+
+def _tar_payload(members):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, body in members:
+            raw = bytes(body)
+            info = tarfile.TarInfo(name)
+            info.size = len(raw)
+            info.mode = EXPORT_MEMBER_MODE
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(raw))
+    return buffer.getvalue()
+
+
+def _payload_identity(plaintext):
+    try:
+        with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r:") as archive:
+            member = archive.getmember(EXPORT_IDENTITY_MEMBER)
+            handle = archive.extractfile(member)
+            document = json.loads(handle.read().decode("utf-8"))
+    except (tarfile.TarError, KeyError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("PG_IDENTITY_QUALIFIED_FAMILY_MISSING", "sealed payload has no identity member") from exc
+    return _identity_from_backup(document)
+
+
+def _write_exclusive_member(directory, name, payload):
+    path = Path(directory) / name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, EXPORT_MEMBER_MODE)
+    try:
+        os.fchmod(fd, EXPORT_MEMBER_MODE)
+        view = memoryview(bytes(payload))
+        written = 0
+        while written < len(view):
+            count = os.write(fd, view[written:])
+            if not count:
+                raise MigrateError("EXPORT_WRITE_SHORT", "export member write made no progress")
+            written += count
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _publish_export_members(out_dir, members, tx_id):
+    """Publish one complete set, removing only this attempt's verified links on failure."""
+    root = Path(str(out_dir))
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / (".drill-export-%s.lock" % hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16])
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    staging = None
+    published = []
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        staging = root / (".drill-export-%s-%s" % (tx_id or "tx", os.urandom(4).hex()))
+        staging.mkdir(mode=0o700)
+        for name, payload in members:
+            dest = root / name
+            if dest.exists() or dest.is_symlink():
+                raise MigrateError("EXPORT_DESTINATION_EXISTS", "export destination already exists")
+            _write_exclusive_member(staging, name, payload)
+        for name, _payload in members:
+            source = staging / name
+            dest = root / name
+            if dest.exists() or dest.is_symlink():
+                raise MigrateError("EXPORT_DESTINATION_EXISTS", "export destination already exists")
+            os.link(str(source), str(dest))
+            published.append((source, dest))
+        dir_fd = os.open(str(root), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        for source, dest in published:
+            try:
+                if dest.stat().st_ino == source.stat().st_ino:
+                    dest.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if staging is not None:
+            shutil.rmtree(str(staging), ignore_errors=True)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    return [dest for _source, dest in published]
+
+
+def _probe_digest(probe):
+    if probe is None:
+        raise MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "a storage sentinel probe is missing")
+    if hasattr(probe, "digest"):
+        return probe.digest()
+    if callable(probe):
+        return probe()
+    raise MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "a storage sentinel probe is unusable")
+
+
+def _restore_probe(probe, saved):
+    restore = getattr(probe, "restore", None)
+    if not callable(restore):
+        raise MigrateError("DRILL_STORAGE_RESTORE_REQUIRED", "a storage probe has no restore capability")
+    restore(saved)
+
+
+def _snapshot_probes(probes):
+    saved = {}
+    for name in ("pg", "redis", "rustfs"):
+        if name not in (probes or {}):
+            raise MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "PG, Redis and RustFS sentinels are required")
+        probe = probes[name]
+        if not callable(getattr(probe, "restore", None)):
+            raise MigrateError("DRILL_STORAGE_RESTORE_REQUIRED", "storage probe %s cannot be restored" % name)
+        saved[name] = (_probe_digest(probe), getattr(probe, "value", None))
+    return saved
+
+
+def _restore_probes(probes, saved):
+    errors = []
+    for name, state in saved.items():
+        try:
+            _restore_probe(probes[name], state)
+        except Exception as exc:
+            errors.append((name, exc))
+    for name, state in saved.items():
+        try:
+            if _probe_digest(probes[name]) != state[0]:
+                errors.append((name, MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "%s was not restored" % name)))
+        except Exception as exc:
+            errors.append((name, exc))
+    if errors:
+        raise MigrateError("DRILL_STORAGE_RESTORE_FAILED", "storage restoration failed: %s" % errors)
+
+
+def run_quiesce_briefly(snapshot_fn, probes, *, out_dir, quiesce=None, resume=None):
+    """Quiesce around the whole operation and restore every store on every abort.
+
+    Callback output must go to private staging. No unrelated output file is ever
+    removed here; publication owns only its private staging directory.
+    """
+    saved = _snapshot_probes(probes)
+    try:
+        if quiesce is not None:
+            quiesce()
+        payload = snapshot_fn()
+        for name, state in saved.items():
+            if _probe_digest(probes[name]) != state[0]:
+                raise MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "storage sentinel %s changed" % name)
+        return payload
+    except Exception:
+        _restore_probes(probes, saved)
+        raise
+    finally:
+        if resume is not None:
+            resume()
+
+
+def export_tail_prepared_xacts(pg, managed_dbs):
+    """Require one explicit, valid zero count for the managed database set."""
+    rows = pg.query(br.PREPARED_XACTS_SQL, (list(managed_dbs),))
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise MigrateError("EXTERNAL_PG_PREPARED_XACTS_UNKNOWN", "prepared transaction count is missing")
+    pending = rows[0].get("pending")
+    if isinstance(pending, bool) or not isinstance(pending, int) or pending < 0:
+        raise MigrateError("EXTERNAL_PG_PREPARED_XACTS_UNKNOWN", "prepared transaction count is invalid")
+    if pending:
+        raise MigrateError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "drill-export-tail still holds %d prepared transaction(s)" % pending,
+        )
+    return {"phase": "drill-export-tail", "pending": 0, "managed_dbs": [str(db) for db in managed_dbs]}
+
+
+def _header_for_export(header_fields, generation, deployment_id, authority_root):
+    fields = dict(header_fields or {})
+    fields["bundle_kind"] = "drill"
+    fields["source_generation"] = int(generation)
+    fields.setdefault("source_deployment_id", deployment_id or "drill-export")
+    fields.setdefault("freeze_seq", 0)
+    if "source_grant_pubkey_pem" not in fields or "source_grant_key_sha256" not in fields:
+        if not authority_root:
+            raise MigrateError("GRANT_KEY_MISSING", "drill export needs the source grant public key")
+        view = grant_public_view(authority_root)
+        fields["source_grant_pubkey_pem"] = view["source_grant_pubkey_pem"]
+        fields["source_grant_key_sha256"] = view["source_grant_key_sha256"]
+    return fields
+
+
+def _run_quiesce_export(
+    *, options, out_dir, passphrase, master_salt, enc_salt, project, pg, managed_dbs,
+    probe, header_fields, storage_probes, pg_generation, storage_generation, tx_id,
+    authority_root, snapshot_fn, generation_reader=None, quiesce=None, resume=None,
+):
+    if pg is None or not managed_dbs:
+        raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "quiesce drill export needs PostgreSQL drivers")
+    expected_generation = assert_generation_consistent(
+        pg_generation=pg_generation, storage_generation=storage_generation, project=project,
+    )
+    identity = collect_freeze_pg_identity(pg, managed_dbs)
+    export_tail_prepared_xacts(pg, managed_dbs)
+
+    def operation():
+        if snapshot_fn is None:
+            raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "quiesce drill export needs a snapshot provider")
+        snapshot = snapshot_fn()
+        if generation_reader is not None:
+            current = generation_reader() or {}
+            assert_generation_consistent(
+                pg_generation=current.get("pg_generation", current.get("pg")),
+                storage_generation=current.get("storage_generation", current.get("storage")),
+                project=project,
+            )
+            if int(current.get("pg_generation", current.get("pg"))) != expected_generation:
+                raise MigrateError("DRILL_CROSS_GENERATION_MISMATCH", "generation changed during quiesce")
+        members = [
+            (EXPORT_IDENTITY_MEMBER, json.dumps(identity, sort_keys=True).encode("utf-8")),
+            ("snapshot.bin", bytes(snapshot)),
+        ]
+        plaintext = _tar_payload(members)
+        _payload_identity(plaintext)
+        deployment_id = (header_fields or {}).get("source_deployment_id") or "drill-export"
+        header = _header_for_export(header_fields, expected_generation, deployment_id, authority_root)
+        sealed = seal_bundle(
+            plaintext=plaintext, passphrase=passphrase, master_salt=master_salt,
+            enc_salt=enc_salt, header_fields=header, probe=probe,
+        )
+        export_tail_prepared_xacts(pg, managed_dbs)
+        opened = open_bundle(
+            envelope={"header": sealed["header"], "raw_ciphertext": sealed["raw_ciphertext"]},
+            passphrase=passphrase, probe=probe,
+        )
+        _payload_identity(opened)
+        bundle_doc = {"header": sealed["header"], "raw_ciphertext": sealed["raw_ciphertext"].hex()}
+        _publish_export_members(
+            out_dir,
+            (
+                (EXPORT_IDENTITY_MEMBER, (json.dumps(identity, sort_keys=True) + "\n").encode("utf-8")),
+                (EXPORT_HEADER_MEMBER, (json.dumps(sealed["header"], sort_keys=True) + "\n").encode("utf-8")),
+                (EXPORT_BUNDLE_MEMBER, (json.dumps(bundle_doc, sort_keys=True) + "\n").encode("utf-8")),
+            ),
+            tx_id,
+        )
+        return {
+            "ok": True, "bundle_kind": "drill", "source": "quiesce_briefly",
+            "generation": expected_generation, "final_snapshot_sha256": sealed["final_snapshot_sha256"],
+            "source_storage_changed": 0, "out_dir": str(out_dir),
+        }
+
+    return run_quiesce_briefly(
+        operation, storage_probes, out_dir=out_dir, quiesce=quiesce, resume=resume,
+    )
+
+
+def run_drill_export(
+    *,
+    options,
+    out_dir,
+    passphrase,
+    master_salt,
+    enc_salt,
+    project="mega2",
+    pg=None,
+    managed_dbs=(),
+    managed_roles=(),
+    unrelated_db=None,
+    probe=None,
+    payload=None,
+    header_fields=None,
+    storage_probes=None,
+    pg_generation=None,
+    storage_generation=None,
+    tx_id="drill",
+    authority_root=None,
+    snapshot_fn=None,
+    generation_reader=None,
+    quiesce=None,
+    resume=None,
+):
+    """Produce a `bundle_kind="drill"` export from a verified backup or a quiesced snapshot."""
+    del managed_roles, unrelated_db, payload
+    source = drill_consistency_source(options)
+    if source == "quiesce_briefly":
+        return _run_quiesce_export(
+            options=options, out_dir=out_dir, passphrase=passphrase, master_salt=master_salt,
+            enc_salt=enc_salt, project=project, pg=pg, managed_dbs=managed_dbs,
+            probe=probe, header_fields=header_fields, storage_probes=storage_probes,
+            pg_generation=pg_generation, storage_generation=storage_generation, tx_id=tx_id,
+            authority_root=authority_root, snapshot_fn=snapshot_fn,
+            generation_reader=generation_reader, quiesce=quiesce, resume=resume,
+        )
+    before = export_destination_state(out_dir)
+    identity = None
+    generation = None
+    deployment_id = None
+    sealed_members = None
+    try:
+        if source == "from_backup":
+            verified = validate_drill_backup(options.get("from_backup"), project=project)
+            identity = verified["identity"]
+            generation = verified["generation"]
+            deployment_id = verified["deployment_id"]
+            members = [(EXPORT_IDENTITY_MEMBER, json.dumps(identity, sort_keys=True).encode("utf-8"))]
+            for name, body in verified["members"].items():
+                if name in ("manifest.json", EXPORT_IDENTITY_MEMBER):
+                    continue
+                members.append((name, body))
+            sealed_members = members
+            if pg is not None:
+                export_tail_prepared_xacts(pg, managed_dbs or tuple(identity["databases"]))
+        else:
+            if pg is None or not managed_dbs:
+                raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "quiesce drill export needs PostgreSQL drivers")
+            generation = assert_generation_consistent(
+                pg_generation=pg_generation,
+                storage_generation=storage_generation,
+                project=project,
+            )
+            identity = collect_freeze_pg_identity(pg, managed_dbs)
+            export_tail_prepared_xacts(pg, managed_dbs)
+
+            def _default_snapshot():
+                if snapshot_fn is not None:
+                    return snapshot_fn()
+                raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "quiesce drill export needs a snapshot provider")
+
+            snapshot = run_quiesce_briefly(_default_snapshot, storage_probes, out_dir=out_dir)
+            sealed_members = [
+                (EXPORT_IDENTITY_MEMBER, json.dumps(identity, sort_keys=True).encode("utf-8")),
+                ("snapshot.bin", bytes(snapshot)),
+            ]
+            deployment_id = (header_fields or {}).get("source_deployment_id") or "drill-export"
+        plaintext = _tar_payload(sealed_members)
+        _payload_identity(plaintext)
+        header = _header_for_export(header_fields, generation, deployment_id, authority_root)
+        sealed = seal_bundle(
+            plaintext=plaintext,
+            passphrase=passphrase,
+            master_salt=master_salt,
+            enc_salt=enc_salt,
+            header_fields=header,
+            probe=probe,
+        )
+        bundle_doc = {
+            "header": sealed["header"],
+            "raw_ciphertext": sealed["raw_ciphertext"].hex(),
+        }
+        header_bytes = (json.dumps(sealed["header"], sort_keys=True) + "\n").encode("utf-8")
+        bundle_bytes = (json.dumps(bundle_doc, sort_keys=True) + "\n").encode("utf-8")
+        identity_bytes = (json.dumps(identity, sort_keys=True) + "\n").encode("utf-8")
+        if pg is not None:
+            export_tail_prepared_xacts(pg, managed_dbs or tuple((identity.get("databases") or {})))
+        opened = open_bundle(
+            envelope={"header": sealed["header"], "raw_ciphertext": sealed["raw_ciphertext"]},
+            passphrase=passphrase,
+            probe=probe,
+        )
+        _payload_identity(opened)
+        _publish_export_members(
+            out_dir,
+            (
+                (EXPORT_IDENTITY_MEMBER, identity_bytes),
+                (EXPORT_HEADER_MEMBER, header_bytes),
+                (EXPORT_BUNDLE_MEMBER, bundle_bytes),
+            ),
+            tx_id,
+        )
+        return {
+            "ok": True,
+            "bundle_kind": "drill",
+            "source": source,
+            "generation": generation,
+            "final_snapshot_sha256": sealed["final_snapshot_sha256"],
+            "source_storage_changed": 0,
+            "out_dir": str(out_dir),
+        }
+    except Exception:
+        # Only the private publisher may clean its own staging and links. Never
+        # sweep files created by another writer or by an earlier successful run.
+        raise
+
+
+def _cli_passphrase(options):
+    env_fd = os.environ.get("MEGA2_EXPORT_PASSPHRASE_FD")
+    if options.get("passphrase_file") or options.get("passphrase_fd") is not None:
+        return resolve_export_passphrase(options)["passphrase"]
+    if env_fd not in (None, ""):
+        return read_passphrase_fd(int(env_fd))
+    return resolve_export_passphrase({})["passphrase"]
+
+
+class PsqlPg:
+    """Read-only PostgreSQL adapter for the production quiesce path."""
+
+    def __init__(self, dsn):
+        self.dsn = str(dsn)
+        self.database = (urllib.parse.urlsplit(self.dsn).path or "/mega2").lstrip("/") or "mega2"
+
+    def query(self, sql, params=()):
+        from deploy_local.py import secrets_mgr as sm
+        if params:
+            return sm.pg_read(self.dsn, self.database, sql, params)
+        return sm.pg_read(self.dsn, self.database, sql)
+
+
+class DockerSentinel:
+    """A restorable sentinel file inside one service, addressed by digest."""
+
+    def __init__(self, docker, service, path):
+        self.docker = docker
+        self.service = service
+        self.path = path
+        self.value = None
+
+    def digest(self):
+        rc, out, err = self.docker.run(["exec", self.service, "sha256sum", self.path])
+        if rc != 0:
+            raise MigrateError("DRILL_STORAGE_SENTINEL_CHANGED", "%s sentinel is unreadable: %s" % (self.service, err.strip()))
+        self.value = out.split(None, 1)[0] if out.split() else ""
+        return self.value
+
+    def restore(self, saved):
+        value = saved[1]
+        encoded = base64.b64encode(str(value or "").encode("utf-8")).decode("ascii")
+        rc, _out, err = self.docker.run([
+            "exec", self.service, "sh", "-c", "printf %s '" + encoded + "' | base64 -d > " + self.path,
+        ])
+        if rc != 0:
+            raise MigrateError("DRILL_STORAGE_RESTORE_FAILED", "%s restore failed: %s" % (self.service, err.strip()))
+
+
+def _deployment_dsn(authority_root):
+    configured = os.environ.get("MEGA_DATABASE__DB_URL")
+    if configured:
+        return configured
+    env_path = Path(authority_root) / "mega2.env"
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        if line.startswith("MEGA_DATABASE__DB_URL="):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    try:
+        from deploy_local.py import config_loader
+        state = config_loader.load_state(require_external_secrets=False)
+        return (state.get("values") or {}).get("database.external_mega2_url")
+    except Exception:
+        return None
+
+
+def _default_pg_dump(dsn):
+    uri = urllib.parse.urlsplit(dsn)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PGHOST": uri.hostname or "127.0.0.1",
+        "PGPORT": str(uri.port or 5432),
+        "PGUSER": urllib.parse.unquote(uri.username or "mega2"),
+        "PGPASSWORD": urllib.parse.unquote(uri.password or ""),
+        "PGPASSFILE": os.devnull,
+        "PGCONNECT_TIMEOUT": "5",
+    }
+    with tempfile.TemporaryDirectory(prefix="dl114-dump-") as tmp:
+        target = Path(tmp) / "mega2.dump"
+        try:
+            proc = subprocess.run(["pg_dump", "--format=custom", "--file", str(target)], env=env,
+                                  capture_output=True, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "pg_dump is unavailable") from exc
+        if proc.returncode != 0 or not target.is_file():
+            raise MigrateError("DRILL_BACKUP_INVALID", "pg_dump failed without a snapshot")
+        return target.read_bytes()
+
+
+def _default_quiesce_drivers(authority_root, drivers):
+    """Build production quiesce dependencies; injected drivers still win."""
+    supplied = dict(drivers or {})
+    manifest = Path(authority_root) / mf.MANIFEST_NAME
+    if not manifest.is_file():
+        raise MigrateError("CUTOVER_MANIFEST_REQUIRED", "quiesce export needs the deployment manifest")
+    docker = supplied.get("docker") or mf.DockerClient()
+    services = list(supplied.get("quiesce_services") or ["mega2", "redis", "rustfs"])
+
+    def quiesce():
+        for service in services:
+            rc, _out, err = docker.run(["pause", service])
+            if rc != 0:
+                raise MigrateError("DRILL_QUIESCE_FAILED", "cannot pause %s: %s" % (service, err.strip()))
+
+    def resume():
+        for service in reversed(services):
+            docker.run(["unpause", service])
+
+    generation = mf.current_generation(mf.load_manifest(manifest))
+    dsn = supplied.get("dsn") or _deployment_dsn(authority_root)
+    if not dsn and supplied.get("pg") is None:
+        raise MigrateError("MIGRATE_DRIVERS_REQUIRED", "quiesce export needs the deployment PostgreSQL DSN")
+    result = dict(supplied)
+    result.setdefault("docker", docker)
+    result.setdefault("pg", PsqlPg(dsn) if dsn else None)
+    result.setdefault("managed_dbs", ("mega2",))
+    result["pg_generation"] = supplied.get("pg_generation", generation)
+    result["storage_generation"] = supplied.get("storage_generation", generation)
+    result["storage_probes"] = supplied.get("storage_probes") or {
+        "pg": DockerSentinel(docker, "mega2", "/var/lib/mega2/.dl114-sentinel"),
+        "redis": DockerSentinel(docker, "redis", "/var/lib/redis/.dl114-sentinel"),
+        "rustfs": DockerSentinel(docker, "rustfs", "/var/lib/rustfs/.dl114-sentinel"),
+    }
+    result["generation_reader"] = supplied.get("generation_reader") or (
+        lambda: {"pg": mf.current_generation(mf.load_manifest(manifest)),
+                 "storage": mf.current_generation(mf.load_manifest(manifest))}
+    )
+    result["quiesce"] = supplied.get("quiesce") or quiesce
+    result["resume"] = supplied.get("resume") or resume
+    result["snapshot_fn"] = supplied.get("snapshot_fn") or (lambda: _default_pg_dump(dsn))
+    return result
+
+
+def resolve_export_project(drivers=None):
+    """Resolve once from driver, environment, then deployment state."""
+    if (drivers or {}).get("project"):
+        return str(drivers["project"])
+    if os.environ.get("MEGA2_PROJECT"):
+        return os.environ["MEGA2_PROJECT"]
+    try:
+        from deploy_local.py import config_loader
+        state = config_loader.load_state(require_external_secrets=False)
+        project = (state.get("values") or {}).get("deployment.project_name")
+        if project:
+            return str(project)
+    except Exception:
+        pass
+    return "mega2"
+
+
+def export_command(options, *, drivers=None, out=None, err=None):
+    """Public drill export. Drivers may be injected; `--from-backup` can run offline."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    drivers = dict(drivers or {})
+    try:
+        if options.get("intent") != "drill":
+            raise MigrateError("MIGRATE_CUTOVER_NOT_YET_ENABLED", "cutover export stays closed")
+        source = drill_consistency_source(options)
+        out_dir = options.get("output_dir") or drivers.get("out_dir")
+        if not out_dir:
+            raise MigrateError("EXPORT_OUTPUT_REQUIRED", "migrate export needs --output-dir")
+        passphrase = drivers.get("passphrase") or _cli_passphrase(options)
+        project = resolve_export_project(drivers)
+        authority_root = drivers.get("authority_root") or os.environ.get("MEGA2_AUTHORITY_ROOT")
+        if not authority_root:
+            deploy_dir = os.environ.get("MEGA2_DEPLOY_DIR") or str(Path.home() / ".mega2")
+            authority_root = str(Path(deploy_dir) / "secrets" / project)
+        if source == "quiesce_briefly":
+            drivers = _default_quiesce_drivers(authority_root, drivers)
+        manifest_path = Path(authority_root) / "deployment-manifest.json"
+        if manifest_path.is_file():
+            migrate_export_authority(manifest_path, authority_root=authority_root)
+        result = run_drill_export(
+            options=options,
+            out_dir=out_dir,
+            passphrase=passphrase,
+            master_salt=drivers.get("master_salt") or os.urandom(16),
+            enc_salt=drivers.get("enc_salt") or os.urandom(8),
+            project=project,
+            pg=drivers.get("pg"),
+            managed_dbs=drivers.get("managed_dbs") or (),
+            probe=drivers.get("probe"),
+            header_fields=drivers.get("header_fields"),
+            storage_probes=drivers.get("storage_probes"),
+            pg_generation=drivers.get("pg_generation"),
+            storage_generation=drivers.get("storage_generation"),
+            tx_id=drivers.get("tx_id") or "drill-cli",
+            authority_root=authority_root,
+            snapshot_fn=drivers.get("snapshot_fn"),
+            generation_reader=drivers.get("generation_reader"),
+            quiesce=drivers.get("quiesce"),
+            resume=drivers.get("resume"),
+        )
+        result["source"] = source
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    except (EOFError, OSError, ValueError, tarfile.TarError) as exc:
+        print(json.dumps(MigrateError("DRILL_BACKUP_INVALID", "the backup archive could not be exported").as_dict()), file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True), file=out)
+    return 0
+
 if __name__ == "__main__":
     sys.exit(main())

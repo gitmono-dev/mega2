@@ -436,7 +436,7 @@ class MigrateExportPreflightTests(TempRootMixin, unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         code = mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err)
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_EXPORT_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
         with mock.patch.object(mg, "MIGRATE_UNFREEZE_CLI_OPEN", False):
             err = io.StringIO()
             code = mg.migrate_cli(["unfreeze"], out=out, err=err)
@@ -689,8 +689,8 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "unfreeze"]],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
     def test_dl142_deploy_local_migrate_export_stays_gated(self):
@@ -705,8 +705,8 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), "--non-interactive", "migrate", "export", "--intent=drill"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(drill.returncode, 78)
-        self.assertIn("MIGRATE_EXPORT_NOT_YET_ENABLED", drill.stderr)
+        self.assertEqual(drill.returncode, 2)
+        self.assertIn("DRILL_CONSISTENT_SOURCE_REQUIRED", drill.stderr)
 
     def test_dl142_deploy_local_migrate_unfreeze_stays_gated(self):
         script = Path(__file__).resolve().parents[2] / "deploy-local.sh"
@@ -714,5 +714,5 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), "--non-interactive", "migrate", "unfreeze"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertEqual(proc.returncode, 78)
+        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)

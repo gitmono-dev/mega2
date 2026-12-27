@@ -2932,7 +2932,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115, 136, 32, 77, 93})
+DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3103,6 +3103,87 @@ def _unregistered(token):
     if token.startswith("-"):
         return ("UNKNOWN_ARGUMENT", "The argument is not registered.")
     return ("UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+
+
+def _migrate_argv_without_passphrase_sources(args):
+    """Return migrate argv with `--passphrase-file` and `--passphrase-fd` removed."""
+    cleaned = []
+    pending = list(args)
+    while pending:
+        token = pending.pop(0)
+        name, has_equals, _inline = str(token).partition("=")
+        if name in ("--passphrase-file", "--passphrase-fd"):
+            if not has_equals and pending and not str(pending[0]).startswith("-"):
+                pending.pop(0)
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def _sanitize_migrate_child_argv(args):
+    """Consume passphrase source options before any migrate child is launched.
+
+    A well-formed export may name `--passphrase-file` or `--passphrase-fd`.
+    After the lifecycle parser accepts the route, those tokens are removed and
+    the bootstrap process re-execs once so the surviving argv carries neither
+    the option nor the secret. Malformed routes are left intact so the parser
+    can refuse them with a fixed diagnostic. `--passphrase` is not a source
+    option and is never stripped.
+    """
+    rest = list(args)
+    if len(rest) < 2 or rest[0] != "migrate" or rest[1] != "export":
+        return rest
+    if os.environ.get("MEGA2_MIGRATE_ARGV_SANITIZED") == "1":
+        return rest
+    _code, refusal = _parse_lifecycle(rest)
+    if refusal is not None:
+        return rest
+    cleaned = _migrate_argv_without_passphrase_sources(rest)
+    if cleaned == rest:
+        return rest
+    if sys.argv and str(sys.argv[0]).endswith("_bootstrap.py"):
+        try:
+            _stash_migrate_passphrase(rest)
+        except Exception:
+            return rest
+        os.environ["MEGA2_MIGRATE_ARGV_SANITIZED"] = "1"
+        rebuilt = ["cli"]
+        original = list(sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "cli" else sys.argv[1:])
+        if original and original[0] == "--non-interactive":
+            rebuilt.append("--non-interactive")
+        rebuilt.extend(cleaned)
+        os.execve(sys.executable, [sys.executable, "-I", "-B", sys.argv[0], *rebuilt], os.environ)
+    return rest
+
+
+def _stash_migrate_passphrase(args):
+    """Read the passphrase onto a private fd before the source option leaves argv."""
+    if __package__:
+        from . import migrator
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import migrator
+    options = {"passphrase_file": None, "passphrase_fd": None}
+    pending = list(args)
+    while pending:
+        token = pending.pop(0)
+        name, has_equals, inline = str(token).partition("=")
+        if name == "--passphrase-file":
+            options["passphrase_file"] = inline if has_equals else (pending.pop(0) if pending else None)
+        elif name == "--passphrase-fd":
+            raw = inline if has_equals else (pending.pop(0) if pending else None)
+            try:
+                options["passphrase_fd"] = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise migrator.MigrateError("PASSPHRASE_FD_INVALID", "--passphrase-fd needs an integer") from exc
+    if not options["passphrase_file"] and options["passphrase_fd"] is None:
+        return
+    secret = migrator.resolve_export_passphrase(options)["passphrase"]
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, secret + b"\n")
+    os.close(write_fd)
+    os.set_inheritable(read_fd, True)
+    os.environ["MEGA2_EXPORT_PASSPHRASE_FD"] = str(read_fd)
 
 
 def _backup_gate_invocation(args):
@@ -3281,7 +3362,15 @@ def _parse_lifecycle(args):
             return ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", None)
         if subcommand == "unfreeze":
             return ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", None)
+        if subcommand == "export" and seen.get("--intent") == "cutover":
+            return ("MIGRATE_CUTOVER_NOT_YET_ENABLED", None)
         if subcommand == "export" and seen.get("--intent") == "drill":
+            has_backup = "--from-backup" in seen
+            has_quiesce = "--quiesce-briefly" in seen
+            if has_backup and has_quiesce:
+                return (None, ("DRILL_SOURCE_CONFLICT", "choose --from-backup or --quiesce-briefly, not both."))
+            if not has_backup and not has_quiesce:
+                return (None, ("DRILL_CONSISTENT_SOURCE_REQUIRED", "migrate export --intent=drill needs --from-backup or --quiesce-briefly."))
             return ("MIGRATE_EXPORT_NOT_YET_ENABLED", None)
         if subcommand == "drill-cleanup" or (subcommand == "import" and seen.get("--intent") == "drill"):
             return ("MIGRATE_DRILL_NOT_YET_ENABLED", None)
@@ -3323,7 +3412,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED", "MIGRATE_UNFREEZE_NOT_YET_ENABLED"):
+        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED", "MIGRATE_UNFREEZE_NOT_YET_ENABLED", "MIGRATE_EXPORT_NOT_YET_ENABLED"):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -3753,6 +3842,11 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
     except schema.ConfigError as exc:
         err.write(format_config_error(exc))
         return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
+    except ValueError as exc:
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code:
+            return _write_error(err, code, str(exc))
+        return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
     except Exception:
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
@@ -3900,8 +3994,23 @@ def _migrate_lifecycle_handler(args, err, stdout=None):
     return int(migrator.migrate_cli(args[1:], out=(sys.stdout if stdout is None else stdout), err=err) or 0)
 
 
+def _migrate_drill_export_handler(args, err, stdout=None):
+    if __package__:
+        from . import migrator
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import migrator
+    try:
+        options = migrator.parse_migrate_args(list(args[1:]))
+    except migrator.MigrateError as exc:
+        return _write_error(err, exc.code, exc.message)
+    out = sys.stdout if stdout is None else stdout
+    return int(migrator.export_command(options, out=out, err=err) or 0)
+
+
 LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_UNFREEZE_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_EXPORT_NOT_YET_ENABLED"] = _migrate_drill_export_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
@@ -3929,6 +4038,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             return int(wizard(args) or 0)
         life = _backup_gate_invocation(args)
         if life and life[0] in LIFECYCLE_COMMANDS:
+            life = _sanitize_migrate_child_argv(life)
             return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out, environment=environment)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
@@ -4396,6 +4506,11 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     except schema.ConfigError as exc:
         err.write(format_config_error(exc))
         return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
+    except ValueError as exc:
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code:
+            return _write_error(err, code, str(exc))
+        return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
     except Exception:
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
