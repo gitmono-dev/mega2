@@ -6,16 +6,14 @@ This extension runs on the [Linux MegaUI evaluation stack](deployment.md#21-eval
 
 Use a single trusted Linux machine with a local Docker Engine, Docker Compose v2 with BuildKit, Python 3.10+, `findmnt` and `/dev/fuse`. Docker Desktop file sharing does not provide the mount propagation this stack needs. The control services listen on loopback. Only run reviewed, trusted code here. A build can access the execution container, the shared attempts volume and other mounted workspaces. The local worker signs its own tokens. This topology provides no isolation for mutually untrusted tenants.
 
-Place compatible source checkouts side by side, named `mega2`, `megaui`, [`orion2`](https://github.com/gitmono-dev/orion2) and [`scorpiofs`](https://github.com/gitmono-dev/scorpiofs). Start in `mega2`. Use the matching MegaUI changes for the per-revision controls. The public Orion2 worker supports ScorpioFS in the ordinary `runtime` stage. If the checkout also provides the smaller `scorpio-runtime` stage, set `ORION_WORKER_TARGET=scorpio-runtime` before building. The Orion storage initializer uses `../orion2/scripts/deploy/bootstrap-storage.sh`. ScorpioFS must support the v3 workspace API.
+Place compatible source checkouts side by side, named `mega2`, `megaui`, [`orion2`](https://github.com/gitmono-dev/orion2) and [`scorpiofs`](https://github.com/gitmono-dev/scorpiofs). Start in `mega2`. Use the matching MegaUI changes for the per-revision controls. The public Orion2 worker supports ScorpioFS in the ordinary `runtime` stage. If the checkout also provides the smaller `scorpio-runtime` stage, set `ORION_WORKER_TARGET=scorpio-runtime` before building. The Orion storage initializer mounts `../orion2/scripts/deploy/bootstrap-storage.sh` at runtime, including when using `--no-build`. Copy this file from the matching Orion2 checkout if you move prebuilt images. A missing file, an empty file or a directory at this path stops initialization. If an earlier Compose run created a directory there, inspect its contents before restoring the file. ScorpioFS must support the v3 workspace API.
 
-The root [Linux review build entry](../linux-megaui-orion-compose.yml) uses Compose multi-file include support (Compose v2.20.3 or newer). Keep the full checkout. The helper selects this entry for a fresh manual stack. Signed checks and live adoption use explicit overlays so the callback credentials and PostgreSQL address are applied only where needed. To build this repository itself, see [Mega2 Buck2 targets](buck2.md).
-
-| Entry | Purpose |
-| --- | --- |
-| `linux-megaui-compose.yml` and `macos-orbstack-megaui-compose.yml` | Original review stacks with prebuilt images |
-| `linux-storage-only-compose.yml` and `macos-orbstack-storage-only-compose.yml` | Original storage stacks |
-| `docker/docker-compose.test.yml` | Disposable service fixtures and integration profiles |
-| `linux-megaui-orion-compose.yml` | Linux review stack plus local build services, using the helper below |
+Run [the helper](../scripts/orion-compose.py) from the Mega2 checkout. It always loads
+[`linux-megaui-compose.yml`](../linux-megaui-compose.yml) first so build contexts and bind
+mounts resolve from the repository root. It adds the [Orion overlay](../docker/compose.orion.yml)
+and selects the remaining [overlays](../docker/README.md) for a stable database address,
+signed checks (`--require-checks`) and optional [Buck2 compilation caching](buck2.md)
+(`--compile-cache`). Use `--base-only` to keep only the evaluation stack and its address.
 
 For an existing installation, back up its databases, volumes and configuration first. Use the **same Compose project name** as the Linux stack. Complete any required [data cutover](deployment.md#linux-volume-migration-and-cutover) before enabling builds. Changing the project name selects different volumes. Multiple projects cannot listen on the same ports at the same time.
 
@@ -111,38 +109,12 @@ lease and start over. For a long cold build on a trusted, local stack, set
 the job promptly. This also extends the validity of that worker credential.
 Do not increase the issuer limit or disable authentication. The 900 second
 value is the maximum this Orion2 version accepts. The renewal window starts
-when the worker connects. Longer or late
-jobs still require renewal-aware scheduling.
+when the worker connects. Longer or late jobs still require renewal-aware scheduling.
 
 ### Smaller builds on a shared host
 
-The Web and collaboration Dockerfiles use a locked, architecture-specific
-BuildKit cache for pnpm packages. Dependency selection still uses the
-workspace lockfile. The migration image installs root tools, the database
-package and its dependencies. The collaboration image installs its runtime
-dependencies and workspace references.
-
-To reduce the number of concurrent compilers, replace the single build
-command above with a loop. The same project flags and image variables apply.
-
-```sh
-for service in website-db-init megaui-collab megaui-next orion-worker orion-server buck2 scorpiofs mega2
-do
-  python3 scripts/orion-compose.py build "$service" || exit 1
-done
-```
-
-With recent Compose and Buildx, `build --print` also exposes the build plan
-to Bake. The following example limits one build container. Adjust the limits
-for your compiler and host. Loading an image and exporting layers can use
-additional memory outside the build container.
-
-```sh
-python3 scripts/orion-compose.py build --print |
-  docker buildx bake -f - --load \
-    --set megaui-next.resources.memory=3221225472 \
-    --set megaui-next.resources.cpu-quota=180000 megaui-next
-```
+Set `COMPOSE_PARALLEL_LIMIT=1` for the build step to limit concurrent image builds.
+For a memory budget on the compilation agent, see [Buck2 caching](buck2.md#opt-in-to-incremental-builds-on-one-trusted-host).
 
 ### Renew long builds
 
@@ -252,4 +224,4 @@ python3 scripts/orion-compose.py --base-only up -d --wait
 `--base-only` selects the original Linux application definitions and preserves
 the storage bridge. Stopped extension containers may be listed as orphans.
 A full `down` stops Redis and requires the audited restart procedure above.
-Do not use `down -v` on an installation whose data must survive. To validate the helper and both merged configurations without starting services, run `python3 -B scripts/test_orion_compose.py`.
+Do not use `down -v` on an installation whose data must survive. To validate the helper and the merged configurations without starting services, run `python3 -B scripts/tests/test_orion_compose.py`.

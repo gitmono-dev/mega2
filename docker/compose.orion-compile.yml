@@ -1,0 +1,12 @@
+# Opt in only for a single trusted deployment. No credentials or worker
+# source-cache mount are shared with the Buck2 action.
+services:
+  buck2:
+    mem_limit: ${ORION_BUCK2_COMPILE_MEMORY:-0}
+    environment:
+      ORION_BUCK2_COMPILE_NAMESPACE: ${MEGA2_MST2_INSTANCE_UUID:?run scripts/orion-compose.py init}
+    volumes:
+      - orion-compile:/var/cache/mega2-compile
+
+volumes:
+  orion-compile:

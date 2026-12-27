@@ -48,6 +48,9 @@ RUN set -eu; \
     groupadd --gid 10001 orion; \
     useradd --uid 10001 --gid orion --no-create-home --home-dir /var/lib/orion-worker --shell /usr/sbin/nologin orion; \
     install -d -o orion -g orion /var/lib/orion-buck2-state /var/lib/orion-worker /var/lib/orion-worker/attempts
+# Compose runs the agent as the FUSE owner (0:0), not the image default.
+# Initialize only the opt-in volume's mountpoint with that private owner.
+RUN test -x /usr/bin/python3 && install -d -m0700 -o 0 -g 0 /var/cache/mega2-compile
 USER 10001:10001
 WORKDIR /var/lib/orion-worker
 EXPOSE 2730

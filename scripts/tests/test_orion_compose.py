@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).with_name("orion-compose.py").resolve()
+SCRIPT = Path(__file__).resolve().parents[1] / "orion-compose.py"
 SPEC = importlib.util.spec_from_file_location("orion_compose", SCRIPT)
 stack = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stack)
@@ -144,8 +144,57 @@ class OrionCompose(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     stack.reuse_live_bridge("p", env, args)
 
+    @unittest.skipUnless(shutil.which("docker"), "docker compose is required to render YAML")
+    def test_storage_init_cannot_succeed_with_a_missing_script(self):
+        subprocess.check_output([*self.args, "--postgres-ipv4", "172.20.0.3/16", "init"], env=self.env)
+        model = json.loads(subprocess.check_output(
+            [*self.args, "config", "--format", "json"], cwd=stack.ROOT, env=self.env,
+        ))
+        service = model["services"]["orion-rustfs-init"]
+        entry = service["entrypoint"]
+        self.assertEqual(entry[:2], ["/bin/sh", "-ec"])
+        self.assertEqual(entry[-1], "/opt/orion/bootstrap-storage.sh")
+        mount = next(v for v in service["volumes"] if v["target"] == entry[-1])
+        self.assertEqual(mount["type"], "bind")
+        self.assertTrue(mount["read_only"])
+        self.assertFalse(mount.get("bind", {}).get("create_host_path", False))
+        # Compose may escape dollar signs again when serializing the model.
+        probe = self.root / "bootstrap with spaces.sh"
+
+        def execute():
+            return subprocess.run(
+                [*entry[:2], entry[2].replace("$$", "$"), entry[3], str(probe)],
+                text=True, capture_output=True, env=self.env,
+            )
+
+        for kind in ("missing", "directory", "empty"):
+            with self.subTest(kind=kind):
+                if kind == "directory":
+                    probe.mkdir()
+                if kind == "empty":
+                    probe.rmdir()
+                    probe.touch()
+                result = execute()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("bootstrap-storage.sh", result.stderr)
+        probe.write_text("#!/bin/sh\nexit 17\n")
+        self.assertEqual(execute().returncode, 17)
+        probe.write_text("#!/bin/sh\necho ready\n")
+        self.assertEqual(execute().stdout.strip(), "ready")
+
+    def test_compile_cache_is_an_explicit_review_only_volume(self):
+        overlay = "docker/compose.orion-compile.yml"
+        for live in (False, True):
+            for checks in (False, True):
+                paths = stack.compose_files(False, checks, live, True)
+                self.assertEqual(paths[-1], overlay)
+                self.assertIn("docker/compose.orion.yml", paths)
+                self.assertNotIn(overlay, stack.compose_files(False, checks, live))
+                self.assertEqual("docker/compose.orion-checks.yml" in paths, checks)
+        with self.assertRaises(ValueError):
+            stack.compose_files(True, False, False, True)
+
     def test_compose_entry_and_live_overlays(self):
-        self.assertEqual(stack.compose_files(False, False, False), ["linux-megaui-orion-compose.yml"])
         base = ["linux-megaui-compose.yml"]
         postgres = ["docker/compose.postgres-address.yml"]
         worker = ["docker/compose.orion.yml"]
@@ -154,7 +203,7 @@ class OrionCompose(unittest.TestCase):
             common = base if live else base + postgres
             self.assertEqual(stack.compose_files(True, False, live), common)
             self.assertEqual(stack.compose_files(False, True, live), common + worker + checks)
-        self.assertEqual(stack.compose_files(False, False, True), base + worker)
+            self.assertEqual(stack.compose_files(False, False, live), common + worker)
 
     def test_commands_do_not_silently_generate_state(self):
         result = subprocess.run([*self.args, "config", "--quiet"], capture_output=True,
@@ -165,9 +214,9 @@ class OrionCompose(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("docker"), "docker compose is required to render YAML")
     def test_merged_compose_model(self):
-        def render(argv):
+        def render(argv, **overrides):
             return json.loads(subprocess.check_output(
-                [*argv, "config", "--format", "json"], cwd=stack.ROOT, env=self.env,
+                [*argv, "config", "--format", "json"], cwd=stack.ROOT, env={**self.env, **overrides},
             ))
 
         base = render(["docker", "compose", "-p", "orion-config-test",
@@ -175,10 +224,37 @@ class OrionCompose(unittest.TestCase):
         subprocess.check_output([*self.args, "--postgres-ipv4", "172.20.0.3/16", "init"], env=self.env)
         manifest = render(self.args)
         gated = render([*self.args, "--require-checks"])
+        cache_args = [*self.args, "--require-checks", "--compile-cache"]
+        cached = render(cache_args, ORION_BUCK2_COMPILE_MEMORY="")
+        bounded = render(cache_args, ORION_BUCK2_COMPILE_MEMORY="20g")
+        self.assertEqual(int(cached["services"]["buck2"].get("mem_limit", 0)), 0)
+        self.assertEqual(int(bounded["services"]["buck2"]["mem_limit"]), 20 * 2**30)
+        for key, service in bounded["services"].items():
+            if key != "buck2":
+                self.assertEqual(service.get("mem_limit"), cached["services"][key].get("mem_limit"))
+        cache_mount = "/var/cache/mega2-compile"
+        agent = cached["services"]["buck2"]
+        owner, group = agent["user"].split(":")
+        self.assertEqual(agent["user"], gated["services"]["buck2"]["user"])
+        recipe = (stack.ROOT / "docker/Dockerfile.buck2-mega2").read_text()
+        self.assertIn(f"install -d -m0700 -o {owner} -g {group} {cache_mount}", recipe)
+        self.assertNotIn("orion-compile", gated["volumes"])
+        self.assertNotIn("ORION_BUCK2_COMPILE_NAMESPACE",
+                         gated["services"]["buck2"].get("environment", {}))
+        self.assertEqual(agent["environment"]["ORION_BUCK2_COMPILE_NAMESPACE"],
+                         cached["services"]["mega2"]["environment"]["MEGA_MST2__INSTANCE_UUID"])
+        mounts = [(name, item["target"]) for name, svc in cached["services"].items()
+                  for item in svc.get("volumes", []) if item.get("source") == "orion-compile"]
+        self.assertEqual(mounts, [("buck2", cache_mount)])
         services = manifest["services"]
         self.assertNotIn("scorpiofs", base["services"])
         self.assertNotIn("ORION2_BASE_URL", base["services"]["megaui-next"]["environment"])
         self.assertTrue(base["services"].keys() <= services.keys())
+        for service, repo in (("mega2", "mega2"), ("megaui-next", "megaui"),
+                              ("orion-server", "orion2"), ("scorpiofs", "scorpiofs"),
+                              ("buck2", "orion2"), ("orion-worker", "orion2")):
+            root = stack.ROOT if repo == "mega2" else stack.ROOT.parent / repo
+            self.assertEqual(Path(services[service]["build"]["context"]).resolve(), root.resolve())
         retained = render([*self.args, "--base-only"])
         self.assertEqual(retained["services"].keys(), base["services"].keys())
         self.assertEqual(retained["services"]["postgres"], services["postgres"])
@@ -251,7 +327,7 @@ class OrionCompose(unittest.TestCase):
             self.assertEqual(mount["source"], self.prepare()["SCORPIO_WORKSPACE_DIR"])
             self.assertEqual(mount["bind"]["propagation"],
                              "rshared" if service == "scorpiofs" else "rslave")
-        rendered = json.dumps([manifest, gated])
+        rendered = json.dumps([manifest, gated, cached])
         for name in stack.FILES:
             self.assertFalse((self.state / "private" / name).read_text() in rendered,
                              "credential value appeared in the rendered project")

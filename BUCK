@@ -4,6 +4,8 @@ load("//tools/buck2:mega2.bzl", "mega2_binary", "mega2_smoke")
 mega2_binary(
     name = "mega2",
     build = "tools/buck2/build.sh",
+    compile_cache = "tools/buck2/compile_cache.py",
+    compile_scope = read_root_config("orion", "compile_scope") or "",
     srcs = [
         "Cargo.toml",
         "Cargo.lock",

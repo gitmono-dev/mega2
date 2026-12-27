@@ -14,6 +14,7 @@ import tempfile
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+BASE_COMPOSE = "linux-megaui-compose.yml"
 FILES = ("mst2_token", "orion_signing", "orion_password", "orion_admin_secret",
          "orion_secret", "ci_callback")
 
@@ -117,7 +118,7 @@ def local_engine():
 def existing_postgres(project):
     """Read the registered address before replacing a dynamic bridge."""
     local_engine()
-    base = ["docker", "compose", "-p", project, "-f", str(ROOT / "linux-megaui-compose.yml")]
+    base = ["docker", "compose", "-p", project, "-f", str(ROOT / BASE_COMPOSE)]
     container = subprocess.check_output([*base, "ps", "-q", "postgres"], text=True).strip()
     if not container:
         volumes = subprocess.check_output([
@@ -193,7 +194,7 @@ def reuse_live_bridge(project, expected, arguments):
     Changing that network would also restart Redis and invalidate active
     Snowflake bindings. A cold start uses the persisted, static address.
     """
-    base = ["docker", "compose", "-p", project, "-f", str(ROOT / "linux-megaui-compose.yml")]
+    base = ["docker", "compose", "-p", project, "-f", str(ROOT / BASE_COMPOSE)]
     containers = subprocess.check_output(
         [*base, "ps", "-q", "--status", "running", "postgres", "redis", "rustfs"], text=True,
     ).split()
@@ -247,18 +248,17 @@ def preflight(workspaces):
             "Mount propagation on the host has not been changed.")
 
 
-def compose_files(base_only, require_checks, live):
-    # Compose includes merge files before loading them into the parent.
-    # Signed checks and a preserved live bridge need a different file list.
-    if not base_only and not require_checks and not live:
-        return ["linux-megaui-orion-compose.yml"]
-    paths = ["linux-megaui-compose.yml"]
+def compose_files(base_only, require_checks, live, compile_cache=False):
+    require(not (base_only and compile_cache), "Compile caching requires the Orion stack")
+    paths = [BASE_COMPOSE]
     if not live:
         paths.append("docker/compose.postgres-address.yml")
     if not base_only:
         paths.append("docker/compose.orion.yml")
     if require_checks:
         paths.append("docker/compose.orion-checks.yml")
+    if compile_cache:
+        paths.append("docker/compose.orion-compile.yml")
     return paths
 
 
@@ -271,6 +271,8 @@ def main():
     p.add_argument("--runtime-dir", type=Path, default=runtime / "mega2-orion")
     p.add_argument("-p", "--project-name")
     p.add_argument("--postgres-ipv4", help="original IP/prefix or a free private subnet for a new stack")
+    p.add_argument("--compile-cache", action="store_true",
+                   help="persist CL-private Cargo state for trusted local reviews")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--base-only", action="store_true", help="use the Linux stack with just the stable database address")
     mode.add_argument("--require-checks", action="store_true",
@@ -300,7 +302,7 @@ def main():
     live = options.command in ("up", "run") and reuse_live_bridge(project, env, options.args)
     if live:
         print("Preserving the live Linux storage bridge and Redis process.", file=sys.stderr)
-    for path in compose_files(options.base_only, options.require_checks, live):
+    for path in compose_files(options.base_only, options.require_checks, live, options.compile_cache):
         args.extend(["-f", path])
     args.extend([options.command, *options.args])
     os.execvpe("docker", args, dict(os.environ, **env))

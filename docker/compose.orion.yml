@@ -111,9 +111,24 @@ services:
     networks: [orion-storage]
     depends_on:
       orion-rustfs: { condition: service_healthy }
-    entrypoint: ["/bin/sh", "/opt/orion/bootstrap-storage.sh"]
+    # Some shells report success for an empty directory opened as a script.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -f "$$1" ] || [ ! -s "$$1" ]; then
+          echo 'Missing or empty Orion2 scripts/deploy/bootstrap-storage.sh' >&2
+          exit 1
+        fi
+        exec /bin/sh "$$1"
+      - orion-rustfs-init
+      - /opt/orion/bootstrap-storage.sh
     volumes:
-      - ../orion2/scripts/deploy/bootstrap-storage.sh:/opt/orion/bootstrap-storage.sh:ro
+      - type: bind
+        source: ../orion2/scripts/deploy/bootstrap-storage.sh
+        target: /opt/orion/bootstrap-storage.sh
+        read_only: true
+        bind: { create_host_path: false }
     environment:
       ORION_STORAGE_ADMIN_ACCESS_KEY_FILE: /run/secrets/orion_admin_key
       ORION_STORAGE_ADMIN_SECRET_KEY_FILE: /run/secrets/orion_admin_secret

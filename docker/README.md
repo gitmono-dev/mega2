@@ -8,7 +8,7 @@
 
 ---
 
-需要在变更单中触发构建时，使用根目录的 [Linux MegaUI + Orion2 入口](../linux-megaui-orion-compose.yml) 和[初始化助手](../docs/orion-compose.md)。它复用带 UI 的 Linux 评估栈，在本地源码上构建镜像，要求 Linux 共享挂载及 `/dev/fuse`。构建 Mega2 自身请参阅 [Buck2 目标](../docs/buck2.md)。
+变更单构建沿用 [Linux MegaUI 栈](../linux-megaui-compose.yml)。按[部署指南](../docs/orion-compose.md)使用 `scripts/orion-compose.py` 加载下方覆盖文件。运行需要本地 Docker Engine、共享挂载和 `/dev/fuse`。构建 Mega2 自身请参阅 [Buck2 目标](../docs/buck2.md)。
 
 ## 目录文件说明
 
@@ -16,6 +16,7 @@
 | --- | --- |
 | [`compose.orion.yml`](./compose.orion.yml) | 在 Linux 评估栈上叠加 Orion2、ScorpioFS 和 Buck2 |
 | [`compose.orion-checks.yml`](./compose.orion-checks.yml) | 可选签名回调与合并检查 |
+| [`compose.orion-compile.yml`](./compose.orion-compile.yml) | 仅在 `--compile-cache` 时挂载 Buck2 私有增量缓存 |
 | [`compose.postgres-address.yml`](./compose.postgres-address.yml) | 固定新栈的 PostgreSQL 地址 |
 | [`Dockerfile.buck2-mega2`](./Dockerfile.buck2-mega2) | 给现有 Buck2 代理加入 Mega2 的离线 Rust 构建环境 |
 | [`docker-compose.test.yml`](./docker-compose.test.yml) | 本地联调与集成测试主栈（默认启动数据面，通过 `--profile` 按需拉起 `mega2`、`megaui`、`git-cli`、`git-smoke`、`scorpiofs`） |
