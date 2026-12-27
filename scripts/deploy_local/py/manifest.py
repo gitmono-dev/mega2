@@ -533,9 +533,11 @@ def reject_secrets(node, trail="manifest"):
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "manifest must be an object")
-    if manifest.get("schema_version") != SCHEMA_VERSION:
+    legacy = manifest.get("schema_version") is None and manifest.get("manifest_version") is not None
+    if not legacy and manifest.get("schema_version") != SCHEMA_VERSION:
         raise AuthorityError("MANIFEST_CORRUPT", "unsupported manifest schema_version")
-    for key in ("deployment_id", "project", "authority_root"):
+    required = ("deployment_id", "project") if legacy else ("deployment_id", "project", "authority_root")
+    for key in required:
         value = manifest.get(key)
         if not isinstance(value, str) or not value:
             raise AuthorityError("MANIFEST_CORRUPT", f"missing {key}")
@@ -1485,9 +1487,9 @@ def _op_state_allowed(manifest, op, supplied_revoke_commit=None):
             return True, None
         if state == "revoke_unfreezing" and grant is not None:
             consumed = manifest.get("consumed_revoke_commit")
-            if not consumed and isinstance(grant, dict):
+            if consumed is None and isinstance(grant, dict):
                 consumed = grant.get("consumed_revoke_commit")
-            if supplied_revoke_commit is not None and consumed == supplied_revoke_commit:
+            if supplied_revoke_commit is not None and str(consumed or "") == str(supplied_revoke_commit):
                 return True, None
         return False, "AUTHORITY_STATE_BLOCKED"
     if state not in spec["states"]:
@@ -1797,7 +1799,7 @@ def inspect_local_write_authority(
         validate_manifest(doc)
         if doc.get("project") != project:
             return _deny(info, "AUTHORITY_CONFLICT", "manifest project mismatch")
-        if str(Path(str(doc.get("authority_root", ""))).expanduser().absolute()) != str(root.expanduser().absolute()):
+        if doc.get("authority_root") and str(Path(str(doc.get("authority_root", ""))).expanduser().absolute()) != str(root.expanduser().absolute()):
             return _deny(info, "AUTHORITY_CONFLICT", "manifest authority_root mismatch")
         info["deployment_id"] = doc.get("deployment_id")
         if op == "authority_repair":
@@ -1833,6 +1835,27 @@ def inspect_local_write_authority(
         info["state"] = "v1_ready"
         info["manifest"] = doc
         if not allowed:
+            challenge_now = str(doc.get("challenge_state") or "clean")
+            if op.startswith("migrate_") or op == "show_grant_pubkey":
+                if code == "TARGET_REVOKED":
+                    return _deny(info, code, "the target challenge is REVOKED; reprepare before importing")
+                return _deny(
+                    info,
+                    "AUTHORITY_STATE_BLOCKED",
+                    "challenge_state=%s forbids %s" % (challenge_now, op),
+                )
+            if op in ("deploy", "start", "rebuild", "backup", "restore", "update") and (
+                challenge_now in (
+                    "PENDING", "REVOKED", "committing", "COMMITTED", "migrated-out", "revoke_unfreezing",
+                )
+                or doc.get("active_grant") not in (None, "", {})
+                or (challenge_now == "cutover_committed" and doc.get("active_grant") not in (None, "", {}))
+            ):
+                return _deny(
+                    info,
+                    "AUTHORITY_STATE_BLOCKED",
+                    "challenge_state=%s forbids %s" % (challenge_now, op),
+                )
             return _deny(info, code, "operation is blocked by the current challenge state")
         info["allowed"] = True
         return info
@@ -6093,6 +6116,230 @@ def commit_revoke_unfreezing(path, document, *, consumed_revoke_commit, tx_id, d
 
 def main(argv=None):
     return cli(sys.argv[1:] if argv is None else argv)
+
+
+GRANT_IDENTITY_FIELDS = (
+    "source_deployment_id",
+    "source_generation",
+    "grant_tx_id",
+    "target_id",
+    "target_challenge",
+    "revoke_commit",
+    "freeze_seq",
+    "final_snapshot_sha256",
+)
+
+
+def active_grant_identity(document):
+    """The identity tuple carried by `active_grant` (timestamps excluded)."""
+    grant = (document or {}).get("active_grant")
+    if not isinstance(grant, dict):
+        return None
+    return {key: grant.get(key) for key in GRANT_IDENTITY_FIELDS}
+
+
+def grant_identity_matches(document, payload):
+    """True when `active_grant` records the same identity tuple as `payload`."""
+    recorded = active_grant_identity(document)
+    if recorded is None:
+        return False
+    return all(str(recorded.get(key)) == str((payload or {}).get(key)) for key in GRANT_IDENTITY_FIELDS)
+
+
+def grant_conflict_field(document, payload):
+    """The first identity field that conflicts with `active_grant`, else ``None``."""
+    recorded = active_grant_identity(document)
+    if recorded is None:
+        return None
+    for key in GRANT_IDENTITY_FIELDS:
+        if str(recorded.get(key)) != str((payload or {}).get(key)):
+            return key
+    return None
+
+
+def authority_grant_lock_state(document):
+    """`active_grant` locks every ordinary write entry in every challenge state."""
+    return bool((document or {}).get("active_grant"))
+
+
+def _wave5de_extend_op_state_refusal(previous):
+    def op_state_refusal(op, document, challenge, supplied_revoke_commit=None):
+        grant = (document or {}).get("active_grant")
+        if op in ("deploy", "start", "rebuild", "backup", "restore", "update"):
+            if challenge == "cutover_committed" and grant in (None, "", {}):
+                return None
+            if challenge in (
+                "PENDING", "REVOKED", "committing", "COMMITTED", "migrated-out", "revoke_unfreezing",
+            ) or (challenge == "cutover_committed" and grant not in (None, "", {})):
+                return {
+                    "code": "AUTHORITY_STATE_BLOCKED",
+                    "message": "challenge_state=%s forbids %s" % (challenge, op),
+                }
+        if op == "migrate_authorize_cutover":
+            if challenge in ("cutover-frozen", "migrated-out"):
+                return None
+            return {
+                "code": "AUTHORITY_STATE_BLOCKED",
+                "message": "challenge_state=%s forbids migrate_authorize_cutover" % challenge,
+            }
+        if op == "show_grant_pubkey":
+            return None
+        if op == "migrate_unfreeze_revoke":
+            if challenge == "migrated-out" and grant not in (None, "", {}):
+                if supplied_revoke_commit is not None and str(grant.get("revoke_commit")) == str(supplied_revoke_commit):
+                    return None
+            if challenge == "revoke_unfreezing" and supplied_revoke_commit is not None:
+                consumed = (document or {}).get("consumed_revoke_commit")
+                if consumed is None and isinstance(grant, dict):
+                    consumed = grant.get("consumed_revoke_commit")
+                if str(consumed or "") == str(supplied_revoke_commit):
+                    return None
+            return {
+                "code": "AUTHORITY_STATE_BLOCKED",
+                "message": "challenge_state=%s forbids migrate_unfreeze_revoke" % challenge,
+            }
+        if op == "migrate_import_drill":
+            if challenge in ("clean", "active", "cutover_committed"):
+                return None
+            return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_import_drill" % challenge}
+        if op == "migrate_prepare_target":
+            if challenge in ("clean", "active", "REVOKED"):
+                return None
+            return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_prepare_target" % challenge}
+        if op == "migrate_revoke_cutover":
+            if challenge in ("PENDING", "REVOKED"):
+                return None
+            return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_revoke_cutover" % challenge}
+        if op == "migrate_import_cutover":
+            if challenge == "REVOKED":
+                return {"code": "TARGET_REVOKED", "message": "the target challenge is REVOKED; reprepare before importing"}
+            if challenge in ("clean", "active", "PENDING", "committing", "COMMITTED"):
+                return None
+            return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_import_cutover" % challenge}
+        return previous(op, document, challenge, supplied_revoke_commit)
+
+    return op_state_refusal
+
+
+op_state_refusal = _wave5de_extend_op_state_refusal(op_state_refusal)
+
+
+def revoke_unfreezing_matches(document, supplied_revoke_commit):
+    """True when a `revoke_unfreezing` manifest already consumed this commit."""
+    if str((document or {}).get("challenge_state") or "") != REVOKE_UNFREEZING_STATE:
+        return False
+    return str(document.get("consumed_revoke_commit") or "") == str(supplied_revoke_commit or "")
+
+
+# ---------------------------------------------------------------------------
+# DL-94: the final `revoke_unfreezing -> clean` convergence (no generation bump)
+# and the clean active writable state after every fence is cleared.
+# ---------------------------------------------------------------------------
+
+REVOKE_CLEAN_STATE = "clean"
+REVOKE_COMPLETION_FIELDS = ("challenge_state", "active_grant", "freeze_intent", "revoke_unfreezing")
+
+
+def _revoke_tx_id(document):
+    block = (document or {}).get("revoke_unfreezing")
+    if isinstance(block, dict) and block.get("tx_id"):
+        return str(block.get("tx_id"))
+    intent = (document or {}).get("freeze_intent")
+    if isinstance(intent, dict) and intent.get("tx_id"):
+        return str(intent.get("tx_id"))
+    return ""
+
+
+def commit_revoke_complete(path, document, *, consumed_revoke_commit=None, tx_id=None,
+                           generation=None, grant_tx_id=None, dir_sync=None, replace=os.replace):
+    """Restore the clean active writable state after every revoke fence is gone.
+
+    The generation already advanced once when `revoke_unfreezing` was first
+    persisted; converging back to `clean` must never bump it again. Publication
+    re-reads the on-disk manifest and refuses a replaced grant, commit,
+    generation or transaction.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        complete_pending_sync(path, dir_sync=dir_sync)
+    on_disk = load_manifest(path) if path.is_file() else {}
+    state = str((on_disk or {}).get("challenge_state") or "")
+    if state != REVOKE_UNFREEZING_STATE:
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s cannot converge a revoke_unfreezing completion" % (state or "clean"),
+        )
+    expected_commit = str(
+        consumed_revoke_commit
+        if consumed_revoke_commit is not None
+        else (document or {}).get("consumed_revoke_commit") or ""
+    )
+    if not expected_commit or str(on_disk.get("consumed_revoke_commit") or "") != expected_commit:
+        raise ManifestError(
+            "REVOKE_RECEIPT_MISMATCH",
+            "publication consumed_revoke_commit does not match the inspected revoke receipt",
+        )
+    expected_generation = current_generation(on_disk) if generation is None else int(generation)
+    if current_generation(on_disk) != expected_generation:
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "publication generation %d does not match the inspected generation %d"
+            % (current_generation(on_disk), expected_generation),
+        )
+    expected_tx = str(tx_id if tx_id is not None else _revoke_tx_id(document or on_disk))
+    if expected_tx and _revoke_tx_id(on_disk) != expected_tx:
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "publication tx_id does not match the inspected revoke transaction",
+        )
+    inspected_grant = (document or on_disk or {}).get("active_grant")
+    live_grant = on_disk.get("active_grant")
+    if grant_tx_id is not None:
+        live_tx = ""
+        if isinstance(live_grant, dict):
+            live_tx = str(live_grant.get("grant_tx_id") or "")
+        if live_tx != str(grant_tx_id):
+            raise ManifestError(
+                "AUTHORITY_STATE_BLOCKED",
+                "publication active_grant does not match the inspected grant",
+            )
+    elif inspected_grant != live_grant:
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "publication active_grant changed after inspection",
+        )
+    staged = copy.deepcopy(on_disk)
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = REVOKE_CLEAN_STATE
+    staged["active_grant"] = None
+    staged["freeze_intent"] = None
+    staged["revoke_unfreezing"] = None
+    staged["consumed_revoke_commit"] = None
+    staged["generation"] = current_generation(on_disk)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return {
+        "generation": staged["generation"],
+        "bumped": False,
+        "rolled_forward": False,
+        "document": staged,
+    }
+
+
+def revoke_completion_residue(document):
+    """Non-zero when any revoke fence field still marks the manifest."""
+    state = document or {}
+    residue = {}
+    for field in ("active_grant", "freeze_intent", "revoke_unfreezing"):
+        value = state.get(field)
+        residue[field] = int(value not in (None, "", {}))
+    residue["challenge_state"] = int(str(state.get("challenge_state") or "clean") != REVOKE_CLEAN_STATE)
+    return residue
+
+
+def revoke_completion_residue_total(document):
+    return sum(int(value) for value in revoke_completion_residue(document).values())
 
 
 if __name__ == "__main__":

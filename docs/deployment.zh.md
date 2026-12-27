@@ -4210,3 +4210,163 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   非布尔标志在任何副作用之前拒行。
 - `migrate unfreeze --revoke-receipt` 维持
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。
+
+## 纯 Python Ed25519、600k PBKDF2 与 Encrypt-then-MAC 分帧（DL-110）
+
+- `scripts/deploy_local/py/ed25519_stdlib.py` 为无依赖 RFC 8032 实现，通过
+  §7.1 测试向量，用于在缺少 `ed25519` 子命令的 `openssl` 宿主上签发切主授权
+  回执。验签拒绝非规范点、`S >= L`，以及小阶公钥或 `R`。
+- 密钥管理器在 `0700` 权威根内以 `0600` 落盘 Ed25519 私钥
+  （`cutover-grant-signing.key`）并输出匹配的 `source_grant_key_sha256` 指纹。
+- 主密钥派生固定为对 16 字节 `master_salt` 的 `600,000` 次
+  `PBKDF2-HMAC-SHA256`，拆生 32 字节 `K_enc` 与 32 字节 `K_mac`；其它迭代
+  次数一律拒绝。
+- `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -pass fd:<r_fd> -S
+  <enc_salt_hex>` 仅经 `os.pipe()` 且置于 `pass_fds` 的 FD 接收
+  `K_enc.hex().encode("ascii")` 这 64 个小写十六进制 ASCII 字节加一个结尾
+  换行：口令与派生密钥绝不进入 `argv`，`K_mac` 绝不写入该管道。固定 `K_enc`
+  向量（`0a00ff` 后接 29 个 `01`）双向互解成功；仅将第 2 字节改为 `02` 即
+  得到不同密文。
+- 规范头 JSON（`sort_keys=True`、紧凑分隔符、`ensure_ascii=False`，排除
+  `final_snapshot_sha256` 与 `mac_hex`）按长度定界：
+  `final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr || master_salt ||
+  enc_salt || raw_ciphertext)`。
+- `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" ||
+  plaintext_tar_stream)` 取代明文 `payload_sha256`；外层 `HMAC-SHA256` 覆盖
+  定界头、盐值、`raw_ciphertext` 与快照摘要，错口令在解密前即被确定性拒收，
+  单字节篡改亦被拒。截断的 `mac_hex` 在解密前以 `BUNDLE_MAC_MISMATCH` 拒行。
+- 本卡中 `deploy-local.sh migrate export` 维持 `MIGRATE_EXPORT_NOT_YET_ENABLED`
+  拒行。
+
+## 演练导包物理身份、尾部 2PC 与跨代际守卫（DL-114）
+
+- `migrate export --intent=drill` 在导出中采集 `pg-physical-identity.json`
+  （每受管库含 `qualified_metadata_family` 绑定），并在尾部复核
+  `pg_prepared_xacts == 0`（否则 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`）。
+- `--from-backup <archive>` 在任何工作前校验：损坏归档、符号链接或非普通文件
+  报 `DRILL_BACKUP_INVALID`，异项目归档报 `DRILL_BACKUP_PROJECT_MISMATCH`，
+  清单缺少 `qualified_metadata_family` 报
+  `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。清单成员仅在其为严格小于 32 MiB
+  的普通文件时读取。合法同项目归档产出 `bundle_kind="drill"` 导出。每个导出
+  成员经 `O_CREAT|O_EXCL|O_NOFOLLOW` 临时文件写成 `0600`，再 `fsync` 并
+  `fsync` 目录。
+- `--quiesce-briefly` 中途失败时复核 Redis/RustFS/`ST_RDONLY` 哨兵零变化
+  （否则 `DRILL_STORAGE_SENTINEL_CHANGED`），且导出目录无新增文件。
+- 同项目跨代际撕裂快照（`PG=N vs RustFS=N-1`）报
+  `DRILL_CROSS_GENERATION_MISMATCH`，导出目录逐字节不变。
+- 本卡仅开放 `migrate export --intent=drill`：裸调用报
+  `DRILL_CONSISTENT_SOURCE_REQUIRED`（不再报 `MIGRATE_EXPORT_NOT_YET_ENABLED`），
+  而 `--intent=cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至 `DL-154`。
+
+## authorize-cutover Ed25519 授权回执与跨状态根锁死（DL-36）
+
+- `authorize-cutover` 先调
+  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
+  read_only=True)`；`drill` 包被拒（`GRANT_BUNDLE_KIND`），残留围栏态报
+  `RESIDUAL_FENCE_STATE`。
+- 清单先经 `sync_manifest_durable` 提交 `active_grant` 与 `migrated-out`；
+  仅当持久写入被证明后才以 `ed25519_stdlib.py` 签署 10 字段规范载荷
+  `(source_deployment_id, source_generation, grant_tx_id, target_id,
+  target_challenge, revoke_commit, freeze_seq, final_snapshot_sha256,
+  issued_at_utc, expires_at_utc)` 并写出 `cutover-grant-receipt.json`。
+- 同一 10 元组幂等；不同 `revoke_commit`（或任一身份字段）立即报
+  `GRANT_CONFLICT` 且零签发。
+- `migrate show-grant-pubkey` 在 `--dry-run` 或私钥已存在时纯只读；仅私钥
+  缺失且非 `--dry-run` 时才在全部候选 `$XDG`/`$HOME`/`MEGA2_DEPLOY_DIR` 状态
+  根的项目双锁内惰性创建。
+- `active_grant` 提交后，一切普通写入口（`deploy`、`start`、`rebuild`、
+  `backup`、`restore`、`update`）跨全部状态目录与冷重启均报
+  `AUTHORITY_STATE_BLOCKED`。
+- `migrate authorize-cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至
+  `DL-154`；`--revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
+
+## show-grant-pubkey O_EXCL 惰性建钥与授权前证明（DL-146）
+
+- `--dry-run` 的 `migrate show-grant-pubkey` 对密钥路径零写入：密钥文件、
+  权威根与全部锁根均保持不变。
+- 非 `--dry-run` 惰性初始化在全部候选状态根持项目双锁，以 `O_EXCL` 写
+  `0600` 临时密钥文件并 `fsync`，再经 `os.link(tmp, key_path)` 发布，使既有
+  密钥命中 `EEXIST` 而绝不覆写；临时文件恒被删除且父目录 `fsync`。新建密钥
+  文件权限为 `0600`。
+- 仅当六项授权前证明全部通过才签发切主回执：Stage 2、Stage 3、`D(unit)`
+  drop-in 扫描、外置 `t0 -> t1`、`pg_controldata` 与树摘要；任一失败即报
+  `GRANT_PRECONDITION_FAILED`（或缺项报 `GRANT_PRECONDITION_MISSING`）且零签发。
+- 源端 `smaps` 探针拒收含 `mw` 之 `VmFlags`（`SOURCE_WRITABLE_MAPPING`）；
+  Darwin `lsof -n -P -F ftpan` 捕获必须含 `ftxt` 映射
+  （`DARWIN_LSOF_FTXT_MISSING`）。
+- 外部 `fstab` 被 `vi` 替换或 `os.link` 命中 `EEXIST` 竞态时绝不覆写：两路
+  均报 `FSTAB_ENTRY_CONFLICT` 并保持外部 fstab 逐字节不变。
+- `migrate import --intent=drill` 维持 `MIGRATE_DRILL_NOT_YET_ENABLED`。
+  `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
+
+## migrate unfreeze --revoke-receipt 推进与冷只读复原（DL-52）
+
+- `migrate unfreeze --revoke-receipt` 推导
+  `SHA256("revoke:" || target_id || ":" || target_challenge || ":" ||
+  revoke_secret)`，要求其等于 `active_grant.revoke_commit` 与回执自身
+  `revoke_commit`；不匹配即报 `REVOKE_RECEIPT_MISMATCH`。
+- 校验通过后清单经 `sync_manifest_durable` 由 `migrated-out` 推进至
+  `revoke_unfreezing`，持久化 `consumed_revoke_commit` 并仅使源端
+  `generation` 单次递增。
+- 若 `os.replace` 后父目录 `fsync` 失败，重启时在项目双锁内先以
+  `sync_manifest_durable` 收敛清单，绝不二次增代。
+- 共享 `unfreeze_lvm_group_rw` 恢复卷可写并核验全 3 项读数一致
+  （`lv_uuid`、`lv_attr` 为 `-w`、`blockdev --getro == 0`）；宿主 `fstab` 在
+  宿主锁（`/var/run/mega2-fstab.lock`，`0600`）内复原，随后无条件目录
+  `fsync`。
+- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
+
+## 宿主锁内五态 drop-in 卸除（DL-147）
+
+- `revoke_cold_fencing_restore` 先把清单从 `migrated-out` 推进到
+  `revoke_unfreezing`，再卸除 `pre_freeze_state.json` 记录的冷启动只读
+  drop-in。该推进必须已经持久，且存在 `consumed_revoke_commit`，否则拒绝卸除。
+  源端 `generation` 只递增一次，目标端保持 `REVOKED`。
+- 卸除在宿主锁内走过 `frozen -> unlinking -> unlinked -> dir_synced ->
+  reloaded`。`unlinking` 在 unlink 之前持久化；`unlinked`、`dir_synced` 与
+  `reloaded` 分别在 unlink、目录同步与 reload 之后持久化。返回的相位列表是
+  实际写入的序列，包括从中间状态恢复的后缀。
+- 仅当 `frozen_unit_sha256` 存在且仍然匹配时才删除现存 drop-in。摘要缺失或
+  文件被改动即报 `UNIT_DROPIN_CONFLICT` 并保持原状。`systemctl show` 失败或
+  输出为空时，相位停在 `dir_synced`。进入 `reloaded` 后若 drop-in 再次出现，
+  予以拒绝且不删除。
+- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
+
+## 固定 rollback-compose 重建与 `.Image` 核验（DL-148）
+
+- 撤销重建以不跟随符号链接的方式读取 `rollback-compose-<tx_id>.yml`，并要求
+  文件中的服务集合等于记录的 `existed` 服务。每个 image 必须是推导出的
+  `mega2-rollback-migrate:<tx_id>-<service>` 标签。缺少服务、空文件或未限定
+  镜像名，都在创建任何容器之前拒行。
+- 第一次重建前先检查每一个记录的 `image_id`。本地镜像缺失即报
+  `ROLLBACK_IMAGE_MISSING`，且不启动任何服务。`compose up --no-start` 之后，
+  按该项目、文件和服务解析出唯一容器 id，并要求该容器 `.Image` 等于记录的
+  `image_id`（否则报 `ROLLBACK_IMAGE_DRIFT`）。inspect 与 start 不使用裸服务名。
+- 在这些容器 id 上恢复记录的 restart policy。仅字面量 `was_running is True`
+  会被启动。非布尔标志在任何变更之前拒行。
+- 每条 docker 参数在执行前检查。命令出现 `:latest`，或 `docker tag` 目标没有
+  tag，即报 `SHARED_LATEST_MUTATION`。随后刷新项目标签
+  `mega2-active/<project>/<service>:current` 与
+  `pinned-images-override.yml`（`pull_policy: never`，`0600`）。
+- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
+
+## 撤销解冻断点前滚与 CLI 解锁（DL-94）
+
+- `revoke_unfreezing` 重入要求传入回执等于 `consumed_revoke_commit`。回执不同
+  即报 `REVOKE_RECEIPT_MISMATCH` 或 `AUTHORITY_STATE_BLOCKED`，清单保持不变。
+  源端 `generation` 不再二次递增。
+- 恢复过程持有 `revoke-unfreeze.lock`，并在任何复原之前把调用方事务绑定到
+  `revoke_unfreezing.tx_id`、`freeze_intent.tx_id` 与冻结文档。逆序 rename
+  之后若冻结路径已消失、原路径仍保留冻结时的 owner marker，则视为已经复原。
+- 外置 PostgreSQL 前像归还与固定镜像重建在删除任何围栏文件之前核验。成功
+  重入后，外置 PG 前像未归还次数与固定镜像容器重建未完成次数之和为 0。
+  `NULL` 的 `datacl` 视为默认 PUBLIC ACL，并忽略 ACL 顺序。
+- 清理先写入 `revoke-cleanup-<tx_id>.json`，再删除回滚标签、
+  `rollback-compose-<tx_id>.yml` 与 `pre_freeze_state.json`。标签已经不存在
+  视为成功。清理过程中的崩溃从该日志续行。完成后 `pre_freeze_state.json`
+  残留次数与 `rollback-compose` 残留次数之和为 0，源端权威清单恢复为洁净
+  活跃可写主态，且不再二次递增 `generation`。
+- `migrate unfreeze --revoke-receipt` 已开放。缺失回执报
+  `REVOKE_RECEIPT_REQUIRED`。无法读取的回执报 `REVOKE_RECEIPT_INVALID`。
+  开放后的入口接入宿主、Docker 与 PostgreSQL 驱动，不再应答
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。

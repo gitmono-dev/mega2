@@ -2779,6 +2779,13 @@ def main(argv):
             _INSTALLER_ENTRY.reset(token)
     if command == "restore":
         return _lifecycle_route(argv, stage=None, err=sys.stderr, stdout=sys.stdout)
+    if command == "migrate":
+        if __package__:
+            from . import migrator
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import migrator
+        return int(migrator.main(list(argv[1:])) or 0)
     if command == "image-check":
         return _unknown_deferred_command(command)
     if command in ("status", "authority"):
@@ -2932,7 +2939,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114})
+DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3359,7 +3366,7 @@ def _parse_lifecycle(args):
         if subcommand in ("export", "import") and seen.get("--intent") not in ("drill", "cutover"):
             return (None, ("UNKNOWN_ARGUMENT", "The --intent value is not registered."))
         if subcommand == "unfreeze" and "--revoke-receipt" in seen:
-            return ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", None)
+            return (None, None)
         if subcommand == "unfreeze":
             return ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", None)
         if subcommand == "export" and seen.get("--intent") == "cutover":
@@ -3412,11 +3419,25 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED", "MIGRATE_UNFREEZE_NOT_YET_ENABLED", "MIGRATE_EXPORT_NOT_YET_ENABLED"):
+        if code in (
+            "BACKUP_NOT_YET_ENABLED",
+            "BACKUP_VERIFY_NOT_YET_ENABLED",
+            "RESTORE_NOT_YET_ENABLED",
+            "MIGRATE_UNFREEZE_NOT_YET_ENABLED",
+            "MIGRATE_EXPORT_NOT_YET_ENABLED",
+            "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED",
+        ):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
         return _write_error(err, "CONFIRM_DESTROY_REQUIRED", "Restore requires explicit destruction confirmation.")
+    if (
+        args[0] == "migrate"
+        and len(args) > 1
+        and args[1] == "unfreeze"
+        and any(tok == "--revoke-receipt" or tok.startswith("--revoke-receipt=") for tok in args[2:])
+    ):
+        return int(_migrate_lifecycle_handler(args, err, stdout) or 0)
     return _write_error(err, "ROUTE_HANDLER_NOT_REGISTERED", "The lifecycle route handler is not registered in this build.", 78)
 
 
@@ -4011,6 +4032,7 @@ def _migrate_drill_export_handler(args, err, stdout=None):
 LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_UNFREEZE_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_EXPORT_NOT_YET_ENABLED"] = _migrate_drill_export_handler
+LIFECYCLE_HANDLERS["MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):

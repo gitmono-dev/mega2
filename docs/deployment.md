@@ -5247,3 +5247,83 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   mutation.
 - `migrate unfreeze --revoke-receipt` keeps returning
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.
+
+## Pure Python Ed25519, 600k PBKDF2 and Encrypt-then-MAC framing (DL-110)
+
+- `scripts/deploy_local/py/ed25519_stdlib.py` is a dependency-free RFC 8032
+  implementation that passes the section 7.1 test vectors and signs the
+  cutover grant receipt on hosts whose `openssl` lacks the `ed25519`
+  subcommand. Verification rejects non-canonical points, `S >= L`, and
+  small-order public keys or `R` values.
+- The grant key manager writes the `0600` Ed25519 private key
+  (`cutover-grant-signing.key`) inside the `0700` authority root and prints
+  the matching `source_grant_key_sha256` fingerprint.
+- The master key derivation is pinned at `600,000` iterations of
+  `PBKDF2-HMAC-SHA256` over the 16-byte `master_salt`, split into a 32-byte
+  `K_enc` and a 32-byte `K_mac`; any other iteration count is refused.
+- `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -pass fd:<r_fd> -S
+  <enc_salt_hex>` receives `K_enc.hex().encode("ascii")` as exactly 64
+  lowercase hex characters plus one newline through an `os.pipe()` fd kept in
+  `pass_fds`: no passphrase and no derived key ever reach `argv`, and `K_mac`
+  is never written to that pipe. The fixed `K_enc` vector (`0a00ff` followed
+  by 29 `01` bytes) round-trips, and changing its second byte to `02` yields
+  a different ciphertext.
+- The canonical header JSON (`sort_keys=True`, compact separators,
+  `ensure_ascii=False`, excluding `final_snapshot_sha256` and `mac_hex`) is
+  length framed: `final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr ||
+  master_salt || enc_salt || raw_ciphertext)`.
+- `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" ||
+  plaintext_tar_stream)` replaces any plaintext `payload_sha256`; the outer
+  `HMAC-SHA256` covers the framed header, salts, `raw_ciphertext` and the
+  snapshot digest, so a wrong passphrase is refused before decryption and a
+  single-byte tamper is rejected deterministically. A truncated `mac_hex`
+  is refused with `BUNDLE_MAC_MISMATCH` before decryption.
+- `deploy-local.sh migrate export` keeps returning
+  `MIGRATE_EXPORT_NOT_YET_ENABLED` in this card.
+
+## Five-state drop-in removal under the host lock (DL-147)
+
+- `revoke_cold_fencing_restore` advances `migrated-out -> revoke_unfreezing`,
+  then removes the cold-start read-only drop-in recorded in
+  `pre_freeze_state.json`. Removal is refused unless that advance is durable
+  and `consumed_revoke_commit` is present. The source `generation` increases
+  once. The target stays `REVOKED`.
+- Under the host lock the removal walks `frozen -> unlinking -> unlinked ->
+  dir_synced -> reloaded`. `unlinking` is persisted before the unlink.
+  `unlinked`, `dir_synced` and `reloaded` are persisted after the unlink, the
+  directory sync and the reload. The returned phase list is the sequence
+  actually written, including a resumed suffix.
+- An existing drop-in is deleted only when `frozen_unit_sha256` is present and
+  still matches. A missing digest or a changed file raises
+  `UNIT_DROPIN_CONFLICT` and leaves the file in place. A failed or empty
+  `systemctl show` leaves the phase at `dir_synced`. After `reloaded`, a
+  reappeared drop-in is refused and is not deleted.
+- `migrate unfreeze --revoke-receipt` stayed closed on this card and is opened
+  by DL-94.
+
+## Revoke unfreeze roll-forward and CLI unlock (DL-94)
+
+- A `revoke_unfreezing` resume requires the supplied receipt to equal
+  `consumed_revoke_commit`. A different receipt raises
+  `REVOKE_RECEIPT_MISMATCH` or `AUTHORITY_STATE_BLOCKED` and leaves the
+  manifest unchanged. The source `generation` is not incremented again.
+- Recovery holds `revoke-unfreeze.lock` and binds the caller transaction to
+  `revoke_unfreezing.tx_id`, `freeze_intent.tx_id` and the freeze document
+  before any restore. A crash after the reverse rename treats a missing
+  frozen path whose original path still carries the freeze-time owner
+  markers as already restored.
+- External PostgreSQL preimage return and the fixed-image rebuild are
+  verified before any fence file is removed. After a successful resume, the
+  unreturned preimage count plus the unfinished rebuild count is 0. A `NULL`
+  `datacl` is the default PUBLIC ACL, and ACL order is ignored.
+- Cleanup writes `revoke-cleanup-<tx_id>.json` first, then removes rollback
+  tags, `rollback-compose-<tx_id>.yml` and `pre_freeze_state.json`. An
+  already absent tag is success. A crash during cleanup resumes from that
+  journal. After completion, the `pre_freeze_state.json` residue count plus
+  the `rollback-compose` residue count is 0, and the source manifest returns
+  to a clean active writable state with no second `generation` bump.
+- `migrate unfreeze --revoke-receipt` is open. A missing receipt returns
+  `REVOKE_RECEIPT_REQUIRED`. An unreadable receipt returns
+  `REVOKE_RECEIPT_INVALID`. The opened entry wires the host, Docker and
+  PostgreSQL drivers and no longer answers
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
