@@ -3838,4 +3838,19 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 
 **零冻结残留。** `cleanup_freeze_residue()` 删除 `pre_freeze_state.json`、`rollback-compose-<tx_id>.yml`、冻结证明 `storage-fence-verified.json` 以及全部回滚标签（`docker image rm`）。每次 unlink 之后都对父目录 `fsync`；`fsync` 失败以 `STORAGE_FENCE_UNPROVABLE` 拒行。遇到 `BaseException` 时仍先 `fsync` 权威根目录再向上抛出。解冻完成后 `count_freeze_residue()` 四项计数均为零。
 
-**公共非撤销型解冻 CLI 现已开放。** `DELIVERED_CLOSURES` 包含 DL-93，`LIFECYCLE_HANDLERS` 将 `migrate unfreeze` 路由到 `migrator.migrate_cli`，因此 `./deploy-local.sh migrate unfreeze` 不再返回 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。未接入驱动时返回 `MIGRATE_DRIVERS_REQUIRED`，而不是已退役的门控码。`migrate unfreeze --revoke-receipt` 仍以退出码 78 返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`；`migrate export --intent={drill,cutover}` 仍分别以退出码 78 返回 `MIGRATE_EXPORT_NOT_YET_ENABLED` 或 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。
+**模块适配器开放，公共安装 CLI 仍关闭。** 本卡打开非撤销型模块入口：`MIGRATE_UNFREEZE_CLI_OPEN` 翻为真，`migrate_gate_state()["migrate unfreeze"]` 为真，`migrate_cli` 分派至 `unfreeze_command`。未接入驱动时该适配器应答 `MIGRATE_DRIVERS_REQUIRED`。`migrate unfreeze --revoke-receipt` 仍应答 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，`migrate export` 维持 `MIGRATE_EXPORT_NOT_YET_ENABLED`。公共安装 CLI 在参数解析之后仍关闭：`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，`migrate unfreeze --revoke-receipt` 以退出码 78 输出 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+## migrate export 外置 PostgreSQL 冻结探针（DL-66）
+
+`external_pg_freeze_probes()` 是库函数。本卡不开放公共导出 CLI，也不把该函数接入该命令。参数解析之后，公共安装入口对 `migrate export --intent=drill` 以退出码 78 应答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate export --intent=cutover` 以退出码 78 应答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。模块适配器 `migrate_cli` 对两个仍关闭的导出意图都以退出码 2 应答 `MIGRATE_EXPORT_NOT_YET_ENABLED`。该函数只有在下列探针全部执行后才会报告成功。
+
+三路探针彼此独立。只读事务只说明该探针会话拒绝了写入，它本身并不证明 `REVOKE CONNECT` 已经冻结数据库。
+
+- 统计窗口：实例上存在 `views` 时，受管集合必须包含 `views`。每次采样先调用 `pg_stat_clear_snapshot()`，再读取每个受管库的 `tup_inserted`、`tup_updated`、`tup_deleted` 与 `stats_reset`。只有观察时钟相对 t0 至少前进 1 秒后才取 t1。辅助函数通过可注入的 `sleep` 等待剩余时间。调用方若已采过 t0，可同时传入 `counters_before` 与 `counters_before_at`。任一 `tup_*` 变动，包括仅 `views` 变动或仅单个计数字段变动，以及任何 `stats_reset` 变化，都是 `EXTERNAL_PG_FREEZE_ACTIVITY`。窗口没有前进则是 `EXTERNAL_PG_STATS_WINDOW_UNPROVEN`。
+- 只读通道：每个受管库各开一个新会话，`current_database()` 必须吻合，然后 `BEGIN TRANSACTION READ ONLY`。`INSERT` 的目标是已存在的目录表 `pg_catalog.pg_database`，它和 `CREATE TEMP TABLE` 都必须以 SQLSTATE `25006` 失败。缺表等其他错误是 `EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN`。语句成功则是 `EXTERNAL_PG_READONLY_CHANNEL_WRITABLE`。会话随后关闭。
+- 业务 DSN：`business_connect(role, database)` 与受管的 `business_dsn_role` 都是必填。该角色必须是受管业务登录之一。连接器必须在建立连接时失败。只有连接阶段的 SQLSTATE `42501` 才算 `REVOKE CONNECT`。返回了会话、登录后的权限错误、超时或其他 SQLSTATE，都是 `EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN`。每个受管库都要测。
+- 无关库 `B`：`unrelated_connect()` 必须返回新会话。`B` 不得是受管库，`current_database()` 必须等于 `B`，且会话身份（`inet_server_addr`、`inet_server_port`、`pg_postmaster_start_time`）必须与受管实例一致。探针创建 `pg_temp.mega2_freeze_live`，读回写入的 token，并且只删除该临时表。`CREATE` 失败时不得删除同名永久表。统计窗口之后再用新连接重复同一证明。复用会话是 `EXTERNAL_PG_UNRELATED_DB_REUSED_SESSION`。外部实例是 `EXTERNAL_PG_UNRELATED_DB_INSTANCE_MISMATCH`。读回丢失是 `EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED`。
+- 预备事务：在探针之前和收尾时，都按受管集合（含 `views`）读取 `pg_prepared_xacts`。结果缺失是 `EXTERNAL_PG_PREPARED_XACTS_UNPROVEN`。出现真实行是 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。
+- 角色属性：查询选出 `r.rolname`、`d.datname`、`r.rolsuper` 与 `CONNECT`。每个受管角色与数据库的组合都必须出现。缺行、`rolsuper` 为真或 `CONNECT` 为真，都是 `EXTERNAL_PG_ROLE_ATTRIBUTES`。
+
+驱动契约：统计与目录查询走受管连接；`connect_database(name)` 打开一个受管会话；`business_connect` 在会话建立前以 `sqlstate` 或 `pgcode` 失败；`unrelated_connect` 在 `B` 上打开新会话。缺少这些属性的异常不能证明 `REVOKE CONNECT`，也不能证明只读拒绝。

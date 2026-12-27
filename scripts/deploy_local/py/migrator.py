@@ -26,6 +26,7 @@ import copy
 import io
 import subprocess
 import tempfile
+import time
 
 try:
     from . import backup_restore as br
@@ -5910,6 +5911,630 @@ def unfreeze_command(options, *, drivers=None, out=None, err=None):
         return 2
     print(json.dumps(result, sort_keys=True, default=str), file=out)
     return 0
+
+
+
+FROZEN_STATS_FIELDS = ("tup_inserted", "tup_updated", "tup_deleted")
+
+
+STATS_WINDOW_SECONDS = 1
+
+
+FROZEN_STATS_CLEAR_SQL = "SELECT pg_stat_clear_snapshot()"
+
+
+FROZEN_STATS_SQL = (
+    "SELECT datname, tup_inserted, tup_updated, tup_deleted, stats_reset "
+    "FROM pg_stat_database WHERE datname = ANY(%s)"
+)
+
+
+FROZEN_PREPARED_XACTS_SQL = "SELECT gid, database FROM pg_prepared_xacts WHERE database = ANY(%s)"
+
+
+VIEWS_DATABASE_SQL = "SELECT datname FROM pg_database WHERE datname = %s"
+
+
+INSTANCE_IDENTITY_SQL = (
+    "SELECT COALESCE(inet_server_addr()::text, 'local') AS server_addr, "
+    "COALESCE(inet_server_port(), 0) AS server_port, "
+    "pg_postmaster_start_time() AS started_at"
+)
+
+
+BACKEND_PID_SQL = "SELECT pg_backend_pid() AS pid"
+
+
+READONLY_PROBE_INSERT_SQL = "INSERT INTO pg_catalog.pg_database (datname) VALUES ('mega2_export_probe')"
+
+
+READONLY_PROBE_TEMP_SQL = "CREATE TEMP TABLE mega2_export_probe (id integer)"
+
+
+READONLY_PROBE_BEGIN_SQL = "BEGIN TRANSACTION READ ONLY"
+
+
+READONLY_PROBE_END_SQL = "ROLLBACK"
+
+
+READONLY_SQLSTATE = "25006"
+
+
+REVOKE_CONNECT_SQLSTATE = "42501"
+
+
+MANAGED_ROLE_ATTRIBUTE_SQL = (
+    "SELECT r.rolname, d.datname, r.rolsuper, "
+    "has_database_privilege(r.rolname, d.datname, 'CONNECT') AS can_connect "
+    "FROM pg_roles r CROSS JOIN pg_database d "
+    "WHERE r.rolname = ANY(%s) AND d.datname = ANY(%s)"
+)
+
+
+UNRELATED_DB_EXISTS_SQL = "SELECT datname FROM pg_database WHERE datname = %s"
+
+
+UNRELATED_CURRENT_SQL = "SELECT current_database() AS db"
+
+
+UNRELATED_LIVE_READ_SQL = "SELECT 1 AS live"
+
+
+UNRELATED_LIVE_DDL_SQL = "CREATE TEMP TABLE pg_temp.mega2_freeze_live (token text)"
+
+
+UNRELATED_LIVE_WRITE_SQL = "INSERT INTO pg_temp.mega2_freeze_live (token) VALUES (%s)"
+
+
+UNRELATED_LIVE_SELECT_SQL = "SELECT token FROM pg_temp.mega2_freeze_live"
+
+
+UNRELATED_LIVE_DROP_SQL = "DROP TABLE IF EXISTS pg_temp.mega2_freeze_live"
+
+
+UNRELATED_LIVE_TOKEN = "mega2-freeze-live-sentinel"
+
+
+def _sqlstate(exc):
+    """Connection and statement failures must expose `sqlstate` or `pgcode`."""
+    for attr in ("sqlstate", "pgcode"):
+        value = getattr(exc, attr, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _require_rows(rows, code, message):
+    if rows is None:
+        raise MigrateError(code, message)
+    return list(rows)
+
+
+def _clock_fn(clock):
+    return time.monotonic if clock is None else clock
+
+
+def _sleep_fn(sleep):
+    return time.sleep if sleep is None else sleep
+
+
+def resolve_managed_probe_databases(pg, managed_dbs):
+    """Bind the probe set to the caller list and to `views` when that database exists."""
+    databases = []
+    for raw in managed_dbs or ():
+        name = str(raw)
+        sql_identifier(name)
+        if name not in databases:
+            databases.append(name)
+    if not databases:
+        raise MigrateError("EXTERNAL_PG_MANAGED_DBS_MISSING", "no managed database was supplied")
+    if "views" not in databases:
+        rows = pg.query(VIEWS_DATABASE_SQL, ("views",))
+        if rows:
+            raise MigrateError(
+                "EXTERNAL_PG_STATS_MISSING",
+                "managed database views is present on the instance and must be included",
+            )
+    return databases
+
+
+def read_instance_identity(endpoint):
+    """Return the server identity tuple from a query endpoint or an open session."""
+    rows = _require_rows(
+        endpoint.query(INSTANCE_IDENTITY_SQL, ()),
+        "EXTERNAL_PG_INSTANCE_UNPROVEN",
+        "instance identity query returned no result",
+    )
+    if not rows or not isinstance(rows[0], dict):
+        raise MigrateError("EXTERNAL_PG_INSTANCE_UNPROVEN", "instance identity row is missing")
+    row = rows[0]
+    identity = (
+        str(row.get("server_addr") or ""),
+        str(row.get("server_port") if row.get("server_port") is not None else ""),
+        str(row.get("started_at") or ""),
+    )
+    if not all(identity):
+        raise MigrateError("EXTERNAL_PG_INSTANCE_UNPROVEN", "instance identity fields are incomplete")
+    return identity
+
+
+def read_backend_pid(session):
+    rows = _require_rows(
+        session.query(BACKEND_PID_SQL, ()),
+        "EXTERNAL_PG_UNRELATED_DB_READ_FAILED",
+        "backend pid query returned no result",
+    )
+    if not rows or rows[0].get("pid") is None:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_READ_FAILED", "backend pid is missing")
+    return int(rows[0].get("pid"))
+
+
+def assert_no_frozen_prepared_xacts(pg, managed_dbs, *, phase="migrate-export-frozen"):
+    """AC6: every managed database, including `views`, reports zero prepared rows."""
+    databases = [str(db) for db in managed_dbs]
+    if not databases:
+        raise MigrateError("EXTERNAL_PG_MANAGED_DBS_MISSING", "no managed database was supplied")
+    rows = _require_rows(
+        pg.query(FROZEN_PREPARED_XACTS_SQL, (databases,)),
+        "EXTERNAL_PG_PREPARED_XACTS_UNPROVEN",
+        "pg_prepared_xacts returned no result during %s" % phase,
+    )
+    if rows:
+        offenders = sorted({str(row.get("database") or "?") for row in rows if isinstance(row, dict)})
+        raise MigrateError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "pg_prepared_xacts is not empty for %s (%d row(s)) during %s"
+            % (",".join(offenders) or ",".join(databases), len(rows), phase),
+        )
+    return {"phase": phase, "databases": databases, "prepared_xacts": 0}
+
+
+def sample_frozen_counters(pg, managed_dbs):
+    """Snapshot `tup_*` and `stats_reset` after clearing any cached statistics."""
+    databases = [str(db) for db in managed_dbs]
+    pg.query(FROZEN_STATS_CLEAR_SQL, ())
+    rows = _require_rows(
+        pg.query(FROZEN_STATS_SQL, (databases,)),
+        "EXTERNAL_PG_STATS_MISSING",
+        "pg_stat_database returned no result",
+    )
+    snapshot = {}
+    for row in rows:
+        name = str(row.get("datname"))
+        counters = {}
+        for field in FROZEN_STATS_FIELDS:
+            raw = row.get(field)
+            if raw is None:
+                raise MigrateError(
+                    "EXTERNAL_PG_STATS_MISSING",
+                    "pg_stat_database.%s is null for %s" % (field, name),
+                )
+            counters[field] = int(raw)
+        if "stats_reset" not in row:
+            raise MigrateError(
+                "EXTERNAL_PG_STATS_MISSING",
+                "pg_stat_database.stats_reset is missing for %s" % name,
+            )
+        counters["stats_reset"] = row.get("stats_reset")
+        snapshot[name] = counters
+    missing = [db for db in databases if db not in snapshot]
+    if missing:
+        raise MigrateError(
+            "EXTERNAL_PG_STATS_MISSING", "no pg_stat_database row for %s" % ",".join(missing)
+        )
+    return snapshot
+
+
+def assert_frozen_counter_quiescence(before, after, managed_dbs, *, phase="migrate-export-frozen"):
+    """AC1/AC2: every managed database, including `views`, shows no counter movement."""
+    expected = [str(db) for db in managed_dbs]
+    if set(before or {}) != set(expected) or set(after or {}) != set(expected):
+        raise MigrateError(
+            "EXTERNAL_PG_STATS_MISSING",
+            "t0/t1 snapshots must name exactly %s" % ",".join(expected),
+        )
+    delta_total = 0
+    reset_changed = 0
+    per_database = {}
+    for database in expected:
+        first = before[database]
+        current = after[database]
+        database_delta = 0
+        for field in FROZEN_STATS_FIELDS:
+            if field not in first or field not in current:
+                raise MigrateError("EXTERNAL_PG_STATS_MISSING", "missing %s for %s" % (field, database))
+            database_delta += abs(int(current[field]) - int(first[field]))
+        per_database[database] = database_delta
+        delta_total += database_delta
+        if "stats_reset" not in first or "stats_reset" not in current:
+            raise MigrateError("EXTERNAL_PG_STATS_MISSING", "missing stats_reset for %s" % database)
+        if current.get("stats_reset") != first.get("stats_reset"):
+            reset_changed += 1
+    if delta_total != 0 or reset_changed:
+        raise MigrateError(
+            "EXTERNAL_PG_FREEZE_ACTIVITY",
+            "the frozen managed databases still changed: tup_delta=%d stats_reset_changed=%d (%s)"
+            % (delta_total, reset_changed, phase),
+        )
+    return {
+        "phase": phase,
+        "databases": list(expected),
+        "tup_delta": delta_total,
+        "stats_reset_changed": reset_changed,
+        "per_database": per_database,
+    }
+
+
+def await_stats_window(clock, sleep, started):
+    """Wait until the observation clock is at least one second past `started`."""
+    now = clock()
+    remaining = STATS_WINDOW_SECONDS - (now - started)
+    if remaining > 0:
+        sleep(remaining)
+        now = clock()
+    if (now - started) < STATS_WINDOW_SECONDS:
+        raise MigrateError(
+            "EXTERNAL_PG_STATS_WINDOW_UNPROVEN",
+            "the t0 to t1 statistics window did not advance by at least one second",
+        )
+    return now
+
+
+def probe_readonly_transaction_channel(pg, managed_dbs, *, connect=None):
+    """AC4: a read-only transaction must reject both INSERT and CREATE TEMP TABLE.
+
+    This probe shows that the session transaction is read-only. It is not, by
+    itself, proof that `REVOKE CONNECT` froze the database. Each session is
+    closed before the next database is opened.
+    """
+    databases = [str(db) for db in managed_dbs]
+    if not databases:
+        raise MigrateError("EXTERNAL_PG_MANAGED_DBS_MISSING", "no managed database was supplied")
+    if connect is None:
+        connect = getattr(pg, "connect_database", None)
+    if connect is None:
+        raise MigrateError(
+            "EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN",
+            "a per-database connection factory is required",
+        )
+    outcome = {"databases": databases, "insert_success": 0, "create_temp_success": 0, "refused": 0}
+    statements = (("insert_success", READONLY_PROBE_INSERT_SQL), ("create_temp_success", READONLY_PROBE_TEMP_SQL))
+    for database in databases:
+        sql_identifier(database)
+        session = connect(database)
+        try:
+            current = session.query("SELECT current_database() AS db", ())
+            if not current or current[0].get("db") != database:
+                raise MigrateError(
+                    "EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN",
+                    "read-only session for %s is not on that database" % database,
+                )
+            executor = session.execute
+            for key, statement in statements:
+                try:
+                    executor(READONLY_PROBE_BEGIN_SQL, ())
+                except Exception as exc:
+                    raise MigrateError(
+                        "EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN",
+                        "read-only transaction did not start for %s: %s" % (database, type(exc).__name__),
+                    ) from exc
+                try:
+                    executor(statement, ())
+                except Exception as exc:
+                    if _sqlstate(exc) != READONLY_SQLSTATE:
+                        try:
+                            executor(READONLY_PROBE_END_SQL, ())
+                        except Exception:
+                            pass
+                        raise MigrateError(
+                            "EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN",
+                            "read-only probe on %s failed without SQLSTATE %s: %s"
+                            % (database, READONLY_SQLSTATE, type(exc).__name__),
+                        ) from exc
+                    outcome["refused"] += 1
+                else:
+                    outcome[key] += 1
+                try:
+                    executor(READONLY_PROBE_END_SQL, ())
+                except Exception as exc:
+                    raise MigrateError(
+                        "EXTERNAL_PG_READONLY_CHANNEL_UNPROVEN",
+                        "read-only probe rollback failed for %s: %s" % (database, type(exc).__name__),
+                    ) from exc
+        finally:
+            _close_quietly(session)
+    if outcome["insert_success"] != 0 or outcome["create_temp_success"] != 0:
+        raise MigrateError(
+            "EXTERNAL_PG_READONLY_CHANNEL_WRITABLE",
+            "the read-only transaction channel accepted a write: insert=%d create_temp=%d"
+            % (outcome["insert_success"], outcome["create_temp_success"]),
+        )
+    return outcome
+
+
+def probe_business_dsn_revoke_refusal(connect, dsn_role, managed_dbs, *, managed_roles=None, database=None):
+    """AC3: only a connection-stage SQLSTATE 42501 proves `REVOKE CONNECT`.
+
+    `dsn_role` must be one of `managed_roles` when that list is supplied.
+    `connect(role, database)` must open a new connection as that role and raise
+    before returning a session. The exception must expose `sqlstate` or `pgcode`.
+    A handle that is returned, or a permission error raised after login, is not
+    proof of `REVOKE CONNECT`.
+    """
+    if connect is None or not dsn_role:
+        raise MigrateError(
+            "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+            "business DSN connector and role are required",
+        )
+    role = str(dsn_role)
+    if managed_roles is not None and role not in managed_role_names(managed_roles):
+        raise MigrateError(
+            "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+            "business DSN role %s is not a managed business login" % role,
+        )
+    databases = [str(database)] if database else [str(db) for db in managed_dbs]
+    if not databases:
+        raise MigrateError("EXTERNAL_PG_MANAGED_DBS_MISSING", "no managed database was supplied")
+    refused = {}
+    for name in databases:
+        handle = None
+        try:
+            handle = connect(role, name)
+        except Exception as exc:
+            if getattr(exc, "after_login", False) or _sqlstate(exc) != REVOKE_CONNECT_SQLSTATE:
+                raise MigrateError(
+                    "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+                    "connection error for %s on %s is not a connection-stage SQLSTATE %s (%s)"
+                    % (role, name, REVOKE_CONNECT_SQLSTATE, type(exc).__name__),
+                ) from exc
+            refused[name] = {"refused": True, "sqlstate": REVOKE_CONNECT_SQLSTATE, "role": role}
+            continue
+        _close_quietly(handle)
+        raise MigrateError(
+            "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+            "business DSN role %s still connects to %s after REVOKE CONNECT" % (role, name),
+        )
+    return refused
+
+
+def probe_unrelated_database_rw(connect, unrelated_db, managed_dbs, *, expected_identity=None):
+    """AC5: one fresh session on `B` performs a real `pg_temp` read and write.
+
+    Temporary objects are schema-qualified. Cleanup drops only a temp table this
+    call created, and the session is closed in `finally`. A permanent table of
+    the same name is never dropped.
+    """
+    if connect is None or unrelated_db is None or str(unrelated_db).strip() == "":
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database B was not configured")
+    marker = str(unrelated_db)
+    sql_identifier(marker)
+    if marker in {str(db) for db in managed_dbs}:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "database %s is managed, not unrelated" % marker)
+    session = connect()
+    created = False
+    try:
+        current = session.query(UNRELATED_CURRENT_SQL, ())
+        if not current or current[0].get("db") != marker:
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_DB_READ_FAILED",
+                "session is not connected to unrelated database %s" % marker,
+            )
+        identity = read_instance_identity(session)
+        if expected_identity is not None and identity != tuple(expected_identity):
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_DB_INSTANCE_MISMATCH",
+                "unrelated database %s is not on the managed instance" % marker,
+            )
+        pid = read_backend_pid(session)
+        exists = session.query(UNRELATED_DB_EXISTS_SQL, (marker,))
+        if not exists:
+            raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database %s is not visible" % marker)
+        live = session.query(UNRELATED_LIVE_READ_SQL, ())
+        if not live:
+            raise MigrateError("EXTERNAL_PG_UNRELATED_DB_READ_FAILED", "unrelated database %s did not answer" % marker)
+        try:
+            session.execute(UNRELATED_LIVE_DDL_SQL, ())
+        except Exception as exc:
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED",
+                "unrelated database %s could not create its temp table: %s" % (marker, type(exc).__name__),
+            ) from exc
+        created = True
+        session.execute(UNRELATED_LIVE_WRITE_SQL, (UNRELATED_LIVE_TOKEN,))
+        rows = session.query(UNRELATED_LIVE_SELECT_SQL, ())
+        tokens = [str(row.get("token")) for row in rows or () if isinstance(row, dict)]
+        if UNRELATED_LIVE_TOKEN not in tokens:
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED",
+                "unrelated database %s lost its temp write" % marker,
+            )
+        return {
+            "database": marker,
+            "read": True,
+            "write": True,
+            "rows": len(tokens),
+            "identity": identity,
+            "pid": pid,
+            "session_id": id(session),
+        }
+    finally:
+        if created:
+            try:
+                session.execute(UNRELATED_LIVE_DROP_SQL, ())
+            except Exception:
+                pass
+        _close_quietly(session)
+
+
+def probe_managed_role_attributes(pg, managed_dbs, managed_roles):
+    """AC8: every role/database pair is present; `rolsuper` and `CONNECT` are false."""
+    databases = [str(db) for db in managed_dbs]
+    roles = managed_role_names(managed_roles)
+    rows = _require_rows(
+        pg.query(MANAGED_ROLE_ATTRIBUTE_SQL, (roles, databases)),
+        "EXTERNAL_PG_ROLE_ATTRIBUTES",
+        "managed role attribute query returned no result",
+    )
+    seen = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("datname") in (None, ""):
+            raise MigrateError(
+                "EXTERNAL_PG_ROLE_ATTRIBUTES",
+                "role attribute rows must select d.datname",
+            )
+        key = (str(row.get("rolname")), str(row.get("datname")))
+        if row.get("rolsuper") is None or row.get("can_connect") is None:
+            raise MigrateError(
+                "EXTERNAL_PG_ROLE_ATTRIBUTES",
+                "role attribute flags are missing for %s@%s" % key,
+            )
+        seen[key] = row
+    missing = [
+        "%s@%s" % (role, database)
+        for role in roles
+        for database in databases
+        if (role, database) not in seen
+    ]
+    if missing:
+        raise MigrateError(
+            "EXTERNAL_PG_ROLE_ATTRIBUTES",
+            "managed role attribute rows are missing: %s" % ",".join(missing),
+        )
+    supers = [str(row.get("rolname")) for row in seen.values() if row.get("rolsuper")]
+    connects = [
+        "%s@%s" % (row.get("rolname"), row.get("datname"))
+        for row in seen.values()
+        if row.get("can_connect")
+    ]
+    if supers or connects:
+        raise MigrateError(
+            "EXTERNAL_PG_ROLE_ATTRIBUTES",
+            "managed roles still hold privileges: rolsuper=%s connect=%s"
+            % (",".join(supers) or "0", ",".join(connects) or "0"),
+        )
+    return {
+        "databases": databases,
+        "roles": roles,
+        "rows": len(seen),
+        "superuser_true": len(supers),
+        "connect_true": len(connects),
+    }
+
+
+def external_pg_freeze_probes(
+    *,
+    pg,
+    managed_dbs,
+    managed_roles,
+    unrelated_db,
+    unrelated_connect,
+    business_connect,
+    business_dsn_role,
+    counters_before=None,
+    counters_before_at=None,
+    clock=None,
+    sleep=None,
+    phase="migrate-export-frozen",
+):
+    """Run every independent PG probe. A missing driver is not a successful freeze.
+
+    Driver contract:
+    - `pg.query` / `pg.execute` talk to the managed instance. Statistics reads
+      must observe a fresh snapshot; this helper calls `pg_stat_clear_snapshot()`
+      before each sample. Two samples inside one cached transaction are not
+      acceptable.
+    - `pg.connect_database(name)` returns a fresh session with `query`,
+      `execute` and `close`. The session is used for the read-only channel and
+      is closed afterwards.
+    - `business_connect(role, database)` opens a new connection as `role` and
+      raises before returning a session when `CONNECT` is revoked. The
+      exception exposes `sqlstate` or `pgcode`. `role` must be a managed
+      business login.
+    - `unrelated_connect()` returns a fresh session on database `B` of the same
+      instance. The session exposes `query`, `execute` and `close`. A reused
+      session, a foreign instance, or a failed second connection is refused.
+    - `clock()` returns seconds. `sleep(seconds)` advances that clock. When the
+      caller supplies `counters_before`, it may also supply `counters_before_at`
+      as the t0 timestamp of that sample.
+    """
+    clock = _clock_fn(clock)
+    sleep = _sleep_fn(sleep)
+    databases = resolve_managed_probe_databases(pg, managed_dbs)
+    roles = managed_role_names(managed_roles)
+    if business_connect is None or not business_dsn_role:
+        raise MigrateError(
+            "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+            "business DSN connector and role are required",
+        )
+    if str(business_dsn_role) not in roles:
+        raise MigrateError(
+            "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN",
+            "business DSN role %s is not a managed business login" % business_dsn_role,
+        )
+    if unrelated_connect is None:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database connector is required")
+    if counters_before is not None and set(counters_before) != set(databases):
+        raise MigrateError(
+            "EXTERNAL_PG_STATS_MISSING",
+            "counters_before must name every managed database",
+        )
+    prepared = assert_no_frozen_prepared_xacts(pg, databases, phase=phase)
+    managed_identity = read_instance_identity(pg)
+    if counters_before is not None:
+        before = dict(counters_before)
+        started = clock() if counters_before_at is None else counters_before_at
+    else:
+        before = sample_frozen_counters(pg, databases)
+        started = clock()
+    role_report = probe_managed_role_attributes(pg, databases, roles)
+    channel = probe_readonly_transaction_channel(pg, databases)
+    refused = probe_business_dsn_revoke_refusal(
+        business_connect, business_dsn_role, databases, managed_roles=roles,
+    )
+    unrelated = probe_unrelated_database_rw(
+        unrelated_connect, unrelated_db, databases, expected_identity=managed_identity,
+    )
+    await_stats_window(clock, sleep, started)
+    sampled_at = clock()
+    if (sampled_at - started) < STATS_WINDOW_SECONDS:
+        raise MigrateError(
+            "EXTERNAL_PG_STATS_WINDOW_UNPROVEN",
+            "the t1 statistics sample was taken before the one-second window elapsed",
+        )
+    after = sample_frozen_counters(pg, databases)
+    quiescence = assert_frozen_counter_quiescence(before, after, databases, phase=phase)
+    try:
+        unrelated_again = probe_unrelated_database_rw(
+            unrelated_connect, unrelated_db, databases, expected_identity=managed_identity,
+        )
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_READ_FAILED",
+            "the second connection to unrelated database %s failed: %s" % (unrelated_db, type(exc).__name__),
+        ) from exc
+    if unrelated_again["session_id"] == unrelated["session_id"] or unrelated_again["pid"] == unrelated["pid"]:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_DB_REUSED_SESSION",
+            "unrelated database %s reused a session across the statistics window" % unrelated_db,
+        )
+    tail = assert_no_frozen_prepared_xacts(pg, databases, phase=phase + "-tail")
+    return {
+        "stage": phase,
+        "prepared_xacts": prepared,
+        "prepared_xacts_tail": tail,
+        "counters": after,
+        "quiescence": quiescence,
+        "roles": role_report,
+        "readonly_channel": channel,
+        "business_dsn_refusal": refused,
+        "unrelated_database": unrelated,
+        "unrelated_database_tail": unrelated_again,
+        "stats_window": {"started": started, "sampled_at": sampled_at},
+    }
 
 if __name__ == "__main__":
     sys.exit(main())
