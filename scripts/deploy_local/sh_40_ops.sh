@@ -791,3 +791,21 @@ dl_backup() { dl_ops_module backup_restore "$@"; }
 
 # dl_backup_verify <archive>: the still-closed offline `backup verify` entry.
 dl_backup_verify() { dl_ops_module backup_restore verify "$@"; }
+
+# dl_backup_rollback_compose <authority-root> <tx-id>: the fixed rollback file.
+dl_backup_rollback_compose() {
+  printf '%s/rollback-compose-%s.yml\n' "${1%/}" "$2"
+}
+
+# dl_backup_rollback_up_argv <project> <live-compose> <rollback-compose> [overlay...]
+# Canonical -f order: live compose, existing overlays, then the rollback file.
+dl_backup_rollback_up_argv() {
+  local project="$1" live="$2" rollback="$3"
+  shift 3
+  printf 'compose\n-p\n%s\n-f\n%s\n' "$project" "$live"
+  local overlay
+  for overlay in "$@"; do
+    printf -- '-f\n%s\n' "$overlay"
+  done
+  printf -- '-f\n%s\n' "$rollback"
+}

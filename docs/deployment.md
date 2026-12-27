@@ -2256,3 +2256,132 @@ Both CLI entries stay closed in this card: `backup` refuses with
 **Rollback pins before SQL or stops.** `prepare_pre_stop()` first requires the durable fence for the same transaction. It then checks every present service before creating any tag: the recorded `rollback_tag` must equal `mega2-rollback/<project>/<service>:<tx_id>`, and the live container `Id` and `Image` must equal the recorded cid and `image_id`. Only `no such image` proves that a planned tag is absent. A generic `not found` or `docker context not found` is `ROLLBACK_IMAGE_LOOKUP_FAILED` and does not reassign the tag. An occupied tag whose image id differs is `ROLLBACK_TAG_OCCUPIED`. A tag that already points at the recorded image id is accepted, so the same transaction can be resumed. If a later `docker tag` fails, tags created by that call are removed. Only after every present image is pinned is the fixed `rollback-compose-<tx_id>.yml` written with `pull_policy: never`. The file must be a private `0600` regular file; a symlink or CRLF bytes are `FENCE_COMPOSE_DRIFT`. These steps precede any `REVOKE CONNECT` or restart change. `REVOKE CONNECT` itself remains DL-73.
 
 **Barrier with read guards.** `close_stop_barrier()` always re-reads the fence through `read_fence_state` and requires the authority root. It derives the target set from fence services with `existed == true` and refuses a partial or empty name list. Before any `update` or `stop`, every rollback tag must already point at the recorded image id and the fixed Compose bytes must match. It then addresses the recorded container ids, rechecks the live image, and runs `update --restart=no`, `stop`, `inspect` per cid with a final inspect pass. Every inspect, including the final sweep, must return the recorded id. `running=false`, `restart_policy=no` and `status=exited` are required for every present service; an id mismatch is `BACKUP_BARRIER_ID_MISMATCH`, and an open field is `BACKUP_BARRIER_OPEN`. The full external-PG preimage remains the DL-19 field set: `orig_managed_db_acl`, `orig_managed_db_settings`, `orig_datacl`, `orig_schema_table_acl`, `orig_role_privs`, `orig_db_gucs`, `orig_connlimit`, `orig_default_acl`, `orig_role_memberships`, `orig_db_settings`, `orig_role_connlimits`, with target-`CONNECT` and unrelated-database evidence intact. Both CLI gates stay closed: `backup` remains `BACKUP_NOT_YET_ENABLED`.
+
+#### Reversible-write unlock, retention flag and fingerprint deletion (DL-128)
+
+With the independent absence probe in place, `test --mode=reversible-write` is no longer refused: the CLI entry runs the whitelist matrix, and the post-deploy hook still never selects it.
+
+- `--keep-test-data` retains the created assets on purpose. Such a run can never be reported as a zero-residue pass: the verdict becomes `KEEP_TEST_DATA_RETAINED` with `zero_residue_claim: false` and the command exits non-zero, so a kept run cannot be mistaken for a clean one.
+- SSH keys are deleted by their public key fingerprint (`DELETE /api/v1/users/me/ssh-keys/{fingerprint}`), never by a numeric id.
+- GPG keys are deleted by `key_id` (`DELETE /api/v1/users/me/gpg-keys/{key_id}`).
+- The delete status contract stays pinned: a `DELETE` that does not return the expected status fails the case rather than being retried.
+
+#### Pre-stop rollback file and the three-field barrier (DL-129)
+
+Canonical order stays `(1)-(5)`. Step `(1)` takes the project locks and rejects
+a residual `backup-fence-state.json`, including a dangling symlink, an orphan
+`rollback-compose-*.yml`, or an orphan `mega2-rollback/<project>/*` tag, with
+`RESIDUAL_FENCE_STATE` and zero writes. A blocked authority state still refuses
+before any Docker or PostgreSQL call. Step `(2)` remains the read-only
+preflight: `CREATEROLE`, `pg_signal_backend`, per-database `REVOKE CONNECT`
+authority, non-shared roles, and the full external-PG preimage
+`orig_managed_db_acl`, `orig_managed_db_settings`, `orig_role_connlimits` and
+`orig_schema_table_acl`, with `lock_phase="unmodified"` and a non-empty
+`apply_order`. Internal PG stays an explicit topology and does not sample an
+external catalog. Step `(3)` is adoption, and only after those checks pass.
+
+Step `(4)` publishes the durable `prepared` fence once. Publication uses unique
+exclusive staging, a write that continues until every byte is stored, `fsync`,
+and `os.link`. `write_fence_state` uses that same exclusive path and accepts
+only mode `0600`. An occupied path, including a raced winner, refuses with
+`RESIDUAL_FENCE_STATE` and leaves the winner's bytes untouched. Each present or
+absent service keeps the canonical 11-field tuple `(service, existed, cid,
+image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256,
+was_running, restart_policy, max_retry_count)`. `service` is the
+`com.docker.compose.service` label, not the container name. `absent_services`
+must agree with those snapshots. A later rewrite binds to the live `tx_id` and
+refuses to replace the stored preimage. A parent-sync failure after publication
+keeps the visible fence and the sync-pending marker for
+`complete_pending_fence_sync`.
+
+Step `(5)` runs only after that prepared fence is on disk, and the whole check,
+tag, compose publication and rewrite run under the project prepare lock. Every
+existing container is inspected by the recorded `cid`. A live status of
+`created` or `dead` refuses with `BACKUP_CONTAINER_NOT_STOPPABLE` before any
+tag. Each existing image is then tagged `mega2-rollback/<project>/<service>:<tx_id>`.
+An already occupied rollback tag is not reassigned. Docker calls use
+`run(*argv)`, matching the repository client. The fixed
+`rollback-compose-<tx_id>.yml` is published once (`0600`) and keys each service
+by the Compose service. The file sets `image` to the rollback tag and
+`pull_policy: never`. A second write refuses with `ROLLBACK_COMPOSE_DRIFT`.
+The tag map and compose file name are stored in the durable fence. A tag
+failure removes only the tags this attempt created and stops nothing. A failed
+rewrite before replacement leaves the previous prepared record. A parent-sync
+failure after the enriched fence is visible keeps the tags and compose file
+that fence names. A losing concurrent prepare does not delete the winner's
+artifacts.
+
+The stop window addresses each container by the recorded `cid`:
+`docker update --restart=no`, `docker stop`, and `docker inspect`. The barrier
+first requires the durable fence, exact service coverage derived from the
+validated snapshots, every rollback tag resolving to the recorded `image_id`,
+and a regular non-empty compose file whose content matches the prepared fence.
+A missing or drifted artifact refuses with `ROLLBACK_NOT_FIXED` and mutates
+nothing. Inspect must return exactly one container whose `Id` matches the
+recorded id, with explicit non-null fields: `State.Running` is a boolean,
+`State.Status` is a string, and `HostConfig.RestartPolicy.Name` is a string.
+Ambiguous inspect output is rejected before any update or stop. After every
+recorded container has been stopped, a final inspect pass requires all of them
+to still show `running=false`, `restart_policy=no` and `status=exited`. Any
+open field refuses with `BACKUP_BARRIER_OPEN`. A replacement container is not
+updated or stopped.
+
+The `backup` CLI entry stays closed in this card (`BACKUP_NOT_YET_ENABLED`,
+exit code 78). `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
+
+#### External PostgreSQL drain and in-place rebuild (DL-73)
+
+The lock is one statement per managed database, in `apply_order`:
+`REVOKE CONNECT ON DATABASE "<db>" FROM PUBLIC, "<managed_role>"...`.
+It covers `PUBLIC` and every managed business login role. Control and
+maintenance roles are not in that list. Identifiers are double-quoted.
+A name with a control character, a double quote, or a backslash, or two names
+that differ only by case, is refused with `UNSAFE_IDENTIFIER` before any
+`REVOKE`. Quoted aclitem roles are unquoted before they are matched, and a
+`CONNECT` grant that carried `WITH GRANT OPTION` is restored with that option.
+
+The preimage is the DL-19 `external_pg_lock_state`: `apply_order`,
+`orig_managed_db_acl`, `orig_managed_db_settings`, `orig_role_connlimits` and
+`orig_schema_table_acl`, plus `roles` and `maintenance_db`. The caller may
+persist that preimage before the first `REVOKE`. A missing field, a missing
+`datacl`, or a `datacl` that is not null or a non-empty list of strings is
+`EXTERNAL_PG_LOCK_STATE_INCOMPLETE` and performs no revoke. An explicit SQL
+`NULL` `datacl` is the default `PUBLIC` grant; a missing `datacl` is not.
+Non-empty settings, connection limits and object ACLs are part of a valid
+preimage. Restore walks `apply_order` in reverse, puts back `PUBLIC` plus each
+role that held `CONNECT`, then restores the recorded settings and connection
+limits. Schema and table ACLs are retained because the lock does not change
+them; an empty object-ACL list is refused. The reverse order and the
+maintenance database are checked before the first restore statement. If a lock
+statement fails, including with `BackupError`, the databases already revoked
+are compensated in reverse. A failed compensation does not skip the remaining
+databases; the refusal is `EXTERNAL_PG_LOCK_PARTIAL` and the returned state
+records what was applied. That compensation is best-effort, not a guarantee
+that every grant is already back.
+
+Drain runs only after the three-field stop barrier is closed: every fenced
+service must report boolean `true` in `locked`, an empty `open` list, and
+matching observations (`running` false, `status` `exited`, `restart_policy`
+`no`). The only drain statement is
+`datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)`, bound
+as `(managed_dbs, managed_roles)`. `IN (...)` is forbidden. Dropping
+`datname` or `usename` would reach an unrelated database `B` on the same
+instance. A `pg_terminate_backend` result of `false`, `null` or a missing
+value is `EXTERNAL_PG_DRAIN_INCOMPLETE`. Database `B` stays connectable and
+writable before, during and after the lock. A probe that only looks up the
+catalog is not evidence of that.
+
+Rebuild validates `rollback-compose-<tx_id>.yml` before the first `up`: the
+service set must match the fence (an empty `services` map, a missing service
+or an extra service is `ROLLBACK_COMPOSE_DRIFT`), each service keeps
+`pull_policy: never` and the rollback tag, every recorded image must exist,
+and every rollback tag must resolve to the recorded `image_id`
+(`ROLLBACK_IMAGE_MISSING`) before any `up`. Compose is invoked as
+`-f <live compose> [-f <existing overlays>] -f rollback-compose-<tx_id>.yml`.
+`compose up -d` does not print the new container id. The id comes from
+`docker compose ... ps -q <service>` and must be one id different from the
+pre-stop id. That id is inspected. `.Image` must equal the recorded image id,
+or the refusal is `BACKUP_IMAGE_DRIFT`.
+
+The `backup` CLI entry stays closed in this card (`BACKUP_NOT_YET_ENABLED`,
+exit code 78). `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.

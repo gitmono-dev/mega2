@@ -1854,3 +1854,102 @@ Canonical **(6)** 才撤销外置 `CONNECT`、核实拒绝生效，再执行三�
 **SQL 与停服之前的回滚钉扎。** `prepare_pre_stop()` 先要求同一事务的耐久围栏已经落盘。随后在创建任何标签之前检查全部现存服务：记录的 `rollback_tag` 必须恰为 `mega2-rollback/<project>/<service>:<tx_id>`，活容器的 `Id` 与 `Image` 必须等于记录的 cid 与 `image_id`。只有 `no such image` 能证明计划标签不存在。泛化的 `not found` 或 `docker context not found` 报 `ROLLBACK_IMAGE_LOOKUP_FAILED`，绝不改派标签。标签已指向其他镜像时报 `ROLLBACK_TAG_OCCUPIED`。标签已经指向记录的镜像 id 时接受该标签，因此同一事务可以续跑。若后续 `docker tag` 失败，本次调用新建的标签会被撤掉。全部现存镜像钉扎完成后才写固定的 `rollback-compose-<tx_id>.yml`（`pull_policy: never`）。该文件必须是私有 `0600` 普通文件；符号链接或 CRLF 字节报 `FENCE_COMPOSE_DRIFT`。这些步骤先于任何 `REVOKE CONNECT` 或重启策略变更。`REVOKE CONNECT` 本身仍由 DL-73 交付。
 
 **带读守卫的屏障。** `close_stop_barrier()` 始终通过 `read_fence_state` 重读围栏，并要求提供权威根。目标集合取自围栏中 `existed == true` 的服务，部分或空的名称列表一律拒行。任何 `update` 或 `stop` 之前，每个回滚标签都必须已经指向记录的镜像 id，且固定 Compose 字节必须一致。随后按记录的容器 id 复核活镜像，逐 cid 执行 `update --restart=no`、`stop`、`inspect`，最后再统一 inspect 复核。每一次 inspect，包括最终复核，都必须返回记录的 id。每个现存服务都必须满足 `running=false`、`restart_policy=no`、`status=exited`；id 不匹配报 `BACKUP_BARRIER_ID_MISMATCH`，字段未锁闭报 `BACKUP_BARRIER_OPEN`。完整外置 PG 前像仍是 DL-19 字段集：`orig_managed_db_acl`、`orig_managed_db_settings`、`orig_datacl`、`orig_schema_table_acl`、`orig_role_privs`、`orig_db_gucs`、`orig_connlimit`、`orig_default_acl`、`orig_role_memberships`、`orig_db_settings`、`orig_role_connlimits`，目标 `CONNECT` 与无关库证据保持不变。两个 CLI 门控继续关闭：`backup` 仍为 `BACKUP_NOT_YET_ENABLED`。
+
+#### 可逆写入解禁、留存开关与按指纹删除（DL-128）
+
+独立缺失探针就绪后，`test --mode=reversible-write` 不再被拒行：CLI 入口执行白名单矩阵，而部署后钩子仍然绝不选择该模式。
+
+- `--keep-test-data` 有意保留已创建的资产。此类运行绝不宣告零残留通过：判定变为 `KEEP_TEST_DATA_RETAINED`，`zero_residue_claim: false`，命令以非零退出，避免把留存运行误认为干净运行。
+- SSH Key 按公钥指纹删除（`DELETE /api/v1/users/me/ssh-keys/{fingerprint}`），绝不使用数值 ID。
+- GPG Key 按 `key_id` 删除（`DELETE /api/v1/users/me/gpg-keys/{key_id}`）。
+- 删除状态契约保持钉定：`DELETE` 未返回预期状态即判失败，不做重试。
+
+#### 停前固定回滚文件与三字段屏障（DL-129）
+
+Canonical 顺序仍是 `(1)-(5)`。步骤 `(1)` 获取项目锁，并以 `RESIDUAL_FENCE_STATE`
+拒绝残留的 `backup-fence-state.json`（含悬空符号链接）、孤儿
+`rollback-compose-*.yml` 或孤儿 `mega2-rollback/<project>/*` 标签，且零写入。
+被阻断的权威状态仍在任何 Docker 或 PostgreSQL 调用之前拒行。步骤 `(2)` 仍是只读
+预检：`CREATEROLE`、`pg_signal_backend`、逐库 `REVOKE CONNECT` 权限、非共享角色，
+以及完整外置 PG 前像 `orig_managed_db_acl`、`orig_managed_db_settings`、
+`orig_role_connlimits` 与 `orig_schema_table_acl`，并要求
+`lock_phase="unmodified"` 和非空 `apply_order`。内置 PG 保持显式拓扑，不采样外置
+目录。步骤 `(3)` 是接管，且只在这些检查通过之后进行。
+
+步骤 `(4)` 只发布一次持久 `prepared` 围栏。发布使用唯一排他暂存、持续写到全部字节
+落盘、`fsync` 与 `os.link`。`write_fence_state` 走同一排他路径，并且只接受 `0600`。
+已被占用的路径（包括竞态中的胜者）以 `RESIDUAL_FENCE_STATE` 拒行，胜者字节保持不变。
+每个存在或不存在的服务都保留规范 11 字段元组 `(service, existed, cid, image_ref,
+image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running,
+restart_policy, max_retry_count)`。`service` 是 `com.docker.compose.service` 标签，
+而不是容器名。`absent_services` 必须与这些快照一致。后续重写绑定当前 `tx_id`，并拒绝
+替换已存储的前像。发布后的父目录同步失败会保留可见围栏与待同步标记，供
+`complete_pending_fence_sync` 对账。
+
+步骤 `(5)` 只在该准备围栏落盘之后运行，并且检查、打标、组合文件发布与重写都在项目
+准备锁下完成。每个存在的容器都按记录的 `cid` 做 inspect。实时状态为 `created` 或
+`dead` 时，在任何打标之前以 `BACKUP_CONTAINER_NOT_STOPPABLE` 拒行。随后给每个现存
+镜像打上 `mega2-rollback/<project>/<service>:<tx_id>`。已被占用的回滚标签不会被改挂。
+Docker 调用使用 `run(*argv)`，与仓库客户端一致。固定的
+`rollback-compose-<tx_id>.yml` 只发布一次（`0600`），并以 Compose 服务名为键。文件
+把 `image` 设为回滚标签，并把 `pull_policy` 设为 `never`。第二次写入以
+`ROLLBACK_COMPOSE_DRIFT` 拒行。标签映射与组合文件名写入持久围栏。打标失败只移除本
+次尝试创建的标签，并且不停任何容器。替换前的重写失败会留下先前的准备记录。增强围栏
+已经可见之后的父目录同步失败，会保留该围栏所点名的标签与组合文件。并发落败的准备
+不会删除胜者的产物。
+
+停服窗口按记录的 `cid` 操作每个容器：`docker update --restart=no`、`docker stop`、
+`docker inspect`。屏障先要求持久围栏、由已校验快照导出的精确服务覆盖、每个回滚标签
+解析到记录的 `image_id`，以及内容与准备围栏一致的普通非空组合文件。产物缺失或漂移
+以 `ROLLBACK_NOT_FIXED` 拒行，并且不做任何变更。inspect 必须恰好返回一个容器，其
+`Id` 等于记录的容器 ID，且字段显式非空：`State.Running` 为布尔值，`State.Status`
+为字符串，`HostConfig.RestartPolicy.Name` 为字符串。歧义的 inspect 输出在任何
+update 或 stop 之前就被拒绝。全部记录容器停止之后，最终再 inspect 一遍，要求它们
+仍同时满足 `running=false`、`restart_policy=no` 与 `status=exited`。任一字段未闭合
+即以 `BACKUP_BARRIER_OPEN` 拒行。替换上来的容器不会被 update 或 stop。
+
+本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`，退出码 78）。
+`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+
+#### 外置 PostgreSQL 排空与原地重建（DL-73）
+
+锁按 `apply_order` 对每个受管库发一条语句：
+`REVOKE CONNECT ON DATABASE "<db>" FROM PUBLIC, "<managed_role>"...`。
+它覆盖 `PUBLIC` 和全部受管业务登录角色。控制和维护角色不在该列表中。
+标识符使用双引号。含控制字符、双引号或反斜杠的名字，或仅大小写不同的两个名字，
+在任何 `REVOKE` 之前以 `UNSAFE_IDENTIFIER` 拒行。带引号的 aclitem 角色会先去引号再匹配；
+原先带 `WITH GRANT OPTION` 的 `CONNECT` 会连同该选项一起归还。
+
+前像是 DL-19 的 `external_pg_lock_state`：`apply_order`、`orig_managed_db_acl`、
+`orig_managed_db_settings`、`orig_role_connlimits` 与 `orig_schema_table_acl`，
+再加上 `roles` 和 `maintenance_db`。调用方可以在第一次 `REVOKE` 之前把该前像落盘。
+缺字段、缺少 `datacl`，或 `datacl` 不是 null 也不是非空字符串列表，都是
+`EXTERNAL_PG_LOCK_STATE_INCOMPLETE`，并且不会发出回收。显式 SQL `NULL` 的 `datacl`
+表示默认的 `PUBLIC` 授权；缺少 `datacl` 不是这种情况。非空的设置、连接数上限和对象
+ACL 属于有效前像。归还按 `apply_order` 的逆序进行，交还 `PUBLIC` 以及原先持有
+`CONNECT` 的每个角色，然后归还记录的设置和连接数上限。模式和表 ACL 予以保留，因为
+加锁不会改动它们；空的对象 ACL 列表会被拒绝。逆序和维护库在第一条归还语句之前检查。
+锁语句失败时，包括失败类型为 `BackupError`，已经回收的库按逆序补偿。某一次补偿
+失败不会跳过其余数据库；拒行码是 `EXTERNAL_PG_LOCK_PARTIAL`，返回状态记录已执行的库。
+该补偿是尽力而为，并不保证每一项授权都已经回到原样。
+
+排空只在三字段停服屏障闭合之后执行：每个被围栏的服务都必须在 `locked` 中给出布尔
+`true`，`open` 为空，并且观测一致（`running` 为 false、`status` 为 `exited`、
+`restart_policy` 为 `no`）。唯一的排空语句是
+`datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)`，
+绑定顺序为 `(managed_dbs, managed_roles)`。禁止使用 `IN (...)`。丢掉 `datname` 或
+`usename` 会碰到同一实例上无关的数据库 `B`。`pg_terminate_backend` 返回 `false`、
+`null` 或缺失时为 `EXTERNAL_PG_DRAIN_INCOMPLETE`。数据库 `B` 在加锁前、期间和归还后
+都保持可连接、可写。只查目录的探测不能作为这一事实的证据。
+
+重建在第一次 `up` 之前校验 `rollback-compose-<tx_id>.yml`：服务集合必须与围栏一致
+（空的 `services`、缺少服务或多余服务是 `ROLLBACK_COMPOSE_DRIFT`），每个服务保持
+`pull_policy: never` 和回滚标签，全部已记录镜像必须存在，并且每个回滚标签必须解析到
+记录的 `image_id`（`ROLLBACK_IMAGE_MISSING`），然后才允许 `up`。Compose 的调用顺序是
+`-f <live compose> [-f <existing overlays>] -f rollback-compose-<tx_id>.yml`。
+`compose up -d` 不会打印新容器 ID。该 ID 来自 `docker compose ... ps -q <service>`，
+并且必须是唯一一个不同于停服前 ID 的值。随后 inspect 该 ID。`.Image` 必须等于记录的
+镜像 ID，否则拒行为 `BACKUP_IMAGE_DRIFT`。
+
+本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`，退出码 78）。
+`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
