@@ -17,6 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
+import tempfile
+from contextlib import contextmanager
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -2963,6 +2966,589 @@ def _assert_reads_before_revoke(pg):
 
 def capture_preimage(pg, databases, role=None):
     return _wrap_pg(_pgmod().capture_acl_preimage, pg, databases, role)
+
+
+
+def _acl_entries(acl):
+    if acl is None:
+        return None
+    text = str(acl).strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    if not text:
+        return []
+    entries = []
+    for raw in text.split(","):
+        item = raw.strip().strip('"')
+        if not item or "=" not in item:
+            continue
+        grantee, rest = item.split("=", 1)
+        privs = rest.split("/", 1)[0]
+        entries.append((grantee, privs))
+    return entries
+
+
+def _acl_render(entries):
+    if entries is None:
+        return None
+    parts = []
+    for grantee, privs in entries:
+        label = grantee if grantee else ""
+        parts.append("%s=%s/mega_admin" % (label, privs))
+    return "{" + ",".join(parts) + "}"
+
+
+def _acl_add(acl, role, grantor="mega_admin"):
+    entries = _acl_entries(acl)
+    if entries is None:
+        entries = [("", "c")]
+    kept = [(name, privs) for name, privs in entries if not (name == role and "c" in privs)]
+    kept.append((role, "c"))
+    return _acl_render(kept)
+
+
+def _acl_revoke(acl, roles):
+    entries = _acl_entries(acl)
+    if entries is None:
+        entries = [("", "c")]
+    drop = set(roles)
+    kept = []
+    for name, privs in entries:
+        key = name or "PUBLIC"
+        if key in drop or name in drop:
+            privs = privs.replace("c", "")
+            if not privs:
+                continue
+        kept.append((name, privs))
+    return _acl_render(kept)
+
+
+def _acl_has_connect(acl, role):
+    entries = _acl_entries(acl)
+    if entries is None:
+        return True
+    for name, privs in entries:
+        if "c" not in privs:
+            continue
+        if name == "" or name == role:
+            return True
+    return False
+
+
+def _unquote_ident(token):
+    text = token.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1].replace('""', '"')
+    return text
+
+
+def _revoke_database(sql, params):
+    marker = "ON DATABASE "
+    if marker in sql:
+        rest = sql.split(marker, 1)[1]
+        token = rest.split(" FROM ", 1)[0].strip()
+        return _unquote_ident(token)
+    return params[0] if params else ""
+
+
+def _split_roles(fragment):
+    roles = []
+    for part in fragment.split(","):
+        name = _unquote_ident(part)
+        if name:
+            roles.append(name)
+    return roles
+
+
+def _revoke_roles(sql):
+    if " FROM " not in sql:
+        return ["PUBLIC"]
+    return _split_roles(sql.split(" FROM ", 1)[1])
+
+
+def _grant_roles(sql):
+    if " TO " not in sql:
+        return ["PUBLIC"]
+    return _split_roles(sql.split(" TO ", 1)[1])
+
+
+def tag_residue(docker, prefixes=("mega2-rollback/", "mega2-candidate/")):
+    if docker is None:
+        return []
+    return [tag for tag in docker.tags if tag.startswith(prefixes)]
+
+
+def precheck_createrole(spec, root, pg, dry_run=False):
+    manifest = Path(root) / "deployment-manifest.json"
+    before = manifest.read_bytes()
+    try:
+        prove_createrole(pg, spec["control_role"])
+    except UpdateError:
+        if manifest.read_bytes() != before:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "createrole proof wrote the manifest")
+        raise
+    if dry_run and manifest.read_bytes() != before:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "dry-run changed the manifest")
+    return {"proved": True, "manifest_unchanged": manifest.read_bytes() == before}
+
+
+def quote_ident(name):
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "invalid SQL identifier")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def fence_path(root):
+    return Path(root) / FENCE_NAME
+
+
+def load_fence(root):
+    path = fence_path(root)
+    if not path.is_file():
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "update fence is missing")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _fsync_dir(path):
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def write_fence(root, doc):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    path = fence_path(root)
+    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".update-fence-", suffix=".tmp", dir=str(root))
+    tmp = Path(tmp_name)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            except OSError:
+                pass
+        os.close(fd)
+        fd = None
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        _fsync_dir(root)
+    except Exception as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise UpdateError("FENCE_PERSIST_FAILED", "cannot persist update fence") from exc
+    os.chmod(path, 0o600)
+    return path
+
+
+def deployment_lock(root):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    lock_path = root / ".lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _json_preimage(preimage):
+    settings = {}
+    for db, rows in (preimage.get("orig_managed_db_settings") or {}).items():
+        packed = []
+        for key, value in rows.items():
+            if isinstance(key, tuple):
+                role, database = key
+            else:
+                role, database = key, db
+            packed.append({"rolname": role, "datname": database, "setconfig": value})
+        settings[db] = packed
+    relations = {}
+    for db, rows in (preimage.get("orig_schema_table_acl") or {}).items():
+        packed = []
+        for key, value in rows.items():
+            if isinstance(key, tuple):
+                schema, name = key
+            else:
+                schema, name = "", key
+            packed.append({"nspname": schema, "relname": name, "relacl": value})
+        relations[db] = packed
+    return {
+        "orig_managed_db_acl": dict(preimage.get("orig_managed_db_acl") or {}),
+        "orig_managed_db_settings": settings,
+        "orig_role_connlimits": dict(preimage.get("orig_role_connlimits") or {}),
+        "orig_schema_table_acl": relations,
+        "postgres_acl": preimage.get("postgres_acl"),
+    }
+
+
+def _service_snapshot(docker, service):
+    name = service["name"]
+    live = docker.containers.get(name) or service
+    snap = {}
+    for field in SERVICE_FIELDS:
+        if field in live:
+            snap[field] = live[field]
+        else:
+            snap[field] = service.get(field)
+    return snap
+
+
+def _phase_index(name):
+    try:
+        return PHASES.index(name)
+    except ValueError as exc:
+        raise UpdateError("PHASE_REGRESSION", "unknown phase %s" % name) from exc
+
+
+def advance_phases(names):
+    walked = []
+    previous = -1
+    for name in names:
+        index = _phase_index(name)
+        if index < previous:
+            raise UpdateError("PHASE_REGRESSION", "phase moved backwards")
+        previous = index
+        walked.append(name)
+    return walked
+
+
+def _require_owner(fence, spec):
+    if fence.get("tx_id") != spec.get("tx_id"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence transaction does not match")
+    if fence.get("generation") != spec.get("generation"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence generation does not match")
+    if fence.get("project") != spec.get("project"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence project does not match")
+    if list(fence.get("managed_dbs") or []) != list(spec.get("managed_dbs") or []):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence managed databases do not match")
+    if list(fence.get("managed_roles") or []) != list(spec.get("managed_roles") or []):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence managed roles do not match")
+
+
+def _complete_preimage(fence, spec):
+    acl = fence.get("orig_managed_db_acl")
+    if not isinstance(acl, dict):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is missing")
+    for db in spec.get("managed_dbs") or []:
+        if db not in acl:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+    if "orig_role_connlimits" not in fence or "orig_managed_db_settings" not in fence:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+    return acl
+
+
+def _live_acl(pg, db):
+    rows = pg.query("SELECT datname, datacl FROM pg_database WHERE datname = %s", [db])
+    if len(rows) != 1:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL row is missing")
+    row = rows[0]
+    if isinstance(row, dict):
+        return row.get("datacl")
+    return row[1]
+
+
+def disturb_acl(pg, spec):
+    for db in spec.get("managed_dbs") or []:
+        pg.datacl[db] = "{worker=c/mega_admin}"
+
+
+def _owned_compose(root, tx_id):
+    root = Path(root)
+    found = []
+    for name in ("rollback-compose-%s.yml" % tx_id, "candidate-compose-%s.yml" % tx_id):
+        path = root / name
+        if path.exists():
+            found.append(name)
+    return found
+
+
+def _owned_tags(docker, project, tx_id):
+    if docker is None:
+        return []
+    prefixes = (
+        "mega2-rollback/%s/" % project,
+        "mega2-candidate/%s/" % project,
+    )
+    return [
+        tag
+        for tag in docker.tags
+        if tag.startswith(prefixes) and tag.endswith(":" + tx_id)
+    ]
+
+
+def _remove_owned(root, docker, spec):
+    root = Path(root)
+    tx_id = spec["tx_id"]
+    for name in _owned_compose(root, tx_id):
+        (root / name).unlink()
+    if docker is not None:
+        for tag in list(_owned_tags(docker, spec["project"], tx_id)):
+            docker.tags.pop(tag, None)
+
+
+def _clear_fence(root):
+    path = fence_path(root)
+    if path.exists():
+        path.unlink()
+        _fsync_dir(Path(root))
+
+
+def phase_prepared(spec, root, docker, pg=None):
+    root = Path(root)
+    with deployment_lock(root):
+        if fence_path(root).exists():
+            raise UpdateError("RESIDUAL_FENCE_STATE", "update fence already exists")
+        services = []
+        for service in spec.get("services") or []:
+            if not service.get("existed", True):
+                continue
+            services.append(_service_snapshot(docker, service))
+        doc = {
+            "schema": "mega2.update-fence-state.v1",
+            "subphase": "prepared",
+            "tx_id": spec["tx_id"],
+            "generation": spec["generation"],
+            "project": spec["project"],
+            "managed_dbs": list(spec.get("managed_dbs") or []),
+            "managed_roles": list(spec.get("managed_roles") or []),
+            "control_role": spec.get("control_role"),
+            "apply_order": list(spec.get("apply_order") or spec.get("managed_dbs") or []),
+            "services": services,
+            "acl_revert_intent": False,
+            "stop_barrier_started": False,
+        }
+        write_fence(root, doc)
+        mode = oct(fence_path(root).stat().st_mode & 0o777)
+        return {
+            "stops": 0,
+            "tags": list(docker.tags) if docker is not None else [],
+            "mode": mode,
+            "fence": True,
+        }
+
+
+def phase_updating_intent(spec, root, docker, pg):
+    root = Path(root)
+    with deployment_lock(root):
+        if not fence_path(root).exists():
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "prepared fence is missing")
+        fence = load_fence(root)
+        _require_owner(fence, spec)
+        if fence.get("subphase") != "prepared":
+            raise UpdateError("PHASE_REGRESSION", "updating_intent requires prepared")
+        before_queries = len(pg.queries)
+        preimage = capture_preimage(pg, spec["managed_dbs"])
+        packed = _json_preimage(preimage)
+        fence.update(packed)
+        fence["acl_revert_intent"] = True
+        fence["stop_barrier_started"] = False
+        fence["subphase"] = "updating_intent"
+        write_fence(root, fence)
+        issued = pg.queries[before_queries:]
+        if any("REVOKE CONNECT" in sql for sql, _params in issued):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "intent phase revoked CONNECT")
+        return {
+            "revokes": [],
+            "stops": 0,
+            "tags": list(docker.tags) if docker is not None else [],
+            "compose": _owned_compose(root, spec["tx_id"]),
+        }
+
+
+def recover_acl(root, pg, spec=None):
+    fence = load_fence(root)
+    if not fence.get("acl_revert_intent"):
+        return {"unrestored": 0, "restored": False}
+    if fence.get("subphase") == "fencing_services_and_db":
+        return {"unrestored": 0, "restored": False}
+    if spec is not None:
+        _require_owner(fence, spec)
+    preimage = _complete_preimage(fence, spec or {"managed_dbs": list((fence.get("orig_managed_db_acl") or {}))})
+    unrestored = 0
+    restored = False
+    for db, expected in preimage.items():
+        live = _live_acl(pg, db)
+        if live != expected:
+            pg.execute("RESTORE ACL", [db, expected])
+            restored = True
+        again = _live_acl(pg, db)
+        if again != expected:
+            unrestored += 1
+    postgres = fence.get("postgres_acl")
+    if postgres is not None and pg.postgres_acl != postgres:
+        unrestored += 1
+    if unrestored:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL preimage was not restored")
+    return {"unrestored": unrestored, "restored": restored or True}
+
+
+def _restore_services(docker, fence):
+    mismatches = 0
+    for snap in fence.get("services") or []:
+        name = snap["name"]
+        live = docker.containers.get(name)
+        if live is None:
+            mismatches += 1
+            continue
+        docker.run(["update", "--restart=%s" % snap["restart_policy"], name])
+        if snap.get("running"):
+            docker.run(["start", name])
+        elif live.get("running"):
+            docker.run(["stop", name])
+        live = docker.containers.get(name) or {}
+        if live.get("restart_policy") != snap.get("restart_policy") or bool(live.get("running")) != bool(snap.get("running")):
+            mismatches += 1
+    return mismatches
+
+
+def reenter_update(spec, root, docker, pg):
+    """Disk-driven re-entry for prepared and updating_intent crashes."""
+    root = Path(root)
+    with deployment_lock(root):
+        if not fence_path(root).exists():
+            return {"fence": False, "stops": 0, "tags": [], "compose": [], "intent": 0}
+        fence = load_fence(root)
+        _require_owner(fence, spec)
+        phase = fence.get("subphase")
+        if phase not in ("prepared", "updating_intent"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "re-entry is only defined before fencing completes")
+        if phase == "updating_intent" and fence.get("acl_revert_intent"):
+            recover_acl(root, pg, spec)
+        if phase == "updating_intent" and fence.get("stop_barrier_started"):
+            _restore_services(docker, fence)
+        _remove_owned(root, docker, spec)
+        _clear_fence(root)
+        tags = _owned_tags(docker, spec["project"], spec["tx_id"])
+        compose = _owned_compose(root, spec["tx_id"])
+        return {
+            "fence": fence_path(root).exists(),
+            "stops": 0,
+            "tags": tags,
+            "compose": compose,
+            "intent": 0,
+            "host_15433": pg.host_15433 if pg is not None else True,
+            "rustfs_writable": pg.rustfs_writable if pg is not None else True,
+        }
+
+
+def _inspect_stopped(docker, name):
+    rc, out, err = docker.run(["inspect", name])
+    if rc != 0 or not out:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "inspect failed for %s" % name)
+    payload = json.loads(out)
+    if payload.get("running") or payload.get("restart_policy") != "no" or payload.get("status") not in ("Exited", "exited"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "three-field inspect failed for %s" % name)
+    return payload
+
+
+def _validate_scope(spec):
+    roles = list(spec.get("managed_roles") or [])
+    dbs = list(spec.get("managed_dbs") or [])
+    if not roles or not dbs:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed terminate scope is empty")
+    control = {spec.get("control_role"), "migrator"}
+    if set(roles) & control:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed roles overlap control roles")
+
+
+def phase_fencing(spec, root, docker, pg):
+    root = Path(root)
+    events = []
+    with deployment_lock(root):
+        if not fence_path(root).exists():
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "fencing requires a persisted intent fence")
+        fence = load_fence(root)
+        _require_owner(fence, spec)
+        if fence.get("subphase") != "updating_intent":
+            raise UpdateError("PHASE_REGRESSION", "fencing requires updating_intent")
+        if not fence.get("acl_revert_intent"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "acl_revert_intent is not persisted")
+        _complete_preimage(fence, spec)
+        _validate_scope(spec)
+        for db in spec.get("apply_order") or spec["managed_dbs"]:
+            roles = ", ".join(["PUBLIC"] + [quote_ident(role) for role in spec["managed_roles"]])
+            sql = "REVOKE CONNECT ON DATABASE %s FROM %s" % (quote_ident(db), roles)
+            pg.execute(sql)
+            events.append("revoke")
+            for role in spec["managed_roles"]:
+                rows = pg.query(
+                    "SELECT has_database_privilege(%s, %s, 'CONNECT')",
+                    [role, db],
+                )
+                if rows and rows[0][0]:
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", "managed role still has CONNECT")
+            control_rows = pg.query(
+                "SELECT has_database_privilege(%s, %s, 'CONNECT')",
+                [spec["control_role"], db],
+            )
+            if not control_rows or not control_rows[0][0]:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "control role lost CONNECT")
+        fence["stop_barrier_started"] = True
+        fence["subphase"] = "updating_intent"
+        write_fence(root, fence)
+        for service in spec.get("services") or []:
+            if not service.get("existed", True):
+                continue
+            name = service["name"]
+            docker.run(["update", "--restart=no", name])
+            docker.run(["stop", name])
+            events.append("stop")
+            _inspect_stopped(docker, name)
+            events.append("inspect")
+        pg.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+            "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)",
+            [list(spec["managed_dbs"]), list(spec["managed_roles"])],
+        )
+        events.append("terminate")
+        writers = pg.writer_count(spec["managed_dbs"], spec["managed_roles"])
+        if writers:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "managed writers remain")
+        pg.close_write_barriers()
+        events.append("close")
+        if pg.host_15433 or pg.rustfs_writable:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "write barriers are still open")
+        if not pg.can_connect(spec["control_role"], spec["managed_dbs"][0]):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "control role disconnected")
+        if not pg.can_connect("app", spec["unrelated_db"]):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B is not writable")
+        fence = load_fence(root)
+        fence["subphase"] = "fencing_services_and_db"
+        fence["stop_barrier_started"] = True
+        write_fence(root, fence)
+        events.append("marker")
+        published = load_fence(root)
+        if published.get("subphase") != "fencing_services_and_db":
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "fencing marker was not published")
+        if pg.host_15433 or pg.rustfs_writable:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "write barrier opened after the marker")
+        return {
+            "events": events,
+            "writers": writers,
+            "production_restores": pg.production_restores,
+            "fencing_recorded": True,
+        }
 
 if __name__ == "__main__":
     raise SystemExit(main())

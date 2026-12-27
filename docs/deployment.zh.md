@@ -2922,3 +2922,165 @@ Compose 能力以 DL-107 的实测为准，不以规格里的版本字符串、�
 结束。受管库 ACL 与维护库 `postgres` 的 ACL 在其余样本之前读取，之后再读一次。
 整次预检还会比较采样前到调用结束时的 `postgres` ACL。任一漂移以
 `POSTGRES_ACL_CHANGED` 拒行。维护库 ACL 不会被改写。
+
+### 绑定挂载权限（DL-10）
+
+向 `dl_volumes` 传入固定的 `engine`、渲染后的 Compose `services` 及 `pull_policy`，命名卷保持不变。探测前按 `pull_policy` 准备服务与辅助镜像，确保验证通过的写入身份与启动时的不可变摘要一致。Compose `user` 优先于镜像 `Config.User`。结合账户信息和 `group_add` 确定 UID、GID 及附加组。官方入口以 root 启动时会降权至 postgres（`gosu postgres`）或 redis。请按实际镜像核对 Redis 的 `999:1000` 覆写及 RustFS 的 `10001:10001`。当前 Mega2 默认 `0:0`，声明 KRD-11 非 root 用户的镜像使用 `10001:10001`。
+
+Rootful 直接映射，启用重映射时按从属区间偏移。Rootless 将容器 ID 零映射至宿主所有者，ID 一对应从属区间起点。UID 或 GID 映射未知时在创建任何父目录或数据目录前中止。确认映射有效后先创建经校验的缺失父目录，再创建叶子目录并单独跟踪其新建状态。写入身份在挂载点及 `PGDATA` 内创建、重命名并删除临时文件。仅对位于受保护父目录下、标识未改变且本次新建、空且独占的目录执行非递归属主修复。重试前请先检查 AppArmor 审计事件或 SELinux 重标错误；若宿主审计日志已确认策略拒绝，则跳过修复并立即中止。若 AppArmor 或 SELinux 已启用且失败原因仍不明确，同样跳过修复。
+
+`compose_gen.apply_volume_mounts` 按 `(role, target)` 将返回的 `:Z`、`:z` 或 `:ro` 挂载标签合并进最终部署的 `deploy-local.compose.yml` 并保留既有挂载选项。SELinux Enforcing 下独占可写目录使用 `:Z`，共享可写目录使用 `:z`。只读密钥、证书和配置始终只用 `:ro`。
+
+Compose 渲染并固定摘要后，`apply_stack` 将固定引擎和 `services` 经管道传给 `dl_volumes`（`./deploy-local.sh platform volumes`），将返回标签合并进最终 Compose 文件并在启动前校验。未知 UID 或 GID 映射在创建任何绑定前输出 `UNKNOWN_UID_MAP`。写入被拒绝时输出 `VOLUME_DENIED`，并在标准错误或宿主审计日志确认时标明 AppArmor 或 SELinux。`./deploy-local.sh platform volumes --dry-run` 输出 `DRY_RUN_FORBIDDEN`，并且不启动探测容器。
+
+### 本地 Traces 与 Cedar 选项
+
+| 选项 | 部署行为 |
+| --- | --- |
+| `traces.enabled` | 布尔值，默认为 `false`。启用后仅向 `mega2` 注入 Traces 配置。 |
+| `traces.server_id` | 首次启用时省略此项，安装程序会生成并保存随机 UUID。服务自身不会生成该值。后续运行沿用原值，停用后再启用也不变。 |
+| `traces.scope` | 可选的非空白字符串。仅在启用 Traces 时注入。 |
+| `cedar.enforcement` | 默认为 `off`。主干模式要求 `off`。评审模式还允许 `shadow` 和 `enforce`。机器人认证要求 `enforce`。 |
+| `cedar.policy_path` | 可选的本地文件，供部署检查使用。`--non-interactive` 模式下，文件不存在或路径指向目录时会在写盘前中止。服务仅接收已启用的执行模式。 |
+
+显式传入空值、空白、格式错误或全零的 UUID 时，更新会在写盘前中止。已启用的持久化配置必须包含该 ID。使用 `--print-config` 可预览生效配置，且不会保存更改。
+
+将 `P` 设为已存在的项目私有目录。向以下命令的标准输入传入扁平 JSON 对象，然后运行向导。
+
+```bash
+./deploy-local.sh --state "$P/state.json" --non-interactive
+```
+
+### 本地部署的 OCI、制品和 Git 选项
+
+Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 JSON 布尔值 `true` 和 `false`。
+
+- `oci.enabled` 和 `artifacts.enabled` 默认为 `true`，分别控制镜像仓库和仓库制品 API。`oci.accept_user_tokens` 默认为 `false`。仅存储模式下的用户令牌管理还要求启用 OCI 并配置网站 API 地址。
+- `oci.max_upload_chunk_bytes` 默认为 `1G`（1073741824 字节）。使用无前导零的十进制正整数，可附加 `B`、`K`、`M`、`G` 或 `T`，每级乘以 1024。请勿超出无符号 64 位整数范围和可用内存。即使关闭 OCI，非法单位也会在写入前被拒绝。
+- 仍支持 `oci.max_layer_size` 和 `MEGA2_OCI_MAX_LAYER_SIZE`。显式选项优先于环境变量。新旧选项同时指定时字节数必须一致。所有提供的大小都必须合法。
+- `git.anonymous_access` 默认为 `true`，控制匿名克隆和拉取。评审模式请省略 `git.push_auth`。仅存储模式要求使用 trunk 并禁用 SSH receive-pack。使用 `token` 时需配置推送令牌，仅在受控网络中使用 `none`。后者允许匿名写入，若禁用匿名读取则触发 `git_push_auth_conflict`。
+
+将 JSON 对象传到标准输入，写入项目覆盖文件。
+
+```bash
+./deploy-local.sh --flags --non-interactive "$P/flags.json"
+```
+
+### MegaUI 自动化与飞书单点登录
+
+部署 §2.1 的 MegaUI 栈时，通过标准输入传入扁平 JSON 对象。开关使用 JSON 布尔值，凭据使用字符串。省略未用的凭据，并限制输入文件的访问权限。
+
+- 用 `megaui.site_name` 设置站点和工作区名称，用 `megaui.admin_emails` 设置以逗号分隔的管理员邮箱，用 `ai.base_url`、`ai.api_key`、`ai.model` 配置 AI。
+- `megaui.auth.mode` 可选 `standard` 或 `enterprise`。设置 `megaui.email.enabled`，用 `megaui.email_provider` 选择 `test`、`smtp` 或 `resend`。用 `megaui.email_from` 指定发件人。SMTP 必须提供 `megaui.smtp_host`。`megaui.smtp_port` 使用 1 到 65535 的整数，`megaui.smtp_user` 与 `megaui.smtp_password` 需成对提供。Resend 必须提供 `megaui.resend_key`。
+- 启用 `megaui.sms.enabled` 时提供 `megaui.sms.account_id` 和 `megaui.sms.auth_token`。启用 `megaui.oauth.enabled` 时至少提供一组凭据，可选 `megaui.google_id` 和 `megaui.google_secret` 或 `megaui.github_id` 和 `megaui.github_secret`。通道开关设为 `false` 时不注入该通道的凭据。
+- 将 `megaui.feishu.enabled` 设为 `true` 即选择企业飞书登录。写入前必须同时提供 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`。只有 `megaui-next` 接收飞书凭据和密钥。`--print-config` 和运行日志中各项均应显示为 `<redacted>`。
+- 省略 `ENTERPRISE_OTP_HMAC_KEY` 时复用已有密钥，首次使用时从 32 个安全随机字节生成。安装器以 `0600` 权限原子写入 `private/ENTERPRISE_OTP_HMAC_KEY`。普通 `wipe` 保留密钥以维持身份绑定。手动替换时必须将恰好 32 字节编码为 43 个规范的无填充 base64url 字符。若包含填充符 `=`、长度不符或含 `A–Z`、`a–z`、`0–9`、`-`、`_` 之外的字符，写入前即拒绝。
+
+将凭据通过标准输入传入以下命令，预览时改用 `--print-config`。
+
+```bash
+./deploy-local.sh --apply "$P"
+```
+
+### 使用自备 TLS 证书
+
+默认模式为 `tls.mode=auto-ca`。选择 `tls.mode=custom` 时，将 `tls.cert_file` 设为可读的 PEM 证书链路径，服务器证书放在首位。将 `tls.key_file` 设为匹配的未加密私钥路径（权限为 `0600` 或 `0400`）。启动前，OpenSSL 会检查证书与私钥是否匹配、证书是否过期以及信任链是否有效。SAN 必须覆盖绑定的 IP 和所选的 DNS 名称（如有）。
+
+使用公共可信证书链时，省略 `tls.ca_file` 即可使用 OpenSSL 默认信任库，无需提供 `ca.crt`。使用私有签发机构时，将 `tls.ca_file` 设为其 CA 证书包路径。自备模式不会创建 `ca/`，Nginx 仅以只读方式（`:ro`）挂载所提供的文件。
+
+检查时通过标准输入提供 TLS 对象。运行向导时导出 `DL_TLS_CERT`、`DL_TLS_KEY` 和可选的 `DL_TLS_CA` 文件路径。
+
+```bash
+./deploy-local.sh --custom-tls "$IP" "$DNS"
+```
+
+### 自动管理私有 CA
+
+默认模式 `tls.mode=auto-ca` 创建权限为 `0700` 的 `ca/` 目录。仅通过可信渠道向客户端分发 `ca/ca.crt`。将 `ca/key.pem` 和 `tls/key.pem` 保存在主机上，权限均为 `0600`。
+
+重跑时，安装器检查 CA 证书与私钥是否匹配。若不匹配或存在冲突的 `ca/ca.key`，安装器会在任何更改前停止签发。CA 剩余有效期至少为 398 天时，签发有效期为 397 天的 `tls/server.crt`，SAN 包含绑定的 IP 和可选域名。剩余有效期不足 398 天时，安装器发出预警并阻止自动续签，保留所有文件原状。请手动轮换 CA 并更新客户端信任配置。
+
+`--dry-run` 仅读取并检查现有文件，不创建目录、证书或私钥。
+
+在项目目录执行以下只读检查。
+
+```bash
+./deploy-local.sh --dry-run "$P" "$IP" "$DNS"
+```
+
+## 15. macOS OrbStack 项目名（DL-43）
+
+在 macOS 上，逻辑项目 `mega2` 保留容器名 `mega2-rustfs` 和主机路由 `http://mega2-rustfs.orb.local:9000`。其他逻辑项目，包括与 Compose YAML `name` 相同的名字（例如 `mega2-macos`），使用 `{project}-rustfs`，并把所有未被显式覆盖的 `mega2-rustfs.orb.local` URL 改写为 `http://{project}-rustfs.orb.local:9000`。
+
+这些 URL 里的容器端口始终是 `9000`，即使宿主机 S3 发布端口改变。Compose 网络内部的 `http://rustfs:9000` 保持不变。显式网关或自定义 URL 不会被改写。先后渲染两个项目时，彼此的输出互不影响。Linux 渲染不会加入 Orb 容器名。
+
+## 16. 十一个角色端口（DL-25）
+
+`options_schema.py` 正好登记十一个角色端口：`ports.mega2_http`、`ports.ssh`、`ports.postgres`、`ports.redis`、`ports.rustfs_api`、`ports.rustfs_console`、`ports.web`、`ports.collab`、`ports.gateway_web`、`ports.gateway_git`、`ports.gateway_object`。每个端口的范围是 1 到 65535。小于 1 的值在写任何文件之前失败。先前的 `ports.mega2_ssh` 与 `ports.gateway_ssh` 仍保留声明。
+
+默认值与四份根 Compose 文件及既有 schema 一致：HTTP 9000、SSH 2222、Postgres 15433、Redis 16380、RustFS API 29000、RustFS 控制台 29001、网页 7001、协作 7002、网关 8443 / 9443 / 10443。RustFS 控制台的容器端口是 9001，只有显式设置宿主端口时才发布。SSH 是一个角色：外部入口时宿主端口是网关映射，Mega2 监听 12222（若该端口与网关端口相同，则改为 12223）。
+
+数据库、Redis、RustFS、Mega2、网页和协作绑定 `127.0.0.1`。只有外部网关使用 `access.bind_ip`。默认绑定不是 `0.0.0.0`。未启用的角色，包括 storage-only 模式下的网页和协作，不参加冲突检查。两个启用角色落在同一绑定地址和端口时，报错同时带上两个键名，并且不写文件。
+
+与根文件不同的发布集合，按服务只输出一次 `ports: !override`，里面是该服务的全部发布映射。Linux 上 Mega2 HTTP 的变化写进 host network 命令，而不是 `ports` 列表。没有变化的发布端口仍由根文件表达。四份根 Compose 文件保持原样。
+
+## 17. 宿主端口探测（DL-83）
+
+在 Compose up 之前，对每个启用的宿主绑定做一次 TCP bind 探测。探测套接字会立刻关闭。端口已被占用时渲染中止：诊断里写明配置键，退出状态为非零，并且不写覆盖文件。
+
+`ports.auto_avoid` 从占用端口的下一个开始，最多查看 64 个候选，给出一个空闲端口。它只返回建议，不把冲突的覆盖文件写出去。修改某个端口时，只重算依赖该端口的自动 URL。已经写明的值，包括写明的公开 URL 或数据库 URL，保持原样。
+
+同一项目且容器仍在运行的监听，视为自己的端口，重装时不因此中止。其他项目的监听，或已经停止的记录，不能豁免。
+
+## 18. 镜像与重启策略（DL-26）
+
+九个镜像键取自四份根 Compose 文件：`images.mega2`、`images.postgres`、`images.redis`、`images.rustfs`、`images.rustfs_init`、`images.megaui_next`、`images.megaui_collab`、`images.website_db_init`、`images.nginx`。在操作者设置 `images.tag` 之前，摘要和仓库主机名保持不变。
+
+非空且已写明的 `images.tag` 会改写每个渲染引用的标签，并去掉末尾的 `@sha256` 摘要。`registry.example:5000` 这样的仓库端口仍留在名称里。`images.pull_policy` 取 `always`、`missing` 或 `never`，渲染出的服务使用该策略。
+
+`runtime.restart_policy` 对长期运行的服务默认是 `unless-stopped`，包括 `rustfs-init`。`website-db-init` 始终是 `restart: "no"`。storage-only 输出不包含 `megaui-next`、`megaui-collab` 和 `website-db-init`。镜像引用里如果有控制字符或换行，会在写任何文件之前被拒绝。四份根 Compose 文件保持原样。
+
+#### 只读更新检查（DL-32）
+
+`update --check` 逐服务比较运行中的 RepoDigest 与候选摘要，把浮动标签远端摘要的变化
+视为有可用更新，并计算官方基础 Compose 文件的哈希。哈希漂移时，检查列出本地 Compose
+片段中带有 `!override` 键的每一个服务。
+
+megaui 公共发布通道的版本对来自已发布的发布证据。私有仓库与 storage-only 布局各自给出
+公共双仓配对不适用的具体原因。检查打印 `UPDATE_CHECK_READONLY`，不改动容器、标签、
+围栏或清单。非检查形态的 `update` 仍以 `UPDATE_NOT_YET_ENABLED` 关闭。
+
+#### 直到围栏的五个单调子阶段（DL-90）
+
+阶段依次为 `prepared`、`updating_intent`、`fencing_services_and_db`、
+`stage_b_mutating` 与 `writes-open`。回退抛出 `PHASE_REGRESSION`。
+
+`prepared` 在 `0700` 目录内以 `0600` 写入 `update-fence-state.json`，包含 11 字段
+服务快照，且不停止、不打标签。写入在部署锁内使用私有临时文件、`fsync`、替换和父目录
+同步。此阶段崩溃从已落盘围栏重入，意图残留与围栏残留为零。`updating_intent` 是纯意图
+阶段：在任何 `REVOKE CONNECT` 之前写入 `acl_revert_intent`，并从 `pg_database`、
+以 `current_database()` 读取的逐库 `pg_class`、角色设置和角色连接上限记录完整受管
+ACL 前像。该阶段不取写锁、不停容器、不写回滚标签或 `rollback-compose`。
+`acl_revert_intent` 已落盘且完成态围栏标记尚未持久化时崩溃，包括
+`stop_barrier_started` 尚未写下的崩溃，都按精确前像归还受管库 ACL。归还路径不是
+`GRANT CONNECT ... TO PUBLIC`，postgres 维护库 ACL 保持不变。重入只删除该事务自己的
+产物，不删除无关 compose 文件。
+
+停服中断不把阶段记成 `fencing_services_and_db`，磁盘阶段保持 `updating_intent`。
+重入会归还服务前像与 ACL 前像；在围栏完成前，宿主机端口 `15433` 与 RustFS 保持可写。
+成功路径按固定排空顺序执行：`REVOKE CONNECT -> stop -> scoped terminate -> 零写者`。
+第一次变更前先核对作用域。再按 `apply_order` 对每个受管库执行带引号标识符的
+`REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，并确认每个受管角色
+失去 `CONNECT`、控制角色仍保持 `CONNECT`。第一次改服务前，在磁盘阶段仍为
+`updating_intent` 时写入 `stop_barrier_started`。随后对每个 `existed==True` 服务执行
+`--restart=no`、`stop`，并核对 `running`、`restart_policy`、`status` 三字段。然后对
+`pg_catalog.pg_stat_activity` 按受管库与受管角色做作用域 `pg_terminate_backend`，
+确认写者为零，并关闭宿主机 `15433` 与外部 RustFS。只有排空和两道写屏障都成功后，
+才持久化 `fencing_services_and_db`。`existed` 为假的服务不停。控制角色保持可连，
+无关库 `B` 保持可写。目录行为空或畸形时失败关闭。缺失、过期或事务不匹配的围栏拒绝推进。
+
+备份复用既有 `DL-19` / `DL-73` / `DL-67` / `DL-88` / `DL-105` 路径。候选镜像只消费
+预检 `@sha256` 摘要，并打入 `mega2-candidate/<project>/<service>:<tx_id>`，全程不改
+共享 `:latest`。Canonical Row 3 与 Row 4 在需要 mega2 迁移，却缺少独立迁移支持或
+`external_mega2_migrator_url` 时，以 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` 拒行。
+非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。

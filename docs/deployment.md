@@ -3678,3 +3678,171 @@ before the other samples and again afterwards. The whole precheck also
 compares the `postgres` ACL from before sampling through the end of the call.
 Any drift refuses with `POSTGRES_ACL_CHANGED`. The maintenance ACL is not
 rewritten.
+
+### Local Traces and Cedar options
+
+| Option | Deployment behavior |
+| --- | --- |
+| `traces.enabled` | Boolean, defaults to `false`. Only `mega2` receives enabled Traces settings. |
+| `traces.server_id` | Omit on first enablement to let the installer generate and save a random UUID. The service never generates it. Later runs reuse it, even after disabling and re-enabling Traces. |
+| `traces.scope` | Optional nonblank string. Only sent with enabled Traces. |
+| `cedar.enforcement` | Defaults to `off`. Trunk requires `off`. Review also accepts `shadow` and `enforce`. Bot authentication requires `enforce`. |
+| `cedar.policy_path` | Optional local file for deployment checks. In `--non-interactive` mode a missing file or directory in its place stops the update before writes. Only the active enforcement mode goes to the service. |
+
+An explicit null, blank, malformed or all-zero UUID stops the update before writes. An enabled saved configuration must include the ID. Preview the effective settings with `--print-config` without saving changes.
+
+Set `P` to the existing private project directory. Pass a flat JSON object on standard input to the command below, then run the wizard.
+
+```bash
+./deploy-local.sh --state "$P/state.json" --non-interactive
+```
+
+### Local deployment options for OCI, artifacts and Git
+
+The Compose overlay sets these options only on `mega2`. Use JSON booleans `true` and `false` without quotes.
+
+- `oci.enabled` and `artifacts.enabled` default to `true` and control the registry and repository artifact API independently. `oci.accept_user_tokens` defaults to `false`. Storage-only user token management also requires OCI and a configured website API URL.
+- `oci.max_upload_chunk_bytes` defaults to `1G` (1073741824 bytes). Use a positive decimal integer with no leading zeros, optionally followed by `B`, `K`, `M`, `G` or `T`. Each step multiplies by 1024. Stay within unsigned 64-bit range and available RAM. Invalid units fail before writing, even with OCI disabled.
+- `oci.max_layer_size` and `MEGA2_OCI_MAX_LAYER_SIZE` remain accepted. Explicit options override the environment. Both option names must agree in bytes. Every supplied size must be valid.
+- `git.anonymous_access` defaults to `true` for clone and fetch. Omit `git.push_auth` for review mode. Storage-only requires trunk and disabled SSH receive-pack. Use `token` with a configured push token, or `none` only on controlled networks. The latter permits anonymous writes and triggers `git_push_auth_conflict` when anonymous reads are disabled.
+
+Supply the JSON object on standard input to write the project overlay.
+
+```bash
+./deploy-local.sh --flags --non-interactive "$P/flags.json"
+```
+
+### MegaUI automation and Feishu SSO
+
+For the MegaUI stack in §2.1, pass a flat JSON object on standard input. Use JSON booleans for switches and strings for credentials. Omit unused credentials. Keep input files private.
+
+- Set `megaui.site_name` for the site and workspace, `megaui.admin_emails` for comma-separated administrators, and `ai.base_url`, `ai.api_key`, `ai.model` for AI.
+- Set `megaui.auth.mode` to `standard` or `enterprise`. Set `megaui.email.enabled` and use `megaui.email_provider` to select `test`, `smtp` or `resend`. Set the sender with `megaui.email_from`. SMTP requires `megaui.smtp_host`. Use an integer from 1 to 65535 for `megaui.smtp_port` and supply `megaui.smtp_user` and `megaui.smtp_password` together. Resend requires `megaui.resend_key`.
+- Enable `megaui.sms.enabled` with `megaui.sms.account_id` and `megaui.sms.auth_token`. Enable `megaui.oauth.enabled` with at least one pair, `megaui.google_id` and `megaui.google_secret` or `megaui.github_id` and `megaui.github_secret`. Setting a channel switch to `false` suppresses its credentials.
+- `megaui.feishu.enabled` set to `true` selects enterprise Feishu login and requires both `FEISHU_APP_ID` and `FEISHU_APP_SECRET` before any write. Only `megaui-next` receives the Feishu credentials and key. `--print-config` and runtime logs must show `<redacted>` for each.
+- Omit `ENTERPRISE_OTP_HMAC_KEY` to reuse the saved key or generate one from 32 secure random bytes. The installer publishes `private/ENTERPRISE_OTP_HMAC_KEY` atomically with mode `0600`. A normal `wipe` preserves it to maintain identity bindings. A manual replacement must encode exactly 32 bytes as 43 canonical unpadded base64url characters. Padding (`=`), other lengths and characters outside `A–Z`, `a–z`, `0–9`, `-`, `_` fail before writes.
+
+Pass credentials on standard input to the command below. Use `--print-config` alone for a preview.
+
+```bash
+./deploy-local.sh --apply "$P"
+```
+
+### Use your own TLS certificate
+
+The default is `tls.mode=auto-ca`. For `tls.mode=custom`, set `tls.cert_file` to a readable PEM chain with the server certificate first and `tls.key_file` to its matching unencrypted private key (`0600` or `0400`). Before startup, OpenSSL checks the key pair, expiry and trust chain. The SAN must cover the bound IP and any selected DNS name.
+
+For a publicly trusted chain, omit `tls.ca_file` to use OpenSSL’s default trust store. No `ca.crt` is required. For a private issuer, set `tls.ca_file` to its CA bundle. Custom mode never creates `ca/`. Nginx mounts only the supplied files read-only (`:ro`).
+
+Supply the TLS object on standard input for this check. For the wizard, export file paths in `DL_TLS_CERT`, `DL_TLS_KEY` and optionally `DL_TLS_CA`.
+
+```bash
+./deploy-local.sh --custom-tls "$IP" "$DNS"
+```
+
+### Automatic private CA
+
+The default `tls.mode=auto-ca` creates `ca/` with mode `0700`. Distribute only `ca/ca.crt` to clients through a trusted channel. Keep both `ca/key.pem` and `tls/key.pem` on the host with mode `0600`.
+
+On rerun, the installer checks that the CA certificate and key match. A mismatch or a conflicting `ca/ca.key` stops issuance before any changes. With at least 398 days remaining, the CA signs a 397-day `tls/server.crt` whose SAN includes the bound IP and optional DNS name. Below 398 days, the installer warns and blocks automatic renewal without changing files. Arrange manual CA rotation and update client trust.
+
+`--dry-run` checks existing files read-only and creates no directories, certificates or keys.
+
+Run this read-only check for the project directory.
+
+```bash
+./deploy-local.sh --dry-run "$P" "$IP" "$DNS"
+```
+
+## 15. macOS OrbStack project names (DL-43)
+
+On macOS, the logical project `mega2` keeps the container name `mega2-rustfs` and the host route `http://mega2-rustfs.orb.local:9000`. Any other logical project, including a name that matches a Compose YAML `name` such as `mega2-macos`, uses `{project}-rustfs` and rewrites every un-overridden `mega2-rustfs.orb.local` URL to `http://{project}-rustfs.orb.local:9000`.
+
+The container port in those URLs stays `9000` even when the host S3 publish moves. `http://rustfs:9000` inside the Compose network is left unchanged. An explicit gateway or custom URL is not rewritten. Two projects rendered one after another do not change each other's output. Linux renders do not add the Orb container name.
+
+## 16. Eleven role ports (DL-25)
+
+`options_schema.py` registers exactly eleven role ports: `ports.mega2_http`, `ports.ssh`, `ports.postgres`, `ports.redis`, `ports.rustfs_api`, `ports.rustfs_console`, `ports.web`, `ports.collab`, `ports.gateway_web`, `ports.gateway_git`, and `ports.gateway_object`. Each accepts 1 through 65535. A value below 1 fails before any file is written. The earlier keys `ports.mega2_ssh` and `ports.gateway_ssh` stay declared.
+
+Defaults follow the four root Compose files and the existing schema: HTTP 9000, SSH 2222, Postgres 15433, Redis 16380, RustFS API 29000, RustFS console 29001, web 7001, collab 7002, gateway 8443 / 9443 / 10443. The RustFS console listens on container port 9001 and is not published until its host port is set explicitly. SSH is one role: the host port is the gateway mapping when ingress is external, and Mega2 listens on 12222 (or 12223 when that would collide with the gateway port).
+
+Database, Redis, RustFS, Mega2, web, and collab bind `127.0.0.1`. Only an external gateway uses `access.bind_ip`. The default bind is never `0.0.0.0`. Inactive roles, including web and collab in storage-only mode, are not part of the collision check. Two active roles on the same bind address and port fail with both key names and write nothing.
+
+A published set that differs from the root file is emitted once per service as `ports: !override`, containing every published mapping for that service. Linux Mega2 HTTP changes the host-network command instead of a `ports` list. Unchanged published ports are left to the root file. The four root Compose files stay unmodified.
+
+## 17. Host port probe (DL-83)
+
+Before Compose up, every active host bind is probed with a TCP bind. The probe socket is closed immediately. An occupied port blocks the render: the diagnostic names the config key, the exit status is non-zero, and the overlay file is not written.
+
+`ports.auto_avoid` recommends the next free port, starting at the occupied port plus one and looking at most 64 candidates. The recommendation is returned without writing the conflicting overlay. Changing a port recomputes only the auto URLs that depend on it. Explicit values, including an explicit public URL or an explicit database URL, stay as entered.
+
+A listener recorded for the same project while that container is running is treated as our own port and does not block a reinstall. A listener from another project, or a stopped record, is not exempt.
+
+## 18. Images and restart policy (DL-26)
+
+Nine image keys are taken from the four root Compose files: `images.mega2`, `images.postgres`, `images.redis`, `images.rustfs`, `images.rustfs_init`, `images.megaui_next`, `images.megaui_collab`, `images.website_db_init`, and `images.nginx`. Digests and registry hosts are preserved until an operator sets `images.tag`.
+
+A non-empty explicit `images.tag` rewrites the tag of each rendered reference and drops a trailing `@sha256` digest. A registry port such as `registry.example:5000` stays in the name. `images.pull_policy` is `always`, `missing`, or `never`, and the rendered services receive that policy.
+
+`runtime.restart_policy` defaults to `unless-stopped` on long-running services, including `rustfs-init`. `website-db-init` is always `restart: "no"`. storage-only output omits `megaui-next`, `megaui-collab`, and `website-db-init`. An image reference that contains a control character or a newline is rejected before any file is written. The four root Compose files stay unmodified.
+
+#### Read-only update check (DL-32)
+
+`update --check` compares each running service RepoDigest with the candidate
+digest, treats a changed floating-tag remote digest as an available update, and
+hashes the official base Compose file. When that hash drifts, the check lists
+every local service whose Compose fragment carries a `!override` key.
+
+On the megaui public release channel the version pair comes from published
+release evidence. A private registry, and a storage-only layout, state a
+concrete reason that public dual-repo pairing does not apply. The check prints
+`UPDATE_CHECK_READONLY` and mutates no container, tag, fence, or manifest.
+Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Five monotonic sub-phases through fencing (DL-90)
+
+The phases are `prepared`, `updating_intent`, `fencing_services_and_db`,
+`stage_b_mutating`, and `writes-open`. Regression raises `PHASE_REGRESSION`.
+
+`prepared` writes `update-fence-state.json` at mode `0600` inside a `0700`
+directory, with the 11-field service snapshot, and stops or tags nothing. The
+write uses a private temporary file, `fsync`, replace, and a parent-directory
+sync under the deployment lock. A crash re-enters from that persisted fence and
+leaves zero intent or fence residue. `updating_intent` is a pure intent phase:
+it records `acl_revert_intent` and the complete managed ACL preimage from
+`pg_database`, per-database `pg_class` via `current_database()`, role settings,
+and role connection limits before any `REVOKE CONNECT`. That phase takes no
+write lock, stops no container, and writes no rollback tag or
+`rollback-compose`. A crash after `acl_revert_intent` and before the completed
+fencing marker, including a crash before `stop_barrier_started`, replays the
+exact managed ACL preimage. `GRANT CONNECT ... TO PUBLIC` is not the restore
+path, and the postgres maintenance ACL stays unchanged. Re-entry removes only
+artifacts owned by that transaction and does not delete unrelated compose files.
+
+An interrupted stop does not persist `fencing_services_and_db`. Disk stays at
+`updating_intent`. Re-entry restores the service preimage and the ACL preimage,
+and host port `15433` plus RustFS stay writable until fencing completes. The
+happy path follows one drain order:
+`REVOKE CONNECT -> stop -> scoped terminate -> zero writers`. Scope is checked
+before the first mutation. For every managed database in `apply_order` the
+updater runs `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`
+with quoted identifiers, then confirms each managed role lost `CONNECT` and the
+control role kept it. Before the first service change it persists
+`stop_barrier_started` while the disk phase is still `updating_intent`. Each
+`existed==True` service then receives `--restart=no`, `stop`, and a three-field
+inspect of `running`, `restart_policy`, and `status`. The updater then runs
+scoped `pg_terminate_backend` against `pg_catalog.pg_stat_activity` for the
+managed databases and managed roles, confirms zero remaining writers, and
+closes host port `15433` and external RustFS. Only after that drain and both
+write barriers succeed does the fence persist `fencing_services_and_db`. A
+service with `existed` false is not stopped. The control role stays connected
+and unrelated database `B` stays writable. Empty or malformed catalog rows fail
+closed. A missing, stale, or mismatched fence refuses the transition.
+
+Backup reuse stays on the existing `DL-19` / `DL-73` / `DL-67` / `DL-88` /
+`DL-105` path. Candidate images consume only the precheck `@sha256` digest
+and are tagged `mega2-candidate/<project>/<service>:<tx_id>`; the shared
+`:latest` tag is never rewritten. Canonical Row 3 and Row 4 refuse with
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` when a mega2 migration is required
+and either standalone migrate support or `external_mega2_migrator_url` is
+missing. Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
