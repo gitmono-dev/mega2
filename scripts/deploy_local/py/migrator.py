@@ -18730,5 +18730,216 @@ def seal_source_migrated_out(source_manifest, *, dir_sync=None):
     finally:
         release_dual_locks(handles)
 
+
+
+def _docker_tag_run(docker, argv):
+    runner = getattr(docker, "run", None)
+    if not callable(runner):
+        raise MigrateError("DOCKER_RUN_REQUIRED", "project pin needs a docker run() client")
+    result = runner(*argv)
+    if isinstance(result, (tuple, list)) and len(result) >= 3:
+        return int(result[0]), str(result[1] or ""), str(result[2] or "")
+    if isinstance(result, dict):
+        return int(result.get("returncode", result.get("rc", 1))), str(result.get("stdout") or ""), str(result.get("stderr") or "")
+    if isinstance(result, int):
+        return result, "", ""
+    return (0 if result else 1), "", ""
+
+
+def pin_project_current(docker, *, project, services):
+    """Validate the whole mapping, then tag only project :current references."""
+    project = str(project or "")
+    if not SERVICE_NAME.match(project):
+        raise MigrateError("PINNED_OVERRIDE_INVALID", "project name is not a safe identifier")
+    if not isinstance(services, dict) or not services:
+        raise MigrateError("PINNED_OVERRIDE_INVALID", "project pin needs at least one service")
+    operations = []
+    for service in sorted(services):
+        image_id = services[service]
+        if not SERVICE_NAME.match(str(service)):
+            raise MigrateError("PINNED_OVERRIDE_INVALID", "service name is not a safe identifier")
+        if ":latest" in str(image_id or ""):
+            raise MigrateError("LATEST_TAG_MUTATED", "a project pin must not use the shared :latest tag")
+        if IMMUTABLE_IMAGE_ID.match(str(image_id or "")) is None:
+            raise MigrateError("PINNED_OVERRIDE_INVALID", "service image id is not immutable content")
+        target = "mega2-active/%s/%s:current" % (project, service)
+        operations.append((str(image_id), target))
+    pinned = []
+    for image_id, target in operations:
+        rc, _stdout, stderr = _docker_tag_run(docker, ["tag", image_id, target])
+        if rc != 0:
+            code = "PIN_PERMISSION_DENIED" if ("permission" in stderr.lower() or "denied" in stderr.lower()) else "ACTIVE_TAG_FAILED"
+            error = MigrateError(code, "cannot set %s: %s" % (target, stderr.strip()))
+            error.completed = list(pinned)
+            raise error
+        pinned.append(target)
+    return {"pinned": pinned, "latest": []}
+
+
+def start_production_outbox(manifest_path, starter, *, locked=False, dir_sync=None):
+    """Start once after durable COMMITTED; repeated recovery does not duplicate it."""
+    path = Path(manifest_path)
+    handles = None if locked else acquire_dual_locks(path.parent, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        state = str(document.get("challenge_state") or "")
+        if state not in (COMMITTED_STATE, CUTOVER_COMMITTED_STATE) or mf.pending_sync(path):
+            raise MigrateError("OUTBOX_BEFORE_COMMITTED", "production outbox starts only after COMMITTED is durable")
+        if document.get("outbox_active"):
+            return {"started": False, "idempotent": True, "worker": "outbox_worker"}
+        if starter is None and not document.get("outbox_intent"):
+            raise MigrateError("OUTBOX_STARTER_REQUIRED", "production outbox needs a starter")
+        started_now = not document.get("outbox_intent")
+        if started_now:
+            intent = copy.deepcopy(document)
+            intent["manifest_version"] = intent.get("manifest_version", mf.MANIFEST_VERSION)
+            intent["outbox_intent"] = True
+            mf.sync_manifest_durable(path, intent, dir_sync=dir_sync)
+            worker = starter()
+        else:
+            worker = "outbox_worker"
+        staged = copy.deepcopy(document)
+        staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+        staged["outbox_active"] = True
+        staged["outbox_intent"] = False
+        mf.sync_manifest_durable(path, staged, dir_sync=dir_sync)
+        if mf.pending_sync(path):
+            raise MigrateError("COMMITTED_SYNC_PENDING", "outbox activation was not durably synced")
+        return {"started": bool(started_now), "idempotent": not started_now, "worker": worker}
+    finally:
+        if not locked:
+            release_dual_locks(handles)
+
+
+def _passphrase_from_options(options, drivers):
+    drivers = dict(drivers or {})
+    if drivers.get("passphrase") is not None:
+        return drivers["passphrase"]
+    if (options or {}).get("passphrase_file") or (options or {}).get("passphrase_fd") is not None:
+        return resolve_export_passphrase(options)["passphrase"]
+    raise MigrateError("CUTOVER_PASSPHRASE_REQUIRED", "cutover needs --passphrase-file or --passphrase-fd")
+
+
+def export_cutover_bundle(options, envelope, *, drivers=None):
+    """Authenticate and inspect a cutover bundle through the production exporter."""
+    header = envelope.get("header") or {}
+    if str(header.get("bundle_kind") or "") != CUTOVER_BUNDLE_KIND:
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover export needs a cutover bundle")
+    passphrase = _passphrase_from_options(options, drivers)
+    verified_header, plaintext = stream_decrypt_with_payload_mac(envelope, passphrase=passphrase)
+    return {
+        "ok": True,
+        "bundle_kind": CUTOVER_BUNDLE_KIND,
+        "header": verified_header,
+        "payload_sha256": hashlib.sha256(plaintext).hexdigest(),
+        "payload_bytes": len(plaintext),
+    }
+
+
+def cutover_export_command(options, *, drivers=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        archive = (options or {}).get("archive")
+        if not archive or not Path(str(archive)).is_file():
+            raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "migrate export --intent=cutover needs a cutover bundle")
+        envelope = read_cutover_archive(archive)
+        exporter = (drivers or {}).get("export_cutover") or export_cutover_bundle
+        result = exporter(options, envelope, drivers=drivers)
+        print(json.dumps(result, sort_keys=True, default=str), file=out)
+        return 0
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+
+
+def _load_grant_receipt(receipt):
+    if isinstance(receipt, dict):
+        return receipt
+    if receipt in (None, ""):
+        return None
+    path = Path(str(receipt))
+    if not path.is_file():
+        raise MigrateError(CUTOVER_GRANT_REQUIRED_CODE, "authorize-cutover needs a signed grant receipt")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MigrateError(CUTOVER_GRANT_REQUIRED_CODE, "grant receipt is unreadable: %s" % exc) from exc
+    if not isinstance(loaded, dict):
+        raise MigrateError(CUTOVER_GRANT_REQUIRED_CODE, "authorize-cutover needs a signed grant receipt")
+    return loaded
+
+
+def _grant_for_verification(receipt):
+    """Accept both the ten-field grant and the production receipt envelope."""
+    if (receipt or {}).get("source_grant_pubkey_pem"):
+        verify_grant_receipt(receipt)
+        public = ed25519.decode_public_key_pem(receipt["source_grant_pubkey_pem"])
+        normalized = {key: receipt.get(key) for key in CUTOVER_GRANT_FIELDS}
+        normalized["pubkey"] = public.hex()
+        normalized["signature"] = str(receipt.get("signature_hex") or "")
+        return normalized
+    return receipt
+
+
+def assert_local_grant_source(manifest_path, verified, receipt=None):
+    """The frozen local source must be the same deployment, generation and snapshot."""
+    document = mf.load_manifest(manifest_path) or {}
+    if str(document.get("deployment_id") or "") != str(verified.get("source_deployment_id") or ""):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "receipt source deployment does not match the frozen source")
+    if int(document.get("generation") or 0) != int(verified.get("source_generation") or 0):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "receipt source generation does not match the frozen source")
+    recorded_snapshot = document.get("final_snapshot_sha256") or document.get("frozen_final_snapshot_sha256")
+    if recorded_snapshot and str(recorded_snapshot) != str(verified.get("final_snapshot_sha256") or ""):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "receipt snapshot does not match the frozen source")
+    pinned = document.get("source_grant_key_sha256")
+    if pinned and str(pinned) != grant_public_fingerprint(receipt or verified):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "receipt issuing key does not match the frozen source")
+    return {"deployment_id": document.get("deployment_id"), "generation": mf.current_generation(document)}
+
+
+def authorize_cutover_command(options, *, drivers=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        if (options or {}).get("dry_run"):
+            raise MigrateError("DRY_RUN_UNSUPPORTED", "authorize-cutover does not support --dry-run")
+        drivers = dict(drivers or {})
+        supplied = drivers.get("grant_receipt")
+        if supplied is None:
+            supplied = (options or {}).get("grant_receipt")
+        receipt = _load_grant_receipt(supplied)
+        if not receipt:
+            raise MigrateError(CUTOVER_GRANT_REQUIRED_CODE,
+                               "authorize-cutover needs a signed grant receipt")
+        verified = verify_cutover_grant(_grant_for_verification(receipt), now=drivers.get("now"))
+        manifest_path = drivers.get("manifest_path")
+        if not manifest_path:
+            manifest_path, authority_root = resolve_drill_manifest_path(drivers)
+        else:
+            authority_root = drivers.get("authority_root")
+        if not manifest_path:
+            raise MigrateError("CUTOVER_MANIFEST_REQUIRED", "authorize-cutover needs the target manifest")
+        handles = acquire_dual_locks(authority_root or Path(manifest_path).parent, Path(manifest_path))
+        try:
+            grant_authority(manifest_path, authority_root)
+            assert_local_grant_source(manifest_path, verified, _grant_for_verification(receipt))
+            committed = commit_active_grant(manifest_path, verified, dir_sync=drivers.get("dir_sync"))
+        finally:
+            release_dual_locks(handles)
+        print(json.dumps({"ok": True, "grant_tx_id": verified["grant_tx_id"],
+                          "challenge_state": committed["challenge_state"]}, sort_keys=True), file=out)
+        return 0
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+
+
+def cutover_command(options, *, drivers=None, out=None, err=None):
+    err = err or sys.stderr
+    print(json.dumps(MigrateError("MIGRATE_ENTRY_UNWIRED",
+                                  "standalone migrate cutover is not one of the three DL-154 entries").as_dict()), file=err)
+    return 2
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -2949,7 +2949,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112})
+DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3447,6 +3447,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
             "MIGRATE_DRILL_NOT_YET_ENABLED",
             "MIGRATE_TARGET_NOT_YET_ENABLED",
             "MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED",
+            "MIGRATE_CUTOVER_NOT_YET_ENABLED",
         ):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
@@ -4057,6 +4058,7 @@ LIFECYCLE_HANDLERS["MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"] = _migrate_lifecycl
 LIFECYCLE_HANDLERS["MIGRATE_DRILL_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_TARGET_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_CUTOVER_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):

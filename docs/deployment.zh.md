@@ -4565,10 +4565,18 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 #### 目标重签、generation 递增与生产 nginx（DL-153）
 
-**重签绑定目标，且只发生在 committing 已确认之后。** `resign_after_committing()` 取得双锁，先确认清单、authority root 与现有 authority 身份（deployment、项目与根目录）属于同一目标；同步标记未解决时，在替换任何文件前拒行。它写入模式 `0600` 的 `.mega2-authority.json`，签名覆盖 `mega2-authority-v1`，保留 `deployment_id`、项目、authority root 与当前 generation。`source_grant_key_sha256` 标识源端授权，绝不与目标 seed 比较；只有记录的 `target_grant_key_sha256` 必须与目标签名者公钥指纹一致。`provenance/source-authority-anchor.json` 前后按字节比较且保持不变；缺少源锚答 `PROVENANCE_ANCHOR_MISSING`，不写任何文件。提交中断后的重试会重新签名，而不是返回陈旧的假成功。
+**重签绑定目标，且只发生在 committing 已确认之后。** `resign_after_committing()` 取得双锁，先确认清单、authority root 与现有 authority 身份属于同一目标；同步标记未解决时，在替换任何文件前拒行。它写入模式 `0600` 的 `.mega2-authority.json`，签名覆盖 `mega2-authority-v1`，保留 `deployment_id`、项目、authority root 与当前 generation。`source_grant_key_sha256` 标识源端授权，绝不与目标 seed 比较；只有记录的 `target_grant_key_sha256` 必须与目标签名者公钥指纹一致。提交中断后的重试会重新签名，而不是返回陈旧的假成功。`provenance/source-authority-anchor.json` 前后按字节比较且保持不变；缺少源锚答 `PROVENANCE_ANCHOR_MISSING`，不写任何文件。
 
 **覆盖文件同样加锁、绑定目标并要求持久状态。** `write_pinned_images_override()` 要求清单项目与请求项目一致且 committing 已确认，写入模式 `0600` 的 `pinned-images-override.yml`：项目专有的 `mega2-active/...:current` 引用、由 `x-mega2-image-id` 保留的不可变镜像 ID，以及每个服务的 `pull_policy: never`。镜像 ID 必须恰为 `sha256:` 加 64 位小写十六进制；多行或未打标签的值一律拒收。待同步、项目不符或锁忙均使现有产物逐字节不变。文件不出现 `:latest`。
 
-**cutover_committed 经持久写入器只把 generation 加一。** `commit_cutover_committed()` 先完成孤立的待同步，再经 `sync_manifest_durable` 把 `generation` 设为提交前加一。schema 重入不再创建第二个事务并报告 `bumped=0`；重入时传入目标 seed 也会按当前 generation 重签 authority。`open_production_nginx` 在同一组锁内串行完成最终检查与 starter，只接受持久的 `cutover_committed`，不接受中间态 `COMMITTED`。`seal_source_migrated_out` 在锁内验证源端而不重写，较新的源端事务不会被覆盖。
+**cutover_committed 经持久写入器只把 generation 加一。** `commit_cutover_committed()` 先完成孤立的待同步，再经 `sync_manifest_durable` 把 `generation` 设为提交前加一。schema 重入不再创建第二个事务并报告 `bumped=0`；重入时传入目标 seed 也会按当前 generation 重签 authority。传入目标 seed 会按新 generation 重签 authority。`open_production_nginx` 在同一组锁内串行完成最终检查与 starter，只接受持久的 `cutover_committed`，不接受中间态 `COMMITTED`。`seal_source_migrated_out` 在锁内验证源端而不重写，较新的源端事务不会被覆盖。
 
 **本卡不开放切主 CLI。** 唯一解锁点是 `DL-154`。在此之前，`authorize-cutover` 与带归档的 `export`/`import --intent=cutover` 仍答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。生产 outbox 与新主日常写也维持禁闭直到 `DL-154`。
+
+#### 项目专有 `:current` 镜钉与三个切主 CLI（DL-154）
+
+**镜钉使用真实 Docker `run()` 契约，绝不改共享 `:latest`。** `pin_project_current()` 在首次调用前校验全部服务名，并要求整批镜像 ID 为 `sha256:` 加 64 位小写十六进制，然后以独立 argv 条目调用 `docker.run("tag", image_id, "mega2-active/<project>/<service>:current")`。非法输入因此产生零 Docker 调用。CLI 权限失败答 `PIN_PERMISSION_DENIED`，其他非零 tag 结果答 `ACTIVE_TAG_FAILED`。批中 Docker 失败会在持久提交之前中止；无关的既有 `:latest` 条目不会被误判为本操作的修改。
+
+**生产 outbox 持久、只启动一次且幂等。** `start_production_outbox()` 取得双锁，只在持久的 `COMMITTED` 或 `cutover_committed` 状态启动。它在调用 starter 之前先持久化 `outbox_intent` 标记，并在完成后以 `outbox_active` 清除，因此最终同步前的中断不会启动第二个 worker，重试会收敛并报告 `idempotent`。待同步状态答 `OUTBOX_BEFORE_COMMITTED`。无 active grant 的 `cutover_committed` 仍允许普通 `deploy`、`start`、`rebuild`、`backup`、`restore` 与 `update`；恢复路径仍先校验清单的 authority root 与项目。
+
+**三个指定 CLI 以真实生产依赖开放。** `export --intent=cutover <bundle>` 经现有 passphrase-file/fd 通道，用 `stream_decrypt_with_payload_mac` 认证归档。`authorize-cutover <receipt>` 与 `--grant-receipt <receipt>` 同时接受十字段授权与生产回执封装，验签后持有目标双锁，重新检查权限，并要求冻结的本地源端在 deployment、generation、快照与签发密钥上与回执一致，然后才提交 `active_grant`；`--dry-run` 以 `DRY_RUN_UNSUPPORTED` 拒行，绝不写入。`import --intent=cutover <bundle>` 解析部署清单，验证授权（仅在已提交态豁免 TTL）与归档，要求不可变服务镜像 ID 与真实 outbox starter，先打镜钉，再重放持久提交、outbox 及可选 nginx/源端步骤；未提交的目标以 `CUTOVER_COMMIT_REQUIRED` 拒行。缺失输入分别应答 `CUTOVER_BUNDLE_REQUIRED`（导出/导入，含裸 export）或 `CUTOVER_GRANT_REQUIRED`（授权），任何命令输出都不出现 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。独立的 `migrate cutover` 不属于三个入口，保持未接线。

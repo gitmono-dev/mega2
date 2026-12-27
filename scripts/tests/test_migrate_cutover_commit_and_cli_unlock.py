@@ -512,3 +512,314 @@ class D153ResignAndNginxTests(unittest.TestCase):
                 with self.assertRaises(mg.MigrateError) as caught:
                     mg.write_pinned_images_override(authority, project="mega2", services={"mega2": bad})
                 self.assertEqual(caught.exception.code, "PINNED_OVERRIDE_INVALID")
+
+
+class RunDocker:
+    def __init__(self, failures=0, stderr="permission denied"):
+        self.calls = []
+        self.failures = failures
+        self.stderr = stderr
+
+    def run(self, *argv):
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            argv = tuple(argv[0])
+        self.calls.append(list(argv))
+        if self.failures:
+            self.failures -= 1
+            return 1, "", self.stderr
+        return 0, "", ""
+
+
+def grant_receipt_154(final_snapshot=None):
+    payload = {
+        "grant_tx_id": "grant-0001",
+        "source_deployment_id": "dep-src",
+        "source_generation": 4,
+        "target_id": "target-0001",
+        "target_challenge": "ab" * 32,
+        "revoke_commit": "cd" * 64,
+        "freeze_seq": 2,
+        "final_snapshot_sha256": final_snapshot or ("ef" * 64),
+        "issued_at_utc": "2026-12-17T08:00:00Z",
+        "expires_at_utc": "2026-12-17T09:00:00Z",
+    }
+    return mg.sign_cutover_grant(bytes(range(32)), payload)
+
+
+def bundle_154(root, receipt, *, kind="cutover"):
+    header = {
+        "bundle_kind": kind,
+        "source_generation": 4,
+        "final_snapshot_sha256": receipt["final_snapshot_sha256"],
+    }
+    sealed = mg.seal_bundle(
+        plaintext=b"cutover-payload", passphrase=b"cutover-pass", master_salt=b"m" * 16,
+        enc_salt=b"e" * 8, header_fields=header,
+    )
+    return mg.write_bundle_archive(Path(root) / "cutover.json", sealed)
+
+
+class D154CurrentPinAndCliTests(unittest.TestCase):
+    def test_dl154_run_style_pin_is_project_private_and_latest_is_untouched(self):
+        docker = RunDocker()
+        result = mg.pin_project_current(docker, project="mega2",
+                                        services={"website-db-init": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        self.assertEqual(result["pinned"], [
+            "mega2-active/mega2/mega2:current",
+            "mega2-active/mega2/website-db-init:current",
+        ])
+        self.assertEqual([call[0] for call in docker.calls], ["tag", "tag"])
+        self.assertTrue(all(call[2].endswith(":current") for call in docker.calls))
+        self.assertNotIn(":latest", json.dumps(docker.calls))
+
+    def test_dl154_pin_validation_has_zero_calls_and_permission_failure_is_structured(self):
+        docker = RunDocker()
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.pin_project_current(docker, project="mega2", services={"a": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "z": "z:latest"})
+        self.assertEqual(caught.exception.code, "LATEST_TAG_MUTATED")
+        self.assertEqual(docker.calls, [])
+        denied = RunDocker(failures=1)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.pin_project_current(denied, project="mega2", services={"mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        self.assertEqual(caught.exception.code, "PIN_PERMISSION_DENIED")
+        self.assertEqual(caught.exception.completed, [])
+        result = mg.pin_project_current(denied, project="mega2", services={"mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        self.assertEqual(result["latest"], [])
+
+    def test_dl154_outbox_is_durable_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = write_state(tmp, "COMMITTED")
+            calls = []
+            first = mg.start_production_outbox(path, lambda: calls.append("worker") or "worker")
+            second = mg.start_production_outbox(path, lambda: calls.append("again") or "again")
+            self.assertTrue(first["started"])
+            self.assertFalse(second["started"])
+            self.assertTrue(second["idempotent"])
+            self.assertEqual(calls, ["worker"])
+            mf._write_pending_marker(path)
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.start_production_outbox(path, lambda: calls.append("late"))
+            self.assertEqual(caught.exception.code, "OUTBOX_BEFORE_COMMITTED")
+
+    def test_dl154_export_succeeds_with_a_real_bundle_and_passphrase_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = grant_receipt_154()
+            archive = bundle_154(tmp, receipt)
+            secret = Path(tmp) / "pass.txt"
+            secret.write_text("cutover-pass\n", encoding="utf-8")
+            secret.chmod(0o600)
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["export", "--intent=cutover", str(archive), "--passphrase-file", str(secret)],
+                                out=out, err=err)
+            self.assertEqual(rc, 0, err.getvalue())
+            result = json.loads(out.getvalue())
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["bundle_kind"], "cutover")
+            self.assertEqual(result["payload_bytes"], len(b"cutover-payload"))
+
+    def test_dl154_authorize_cutover_accepts_and_verifies_a_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = grant_receipt_154()
+            path, authority = write_state(
+                tmp, "cutover-frozen", generation=4, deployment_id="dep-src",
+                final_snapshot_sha256=receipt["final_snapshot_sha256"],
+                source_grant_key_sha256=mg.grant_public_fingerprint(receipt),
+            )
+            receipt_path = Path(tmp) / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["authorize-cutover", str(receipt_path)], out=out, err=err,
+                                drivers={"manifest_path": str(path), "authority_root": str(authority),
+                                         "now": mg.parse_utc("2026-12-17T08:30:00Z")})
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["grant_tx_id"], "grant-0001")
+            self.assertEqual(mf.load_manifest(path)["active_grant"]["grant_tx_id"], "grant-0001")
+            tampered = dict(receipt, final_snapshot_sha256="00" * 32)
+            receipt_path.write_text(json.dumps(tampered), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["authorize-cutover", "--grant-receipt", str(receipt_path)], out=out, err=err,
+                                drivers={"manifest_path": str(path), "authority_root": str(authority),
+                                         "now": mg.parse_utc("2026-12-17T08:30:00Z")})
+            self.assertEqual(rc, 2)
+            self.assertIn("SIGNATURE", json.loads(err.getvalue())["error"]["code"])
+
+    def test_dl154_import_drives_commit_pins_outbox_and_repeated_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = bundle_154(tmp, grant_receipt_154())
+            snapshot = mg.read_cutover_archive(archive)["header"]["final_snapshot_sha256"]
+            receipt = grant_receipt_154(snapshot)
+            fingerprint = mg.grant_public_fingerprint(receipt)
+            path, authority = write_state(tmp, "COMMITTED", generation=3,
+                                          pinned_source_grant_key_sha256=fingerprint,
+                                          source_grant_key_sha256=fingerprint,
+                                          target_prepare={"target_id": "target-0001", "challenge": "ab" * 32})
+            docker = RunDocker()
+            workers = []
+            drivers = {
+                "manifest_path": str(path), "authority_root": str(authority), "grant_receipt": receipt,
+                "passphrase": b"cutover-pass", "now": mg.parse_utc("2026-12-17T08:30:00Z"),
+                "services": {"mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "docker": docker,
+                "outbox_starter": lambda: workers.append("worker") or "worker",
+                "nginx_starter": lambda: workers.append("nginx") or "nginx",
+            }
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
+            self.assertEqual(rc, 0, err.getvalue())
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["commit"]["generation"], 4)
+            self.assertEqual(result["pins"]["pinned"], ["mega2-active/mega2/mega2:current"])
+            self.assertTrue(result["outbox"]["started"])
+            self.assertEqual(workers, ["worker", "nginx"])
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
+            self.assertEqual(rc, 0, err.getvalue())
+            second = json.loads(out.getvalue())
+            self.assertTrue(second["commit"]["reentry"])
+            self.assertFalse(second["outbox"]["started"])
+            self.assertEqual(workers, ["worker", "nginx", "nginx"])
+
+    def test_dl154_missing_inputs_keep_their_public_codes(self):
+        cases = (
+            (["export", "--intent=cutover", "/nonexistent.tar"], "CUTOVER_BUNDLE_REQUIRED"),
+            (["import", "--intent=cutover", "/nonexistent.tar"], "CUTOVER_BUNDLE_REQUIRED"),
+            (["authorize-cutover"], "CUTOVER_GRANT_REQUIRED"),
+        )
+        for argv, expected in cases:
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], expected)
+            self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", out.getvalue() + err.getvalue())
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_BUNDLE_REQUIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", out.getvalue() + err.getvalue())
+
+    def test_dl154_cutover_committed_allows_ordinary_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, authority = write_state(tmp, "cutover_committed")
+            for op in ("deploy", "start", "rebuild", "backup", "restore", "update"):
+                info = mf.inspect_local_write_authority(path, op, read_only=True, authority_root=str(authority))
+                self.assertTrue(info["allowed"], op)
+                self.assertIsNone(info["error"], op)
+            held, held_root = write_state(Path(tmp) / "held", "cutover_committed", active_grant={"grant_tx_id": "g"})
+            info = mf.inspect_local_write_authority(held, "start", read_only=True, authority_root=str(held_root))
+            self.assertFalse(info["allowed"])
+            self.assertEqual(info["error"]["code"], "AUTHORITY_STATE_BLOCKED")
+
+    def test_dl154_authorize_accepts_the_production_receipt_envelope(self):
+        receipt = grant_receipt_154()
+        public = bytes.fromhex(receipt["pubkey"])
+        pem = mg.ed25519.encode_public_key_pem(public)
+        envelope = {key: receipt[key] for key in mg.CUTOVER_GRANT_FIELDS}
+        envelope.update({
+            "source_grant_pubkey_pem": pem,
+            "source_grant_key_sha256": mg.grant_public_fingerprint(receipt),
+            "signature_hex": receipt["signature"],
+            "bundle_kind": "cutover",
+            "receipt_sha256": "ab" * 32,
+        })
+        normalized = mg._grant_for_verification(envelope)
+        verified = mg.verify_cutover_grant(normalized, now=mg.parse_utc("2026-12-17T08:30:00Z"))
+        self.assertEqual(verified["grant_tx_id"], "grant-0001")
+        self.assertEqual(normalized["pubkey"], receipt["pubkey"])
+        self.assertEqual(normalized["signature"], receipt["signature"])
+
+    def test_dl154_standalone_cutover_stays_closed(self):
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(mg.migrate_cli(["cutover"], out=out, err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_ENTRY_UNWIRED")
+        self.assertNotIn("MIGRATE_CUTOVER_NOT_YET_ENABLED", err.getvalue())
+
+    def test_dl154_source_mismatch_and_dry_run_refuse_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = grant_receipt_154()
+            path, authority = write_state(
+                tmp, "cutover-frozen", generation=3, deployment_id="dep-tgt",
+                source_grant_key_sha256=mg.grant_public_fingerprint(receipt),
+            )
+            before = path.read_bytes()
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["authorize-cutover"], out=out, err=err,
+                                drivers={"manifest_path": str(path), "authority_root": str(authority),
+                                         "grant_receipt": receipt,
+                                         "now": mg.parse_utc("2026-12-17T08:30:00Z")})
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "GRANT_SOURCE_MISMATCH")
+            self.assertEqual(path.read_bytes(), before)
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["authorize-cutover", "--dry-run"], out=out, err=err,
+                                drivers={"manifest_path": str(path), "authority_root": str(authority),
+                                         "grant_receipt": receipt,
+                                         "now": mg.parse_utc("2026-12-17T08:30:00Z")})
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRY_RUN_UNSUPPORTED")
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_dl154_import_requires_real_dependencies_and_refuses_uncommitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = bundle_154(tmp, grant_receipt_154())
+            snapshot = mg.read_cutover_archive(archive)["header"]["final_snapshot_sha256"]
+            receipt = grant_receipt_154(snapshot)
+            fingerprint = mg.grant_public_fingerprint(receipt)
+            path, authority = write_state(tmp, "COMMITTED", generation=3,
+                                          pinned_source_grant_key_sha256=fingerprint,
+                                          source_grant_key_sha256=fingerprint,
+                                          target_prepare={"target_id": "target-0001", "challenge": "ab" * 32})
+            drivers = {
+                "manifest_path": str(path), "authority_root": str(authority), "grant_receipt": receipt,
+                "passphrase": b"cutover-pass", "now": mg.parse_utc("2026-12-17T08:30:00Z"),
+                "services": {"mega2": "sha256:" + "a" * 64}, "docker": RunDocker(),
+            }
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "OUTBOX_STARTER_REQUIRED")
+            self.assertEqual(mf.load_manifest(path)["challenge_state"], "COMMITTED")
+            failing = RunDocker(failures=1, stderr="tag failed")
+            drivers["docker"] = failing
+            drivers["outbox_starter"] = lambda: "worker"
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "ACTIVE_TAG_FAILED")
+            self.assertEqual(mf.load_manifest(path)["challenge_state"], "COMMITTED")
+
+    def test_dl154_committed_recovery_ignores_grant_ttl_and_keeps_anchor_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = bundle_154(tmp, grant_receipt_154())
+            snapshot = mg.read_cutover_archive(archive)["header"]["final_snapshot_sha256"]
+            receipt = grant_receipt_154(snapshot)
+            fingerprint = mg.grant_public_fingerprint(receipt)
+            path, authority = write_state(tmp, "cutover_committed", generation=4,
+                                          pinned_source_grant_key_sha256=fingerprint,
+                                          source_grant_key_sha256=fingerprint,
+                                          target_prepare={"target_id": "target-0001", "challenge": "ab" * 32})
+            workers = []
+            drivers = {
+                "manifest_path": str(path), "authority_root": str(authority), "grant_receipt": receipt,
+                "passphrase": b"cutover-pass", "now": mg.parse_utc("2026-12-18T08:30:00Z"),
+                "services": {"mega2": "sha256:" + "a" * 64}, "docker": RunDocker(),
+                "outbox_starter": lambda: workers.append("worker") or "worker",
+            }
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(workers, ["worker"])
+            out, err = io.StringIO(), io.StringIO()
+            rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err,
+                                drivers=dict(drivers, authority_root=str(Path(tmp) / "other")))
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "AUTHORITY_CONFLICT")
+
+    def test_dl154_outbox_intent_makes_recovery_once_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = write_state(tmp, "COMMITTED")
+            document = mf.load_manifest(path)
+            document["outbox_intent"] = True
+            mf.sync_manifest_durable(path, document)
+            calls = []
+            result = mg.start_production_outbox(path, lambda: calls.append("worker") or "worker")
+            self.assertFalse(result["started"])
+            self.assertTrue(result["idempotent"])
+            self.assertEqual(calls, [])
+            self.assertTrue(mf.load_manifest(path)["outbox_active"])

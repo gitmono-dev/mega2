@@ -963,7 +963,8 @@ dl_migrate_export() { dl_migrate export "$@"; }
 # dl_migrate_unfreeze: the gated unfreeze entry.
 dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
 
-# DL-36: authorize-cutover stays gated with MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
+# DL-36 cutover grant authority adapters; DL-154 opens `authorize-cutover`
+# and a missing receipt answers CUTOVER_GRANT_REQUIRED.
 dl_migrate_authorize_cutover() { dl_ops_module migrator authorize-cutover "$@"; }
 
 # DL-146: show-grant-pubkey dry-run writes nothing; otherwise O_EXCL 0600.
@@ -976,8 +977,8 @@ dl_grant_receipt_path() {
   printf '%s/cutover-grant-receipt.json\n' "${1%/}"
 }
 
-# DL-114: only `migrate export --intent=drill` is opened; `--intent=cutover`
-# keeps returning MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
+# DL-114 opened `migrate export --intent=drill`; DL-154 opens cutover export
+# and a missing bundle answers CUTOVER_BUNDLE_REQUIRED.
 dl_migrate_export_drill() { dl_ops_module migrator export --intent=drill "$@"; }
 
 dl_migrate_export_cutover() { dl_ops_module migrator export --intent=cutover "$@"; }
@@ -1093,6 +1094,10 @@ dl_migrate_revoke_cutover() { dl_ops_module migrator revoke-cutover "$@"; }
 dl_revoke_receipt_path() {
   printf '%s/revoke-receipt.json\n' "${1%/}"
 }
+
+# Cutover import adapter (opened by DL-154). A missing bundle answers
+# CUTOVER_BUNDLE_REQUIRED; the module verifies the bundle and signed grant.
+dl_migrate_import_cutover() { dl_ops_module migrator import --intent=cutover "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
