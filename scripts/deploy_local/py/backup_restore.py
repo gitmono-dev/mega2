@@ -41,6 +41,7 @@ import subprocess
 import tempfile
 import unicodedata
 import inspect
+import copy
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -15117,6 +15118,484 @@ def prepare_restore_before_clone(
         "oracle_second_by_database": second_by_database,
         "clone": clone,
     }
+
+
+
+RESTORE_SQL_ALLOW_PREFIXES = (
+    "SELECT ",
+    "GRANT CONNECT ON DATABASE ",
+    "REVOKE CONNECT ON DATABASE ",
+)
+
+
+AUTHORITY_SIGNATURE_SCHEMA = "mega2.authority-signature.v1"
+
+
+PINNED_OVERRIDE_NAME = "pinned-images-override.yml"
+
+
+ACTIVE_TAG_TEMPLATE = "mega2-active/%s/%s:current"
+
+
+OLD_GENERATION_SUFFIX = ".gen"
+
+
+CUTOVER_PROGRESS_NAME = ".restore-cutover-progress.json"
+
+
+CUTOVER_LOCK_NAME = ".restore-cutover.lock"
+
+
+def authority_artifact_path(mega2_root):
+    return Path(mega2_root) / AUTHORITY_ARTIFACT
+
+
+def authority_signature(manifest_document, *, generation, manifest_bytes=None):
+    """Re-sign body. The digest is the SHA-256 of the committed manifest bytes."""
+    if manifest_bytes is None:
+        raise BackupError("AUTHORITY_SIGNATURE_BYTES", "authority signature requires the committed manifest bytes")
+    payload = {
+        "schema": AUTHORITY_SIGNATURE_SCHEMA,
+        "project": manifest_document.get("project"),
+        "deployment_id": manifest_document.get("deployment_id"),
+        "generation": int(generation),
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+    }
+    return json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def _atomic_write_preserving_parent(path, payload, *, mode=ARCHIVE_MODE):
+    """Atomically replace a 0600 file without changing its data-directory mode."""
+    path = Path(path)
+    if path.is_symlink() or not path.parent.is_dir() or path.parent.is_symlink():
+        raise BackupError("UNSAFE_PATH", "authority target parent is not a real directory: %s" % path.parent)
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
+    staged = path.with_name(path.name + ".tmp")
+    handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, mode)
+        os.replace(staged, path)
+        parent = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if staged.exists():
+            staged.unlink()
+    return path
+
+
+def resign_authority_artifact(mega2_root, manifest_document, *, generation=None, manifest_bytes=None):
+    """Atomically re-sign the target `.mega2-authority.json` from committed bytes."""
+    generation = int(generation if generation is not None else (manifest_document or {}).get("generation") or 0)
+    path = authority_artifact_path(mega2_root)
+    payload = authority_signature(manifest_document, generation=generation, manifest_bytes=manifest_bytes)
+    _atomic_write_preserving_parent(path, payload, mode=ARCHIVE_MODE)
+    return {
+        "path": str(path),
+        "generation": generation,
+        "mode": mode_of(path),
+        "sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+    }
+
+
+def cleanup_old_generation_residue(mega2_root, generation):
+    """Remove artefacts of earlier generations after the re-sign."""
+    root = Path(mega2_root)
+    removed = []
+    prefix = AUTHORITY_ARTIFACT + OLD_GENERATION_SUFFIX
+    if root.is_dir():
+        for path in sorted(root.iterdir()):
+            if not path.name.startswith(prefix) or not path.is_file() or path.is_symlink():
+                continue
+            suffix = path.name[len(prefix):]
+            if suffix.isdigit() and int(suffix) < int(generation):
+                path.unlink()
+                removed.append(str(path))
+    return {
+        "removed": removed,
+        "generation": int(generation),
+        "kept": str(authority_artifact_path(root)),
+    }
+
+
+def active_current_tag(project, service):
+    """The dedicated per-project active tag; never the shared floating `:latest`."""
+    return ACTIVE_TAG_TEMPLATE % (project, service)
+
+
+def _require_cutover_image_ids(image_ids, services):
+    if not isinstance(image_ids, dict) or not image_ids:
+        raise BackupError("SHARED_LATEST_MUTATION", "cutover requires a non-empty pinned image map")
+    if set(image_ids) != set(services):
+        raise BackupError(
+            "CUTOVER_IMAGE_SET_INVALID",
+            "cutover image map must name every verified service",
+        )
+    pinned = {}
+    for service, image_id in image_ids.items():
+        text = str(image_id or "")
+        if not text or ":latest" in text or not _fixed_image_id(text):
+            raise BackupError("SHARED_LATEST_MUTATION", "%s has no pinned final image id: %r" % (service, image_id))
+        pinned[service] = text
+    return pinned
+
+
+def reset_active_current_tags(docker, project, image_ids):
+    """Set only `mega2-active/<project>/<service>:current` to the final image id."""
+    pinned = _require_cutover_image_ids(image_ids, image_ids)
+    tags = {}
+    for service, image_id in sorted(pinned.items()):
+        tag = active_current_tag(project, service)
+        rc, out, err = docker.run(["tag", image_id, tag])
+        if rc != 0:
+            raise BackupError("ACTIVE_TAG_FAILED", "cannot set %s: %s" % (tag, err.strip()))
+        tags[service] = tag
+    return {"tags": tags, "project": project, "shared_latest_touched": False}
+
+
+def render_pinned_images_override(image_ids, *, project="mega2"):
+    """Render the established pin contract for a standalone image-id map."""
+    entries = _pinned_images_from_ids({"project": project}, image_ids)
+    return _manifest_module().render_pinned_override(
+        project, entries, bypass_website_db_init="website-db-init" in entries
+    )
+
+
+def write_pinned_images_override(authority_root, image_ids, *, project="mega2", document=None):
+    """Write `$AUTHORITY_ROOT/pinned-images-override.yml` using the existing renderer."""
+    entries = _pinned_images_from_ids(document or {"project": project}, image_ids)
+    path = _manifest_module().write_pinned_override(
+        authority_root,
+        project,
+        entries,
+        bypass_website_db_init="website-db-init" in entries,
+    )
+    return {
+        "path": str(path),
+        "pull_policy": "never",
+        "services": sorted(entries),
+        "mode": mode_of(path),
+    }
+
+
+def _cutover_progress_path(authority_root):
+    return Path(authority_root) / CUTOVER_PROGRESS_NAME
+
+
+def _read_cutover_progress(authority_root):
+    path = _cutover_progress_path(authority_root)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("CUTOVER_PROGRESS_CORRUPT", "cutover progress is unreadable: %s" % exc)
+    if not isinstance(document, dict):
+        raise BackupError("CUTOVER_PROGRESS_CORRUPT", "cutover progress must be an object")
+    return document
+
+
+def _write_cutover_progress(authority_root, document):
+    write_private_file(_cutover_progress_path(authority_root), json.dumps(document, sort_keys=True, indent=2) + "\n")
+
+
+def _cutover_service_map(fence_state):
+    containers = sorted((fence_state.get("services") or {}))
+    mapping = dict(fence_state.get("compose_services") or {name: name for name in containers})
+    if set(mapping) != set(containers) or any(not isinstance(value, str) or not value for value in mapping.values()):
+        raise BackupError("CUTOVER_FENCE_REQUIRED", "restore fence has no complete Compose service mapping")
+    return mapping
+
+
+def _require_verified_cutover(authority_root, fence_state, tx_id, clone_evidence):
+    if not isinstance(fence_state, dict) or not fence_state.get("tx_id"):
+        raise BackupError("CUTOVER_FENCE_REQUIRED", "cutover commit requires the persisted restore fence")
+    if fence_state.get("tx_id") != tx_id:
+        raise BackupError("CUTOVER_TX_MISMATCH", "cutover tx_id does not match the restore fence")
+    stored = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+    for field in ("services", "compose_services", "absent_services", "external_pg_lock_state", "restart_retry_limits"):
+        if fence_state.get(field) != stored.get(field):
+            raise BackupError("CUTOVER_FENCE_REQUIRED", "caller fence %s differs from durable evidence" % field)
+    services = sorted(set(_cutover_service_map(stored).values()))
+    if not isinstance(clone_evidence, dict) or clone_evidence.get("ready") is not True:
+        raise BackupError("VERIFY_CLONE_REQUIRED", "cutover commit requires a green verify-clone result")
+    if clone_evidence.get("tx_id") != tx_id:
+        raise BackupError("CUTOVER_TX_MISMATCH", "verify-clone evidence belongs to another transaction")
+    if sorted(clone_evidence.get("services") or []) != services:
+        raise BackupError("VERIFY_CLONE_REQUIRED", "verify-clone service set does not match the persisted fence")
+    if not isinstance(clone_evidence.get("probes"), list) or not clone_evidence["probes"]:
+        raise BackupError("VERIFY_CLONE_REQUIRED", "verify-clone evidence has no successful probes")
+    if clone_evidence.get("outbox_unchanged") is not True or clone_evidence.get("temp_stack_removed") is not True:
+        raise BackupError("VERIFY_CLONE_REQUIRED", "verify-clone evidence is incomplete")
+    return stored, services
+
+
+def _pinned_images_from_ids(document, image_ids):
+    previous = copy.deepcopy((document or {}).get("pinned_images") or {})
+    pinned = previous if isinstance(previous, dict) else {}
+    project = (document or {}).get("project") or "mega2"
+    for service, image_id in sorted(image_ids.items()):
+        prior = pinned.get(service) if isinstance(pinned.get(service), dict) else {}
+        image_ref = prior.get("image_ref") or image_id
+        if image_ref.startswith("sha256:"):
+            digest_ref = image_id
+        else:
+            repository = image_ref.split("@", 1)[0]
+            if ":" in repository.rsplit("/", 1)[-1]:
+                repository = repository.rsplit(":", 1)[0]
+            digest_ref = "%s@%s" % (repository, image_id)
+        pinned[service] = {
+            "image_ref": image_ref,
+            "image_id": image_id,
+            "digest": image_id,
+            "digest_ref": digest_ref,
+            "repo_digests": [digest_ref],
+            "current_tag": active_current_tag(project, service),
+        }
+    return pinned
+
+
+def _fsync_directory(path):
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _cutover_result(tx_id, document, *, bumped, rolled_forward, signature, residue, active, override):
+    return {
+        "stage": "restore-cutover-commit",
+        "tx_id": tx_id,
+        "generation": _manifest_module().current_generation(document),
+        "bumped": bool(bumped),
+        "rolled_forward": bool(rolled_forward),
+        "manifest_sha256": signature["manifest_sha256"],
+        "authority_artifact": signature,
+        "residue_removed": residue["removed"],
+        "active_tags": active["tags"],
+        "pinned_override": override,
+        "shared_latest_touched": False,
+    }
+
+
+def commit_restore_cutover(
+    docker,
+    *,
+    authority_root,
+    mega2_root,
+    manifest_path,
+    manifest_document,
+    fence_state,
+    tx_id,
+    image_ids,
+    clone_evidence,
+    project="mega2",
+    dir_sync=None,
+):
+    """Commit and activate one verified restore generation under a single lock."""
+    manifest_module = _manifest_module()
+    lock_path = Path(authority_root) / CUTOVER_LOCK_NAME
+    Path(authority_root).mkdir(parents=True, exist_ok=True)
+    lock = open(lock_path, "a+", encoding="utf-8")
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        on_disk = manifest_module.load_manifest(manifest_path)
+        if not isinstance(on_disk, dict):
+            raise BackupError("MANIFEST_MISSING", "cutover commit requires the deployment manifest")
+        try:
+            if manifest_document is not None:
+                manifest_module.validate_manifest(manifest_document)
+        except manifest_module.AuthorityError as exc:
+            raise BackupError(exc.code, exc.message) from exc
+        root_resolved = Path(authority_root).resolve()
+        if Path(manifest_path).resolve().parent != root_resolved:
+            raise BackupError("CUTOVER_PROJECT_MISMATCH", "manifest is outside the target authority root")
+        if Path(on_disk.get("authority_root") or "").resolve() != root_resolved:
+            raise BackupError("CUTOVER_PROJECT_MISMATCH", "on-disk authority root differs from the target")
+        manifest_project = on_disk.get("project")
+        if project and manifest_project and project != manifest_project:
+            raise BackupError("CUTOVER_PROJECT_MISMATCH", "cutover project does not match the manifest")
+        project = manifest_project or project
+        for field in ("project", "deployment_id", "authority_root"):
+            supplied = (manifest_document or {}).get(field)
+            if field == "authority_root" and supplied is not None:
+                if Path(supplied).resolve() != Path(on_disk.get(field) or "").resolve():
+                    raise BackupError("CUTOVER_DEPLOYMENT_MISMATCH", "candidate %s differs from disk" % field)
+            elif supplied is not None and supplied != on_disk.get(field):
+                raise BackupError("CUTOVER_DEPLOYMENT_MISMATCH", "candidate %s differs from disk" % field)
+        stored_fence, services = _require_verified_cutover(authority_root, fence_state, tx_id, clone_evidence)
+        pinned_ids = _require_cutover_image_ids(image_ids, services)
+        if clone_evidence.get("image_ids") != pinned_ids:
+            raise BackupError("VERIFY_CLONE_REQUIRED", "verify-clone image map differs from the final image map")
+
+        # Authority identity and state always come from disk, never from a
+        # caller-supplied foreign candidate. Existing pins are retained. Only
+        # descriptive, non-authority fields may be supplied by the caller.
+        protected = {
+            "schema_version", "manifest_version", "project", "deployment_id", "authority_root",
+            "generation", "authority_tx_id", "challenge_state", "active_grant", "pinned_images", "updated_at",
+        }
+        candidate = copy.deepcopy(on_disk)
+        for key, value in (manifest_document or {}).items():
+            if key not in protected:
+                candidate[key] = copy.deepcopy(value)
+        candidate["project"] = project
+        candidate["authority_root"] = str(root_resolved)
+        candidate["pinned_images"] = _pinned_images_from_ids(on_disk, pinned_ids)
+        try:
+            manifest_module.validate_manifest(candidate)
+        except manifest_module.AuthorityError as exc:
+            raise BackupError(exc.code, exc.message) from exc
+        digest = manifest_module.candidate_digest({
+            "tx_id": tx_id,
+            "deployment_id": on_disk.get("deployment_id"),
+            "project": project,
+            "image_ids": pinned_ids,
+            "document": candidate,
+        })
+        progress = _read_cutover_progress(authority_root)
+        if progress and progress.get("phase") == "done" and progress.get("tx_id") != tx_id:
+            progress = None
+        if progress and progress.get("tx_id") != tx_id:
+            raise BackupError("CUTOVER_TX_MISMATCH", "another cutover transaction is still in progress")
+        if progress and progress.get("phase") == "done":
+            # A completed retry is a read-only report. It must never re-tag a
+            # later re-pin or rewrite its override with stale caller images.
+            document = manifest_module.load_manifest(manifest_path)
+            generation = manifest_module.current_generation(document)
+            if generation != int(progress.get("to_generation") or -1):
+                raise BackupError("RESTORE_GENERATION_MISMATCH", "completed cutover generation drifted")
+            manifest_bytes = Path(manifest_path).read_bytes()
+            signature = {
+                "path": str(authority_artifact_path(mega2_root)),
+                "generation": generation,
+                "mode": mode_of(authority_artifact_path(mega2_root)),
+                "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            }
+            active = {"tags": {name: active_current_tag(project, name) for name in services}}
+            override = {
+                "path": str(Path(authority_root) / PINNED_OVERRIDE_NAME),
+                "pull_policy": "never",
+                "services": sorted((document.get("pinned_images") or {}).keys()),
+                "mode": mode_of(Path(authority_root) / PINNED_OVERRIDE_NAME),
+            }
+            result = _cutover_result(
+                tx_id, document, bumped=False, rolled_forward=True,
+                signature=signature, residue={"removed": []}, active=active, override=override,
+            )
+            result["manifest"] = str(manifest_path)
+            return result
+        if progress:
+            if pinned_ids != (progress.get("image_ids") or {}):
+                raise BackupError("CUTOVER_CANDIDATE_MISMATCH", "cutover retry changed the final image map")
+            candidate = copy.deepcopy(progress.get("candidate_document") or candidate)
+            digest = progress.get("candidate_sha256") or digest
+            try:
+                manifest_module.validate_manifest(candidate)
+            except manifest_module.AuthorityError as exc:
+                raise BackupError(exc.code, exc.message) from exc
+        else:
+            progress = {
+                "tx_id": tx_id,
+                "candidate_sha256": digest,
+                "candidate_document": candidate,
+                "from_generation": manifest_module.current_generation(on_disk),
+                "to_generation": manifest_module.current_generation(on_disk) + 1,
+                "project": project,
+                "deployment_id": on_disk.get("deployment_id"),
+                "image_ids": pinned_ids,
+                "phase": "started",
+            }
+            _write_cutover_progress(authority_root, progress)
+
+        disk_document = manifest_module.load_manifest(manifest_path)
+        disk_generation = manifest_module.current_generation(disk_document)
+        if disk_generation == int(progress["to_generation"]):
+            if manifest_module.pending_sync(manifest_path):
+                committed = manifest_module.commit_generation(
+                    manifest_path,
+                    candidate,
+                    dir_sync=dir_sync,
+                    expected_generation=progress["from_generation"],
+                    tx_id=tx_id,
+                    candidate_sha256=digest,
+                    held_lock=True,
+                )
+            else:
+                committed = {
+                    "generation": disk_generation,
+                    "bumped": False,
+                    "rolled_forward": True,
+                    "document": disk_document,
+                }
+        elif disk_generation == int(progress["from_generation"]):
+            committed = manifest_module.commit_generation(
+                manifest_path,
+                candidate,
+                dir_sync=dir_sync,
+                expected_generation=progress["from_generation"],
+                tx_id=tx_id,
+                candidate_sha256=digest,
+                held_lock=True,
+            )
+        else:
+            raise BackupError(
+                "RESTORE_GENERATION_MISMATCH",
+                "on-disk generation %s is neither the cutover source nor the recorded target" % disk_generation,
+            )
+        document = committed["document"]
+        generation = committed["generation"]
+        if int(generation) != int(progress["to_generation"]):
+            raise BackupError("RESTORE_GENERATION_MISMATCH", "cutover generation did not reach the recorded target")
+        progress["phase"] = "manifest"
+        progress["generation"] = generation
+        _write_cutover_progress(authority_root, progress)
+        manifest_bytes = Path(manifest_path).read_bytes()
+        signature = resign_authority_artifact(
+            mega2_root, document, generation=generation, manifest_bytes=manifest_bytes,
+        )
+        progress["phase"] = "signed"
+        _write_cutover_progress(authority_root, progress)
+        active = reset_active_current_tags(docker, project, pinned_ids)
+        progress["phase"] = "tagged"
+        _write_cutover_progress(authority_root, progress)
+        override = write_pinned_images_override(
+            authority_root, pinned_ids, project=project, document=document,
+        )
+        progress["phase"] = "override"
+        _write_cutover_progress(authority_root, progress)
+        residue = cleanup_old_generation_residue(mega2_root, generation)
+        _fsync_directory(mega2_root)
+        progress["phase"] = "done"
+        _write_cutover_progress(authority_root, progress)
+        result = _cutover_result(
+            tx_id, document, bumped=committed["bumped"], rolled_forward=committed["rolled_forward"],
+            signature=signature, residue=residue, active=active, override=override,
+        )
+        result["manifest"] = str(manifest_path)
+        return result
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
+def roll_forward_manifest_commit(manifest_path, *, dir_sync=None, tx_id=None, candidate_sha256=None):
+    """Restart path: finish a matching pending commit without bumping again.
+
+    The cutover progress file stays in place until `commit_restore_cutover`
+    finishes re-sign, cleanup and both pin operations.
+    """
+    return _manifest_module().activate_generation(
+        manifest_path, dir_sync=dir_sync, tx_id=tx_id, candidate_sha256=candidate_sha256,
+    )
 
 if __name__ == "__main__":
     sys.exit(main())

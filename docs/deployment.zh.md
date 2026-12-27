@@ -2638,3 +2638,85 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 **禁止手写目录 SQL。** 还原路径上的每次 query 与 execute 都经过 SQL 守卫。守卫是本模块目录 `SELECT` 语句加上精确 `GRANT`/`REVOKE CONNECT` 的允许名单。语句分隔符、SQL 注释、`SELECT INTO`、带副作用的 `SELECT` 函数，以及 `UPDATE`、`INSERT`、`DELETE`、`ALTER`、`DROP`、`CREATE`、`MERGE`、`COPY` 或 `TRUNCATE` 均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
 
 **分步回滚。** 围栏在 11 字段快照之外保存每个服务的 `max_retry_count`。围栏 `running` 与现场 inspect 的 `Running` 必须在第一次 Docker 改动之前就是真正的布尔值。固定回滚重建使用 `compose up --no-start --force-recreate --pull never`，重建本身不启动任何服务。随后每个现存服务先恢复记录的 `restart_policy`（包括 `on-failure:<max_retry_count>`），再进入启动阶段；只有 `was_running == True` 的服务会被启动。原先未运行的服务若因既有状态仍在运行则停回，最终 inspect 核验策略、重试上限与运行状态。缺失服务永不被创建；除明确的 container-not-found 证据外，任何 inspect 错误都拒行而不推断缺失。`was_running == True` 未启动次数、非运行服务被启动次数与缺失服务被创建次数之和为 `0`。公开的 `restore` 入口在 DL-136 之前仍以 `RESTORE_NOT_YET_ENABLED` 关闭。
+
+#### DEP-DL-07 重绑定与 `backup verify` 首次开放（DL-115）
+
+消费带物理绑定归档的试还原，通过受审原语
+`mega2 service rebind-storage-identity --target-server-address <address>` 完成
+`DEP-DL-07` 重签绑定。在 `GC-06` stub 与 `SQL Catalog Oracle` 两种目标上，缺少该原语
+的目标立即以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 报错，不提供任何回退。
+
+零绕过原则：`backup verify` 的任何路径都不得用拼接 SQL 改写元数据目录。任何会针对目录
+发出 `UPDATE`、`INSERT`、`DELETE`、`ALTER TABLE`、`DROP TRIGGER`、`TRUNCATE` 或
+`psql` 的命令均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。伪造的
+`pg-physical-identity.json` 以 `PG_IDENTITY_METADATA_MISMATCH` 拒行，缺失归档以
+`BACKUP_ARCHIVE_MISSING` 拒行。
+
+本卡是唯一开放 `deploy-local.sh backup verify` 的卡；离线校验处理器接入该入口，并输出
+分级结论与 `rollback_proven` 判定。
+
+#### 恶意归档成员以 `RESTORE_ARCHIVE_UNSAFE` 拒行（DL-133）
+
+还原准入拒绝五类恶意成员，且所有拒绝共用同一机器错误码 `RESTORE_ARCHIVE_UNSAFE`，并在消息中点名违规成员：
+
+- **绝对路径与 `..` 穿越。** 成员名以 `/`（或盘符前缀）开头、或含有 `..` 路径分段的，在解包前即拒行。归档文件本身也不允许是符号链接。尚未规范化的名字——空分段、`.` 分段、前导 `./`、末尾 `/` 或反斜杠——在重名检查之前即拒行。
+- **越出归档根的链接。** 还原归档不携带任何符号链接或硬链接成员：凡链接成员一律拒行，绝不做解析。
+- **重名成员。** 重名检查以 `unicodedata.normalize("NFC", name).casefold()` 为键，因此 `Data.bin` 与 `data.bin`、或 NFC 与 NFD 两种写法不能同时准入。后一个成员永不能悄悄覆盖前一个。
+- **压缩炸弹。** 每个成员按流读取，且流式字节数必须与声明大小一致。声明大小或流式大小超过归档所在文件系统可用空间时，在流式读取过程中拒行。合法成员——包括大于 32 MiB 的成员或全零转储——只要该大小能被可用空间容纳即可准入。仅凭展开率不构成拒行。
+- **SHA-256 篡改。** 每个列出的载荷成员与溯源成员在流式读取时重算摘要，并与内嵌的 `manifest.json` 索引比对。`manifest.json` 本身就是该索引：离线预检不会用外部摘要认证这份索引。列出成员的任一字节被翻转即以 `RESTORE_ARCHIVE_UNSAFE` 拒行。
+
+`refused_acceptance()` 统计被预检放行的恶意探针，干净的拒绝合计为 `0`；它不读取每类计数。`unsafe_acceptance()` 统计被放行的归档，因此干净归档贡献 `1`，每个恶意探针贡献 `0`。`archive_safety()` 对干净归档返回 `ok=True` 与 `refused=None`，并且不会吞掉 `ARCHIVE_MODE_UNSAFE` 这类非 `RESTORE_ARCHIVE_UNSAFE` 拒绝。类名来自 `UNSAFE_MEMBER_CLASSES`。
+
+#### 还原围栏状态、固定回滚组合与统一排空（DL-89）
+
+**`restore-fence-state.json`。** 围栏只在完整的只读准入之后写入：`ok` 为 `True`，`committed` 为 `False`，`writes` 为空，`authority.allowed` 为 `True`，且归档报告带有 SHA-256。任一条件缺失都以 `RESTORE_ADMISSION_INCOMPLETE` 拒行，并且不落盘。文档为 `0600`，位于 `0700` 项目目录内，携带每个已知服务的 11 字段快照（`name`、`id`、`image`、`image_id`、`state`、`status`、`running`、`restart_policy`、`restart_count`、`exit_code`、`started_at`）、`absent_services` 与 `external_pg_lock_state`。发布时先用唯一的 `O_CREAT|O_EXCL|O_NOFOLLOW` 暂存文件，`fsync` 后再以不替换的方式链接到位。并发的第二次打开保留首次字节。重入会校验已存文档的 schema（`RESTORE_FENCE_STATE_SCHEMA`），并返回 `written=False, reused=True`，不再带有 `unchanged` 标记。
+
+**回滚标签与 `rollback-compose-<tx_id>.yml`。** 在任何容器停止之前，每个现存服务都打上 `mega2-rollback-restore/<project>/<service>:<tx_id>`。标签绑定围栏的 `tx_id`。已有标签仅在它仍指向记录的 `image_id` 时复用；指向其它镜像时以 `ROLLBACK_TAG_FAILED` 拒行，并保留首次标签。`render_restore_rollback_compose` 拒绝没有已记录标签的服务。组合文件原子写出（`0600`）并引用这些标签。共享 `:latest` 标签全程既不读取也不改写（`SHARED_LATEST_MUTATION`）。`absent_services` 中的服务永不被创建。
+
+**统一外置 PostgreSQL 排空。** `drain_old_generation` 在首次变更之前要求：已落盘围栏的 `tx_id` 一致，每个现存服务都有已记录的回滚标签，且 `rollback-compose-<tx_id>.yml` 与这些标签一致（`ROLLBACK_TAG_FAILED` / `ROLLBACK_COMPOSE_MISSING`）。受管库名、维护库与无关库 `B` 先做检查：仅大小写不同的碰撞（如 `Project` 与 `project`）以 `EXTERNAL_PG_SCOPE_AMBIGUOUS` 拒行，`B` 落在受管集合内以 `EXTERNAL_PG_UNRELATED_DB_TOUCHED` 拒行，两者都不执行 `REVOKE`。计划中的 `REVOKE CONNECT` 语句先对照 `B` 检查，且 `B` 必须能建立真实的只读连接，然后才执行第一条 `REVOKE`。排空复用围栏中已保存的 `external_pg_lock_state` 前像，不会在 `REVOKE` 之后重新采集 ACL。顺序为 `REVOKE CONNECT`，随后对每个现存服务执行 `docker update --restart=no` -> `stop` -> 三字段 `inspect`，随后执行单条作用域内 `pg_terminate_backend`，随后校验 `pg_prepared_xacts == 0`，最后校验剩余后端归零。停服屏障仍打开时，在 `pg_terminate_backend` 之前以 `RESTORE_BARRIER_OPEN` 拒行。停服与踢除步骤的后续验收由 DL-134 负责；本卡仍会拒绝打开的屏障。两阶段提交证据必须恰好是一行非空计数；缺失或空值以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。剩余后端的列举不按角色名排除。只有安装器查询证明过的 PID 才会被排除；因为终止是异步的，零写者检查会在有界时间内重试。仍有后端时以 `RESTORE_WRITERS_PRESENT` 拒行。
+
+**无关库 `B` 保持健康。** 目录中可见不等于服务健康。`B` 必须出现在 `pg_database` 中，并且独立客户端能在每个排空阶段读取并执行可逆写入。目录行存在但客户端连接失败时，在任何 `REVOKE` 之前以 `EXTERNAL_PG_UNRELATED_DB_ISOLATION` 拒行。任何排空语句都不得点名 `B`，维护库 ACL 全程不被触碰。
+
+#### 仍未开放的 `restore` 入口、受管服务停止与作用域内踢除（DL-134）
+
+**CLI 入口保持关闭。** 公开的 `deploy-local.sh restore` 路由会先解析参数。既无归档也无 `--confirm-destroy` 的裸 `restore` 以 `CONFIRM_DESTROY_REQUIRED` 与退出码 2 拒行。带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 开放之前以 `RESTORE_NOT_YET_ENABLED` 与退出码 78 拒行。未知参数以 `UNKNOWN_ARGUMENT` 拒行。内部辅助入口 `restore_cli` 在关闭时以 `RESTORE_NOT_YET_ENABLED` 与退出码 2 拒行；该辅助结果不是公开 shell 的退出码。`RESTORE_CLI_OPEN` 保持为假，解锁卡仍是 DL-136。
+
+**旧代服务停止。** 在核验已落盘围栏、回滚标签与 `rollback-compose-<tx_id>.yml` 之后，排空对围栏快照中每个现存服务依次执行 `docker update --restart=no`、`docker stop`、`docker inspect`。只有 `existed == True` 的服务会被停止；缺失服务永不创建、也不停止。停止发生在 `REVOKE CONNECT` 之后、作用域内踢除之前。
+
+**作用域内踢除。** 容器停稳且停服屏障关闭后，以单条语句踢除残留会话：`SELECT pid, pg_terminate_backend(pid) ... WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`。库谓词、角色谓词与排除自身这三项都必须保留。仅按库过滤会纳入受管库中的无关角色。`IN (...)` 不是接受的写法，反向的 `datname <> ALL(...)` 作用域也会被拒行。每一结果行携带后端 PID 与布尔信号结果。报告列出信号返回真的 PID。信号为假时以 `RESTORE_TERMINATE_FAILED` 拒行；缺少整数 PID 的行以 `RESTORE_TERMINATE_EVIDENCE` 拒行。
+
+**三字段屏障。** 停止之后，每个 `existed == True` 服务必须报告布尔值 `running == false`、`restart_policy == "no"` 与 `status == "exited"`。`barrier_failure_count()` 统计每个 `existed == True` 且三字段 inspect 未全部关闭的服务，其中包括缺少 `restart=no` 的服务。顺利路径之和为 0。缺失或非布尔的 `Running` 以 `RESTORE_BARRIER_EVIDENCE` 拒行，不会被当成已停止。任何非零计数都在 `pg_terminate_backend` 之前以 `RESTORE_BARRIER_OPEN` 拒行，还原不会继续进入后续暂存。围栏中的 `external_pg_lock_state` 前像保持排空前记录的内容；停止与踢除不会重新采集它。无关库 `B` 在停止与踢除期间仍由独立客户端读取并执行可逆写入。
+
+#### `promotable` 暂存隔离与暂存中止复原（DL-121）
+
+**暂存至 `promotable`。** 还原仅在归档准入预检通过之后，才把归档载荷解包入 `promotable` 暂存区（`/var/lib/mega2` 成员落在 `promotable/var-lib-mega2`）。暂存文件保留记录的 POSIX 权限位并补回属主写位（下限 `0600`），使暂存数据目录对新代保持可写；暂存根以 `0700` 创建。
+
+**归档源锚点隔离。** 归档源 `.mega2-authority.json`（以及 `provenance/` 下所有成员）绝不写入宿主权威锚点，而是以只读（`0400`）隔离在 `promotable/.quarantine/` 内，并标记 `classification="provenance-only"`、`adopted=False`。暂存前后会比对宿主锚点字节，发生改动即 `HOST_AUTHORITY_MUTATED` 拒行。
+
+**暂存中止。** 暂存阶段任一失败（含解包或 `fsync` 错误）都只按已落盘的 `restore-fence-state.json` 所记逆 `apply_order` 归还外置 PG 权限前像。调用方覆盖围栏或 `apply_order` 会被拒绝；缺少 CONNECT 前像时拒行，而不会默认改成 `REVOKE`。随后核对停前固定的 `rollback-compose-<tx_id>.yml` 是否覆盖每一个现存服务及其本地回滚标签，并核对该标签的镜像 id 与围栏记录一致，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建后恢复并复查重启策略与记录的运行状态。共享浮动 `:latest` 标签全程不被触碰：以 `:latest` 结尾的标签或组合行以 `SHARED_LATEST_MUTATION` 拒行，本地回滚镜像缺失或不匹配以 `ROLLBACK_IMAGE_MISSING` 拒行，回滚文件不完整以 `ROLLBACK_COMPOSE_DRIFT` 拒行，记录为缺失的服务永不被创建。失败暂存残留会移到 `promotable-failed-<tx_id>`，避免重试混入上一代文件。本卡中 `restore` CLI 入口仍以 `RESTORE_NOT_YET_ENABLED` 保持关闭。
+
+#### `verify-clone` 隔离验活与切代前失败复原（DL-47）
+
+**独享 `verify-clone`。** 切代之前，还原为已暂存的 `promotable` 栈启动一份独享克隆。克隆先占用本次运行的所有权记录，使用独有的 Compose 项目与独有的 `internal: true` 网络，并拒绝冲突的并发运行。每个服务都固定到记录的 `sha256` 镜像 id；裸仓库名或浮动 `:latest` 以 `CLONE_IMAGE_NOT_FIXED` 拒行。克隆只挂载暂存数据的一次性副本，绝不挂载现役目录。通知通过 mega2 的真实开关 `MEGA_NOTIFICATION__ENABLED=false` 关闭。`internal: true` 去掉出网路径，克隆发不出通知。
+
+**核心只读探针。** 就绪检查与 `up` 使用同一份私有组合文件（`compose -f ... ps`），并对仍在启动的服务做有界重试。每个服务报告运行中之后，克隆运行 DL-16 核心只读探针：`http.health`、`http.openapi`、`api.repos` 与 `git.capabilities`。探针目标由克隆导出，并发布在仅属于该克隆的宿主端口上。缺少目标、现役默认地址 `http://127.0.0.1:9000`、空探针列表或缺少传输层时一律拒行，不会谎报克隆健康。全部探针只使用 `GET`/`HEAD`/`OPTIONS`。
+
+**`cl_webhook_outbox` 保持零变更。** 克隆要求提供 `promotable` 库的 outbox 观察者。观察者在探测前、探测后以及拆除过程中读取 `id`、`state`、`lease_epoch`、`attempt_count` 与 `updated_at`。`pg=None` 以 `CLONE_OUTBOX_UNCHECKED` 拒行。任一字段变化以 `CLONE_OUTBOX_MUTATED` 拒行。由于服务启动会拉起 outbox 工作进程，克隆只针对一次性副本运行，从而使 `promotable` 行保持不变。
+
+**失败即清理临时克隆。** 组合文件从首次写出到拆除全程受保护，包括 outbox 首次读取失败。无论发生什么——启动失败、就绪超时、探针失败或 outbox 被改写——都会先核验所有者，再移除临时克隆（`compose -f ... down -v --remove-orphans`）。`down` 失败时保留组合文件与所有权记录以便重试，并以 `CLONE_CLEANUP_FAILED` 拒行。成功必须确认 `temp_stack_removed`。
+
+**切代前失败复原。** 切代失败时，复原读取已落盘的 `restore-fence-state.json`，拒绝事务或维护库覆盖，并要求每一份 CONNECT 前像齐全。随后核验停前的 `rollback-compose-<tx_id>.yml`，在专有回滚标签缺失时用记录的镜像 id 就地补标，严格按逆 `apply_order` 归还外置 PG 封锁前像，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建失败也不能跳过前像归还。共享浮动 `:latest` 标签全程既不读取也不改写（`SHARED_LATEST_MUTATION`），维护库 ACL 全程不被触碰。留给 DL-135 的缺镜像拒绝码不是本卡的单独契约；复原复用既有重建检查。内部包装 `run_cutover_with_recovery` 在切代动作失败时执行该复原。公开的 `restore` 入口保持关闭：裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`，带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 之前仍返回 `RESTORE_NOT_YET_ENABLED`，见上一节关闭入口说明。
+
+#### 切代前的 `ROLLBACK_IMAGE_MISSING`（DL-135）
+
+切代开始之前，旧代的每个本地记录 `image_id` 都在本地引擎中 inspect（`cutover_image_precheck`）。引擎已不再持有的记录镜像，或 inspect 结果与围栏记录不一致时，以 `ROLLBACK_IMAGE_MISSING` 拒行并点名该服务与缺失镜像，切代绝不启动。
+
+同一错误码同样守护切代前失败复原：重建所需的镜像缺失时，`cutover_failure_recovery` 先归还外置 PG 前像，再在任何 compose 调用之前以 `ROLLBACK_IMAGE_MISSING` 拒行。未固定为 `sha256` 的记录 `image_id` 更早以 `SHARED_LATEST_MUTATION` 拒行，确保共享浮动标签永不被当作回滚来源。DL-47 的 `verify-clone` 隔离、outbox 证据与清理规则继续有效。公开的 `restore` 入口保持关闭：裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`，带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 之前仍返回 `RESTORE_NOT_YET_ENABLED`。
+
+#### `sync_manifest_durable` 增代、重签、`dir-sync` 前滚与 pin 稳态（DL-76）
+
+**经验证的耐久增代。** `verify-clone` 完整全绿之后，`commit_restore_cutover` 用同一把锁覆盖清单提交与激活动作。它读取已落盘围栏，要求事务、Compose 服务集合、成功探针、outbox 零变化、临时栈已拆除及终态镜像表一致，并在写进度前验证完整候选。项目、部署、authority root、挑战状态与授权均取自磁盘清单；外来候选在任何改动之前拒行。代际经 `sync_manifest_durable` 恰好增加一次，`authority_tx_id` 绝不回退。
+
+**重启恢复与原子重签。** 进度记录保存完整候选文档、事务、目标代际与镜像表。若 `os.replace` 已成功而父目录 `sync` 失败，同一事务先完成挂起同步，再从记录的候选或已提交的磁盘代际继续；即使重新加载清单也不会锁死切代或重复增代。目标 `.mega2-authority.json` 按已提交清单原始字节原子重签，且不会改变数据目录权限。已完成事务的重试只读，绝不会撤销后续 re-pin。
+
+**清理与 pin 稳态。** 容器名经 `com.docker.compose.service` 映射为 Compose 服务，故只重设 `mega2-active/<project>/<service>:current`，共享 `:latest` 永不被触碰。清单保留全部既有 pin 服务，并记录 `image_id`、`digest`、`digest_ref`、`repo_digests` 与 `current_tag`。既有渲染器写出 `0600` 的 `pinned-images-override.yml`，使用这些专有标签与 `pull_policy: never`，并在适用时保留 `website-db-init` 绕过项。旧代 authority 残留只在重签、打标与覆盖文件完成后删除，随后同步目标目录；同步失败可重试。`restore` CLI 保持关闭，唯一首次开放卡是 DL-136。

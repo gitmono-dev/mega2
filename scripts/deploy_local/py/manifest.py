@@ -267,9 +267,12 @@ def _write_private_file(path, payload, mode=0o600):
     return path
 
 
-def _write_pending_marker(manifest_file, fsync_parent=fsync_dir):
+def _write_pending_marker(manifest_file, fsync_parent=fsync_dir, intent=None):
     marker = pending_sync_path(manifest_file)
-    payload = json.dumps({"target": str(manifest_file), "pid": os.getpid()}, sort_keys=True).encode("utf-8") + b"\n"
+    document = {"target": str(manifest_file), "pid": os.getpid()}
+    if intent:
+        document.update(intent)
+    payload = json.dumps(document, sort_keys=True).encode("utf-8") + b"\n"
     written = _write_private_file(marker, payload)
     try:
         fsync_parent(Path(manifest_file).parent)
@@ -280,6 +283,32 @@ def _write_pending_marker(manifest_file, fsync_parent=fsync_dir):
             pass
         raise AuthorityError("MANIFEST_DIR_SYNC_PENDING", f"pending marker directory sync failed: {exc}")
     return written
+
+
+class ManifestSyncError(RuntimeError):
+    """Durability not yet proven; the intent marker stays for recovery."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+MANIFEST_VERSION = SCHEMA_VERSION
+MANIFEST_MODE = 0o600
+SYNC_MARKER_SUFFIX = ".sync-pending"
+
+
+def read_pending_marker(manifest_file):
+    """Return the pending-marker object, or None when the marker is absent or unreadable."""
+    marker = pending_sync_path(manifest_file)
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    try:
+        document = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return document if isinstance(document, dict) else None
 
 
 class _DirSyncError(OSError):
@@ -300,7 +329,7 @@ def _sweep_stale_temps(path):
                 pass
 
 
-def _durable_write(path, payload, mode=0o600, fsync_parent=fsync_dir):
+def _durable_write(path, payload, mode=0o600, fsync_parent=fsync_dir, replace=None):
     path = Path(path)
     parent = path.parent
     tmp = parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
@@ -311,7 +340,7 @@ def _durable_write(path, payload, mode=0o600, fsync_parent=fsync_dir):
             handle.write(payload)
             handle.flush()
             _full_fsync(handle.fileno())
-        os.replace(str(tmp), str(path))
+        (replace or os.replace)(str(tmp), str(path))
         replaced = True
         os.chmod(str(path), mode)
     except OSError:
@@ -359,7 +388,7 @@ def _durable_tx_id(path):
     return tx
 
 
-def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, now=None, ownership_guard=None):
+def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, dir_sync=None, now=None, ownership_guard=None, replace=None, pending_intent=None):
     """Atomically persist a 0600 manifest with parent directory fsync.
 
     With ``manifest=None`` the existing file is re-synced (file and parent
@@ -370,7 +399,7 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, no
     """
     path = Path(manifest_file)
     if fsync_parent is None:
-        fsync_parent = fsync_dir
+        fsync_parent = dir_sync or fsync_dir
     if manifest is None:
         _sweep_stale_temps(path)
         if path.is_symlink():
@@ -421,7 +450,7 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, no
     candidate["updated_at"] = utc_now(now)
     validate_manifest(candidate)
     payload = (json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _write_pending_marker(path, fsync_parent=fsync_dir)
+    _write_pending_marker(path, fsync_parent=fsync_parent, intent=pending_intent)
     if ownership_guard is not None:
         try:
             ownership_guard()
@@ -432,7 +461,7 @@ def sync_manifest_durable(manifest_file, manifest=None, *, fsync_parent=None, no
                 pass
             raise
     try:
-        _durable_write(path, payload, mode=0o600, fsync_parent=fsync_parent)
+        _durable_write(path, payload, mode=0o600, fsync_parent=fsync_parent, replace=replace)
     except _DirSyncError as exc:
         raise AuthorityError("MANIFEST_DIR_SYNC_PENDING", f"parent directory sync failed after replace: {exc}")
     except OSError:
@@ -5426,8 +5455,157 @@ def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_
             os.close(fd)
 
 
+def postdeploy_sync_marker(path):
+    path = Path(path)
+    return path.with_name(path.name + SYNC_MARKER_SUFFIX)
+
+
 def pending_sync(path):
-    return manifest_sync_pending(path)
+    return postdeploy_sync_marker(path).exists() or manifest_sync_pending(path)
+
+
+def complete_pending_sync(path, *, dir_sync=None):
+    """Finish the durability proof a previous `sync_manifest_durable` left open."""
+    marker = postdeploy_sync_marker(path)
+    parent_sync = dir_sync or fsync_dir
+    if marker.exists():
+        try:
+            parent_sync(Path(path).parent)
+        except OSError as exc:
+            raise ManifestSyncError("MANIFEST_SYNC_PENDING", "parent directory sync still failing") from exc
+        marker.unlink()
+        return True
+    if manifest_sync_pending(path):
+        sync_manifest_durable(path, fsync_parent=parent_sync)
+        return True
+    return False
+
+
+AUTHORITY_SIGNATURE_SCHEMA = "mega2.authority-signature.v1"
+GENERATION_LOCK_NAME = ".restore-generation.lock"
+
+
+def current_generation(document):
+    """The generation recorded in a manifest document, 0 when absent."""
+    return int((document or {}).get("generation") or 0)
+
+
+def _generation_lock(path):
+    lock_path = Path(path).parent / GENERATION_LOCK_NAME
+    handle = open(lock_path, "a+", encoding="utf-8")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    return handle
+
+
+def _pending_matches_commit(path, marker, on_disk):
+    if not isinstance(marker, dict):
+        return False
+    intended = marker.get("intended_generation")
+    if intended is None:
+        return False
+    if current_generation(on_disk) != int(intended):
+        return False
+    tx_id = marker.get("tx_id")
+    if tx_id and marker.get("candidate_sha256"):
+        return True
+    return marker.get("candidate_sha256") is not None or tx_id is not None
+
+
+def commit_generation(path, document, *, dir_sync=None, replace=os.replace, expected_generation=None, tx_id=None, candidate_sha256=None, held_lock=False):
+    """Commit `generation + 1` through `sync_manifest_durable`."""
+    path = Path(path)
+    lock = None
+    if not held_lock:
+        lock = _generation_lock(path)
+    try:
+        if pending_sync(path):
+            marker = read_pending_marker(path)
+            on_disk = load_manifest(path) if path.is_file() else {}
+            same = _pending_matches_commit(path, marker, on_disk)
+            if same and tx_id and marker.get("tx_id") not in (None, tx_id):
+                same = False
+            if same and candidate_sha256 and marker.get("candidate_sha256") not in (None, candidate_sha256):
+                same = False
+            if same:
+                complete_pending_sync(path, dir_sync=dir_sync)
+                active = load_manifest(path)
+                return {
+                    "generation": current_generation(active),
+                    "bumped": False,
+                    "rolled_forward": True,
+                    "document": active,
+                }
+            intended = (marker or {}).get("intended_generation")
+            if intended is not None and current_generation(on_disk) == int(intended):
+                raise ManifestSyncError(
+                    "MANIFEST_DIR_SYNC_PENDING",
+                    "pending marker belongs to another commit of the generation already on disk",
+                )
+            sync_manifest_durable(path, dir_sync=dir_sync)
+        on_disk = load_manifest(path) if path.is_file() else {}
+        if expected_generation is not None and current_generation(on_disk) != int(expected_generation):
+            raise AuthorityError(
+                "RESTORE_GENERATION_MISMATCH",
+                "on-disk generation %s does not match expected %s" % (current_generation(on_disk), expected_generation),
+            )
+        generation = current_generation(on_disk) + 1
+        staged = copy.deepcopy(document or {})
+        validate_manifest(staged)
+        staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+        staged["generation"] = generation
+        disk_tx = int((on_disk or {}).get("authority_tx_id") or 0)
+        doc_tx = staged.get("authority_tx_id", 0)
+        if not isinstance(doc_tx, int) or isinstance(doc_tx, bool) or doc_tx < 0:
+            doc_tx = 0
+        staged["authority_tx_id"] = max(disk_tx, doc_tx)
+        intent = {
+            "intended_generation": generation,
+            "tx_id": tx_id,
+            "candidate_sha256": candidate_sha256,
+        }
+        try:
+            committed = sync_manifest_durable(
+                path, staged, dir_sync=dir_sync, replace=replace, pending_intent=intent,
+            )
+        except AuthorityError as exc:
+            if exc.code == "MANIFEST_DIR_SYNC_PENDING":
+                raise ManifestSyncError(exc.code, exc.message) from exc
+            raise
+        return {
+            "generation": current_generation(committed),
+            "bumped": True,
+            "rolled_forward": False,
+            "document": committed,
+        }
+    finally:
+        if lock is not None:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+
+
+def activate_generation(path, *, dir_sync=None, tx_id=None, candidate_sha256=None):
+    """Roll a pending commit forward only when the on-disk generation matches."""
+    path = Path(path)
+    if not pending_sync(path):
+        return {"rolled_forward": False, "generation": current_generation(load_manifest(path))}
+    marker = read_pending_marker(path)
+    on_disk = load_manifest(path)
+    if not _pending_matches_commit(path, marker, on_disk):
+        raise ManifestSyncError(
+            "MANIFEST_DIR_SYNC_PENDING",
+            "pending marker does not match the manifest generation on disk",
+        )
+    if tx_id and marker.get("tx_id") not in (None, tx_id):
+        raise ManifestSyncError("MANIFEST_DIR_SYNC_PENDING", "pending marker belongs to another transaction")
+    if candidate_sha256 and marker.get("candidate_sha256") not in (None, candidate_sha256):
+        raise ManifestSyncError("MANIFEST_DIR_SYNC_PENDING", "pending marker belongs to another candidate")
+    complete_pending_sync(path, dir_sync=dir_sync)
+    return {"rolled_forward": True, "generation": current_generation(load_manifest(path))}
+
+
+def candidate_digest(document):
+    payload = json.dumps(document or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 if __name__ == "__main__":
