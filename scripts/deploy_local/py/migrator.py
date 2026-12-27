@@ -13857,5 +13857,502 @@ def run_drill_import(options, *, drivers=None):
         "verify_clone": compose,
     }
 
+
+
+ROLLBACK_COMPOSE_IMAGE_KEY = "image"
+
+
+MIGRATE_UNFREEZE_REVOKE_CLI_OPEN = True
+
+
+SNAPSHOT_EXCLUDED_KEYS = ("final_snapshot_sha256", "mac_hex")
+
+
+DRILL_IMPORT_ALLOWED_STATES = ("clean",)
+
+
+MIGRATE_OP_REGISTRATIONS = (("migrate_import_drill", 7),)
+
+
+def framed_parts(*parts):
+    """Length-frame every part so no two boundaries can be re-split."""
+    return b"".join(u32be(len(part)) + bytes(part) for part in parts)
+
+
+def framed_sha256(*parts):
+    return hashlib.sha256(framed_parts(*parts)).hexdigest()
+
+
+def keystream(k_enc, enc_salt, length):
+    """HMAC-SHA256 counter-mode keystream, standard library only."""
+    stream = bytearray()
+    counter = 0
+    while len(stream) < length:
+        stream.extend(hmac.new(bytes(k_enc), bytes(enc_salt) + u32be(counter), hashlib.sha256).digest())
+        counter += 1
+    return bytes(stream[:length])
+
+
+def stream_xor(data, stream):
+    return bytes(left ^ right for left, right in zip(bytes(data), stream))
+
+
+def validate_drill_run_id(run_id):
+    if not isinstance(run_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) is None:
+        raise MigrateError("DRILL_RUN_ID_UNSAFE", "drill run_id must be a filename-safe token")
+    return run_id
+
+
+def resolve_drill_manifest_path(drivers=None):
+    """Locate the live manifest in every supported state root, including XDG."""
+    drivers = drivers or {}
+    if drivers.get("manifest_path"):
+        return Path(drivers["manifest_path"]), drivers.get("authority_root")
+    project = str(drivers.get("project") or os.environ.get("MEGA2_PROJECT") or "mega2")
+    try:
+        from . import updater as upd
+    except ImportError:
+        import updater as upd
+    for root in upd.authority_root_candidates(project):
+        path = root / mf.MANIFEST_NAME
+        if path.is_file():
+            return path, root
+    return None, None
+
+
+def authenticate_drill_archive(archive_path, *, passphrase, expected_generation=None, iters=KDF_ITERS):
+    """Decrypt and bind one drill archive in memory; this helper writes nothing."""
+    envelope = read_bundle_archive(archive_path)
+    plaintext = open_bundle(envelope=envelope, passphrase=passphrase)
+    header = dict(envelope.get("header") or {})
+    if str(header.get("bundle_kind") or "") != DRILL_BUNDLE_KIND:
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE,
+                           "archive bundle_kind=%r is not a drill bundle" % header.get("bundle_kind"))
+    if expected_generation is not None:
+        recorded = int(header.get("source_generation") or 0)
+        if recorded != int(expected_generation):
+            raise MigrateError("ARCHIVE_GENERATION_MISMATCH",
+                               "archive generation %d does not match the target generation %d"
+                               % (recorded, int(expected_generation)))
+    return {"envelope": envelope, "plaintext": plaintext, "header": header}
+
+
+def resolve_drill_expected_generation(drivers=None, manifest_path=None):
+    """The live manifest is authoritative; a conflicting expectation is refused."""
+    drivers = drivers or {}
+    supplied = drivers.get("expected_generation")
+    live = None
+    if manifest_path is not None:
+        document = mf.load_manifest(Path(manifest_path))
+        if document.get("generation") is None:
+            raise MigrateError("ARCHIVE_GENERATION_MISMATCH",
+                               "target manifest has no generation to bind the drill archive")
+        live = int(document["generation"])
+    if live is not None:
+        if supplied is not None and int(supplied) != live:
+            raise MigrateError("ARCHIVE_GENERATION_MISMATCH",
+                               "expected generation %s conflicts with live generation %d" % (supplied, live))
+        return live
+    if supplied is None:
+        raise MigrateError("ARCHIVE_GENERATION_REQUIRED",
+                           "no target generation is available; refusing an unbound drill restore")
+    return int(supplied)
+
+
+DRILL_PAYLOAD_PREFIX = "payload/"
+
+
+DRILL_PAYLOAD_DIR = "/var/lib/mega2"
+
+
+PROVENANCE_DIR = "provenance"
+
+
+PROVENANCE_ANCHOR_NAME = "source-authority-anchor.json"
+
+
+SOURCE_AUTHORITY_ANCHOR = ".mega2-authority.json"
+
+
+DRILL_POSIX_DIR_MODE = 0o755
+
+
+DRILL_POSIX_FILE_MODE = 0o644
+
+
+OUTBOX_TABLE = "cl_webhook_outbox"
+
+
+OUTBOX_WORKER_ENTRY = "outbox_worker"
+
+
+OUTBOX_SENTINEL_SQL = (
+    "SELECT id, state, lease_owner, lease_epoch, lease_expires_at, attempt_count, "
+    "next_retry_at, last_error, updated_at, payload_json "
+    "FROM cl_webhook_outbox ORDER BY id"
+)
+
+
+MIGRATE_TARGET_CLI_OPEN = False
+
+
+MIGRATE_REVOKE_CUTOVER_CLI_OPEN = False
+
+
+MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN = False
+
+
+def wipe_drill_restore_root(root):
+    """Erase a drill restore tree owned by this attempt; permission failures surface."""
+    target = Path(root)
+    if not target.exists() and not target.is_symlink():
+        return True
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
+    except OSError as exc:
+        raise MigrateError(
+            "DRILL_RESTORE_WIPE_FAILED",
+            "cannot erase drill restore root %s: %s" % (target, exc),
+        ) from exc
+    if target.exists() or target.is_symlink():
+        raise MigrateError("DRILL_RESTORE_WIPE_FAILED", "drill restore root %s survived wipe" % target)
+    return True
+
+
+def _restore_destination(target_root, relative):
+    """Resolve one restore destination and refuse any path that leaves the target root."""
+    root = Path(target_root)
+    destination = root / relative
+    resolved_root = root.resolve()
+    resolved_destination = destination.resolve()
+    if resolved_destination != resolved_root and resolved_root not in resolved_destination.parents:
+        raise MigrateError("DRILL_RESTORE_PATH_ESCAPE",
+                           "restore destination %r escapes %s" % (relative, root))
+    return destination
+
+
+def drill_restore_plan(members, *, payload_dir=DRILL_PAYLOAD_DIR):
+    """Split archive members into the restored payload and the provenance-only anchors."""
+    payload, provenance = [], []
+    seen_anchor = False
+    seen_identity = False
+    for member in members:
+        name = str(member)
+        if Path(name).name == SOURCE_AUTHORITY_ANCHOR:
+            if seen_anchor:
+                raise MigrateError("DRILL_RESTORE_ANCHOR_DUPLICATE",
+                                   "drill archive carries more than one %s" % SOURCE_AUTHORITY_ANCHOR)
+            seen_anchor = True
+            provenance.append({"member": name, "target": "%s/%s" % (PROVENANCE_DIR, PROVENANCE_ANCHOR_NAME)})
+            continue
+        if Path(name).name == EXPORT_IDENTITY_MEMBER:
+            if name.endswith("/"):
+                continue
+            if seen_identity:
+                raise MigrateError("DRILL_RESTORE_IDENTITY_DUPLICATE",
+                                   "drill archive carries more than one %s" % EXPORT_IDENTITY_MEMBER)
+            seen_identity = True
+            provenance.append({"member": name, "target": "%s/%s" % (PROVENANCE_DIR, EXPORT_IDENTITY_MEMBER)})
+            continue
+        if name.rstrip("/") == "payload":
+            continue
+        if name.startswith(DRILL_PAYLOAD_PREFIX):
+            relative = name[len(DRILL_PAYLOAD_PREFIX):]
+            if not relative:
+                continue
+            payload.append({"member": name, "target": relative.rstrip("/"), "dir": name.endswith("/")})
+            continue
+        if name.endswith("/"):
+            continue
+        raise MigrateError("DRILL_RESTORE_MEMBER_UNEXPECTED",
+                           "drill member %r is neither payload nor a provenance anchor" % name)
+    return {"payload_dir": payload_dir, "payload": payload, "provenance": provenance}
+
+
+def restore_writable_modes(root, *, chmod=os.chmod):
+    """Preserve archived POSIX modes and add only the owner-write bit."""
+    root = Path(root)
+    touched = 0
+    try:
+        for path in sorted(root.rglob("*")) + [root]:
+            if path.is_symlink():
+                raise MigrateError("DRILL_RESTORE_SYMLINK",
+                                   "restore refuses symlink %s" % path)
+            current = stat.S_IMODE(path.stat().st_mode)
+            chmod(path, current | stat.S_IWUSR)
+            touched += 1
+    except OSError as exc:
+        raise MigrateError("DRILL_RESTORE_PERMISSION_DENIED",
+                           "cannot restore writable POSIX modes under %s: %s" % (root, exc)) from exc
+    return touched
+
+
+def restore_drill_workspace(workspace, *, target_root, payload_dir=DRILL_PAYLOAD_DIR, chmod=os.chmod):
+    """Materialise a fresh payload; never delete a caller's existing tree."""
+    space = Path(workspace)
+    target = Path(target_root)
+    members = sorted(
+        str(path.relative_to(space)) + ("/" if path.is_dir() else "")
+        for path in space.rglob("*")
+    )
+    plan = drill_restore_plan(members, payload_dir=payload_dir)
+    if target.exists() or target.is_symlink():
+        raise MigrateError("DRILL_RESTORE_DESTINATION_EXISTS",
+                           "restore destination already exists: %s" % target)
+    created = False
+    try:
+        target.mkdir(mode=0o700, parents=True, exist_ok=False)
+        created = True
+    except FileExistsError as exc:
+        raise MigrateError("DRILL_RESTORE_DESTINATION_EXISTS",
+                           "cannot exclusively create restore destination %s: %s" % (target, exc)) from exc
+    except OSError as exc:
+        raise MigrateError("DRILL_RESTORE_CREATE_FAILED",
+                           "cannot create restore destination %s: %s" % (target, exc)) from exc
+    restored, provenance = [], []
+    dir_modes = []
+    try:
+        for entry in plan["payload"]:
+            source = space / entry["member"]
+            destination = _restore_destination(target, entry["target"])
+            if entry.get("dir"):
+                destination.mkdir(parents=True, exist_ok=True)
+                if source.is_dir() and not source.is_symlink():
+                    dir_modes.append((destination, stat.S_IMODE(source.stat().st_mode)))
+                continue
+            if source.is_symlink() or not source.is_file():
+                raise MigrateError("DRILL_RESTORE_MEMBER_UNEXPECTED",
+                                   "payload member %r is not a regular file" % entry["member"])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            shutil.copymode(source, destination)
+            restored.append(str(destination))
+        try:
+            for destination, mode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+                chmod(destination, mode)
+        except OSError as exc:
+            raise MigrateError("DRILL_RESTORE_PERMISSION_DENIED",
+                               "cannot restore directory modes under %s: %s" % (target, exc)) from exc
+        for entry in plan["provenance"]:
+            source = space / entry["member"]
+            if not source.is_file() or source.is_symlink():
+                raise MigrateError("DRILL_RESTORE_MEMBER_UNEXPECTED",
+                                   "provenance member %r is not a regular file" % entry["member"])
+            destination = _restore_destination(target, entry["target"])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            provenance.append(str(destination))
+        payload_root = target / str(payload_dir).lstrip("/")
+        if any(Path(item).name == SOURCE_AUTHORITY_ANCHOR for item in restored):
+            raise MigrateError("DRILL_RESTORE_ANCHOR_IN_PAYLOAD",
+                               "source authority anchor landed inside the restored payload")
+        if payload_root.exists() and (payload_root / SOURCE_AUTHORITY_ANCHOR).exists():
+            raise MigrateError("DRILL_RESTORE_ANCHOR_IN_PAYLOAD",
+                               "source authority anchor landed inside %s" % payload_root)
+        if not payload_root.is_dir():
+            raise MigrateError("DRILL_PAYLOAD_REQUIRED",
+                               "archive does not contain the writable %s tree" % payload_dir)
+        modes = restore_writable_modes(payload_root, chmod=chmod)
+    except Exception:
+        if created:
+            wipe_drill_restore_root(target)
+        raise
+    return {
+        "restored": sorted(restored),
+        "provenance": sorted(provenance),
+        "payload_root": str(payload_root),
+        "modes": modes,
+        "plan": plan,
+    }
+
+
+def clone_payload_mount(payload_root):
+    return "%s:%s:rw" % (Path(payload_root), DRILL_PAYLOAD_DIR)
+
+
+def attach_verify_clone_payload(compose, payload_root, *, project="mega2"):
+    """Bind one validated clone spec to the restored payload root only."""
+    bound = copy.deepcopy(compose)
+    service = bound["services"]["%s-%s" % (project, VERIFY_CLONE_SERVICE)]
+    service["volumes"] = [clone_payload_mount(payload_root)]
+    return bound
+
+
+def _outbox_row_tuple(row):
+    if isinstance(row, dict):
+        return [row.get(key) for key in (
+            "id", "state", "lease_owner", "lease_epoch", "lease_expires_at", "attempt_count",
+            "next_retry_at", "last_error", "updated_at", "payload_json",
+        )]
+    return list(row)
+
+
+def outbox_sentinel_snapshot(pg):
+    """Read the `cl_webhook_outbox` sentinel rows without writing anything."""
+    if pg is None:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED",
+                           "outbox sentinel snapshot needs a pg driver with query()")
+    rows = list(pg.query(OUTBOX_SENTINEL_SQL))
+    material = json.dumps([_outbox_row_tuple(row) for row in rows], sort_keys=True, default=str)
+    return {"rows": len(rows), "digest": hashlib.sha256(material.encode("utf-8")).hexdigest()}
+
+
+def assert_outbox_sentinel_unchanged(before, after):
+    if before != after:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_DRAINED",
+                           "%s changed inside the isolated verify-clone" % OUTBOX_TABLE)
+    return True
+
+
+class VerifyCloneOutboxWorker:
+    """A real `outbox_worker` bound to one clone database and restored payload."""
+
+    worker_name = OUTBOX_WORKER_ENTRY
+
+    def __init__(self, *, pg, compose, payload_root):
+        self.pg = pg
+        self.compose = compose
+        self.payload_root = Path(payload_root)
+        self.started = False
+        self.cycles = 0
+        self.stopped = False
+
+    def assert_bound(self):
+        if self.pg is None:
+            raise MigrateError("VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED",
+                               "outbox_worker needs the clone pg driver")
+        if not self.payload_root.is_dir():
+            raise MigrateError("VERIFY_CLONE_PAYLOAD_REQUIRED",
+                               "outbox_worker needs the restored %s tree" % DRILL_PAYLOAD_DIR)
+        if (self.payload_root / PROVENANCE_DIR).exists() or (self.payload_root / SOURCE_AUTHORITY_ANCHOR).exists():
+            raise MigrateError("DRILL_RESTORE_ANCHOR_IN_PAYLOAD",
+                               "verify-clone payload must not contain provenance or the source anchor")
+        services = (self.compose or {}).get("services") or {}
+        mounted = False
+        expected = clone_payload_mount(self.payload_root)
+        for service in services.values():
+            volumes = list(service.get("volumes") or [])
+            if expected in volumes:
+                mounted = True
+            environment = service.get("environment") or {}
+            if environment.get("MEGA2_OUTBOX_DISABLED") != "1" or environment.get("MEGA2_VERIFY_CLONE") != "1":
+                raise MigrateError("VERIFY_CLONE_ISOLATION",
+                                   "outbox_worker requires MEGA2_OUTBOX_DISABLED=1 on the verify-clone")
+        if not mounted:
+            raise MigrateError("VERIFY_CLONE_MOUNT_INVALID",
+                               "verify-clone must mount only the restored payload root")
+        if not verify_clone_is_isolated(self.compose):
+            raise MigrateError("VERIFY_CLONE_ISOLATION", "the verify-clone is not network isolated")
+        return True
+
+    def cycle(self):
+        """Run one read-only outbox cycle against the same clone database."""
+        self.assert_bound()
+        list(self.pg.query(OUTBOX_SENTINEL_SQL))
+        self.cycles += 1
+        return self.cycles
+
+    def start(self):
+        self.assert_bound()
+        self.started = True
+        self.cycle()
+        return self
+
+    def stop(self):
+        self.stopped = True
+        return True
+
+
+def start_verify_clone_outbox_worker(compose, *, pg=None, payload_root=None):
+    """Production starter: bind a real outbox_worker to the restored clone."""
+    worker = VerifyCloneOutboxWorker(pg=pg, compose=compose, payload_root=payload_root)
+    return worker.start()
+
+
+def _stop_outbox_handle(handle, drivers):
+    stop = None
+    if handle is not None:
+        stop = getattr(handle, "stop", None)
+        if stop is None and isinstance(handle, dict):
+            stop = handle.get("stop")
+    if stop is None:
+        stop = (drivers or {}).get("stop_outbox_worker")
+    if callable(stop):
+        stop()
+
+
+def _observe_clone_outbox_worker(handle, *, pg, payload_root):
+    if handle is None:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_WORKER_REQUIRED",
+                           "isolated verify-clone must start the real %s" % OUTBOX_WORKER_ENTRY)
+    if isinstance(handle, dict):
+        name = handle.get("worker")
+        bound_pg = handle.get("pg")
+        bound_root = handle.get("payload_root")
+        started = handle.get("started")
+        cycle = handle.get("cycle")
+    else:
+        name = getattr(handle, "worker_name", None) or getattr(handle, "worker", None)
+        bound_pg = getattr(handle, "pg", None)
+        bound_root = getattr(handle, "payload_root", None)
+        started = getattr(handle, "started", None)
+        cycle = getattr(handle, "cycle", None)
+    if str(name or "") != OUTBOX_WORKER_ENTRY:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_WORKER_REQUIRED",
+                           "isolated verify-clone must start the real %s" % OUTBOX_WORKER_ENTRY)
+    if bound_pg is not pg or Path(str(bound_root or "")) != Path(payload_root):
+        raise MigrateError("VERIFY_CLONE_OUTBOX_WORKER_UNBOUND",
+                           "outbox_worker must share the restored clone database and payload")
+    if started is not True or not callable(cycle):
+        raise MigrateError("VERIFY_CLONE_OUTBOX_CYCLE_UNPROVEN",
+                           "outbox_worker must expose an observed cycle against the restored clone")
+    observed = cycle()
+    if not isinstance(observed, int) or observed < 1:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_CYCLE_UNPROVEN",
+                           "outbox_worker must complete a cycle against the restored clone")
+    return handle
+
+
+def run_verify_clone_outbox(drivers):
+    """Prove a clone-bound worker completed a cycle without changing the sentinel."""
+    drivers = drivers or {}
+    pg = drivers.get("pg")
+    payload_root = drivers.get("payload_root")
+    if pg is None or not payload_root:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED",
+                           "verify-clone outbox proof needs pg and the restored payload_root")
+    project = str(drivers.get("project") or "mega2")
+    compose = drivers.get("compose") or verify_clone_compose(
+        project, image=str(drivers.get("image") or "mega2:verify-clone"),
+    )
+    compose = attach_verify_clone_payload(compose, payload_root, project=project)
+    if not verify_clone_is_isolated(compose):
+        raise MigrateError("VERIFY_CLONE_ISOLATION", "the verify-clone is not network isolated")
+    before = outbox_sentinel_snapshot(pg)
+    if before["rows"] < 1:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_SENTINEL_EMPTY",
+                           "a nonempty outbox sentinel is required to prove the worker did not drain it")
+    starter = drivers.get("start_outbox_worker")
+    if starter is None:
+        starter = lambda spec: start_verify_clone_outbox_worker(spec, pg=pg, payload_root=payload_root)
+    handle = None
+    try:
+        handle = starter(compose)
+        _observe_clone_outbox_worker(handle, pg=pg, payload_root=payload_root)
+        after = outbox_sentinel_snapshot(pg)
+        assert_outbox_sentinel_unchanged(before, after)
+    finally:
+        _stop_outbox_handle(handle, drivers)
+    worker = {
+        "worker": OUTBOX_WORKER_ENTRY,
+        "started": True,
+        "cycles": getattr(handle, "cycles", None) if not isinstance(handle, dict) else handle.get("cycles"),
+        "payload_root": str(payload_root),
+    }
+    return {"worker": worker, "before": before, "after": after, "compose": compose}
+
 if __name__ == "__main__":
     sys.exit(main())

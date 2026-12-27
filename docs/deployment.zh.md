@@ -4380,3 +4380,33 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 畸形信封（JSON 数组、缺失 header 对象、非十六进制 `raw_ciphertext`）只校验一次，并在认证之前以 `DRILL_ARCHIVE_REQUIRED` 拒收；`drill_import_command` 输出结构化错误并以 2 退出。`KeyboardInterrupt` 等非 `Exception` 信号先擦除工作区再原样抛出。只读权限检查在所有支持的状态根目录调用 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，包括 `$XDG_CONFIG_HOME/mega2/secrets`；任一根目录拒绝即整体拒收，完全没有状态根目录时以 `DRILL_AUTHORITY_ROOT_REQUIRED` 拒收。操作矩阵是唯一的状态判定，冻结主态返回 `AUTHORITY_STATE_BLOCKED`。
 
 含 `pg-physical-identity.json` 的归档需要 `DEP-DL-07` 支持，否则在任何字节写入之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收：该门读取已认证的头部标记与已认证的 tar 成员名，而不是解压结果。`--target-server-address` 重绑检查需要已接线的 docker 驱动（`DRILL_REBIND_DRIVER_REQUIRED`）、不可变镜像引用（`DRILL_IMAGE_PIN_REQUIRED`；`@sha256:<64 位十六进制>` 或 64 位十六进制镜像 ID，因此可变的 `mega2:verify-clone` 默认值被拒）、`--pull never`（`DRILL_PULL_POLICY_REQUIRED`）以及已认证的归档身份（`DRILL_REBIND_IDENTITY_REQUIRED`）。随后执行 `docker run --rm --pull never --network none --entrypoint mega2 <固定镜像> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`。只有 `DEP-DL-07` 的拒收码 `22` 与 `23` 报告 `DRILL_TARGET_REBIND_REFUSED`；`rc 0` 报告 `DRILL_TARGET_REBIND_UNEXPECTED`（真实正例属 `DEFER-DL-04`），其他任何结果报告 `DRILL_REBIND_VERIFICATION_UNAVAILABLE`。所有结果都会擦除工作区。`verify-clone` 必须显式仅连接 internal 网络，不得发布端口，不得有 `network_mode`，并带 `MEGA2_OUTBOX_DISABLED=1` 与 `MEGA2_VERIFY_CLONE=1`；`MEGA2_OUTBOX_DISABLED` 只是标记，因为 `mega2` 无条件启动 outbox worker，真正的隔离来自仅 internal 的网络。公开 CLI 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`，缺少路径的 `migrate import --intent=drill` 先由关闭的门控应答；缺失路径的 `DRILL_ARCHIVE_REQUIRED` 只有在 `DL-95` 开放该入口后才可达。
+
+## revoke_unfreezing 崩溃前滚与开放 --revoke-receipt CLI（DL-94）
+
+- 当清单已处 `revoke_unfreezing` 时重入 `migrate unfreeze --revoke-receipt
+  {file}` 会调用 `inspect_local_write_authority(manifest,
+  "migrate_unfreeze_revoke", read_only=True)` 并核验 `consumed_revoke_commit ==
+  supplied_revoke_commit`；异回执即 Fail-Closed 拒行
+  （`AUTHORITY_STATE_BLOCKED` / `REVOKE_RECEIPT_MISMATCH`），清单逐字节不变。
+- 前滚绝不二次递增源端 `generation`，归还全部外置 PG 前像并完成固定
+  `.Image` 重建使两类残留计数均为 0；随后清除 `pre_freeze_state.json` 与
+  `rollback-compose-<tx_id>.yml`（两类残留计数均为 0），并将清单恢复为洁净
+  活跃可写主态（`active_grant`、`freeze_intent`、`revoke_unfreezing` 与
+  `challenge_state` 围栏全部清零）。
+- 缺失或不可读回执报 `REVOKE_RECEIPT_REQUIRED`。
+- 本卡正式开放 `deploy-local.sh migrate unfreeze --revoke-receipt {file}`；
+  `authorize-cutover` 与 `export --intent=cutover` 维持
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`import --intent=drill` 维持
+  `MIGRATE_DRILL_NOT_YET_ENABLED`。
+
+#### 演练恢复溯源、可写载荷、静默 outbox 与维持禁闭的切主 CLI（DL-149）
+
+演练归档仍是 DL-34 的 encrypt-then-MAC 封信封：PBKDF2-HMAC-SHA256 主密钥、钉住的 OpenSSL AES-256-CBC 流、`payload_mac` 与外层 HMAC。只消费 `DL-114` `bundle_kind="drill"` 归档；缺失路径、不可读文件或异种类型仍报 `DRILL_ARCHIVE_REQUIRED`。受 HMAC 保护的 `physical_identity_member` 标记以及任何 `pg-physical-identity.json` 成员都需要 `DEP-DL-07`。支持标志关闭时以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。固定镜像仍通过 `rebind-storage-identity` 实际请求；归档旁未认证的旁路文件不能作为身份凭据。
+
+现役清单与 DL-34 一样从同一组权威根解析，包括 `$XDG_CONFIG_HOME/mega2/secrets`。权限与 `generation` 都在任何工作区或恢复写入之前从该快照读取。现役代际与归档不符，或驱动期望与现役代际冲突，均报 `ARCHIVE_GENERATION_MISMATCH` 且写入字节数为 0。没有现役清单时必须由驱动提供代际，否则报 `ARCHIVE_GENERATION_REQUIRED`。认证与代际比较发生在创建 `mega2-drill-workspace-<run_id>` 之前。
+
+`restore_drill_workspace()` 独占创建全新目标。已存在的目录以 `DRILL_RESTORE_DESTINATION_EXISTS` 拒收且绝不删除，包括本次在创建竞争中失败的情形。辅助函数只清理自己创建的树；后续失败也只擦除该自有树。每个 `.mega2-authority.json` 成员只落到 `provenance/source-authority-anchor.json`，每个 `pg-physical-identity.json` 成员只落到 `provenance/`。还原后的 `/var/lib/mega2` 保留归档 POSIX 模式并只增加属主写位，目录模式在复制子项之后按归档元数据恢复。缺少载荷根时报 `DRILL_PAYLOAD_REQUIRED`。
+
+孤立 `verify-clone` 只把该还原后的 `payload_root` 挂到 `/var/lib/mega2`，因此 provenance 留在克隆之外。`start_verify_clone_outbox_worker()` 启动与同一 `pg` 驱动和载荷绑定的真实 `outbox_worker`。证明要求非空的 `cl_webhook_outbox` 哨兵、一次已观察到的周期以及不变的快照；任何退出路径都会停止工作线程，包括启动证据无效的情形。恢复写入之前就必须提供 `pg`。
+
+`migrate import --intent=drill` 仍答 `MIGRATE_DRILL_NOT_YET_ENABLED`。`migrate import --intent=cutover`、`migrate authorize-cutover` 与 `migrate cutover` 答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate prepare-target` 答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`。`migrate unfreeze --revoke-receipt` 保持开放。

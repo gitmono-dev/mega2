@@ -1007,6 +1007,16 @@ dl_drill_workspace_path() {
   printf '%s/mega2-drill-workspace-%s\n' "${1%/}" "$2"
 }
 
+# DL-149: the source `.mega2-authority.json` lands only under provenance/.
+dl_drill_provenance_anchor_path() {
+  printf '%s/provenance/source-authority-anchor.json\n' "${1%/}"
+}
+
+# DL-149: restored drill payload root (`/var/lib/mega2`), modes preserved from the archive.
+dl_drill_payload_root() {
+  printf '%s/var/lib/mega2\n' "${1%/}"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -2980,6 +2980,7 @@ MIGRATE_FLAGS = {
     "prepare-target": {"--source-grant-key-sha256": "value", "--reprepare": "flag", "--abandon": "flag"},
     "revoke-cutover": {},
     "authorize-cutover": {},
+    "cutover": {},
 }
 
 
@@ -3385,7 +3386,7 @@ def _parse_lifecycle(args):
             return ("MIGRATE_TARGET_NOT_YET_ENABLED", None)
         if subcommand == "revoke-cutover":
             return ("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", None)
-        if subcommand == "authorize-cutover" or (subcommand in ("export", "import") and seen.get("--intent") == "cutover"):
+        if subcommand in ("authorize-cutover", "cutover") or (subcommand in ("export", "import") and seen.get("--intent") == "cutover"):
             return ("MIGRATE_CUTOVER_NOT_YET_ENABLED", None)
     return (None, None)
 

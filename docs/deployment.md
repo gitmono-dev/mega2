@@ -5337,3 +5337,36 @@ The unpack target is an exclusively reserved `0700` workspace `mega2-drill-works
 A malformed envelope (a JSON array, a missing header object, a non-hex `raw_ciphertext`) is validated once and refused as `DRILL_ARCHIVE_REQUIRED` before authentication; `drill_import_command` prints the structured error and exits 2. `KeyboardInterrupt` and every other non-`Exception` signal wipe the workspace and re-raise unchanged. The read-only authority inspection uses `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)` in every supported state root, including `$XDG_CONFIG_HOME/mega2/secrets`; one refusing root refuses the whole import, and an import with no state root at all is refused with `DRILL_AUTHORITY_ROOT_REQUIRED`. The operation matrix is the single state decision, so a frozen state returns `AUTHORITY_STATE_BLOCKED`.
 
 An archive with `pg-physical-identity.json` requires `DEP-DL-07` support and otherwise refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` before a single byte is written: the gate reads the authenticated header marker and the authenticated tar member names, not the extraction result. The `--target-server-address` rebind check needs a wired docker driver (`DRILL_REBIND_DRIVER_REQUIRED`), an immutable image reference (`DRILL_IMAGE_PIN_REQUIRED`; `@sha256:<64 hex>` or a 64-hex image id, so the mutable `mega2:verify-clone` default is refused), `--pull never` (`DRILL_PULL_POLICY_REQUIRED`) and the authenticated archive identity (`DRILL_REBIND_IDENTITY_REQUIRED`). It then runs `docker run --rm --pull never --network none --entrypoint mega2 <pinned image> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`. Only the `DEP-DL-07` refusal codes `22` and `23` report `DRILL_TARGET_REBIND_REFUSED`; `rc 0` reports `DRILL_TARGET_REBIND_UNEXPECTED` (real acceptance is `DEFER-DL-04`) and every other outcome reports `DRILL_REBIND_VERIFICATION_UNAVAILABLE`. The workspace is wiped on every outcome. The `verify-clone` must have an explicit internal-only network, no published port, no `network_mode`, `MEGA2_OUTBOX_DISABLED=1` and `MEGA2_VERIFY_CLONE=1`; `MEGA2_OUTBOX_DISABLED` is a marker only, because `mega2` starts its outbox worker unconditionally, so the internal-only network is the real isolation. The public CLI remains `MIGRATE_DRILL_NOT_YET_ENABLED`, and a pathless `migrate import --intent=drill` answers the closed gate first; `DRILL_ARCHIVE_REQUIRED` for a missing path is only reachable once `DL-95` opens the entry.
+
+## revoke_unfreezing crash roll-forward and the opened --revoke-receipt CLI (DL-94)
+
+- Re-entering `migrate unfreeze --revoke-receipt {file}` while the manifest is
+  already in `revoke_unfreezing` calls
+  `inspect_local_write_authority(manifest, "migrate_unfreeze_revoke",
+  read_only=True)` and requires `consumed_revoke_commit ==
+  supplied_revoke_commit`; a different receipt is refused fail-closed
+  (`AUTHORITY_STATE_BLOCKED` / `REVOKE_RECEIPT_MISMATCH`) and the manifest stays
+  byte-for-byte unchanged.
+- The roll-forward never bumps the source `generation` a second time, returns
+  every external PG preimage and completes the fixed `.Image` rebuild so both
+  residue counters reach zero, then clears `pre_freeze_state.json` and
+  `rollback-compose-<tx_id>.yml` (both residue counters zero) and restores the
+  manifest to the clean active writable state (`active_grant`,
+  `freeze_intent`, `revoke_unfreezing` and `challenge_state` fences all zero).
+- A missing or unreadable receipt is refused with `REVOKE_RECEIPT_REQUIRED`.
+- This card opens `deploy-local.sh migrate unfreeze --revoke-receipt {file}`;
+  `authorize-cutover` and `export --intent=cutover` keep returning
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED` and `import --intent=drill` keeps returning
+  `MIGRATE_DRILL_NOT_YET_ENABLED`.
+
+#### Drill restore provenance, the writable payload, the silent outbox and the closed cutover CLIs (DL-149)
+
+A drill archive is still the DL-34 encrypt-then-MAC envelope: PBKDF2-HMAC-SHA256 master keys, the pinned OpenSSL AES-256-CBC stream, `payload_mac` and the outer HMAC. Only a `DL-114` `bundle_kind="drill"` archive is consumed; a missing path, unreadable file or foreign kind stays `DRILL_ARCHIVE_REQUIRED`. The HMAC-bound `physical_identity_member` marker and any `pg-physical-identity.json` member require `DEP-DL-07`. Without support the import refuses `MEGA2_IDENTITY_REBIND_UNSUPPORTED`. The pinned image is still asked through `rebind-storage-identity`; an unauthenticated sibling file next to the archive is not proof of identity.
+
+The live manifest is resolved from the same authority roots as DL-34, including `$XDG_CONFIG_HOME/mega2/secrets`. Authority and `generation` are read from that snapshot before any workspace or restore write. A live generation that disagrees with the archive, or a driver expectation that disagrees with the live generation, is `ARCHIVE_GENERATION_MISMATCH` and writes zero bytes. With no live manifest the driver must supply a generation, otherwise `ARCHIVE_GENERATION_REQUIRED`. Authentication and the generation comparison happen before `mega2-drill-workspace-<run_id>` is created.
+
+`restore_drill_workspace()` exclusively creates a fresh destination. An existing tree is refused with `DRILL_RESTORE_DESTINATION_EXISTS` and is never deleted, including when this attempt loses the creation race. The helper owns cleanup of a tree it created; a later failure wipes only that owned tree. Every `.mega2-authority.json` member lands only as `provenance/source-authority-anchor.json`, and every `pg-physical-identity.json` member lands only under `provenance/`. The restored `/var/lib/mega2` keeps the archived POSIX modes and adds only the owner-write bit, including directory modes preserved from the archive metadata after children are copied. A missing payload root is `DRILL_PAYLOAD_REQUIRED`.
+
+The isolated `verify-clone` mounts only that restored `payload_root` at `/var/lib/mega2`, so provenance stays outside the clone. `start_verify_clone_outbox_worker()` starts a real `outbox_worker` bound to the same `pg` driver and payload. The proof requires a nonempty `cl_webhook_outbox` sentinel, an observed cycle, and an unchanged snapshot; the worker is stopped on every exit, including invalid startup evidence. `pg` is required before any restore write.
+
+`migrate import --intent=drill` keeps answering `MIGRATE_DRILL_NOT_YET_ENABLED`. `migrate import --intent=cutover`, `migrate authorize-cutover` and `migrate cutover` answer `MIGRATE_CUTOVER_NOT_YET_ENABLED`. `migrate prepare-target` answers `MIGRATE_TARGET_NOT_YET_ENABLED` and `migrate revoke-cutover` answers `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`. `migrate unfreeze --revoke-receipt` stays open.
