@@ -1145,11 +1145,17 @@ The command defaults to `read-only` when `--mode` is omitted. The preview prints
 | `GET /api/v1/status` | HTTP 200 and body `http ready` |
 | `GET /api/openapi.json` | HTTP 200 and a `paths` object |
 | Git v2 | exactly one `GET /info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, at least one capability line, no ref lines, and exactly one final flush |
-| `mega_refs` / `mega_ref_tombstones` | row count and digest unchanged across that single advertisement |
-| user identities | unchanged across `access_token` and `ssh_keys` |
+| `mega_refs` / `mega_ref_tombstones` | in-scope identities unchanged across that single advertisement; foreign rows are counted in `ignored` |
+| user identities | in-scope `username` values unchanged across `access_token` and `ssh_keys` |
 | Snapshot | `BEGIN READ ONLY` against `git_repo`, `mega_refs`, `mega_ref_tombstones`, `access_token`, and `ssh_keys`; a missing baseline performs zero HTTP calls. External snapshots use the application database and keep `sslmode` |
 | Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` when `secrets.push_token` or `MEGA2_TRACES_BEARER` is set, and no request when it is not |
 | Disabled modules | `SKIP(reason)` for disabled `oci`, `artifacts`, `ssh`, `webhook`, `gpg`, `tokens`, and `web` |
 | Methods | no `DELETE`, `POST`, `PUT`, or `PATCH` |
 
-`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered.
+`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered. The scope filter itself is the DL-127 section below.
+
+### Scope-filtered snapshot checks (DL-127)
+
+A shared instance may gain rows outside the designated identity fields. A user matches `username`, a repository matches a path segment, and a ref matches `refs/heads/<prefix>…` or `refs/tags/<prefix>…`. An owned repository path such as `/dltest-app` or `/team/dltest-app` keeps `refs/heads/main` in scope even when the ref leaf itself is unowned. `refs/heads/fix-dltest-parser`, `/team/notdltest-wiki`, and `refs/cl/dltest-x` on an unowned path stay foreign. Those rows increase `ignored` and the read-only run still passes, including inside each probe window. A new or missing in-scope identity, a repeated identity, or a row without a usable identity fails the run. The prefix is the shared `dltest-` namespace, or a narrower `test_scope.prefix` inside it. An omitted prefix keeps `dltest-`. An explicit empty prefix is refused. A live explicit test document attaches the production snapshot. The Git advertisement is bracketed by one snapshot pair that `git.refs` and `git.tombstones` both reuse. Both the human summary and the JSON summary report `ignored`, and a failed run keeps the count. A missing baseline performs zero HTTP calls and reports `ignored` 0.
+
+The check reads every snapshot page. Losing the `items` field is an inconclusive failure, not an empty listing.

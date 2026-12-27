@@ -1537,4 +1537,16 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 
 当捆绑 PostgreSQL 端口发布在回环地址上时，宿主机需要 `psql` 客户端。macOS OrbStack Compose 模板不发布该端口；此时快照改为在项目容器内执行 `docker compose -p <project> exec -T postgres psql ...`。外部快照绑定应用库（`database.external_mega2_url`，或 `mega2.env` 中已供给的 `MEGA_DATABASE__DB_URL`），保留 URI 查询参数与 `database.sslmode`（`PGSSLMODE` 及其他已接受的 libpq 键），并在无法证明该应用身份时拒绝。控制库 DSN 不用于这次快照。有效值中没有密码时，接受进程环境中的 `PGPASSWORD`。
 
-未启用的模块打印 `SKIP(reason)`：`traces`、`oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web`。本卡不执行后续的作用域过滤、部署钩子或外部 TLS 组。
+未启用的模块打印 `SKIP(reason)`：`traces`、`oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web`。本卡本身不套用作用域过滤；该过滤见下面的 DL-127 一节。本卡也不执行部署钩子或外部 TLS 组。
+
+### 按测试作用域过滤的跑后快照（DL-127）
+
+跑后对比只保留共享 `dltest-` 名字空间（`scope_prefix`）内的行。归属只看指定身份字段，而不是任意字符串里的子串：
+
+- 用户在 `username` 以前缀开头时属于作用域；
+- 仓库在 `repo_path` 的某一段以前缀开头时属于作用域（`/dltest-app` 匹配，`/team/notdltest-wiki` 不匹配）；
+- ref 或 tombstone 在 `ref_name` 为 `refs/heads/<前缀>…` 或 `refs/tags/<前缀>…` 时属于作用域，或其仓库路径段属于作用域。`/other` 上的 `refs/heads/fix-dltest-parser` 是作用域外行。
+
+无关说明文字里碰巧出现该标记，不会把行拉进作用域。前缀是共享名字空间，不是单次运行的 id：两个并发套件会把彼此的 `dltest-` 行视为作用域内并失败关闭。配置的 `test_scope.prefix` 可以窄于 `dltest-`，但仍须落在该名字空间内。省略前缀时，包括 `{}` 与空值前缀，仍使用默认的 `dltest-`。显式空前缀被拒绝。公开的 `./deploy-local.sh test` 入口使用该默认值，除非调用方提供显式测试文档；部署配置并不声明 `test_scope`。实况显式测试文档仍会从有效部署配置挂上生产只读快照。采集到的行在读取时冻结，因此复用同一列表的提供者不能抹掉一次作用域内新增。缺少可用身份字段的行是 `LISTING_INCOMPLETE`，基线如此时运行执行零次 HTTP 调用。重复身份是不完整列表，而不是通过。新出现的作用域外行计入 `ignored`，不会使运行失败。作用域内身份的计数上升或下降会使运行失败，包括 `git.refs`、`git.tombstones`、`scope.user.delta` 和 `scope.snapshot` 各自的窗口。忽略计数取这些窗口的最大值，失败窗口也保留该计数。它以 `# ignored N foreign row(s)` 写入人类可读汇总，并写入 JSON 汇总，失败时同样保留。基线缺失时仍在任何 HTTP 调用之前停止，并报告 `ignored` 为 0。
+
+快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。Git v2 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 复用这对快照的前后两半。嵌套仓库路径如 `/team/dltest-app` 属于作用域。`refs/heads/` 与 `refs/tags/` 之外的 ref，包括 `refs/cl/dltest-x`，除非其仓库路径属于作用域，否则仍是作用域外行。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。

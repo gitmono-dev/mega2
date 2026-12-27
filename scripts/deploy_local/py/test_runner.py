@@ -102,6 +102,8 @@ def plan_from_config(document):
     scope = document.get("test_scope") or {}
     if scope and not isinstance(scope, dict):
         raise TestConfigError("INVALID_INPUT", "test_scope must be an object")
+    if isinstance(scope, dict) and "prefix" in scope and scope.get("prefix") == "":
+        raise TestConfigError("INVALID_TEST_SCOPE", "empty test scope prefix is refused")
     prefix = str((scope or {}).get("prefix") or TEST_SCOPE_PREFIX)
     if not prefix.startswith(TEST_SCOPE_PREFIX):
         raise TestConfigError("INVALID_TEST_SCOPE", "test scope stays inside the dltest- namespace")
@@ -312,6 +314,7 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
     plan.pop("_git_advertisement", None)
+    plan.pop("_git_snapshot_pair", None)
     if dry_run:
         return matrix(plan, mode)
     suite = _suite(SUITES[mode])
@@ -323,38 +326,49 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
         except Exception as exc:  # noqa: BLE001
             bracket_error = str(exc) or exc.__class__.__name__
     results = []
+    ignored = 0
     if bracket_error:
         # A missing or incomplete baseline is a refusal: no probe may run.
         results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
         summary = summarize(results, mode)
+        summary["ignored"] = 0
         if stream is not None:
             for item in results:
                 stream.write(item.line() + "\n")
+            stream.write("# ignored 0 foreign row(s)\n")
         return summary
     for entry in suite_cases(plan, mode):
         if entry.skip_reason:
             results.append(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
             continue
         try:
-            entry.run(plan, transport)
+            outcome = entry.run(plan, transport)
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
+            ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
             results.append(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
         else:
+            if isinstance(outcome, dict) and "ignored" in outcome:
+                ignored = max(ignored, int(outcome.get("ignored") or 0))
             results.append(CaseResult(entry.case, entry.group, entry.module, "pass"))
     if baseline is not None and hasattr(suite, "after_run"):
         try:
-            suite.after_run(plan, transport, baseline)
+            finished = suite.after_run(plan, transport, baseline)
+            if isinstance(finished, dict) and "ignored" in finished:
+                ignored = max(ignored, int(finished.get("ignored") or 0))
             results.append(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
+            ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
             results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
     elif bracket_error:
         results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
     summary = summarize(results, mode)
+    summary["ignored"] = ignored
     if stream is not None:
         for item in results:
             stream.write(item.line() + "\n")
+        stream.write("# ignored " + str(ignored) + " foreign row(s)\n")
     return summary
 
 
@@ -439,7 +453,15 @@ def resolve_plan(args, stdin=None, environ=None):
     else:
         values = load_effective_values(environ=environ)
         plan = plan_from_effective(values)
-    if values is not None:
+    if not args.dry_run and plan.get("snapshot") is None:
+        if values is None:
+            try:
+                values = load_effective_values(environ=environ)
+            except TestConfigError:
+                values = None
+        if values is not None:
+            _attach_snapshot(plan, values, environ)
+    elif values is not None:
         _attach_snapshot(plan, values, environ)
     if args.run_id:
         if not str(args.run_id).startswith(TEST_SCOPE_PREFIX):

@@ -225,6 +225,7 @@ class ReadOnlyWhitelistTests(unittest.TestCase):
         summary = runner.run_mode(make_plan(), "read-only", transport=server)
         self.assertEqual(server.requests, [])
         self.assertEqual(summary["status"], "fail")
+        self.assertEqual(summary["ignored"], 0)
         rows = {row["case"]: row for row in summary["cases"]}
         self.assertEqual(rows["suite.reconcile"]["status"], "fail")
         self.assertIn("SNAPSHOT_SOURCE_REQUIRED", rows["suite.reconcile"]["detail"])
@@ -928,10 +929,13 @@ class W34PlanConfigEdgeTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "INVALID_TEST_SCOPE")
 
     def test_w34_plan_empty_scope_falls_back_to_dltest_prefix(self):
-        for scope in ({"prefix": ""}, {"prefix": None}, {}):
+        for scope in ({"prefix": None}, {}):
             with self.subTest(scope=scope):
                 plan = runner.plan_from_config({"test_scope": scope})
                 self.assertEqual(plan["scope_prefix"], runner.TEST_SCOPE_PREFIX)
+        with self.assertRaises(runner.TestConfigError) as caught:
+            runner.plan_from_config({"test_scope": {"prefix": ""}})
+        self.assertEqual(caught.exception.code, "INVALID_TEST_SCOPE")
 
     def test_w34_plan_view_is_redacted_and_sorted(self):
         plan = runner.plan_from_config({"targets": {"core": "http://x", "ca_file": "/ca"},
@@ -945,6 +949,661 @@ class W34PlanConfigEdgeTests(unittest.TestCase):
         run_id = runner.new_run_id()
         self.assertTrue(run_id.startswith(runner.TEST_SCOPE_PREFIX))
         self.assertNotEqual(run_id, runner.new_run_id())
+
+
+class ScopeFilterTests(unittest.TestCase):
+    def test_dl127_foreign_growth_is_ignored(self):
+        server = FakeServer(
+            users=[{"username": "tester"}, {"username": "foreign-old"}],
+            refs=[{"path": "/", "ref_name": "refs/heads/main"}],
+        )
+        before = ro.capture_snapshot(make_plan(), server)
+        server.users.append({"username": "foreign-new"})
+        server.refs.append({"path": "/", "ref_name": "refs/heads/other"})
+        after = ro.capture_snapshot(make_plan(), server)
+        ignored = ro.reconcile_scope(before, after, "dltest-")
+        self.assertEqual(ignored, 2)
+        out = io.StringIO()
+        server = FakeServer(users=[{"username": "tester"}])
+        original = server.snapshot
+        grown = {"done": False}
+
+        def snapshot_and_grow():
+            if server.requests and not grown["done"]:
+                server.users.append({"username": "foreign-live"})
+                grown["done"] = True
+            return original()
+
+        server.snapshot = snapshot_and_grow
+        summary = runner.run_mode(make_plan(), "read-only", transport=server, stream=out)
+        self.assertEqual(summary["status"], "pass")
+        self.assertEqual(summary["ignored"], 1)
+        self.assertIn("# ignored 1 foreign row(s)", out.getvalue())
+
+    def test_dl127_owned_growth_fails_and_keeps_ignored(self):
+        server = FakeServer(users=[{"username": "tester"}])
+        before = ro.capture_snapshot(make_plan(), server)
+        server.users.append({"username": "foreign-new"})
+        server.users.append({"username": "dltest-leak"})
+        after = ro.capture_snapshot(make_plan(), server)
+        with self.assertRaises(AssertionError) as raised:
+            ro.reconcile_scope(before, after, "dltest-")
+        self.assertEqual(raised.exception.ignored, 1)
+        out = io.StringIO()
+        live = FakeServer(users=[{"username": "tester"}])
+        base_snapshot = live.snapshot
+        grown = {"done": False}
+
+        def growing():
+            if live.requests and not grown["done"]:
+                live.users.append({"username": "foreign-live"})
+                live.users.append({"username": "dltest-leak"})
+                grown["done"] = True
+            return base_snapshot()
+
+        live.snapshot = growing
+        summary = runner.run_mode(make_plan(), "read-only", transport=live, stream=out)
+        self.assertEqual(summary["status"], "fail")
+        self.assertEqual(summary["ignored"], 1)
+        self.assertIn("# ignored 1 foreign row(s)", out.getvalue())
+        self.assertIn("ignored", summary)
+
+    def test_dl127_preexisting_foreign_rows_are_not_counted(self):
+        server = FakeServer(users=[{"username": "foreign-old"}, {"username": "tester"}])
+        summary = runner.run_mode(make_plan(), "read-only", transport=server)
+        self.assertEqual(summary["status"], "pass")
+        self.assertEqual(summary["ignored"], 0)
+
+    def test_dl127_owned_loss_fails(self):
+        server = FakeServer(refs=[{"path": "/", "ref_name": "refs/heads/dltest-keep"}])
+        before = ro.capture_snapshot(make_plan(), server)
+        server.refs.clear()
+        after = ro.capture_snapshot(make_plan(), server)
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, after, "dltest-")
+
+    def test_dl127_refs_and_tombstones_use_the_scope_snapshot(self):
+        server = FakeServer(
+            refs=[{"path": "/", "ref_name": "refs/heads/main"}],
+            tombstones=[{"path": "/", "ref_name": "refs/heads/gone"}],
+        )
+        summary = runner.run_mode(make_plan(), "read-only", transport=server)
+        rows = {row["case"]: row for row in summary["cases"]}
+        self.assertEqual(rows["scope.snapshot"]["status"], "pass")
+        self.assertEqual(rows["git.refs"]["status"], "pass")
+        self.assertEqual(rows["git.tombstones"]["status"], "pass")
+        before = ro.capture_snapshot(make_plan(), server)
+        server.tombstones.append({"path": "/", "ref_name": "refs/heads/dltest-gone"})
+        after = ro.capture_snapshot(make_plan(), server)
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, after, "dltest-")
+
+    def test_dl127_page_boundary_does_not_invent_owned_growth(self):
+        foreign = [{"path": "/", "ref_name": "refs/heads/f" + str(i)} for i in range(200)]
+        owned = {"path": "/", "ref_name": "refs/heads/dltest-old"}
+        server = FakeServer(pages=[
+            {"items": foreign, "next": "1"},
+            {"items": [owned], "complete": True},
+        ])
+        before = ro.capture_snapshot(make_plan(), server)
+        self.assertEqual(before["refs"]["count"], 201)
+        server.pages = [
+            {"items": foreign[1:], "next": "1"},
+            {"items": [foreign[0], owned], "complete": True},
+        ]
+        after = ro.capture_snapshot(make_plan(), server)
+        self.assertEqual(ro.reconcile_scope(before, after, "dltest-"), 0)
+        server.pages = [
+            {"items": foreign, "next": "1"},
+            {"items": [owned, {"path": "/", "ref_name": "refs/heads/dltest-new"}], "complete": True},
+        ]
+        grown = ro.capture_snapshot(make_plan(), server)
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, grown, "dltest-")
+
+    def test_dl127_missing_items_is_inconclusive(self):
+        server = FakeServer()
+        server.snapshot = lambda: {"complete": True, "refs": {"pages": [{"next": None}]},
+                                   "tombstones": [], "users": [], "repos": []}
+        with self.assertRaises(ro.ProbeError) as raised:
+            ro.capture_snapshot(make_plan(), server)
+        self.assertEqual(raised.exception.code, "LISTING_INCOMPLETE")
+
+    def test_dl127_reused_storage_cannot_hide_an_owned_addition(self):
+        users = []
+        refs = []
+
+        def snapshot():
+            return {
+                "complete": True,
+                "users": users,
+                "refs": refs,
+                "tombstones": [],
+                "repos": [],
+            }
+
+        plan = make_plan()
+        plan["snapshot"] = snapshot
+        baseline = ro.before_run(plan)
+        users.append({"username": "dltest-leak"})
+        with self.assertRaises(AssertionError):
+            ro.after_run(plan, None, baseline)
+        row = {"username": "tester"}
+        users[:] = [row]
+        refs[:] = []
+        baseline = ro.before_run(plan)
+        row["username"] = "dltest-rewritten"
+        with self.assertRaises(AssertionError):
+            ro.after_run(plan, None, baseline)
+
+    def test_dl127_incidental_substrings_stay_foreign(self):
+        before = {
+            "refs": {"rows": []},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        after = {
+            "refs": {"rows": [{"path": "/other", "ref_name": "refs/heads/fix-dltest-parser",
+                               "description": "mentions dltest-marker"}]},
+            "tombstones": {"rows": []},
+            "users": {"rows": [{"username": "notdltest-wiki", "note": "dltest-note"}]},
+            "repos": {"rows": [{"repo_path": "/team/notdltest-wiki", "owner": "dltest-abc"}]},
+        }
+        self.assertEqual(ro.reconcile_scope(before, after, "dltest-"), 3)
+        self.assertFalse(ro.is_owned("repos", {"repo_path": "/x", "owner": "dltest-abc"}, "dltest-"))
+        self.assertTrue(ro.is_owned("users", {"username": "dltest-abc"}, "dltest-"))
+        self.assertTrue(ro.is_owned("refs", {"path": "/p", "ref_name": "refs/heads/dltest-keep"}, "dltest-"))
+        self.assertTrue(ro.is_owned("repos", {"repo_path": "/other-app"}, "other-"))
+        self.assertFalse(ro.is_owned("repos", {"repo_path": "/dltest-app"}, "other-"))
+        plan = make_plan()
+        plan["scope_prefix"] = ""
+        with self.assertRaises(ro.ProbeError) as raised:
+            ro.scope_prefix_of(plan)
+        self.assertEqual(raised.exception.code, "SCOPE_PREFIX_REQUIRED")
+
+    def test_dl127_duplicate_identities_are_not_a_pass(self):
+        owned = {"path": "/project", "ref_name": "refs/heads/dltest-keep"}
+        before = {
+            "refs": {"rows": [dict(owned)]},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        after = {
+            "refs": {"rows": [dict(owned), dict(owned)]},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, after, "dltest-")
+        server = FakeServer(pages=[
+            {"items": [dict(owned)], "next": "1"},
+            {"items": [dict(owned)], "complete": True},
+        ])
+        with self.assertRaises(ro.ProbeError) as raised:
+            ro.capture_snapshot(make_plan(), server)
+        self.assertEqual(raised.exception.code, "LISTING_INCOMPLETE")
+
+    def test_dl127_each_case_window_ignores_foreign_growth_and_fails_owned_growth(self):
+        class Growing:
+            def __init__(self, owned=False):
+                self.calls = 0
+                self.owned = owned
+                self.requests = []
+
+            def snapshot(self):
+                self.calls += 1
+                foreign = {
+                    "refs": [{"path": "/other", "ref_name": "refs/heads/fix-dltest-%d" % self.calls}],
+                    "tombstones": [{"path": "/other", "ref_name": "refs/tags/fix-dltest-%d" % self.calls}],
+                    "users": [{"username": "foreign-%d" % self.calls}],
+                    "repos": [{"repo_path": "/team/notdltest-%d" % self.calls}],
+                }
+                if self.owned and self.calls % 2 == 0:
+                    foreign["refs"].append({"path": "/project", "ref_name": "refs/heads/dltest-leak"})
+                    foreign["tombstones"].append({"path": "/project", "ref_name": "refs/heads/dltest-gone"})
+                    foreign["users"].append({"username": "dltest-leak"})
+                    foreign["repos"].append({"repo_path": "/dltest-app"})
+                document = {"complete": True}
+                document.update(foreign)
+                return document
+
+            def __call__(self, method, url, headers, body):
+                self.requests.append((method, url))
+                path = url.split("://", 1)[-1]
+                path = "/" + path.split("/", 1)[1] if "/" in path else path
+                if path == "/api/v1/status":
+                    return {"status": 200, "body": json.dumps("http ready").encode()}
+                if path.endswith("/info/refs?service=git-upload-pack"):
+                    return {"status": 200, "body": advertisement()}
+                return {"status": 404, "body": b"{}"}
+
+        plan = make_plan()
+        foreign = Growing(False)
+        ro._case_git_refs(plan, foreign)
+        ro._case_git_tombstones(plan, foreign)
+        ro._case_user_delta(plan, foreign)
+        ignored = ro._case_scope_snapshot(plan, foreign)
+        self.assertGreater(ignored["ignored"], 0)
+        owned = Growing(True)
+        owned_plan = make_plan()
+        for case in (ro._case_git_refs, ro._case_git_tombstones, ro._case_user_delta, ro._case_scope_snapshot):
+            with self.assertRaises(AssertionError):
+                case(owned_plan, owned)
+
+    def test_dl127_owned_tag_and_path_refs_are_in_scope(self):
+        self.assertTrue(ro.is_owned("refs", {"path": "/other", "ref_name": "refs/tags/dltest-keep"}, "dltest-"))
+        self.assertTrue(ro.is_owned("tombstones", {"path": "/other", "ref_name": "refs/tags/dltest-gone"}, "dltest-"))
+        self.assertTrue(ro.is_owned("refs", {"path": "/dltest-app", "ref_name": "refs/heads/main"}, "dltest-"))
+        self.assertTrue(ro.is_owned("tombstones", {"path": "/dltest-app", "ref_name": "refs/heads/main"}, "dltest-"))
+        before = {
+            "refs": {"rows": []},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        after = {
+            "refs": {"rows": [{"path": "/dltest-app", "ref_name": "refs/heads/main"}]},
+            "tombstones": {"rows": [{"path": "/other", "ref_name": "refs/tags/dltest-gone"}]},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, after, "dltest-")
+
+    def test_dl127_narrower_scope_prefix_is_honored_by_the_run(self):
+        plan = make_plan()
+        plan["scope_prefix"] = "dltest-run-"
+        server = FakeServer(users=[{"username": "tester"}])
+        original = server.snapshot
+        grown = {"done": False}
+
+        def grow_shared_namespace():
+            if server.requests and not grown["done"]:
+                server.users.append({"username": "dltest-other"})
+                grown["done"] = True
+            return original()
+
+        server.snapshot = grow_shared_namespace
+        summary = runner.run_mode(plan, "read-only", transport=server)
+        self.assertEqual(summary["status"], "pass")
+        self.assertGreaterEqual(summary["ignored"], 1)
+        owned = FakeServer(users=[{"username": "tester"}])
+        owned_snapshot = owned.snapshot
+        owned_grown = {"done": False}
+
+        def grow_narrow_namespace():
+            if owned.requests and not owned_grown["done"]:
+                owned.users.append({"username": "dltest-run-leak"})
+                owned_grown["done"] = True
+            return owned_snapshot()
+
+        owned.snapshot = grow_narrow_namespace
+        failed = runner.run_mode(plan, "read-only", transport=owned)
+        self.assertEqual(failed["status"], "fail")
+
+    def test_dl127_transient_foreign_window_is_counted(self):
+        server = FakeServer()
+        original = server.snapshot
+        after_git = {"n": 0}
+
+        def snapshot():
+            document = original()
+            if server.git_calls >= 1:
+                after_git["n"] += 1
+                # The shared Git pair consumes the first post-advertisement
+                # snapshot. The user-delta window then sees this row only on
+                # its after sample, so a later snapshot can drop it again.
+                if after_git["n"] == 3:
+                    document = dict(document)
+                    document["users"] = [{"username": "foreign"}]
+                    document["users_count"] = 1
+            return document
+
+        server.snapshot = snapshot
+        summary = runner.run_mode(make_plan(), "read-only", transport=server)
+        self.assertEqual(summary["status"], "pass")
+        self.assertGreaterEqual(summary["ignored"], 1)
+
+    def test_dl127_production_entry_scopes_foreign_and_owned_rows(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/v1/status":
+                    body = b'"http ready"'
+                elif self.path == "/api/openapi.json":
+                    body = b'{"openapi":"3.0.0","paths":{}}'
+                elif self.path.startswith("/info/refs?service=git-upload-pack"):
+                    body = advertisement()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def run_with_growth(username):
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            pg_listener = socket.socket()
+            pg_listener.bind(("127.0.0.1", 0))
+            pg_listener.listen(16)
+            pg_listener.settimeout(0.2)
+            stop_pg = threading.Event()
+
+            def _accept_pg():
+                while not stop_pg.is_set():
+                    try:
+                        conn, _addr = pg_listener.accept()
+                    except OSError:
+                        continue
+                    conn.close()
+
+            threading.Thread(target=_accept_pg, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    deploy = Path(tmp) / "deploy"
+                    secrets = deploy / "secrets" / "mega2"
+                    secrets.mkdir(parents=True)
+                    shim = Path(tmp) / "bin"
+                    shim.mkdir()
+                    count = Path(tmp) / "psql.count"
+                    count.write_text("0", encoding="utf-8")
+                    (Path(tmp) / "psql.user").write_text(username, encoding="utf-8")
+                    psql = shim / "psql"
+                    psql.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, os, sys\n"
+                        "root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+                        "sys.stdin.read()\n"
+                        "path = os.path.join(root, 'psql.count')\n"
+                        "n = int(open(path, encoding='utf-8').read() or '0') + 1\n"
+                        "open(path, 'w', encoding='utf-8').write(str(n))\n"
+                        "users = []\n"
+                        "if n > 1:\n"
+                        "    users = [{'username': open(os.path.join(root, 'psql.user'), encoding='utf-8').read()}]\n"
+                        "print(json.dumps({'complete': True, 'repos': [], 'refs': [], 'tombstones': [], 'users': users}))\n",
+                        encoding="utf-8",
+                    )
+                    psql.chmod(0o755)
+                    state = {
+                        "schema_version": 1,
+                        "values": {
+                            "deployment.deploy_dir": str(deploy),
+                            "deployment.mode": "storage-only",
+                            "deployment.platform": "linux",
+                            "deployment.project_name": "mega2",
+                            "access.scope": "local",
+                            "database.mode": "local",
+                            "ports.mega2_http": httpd.server_address[1],
+                            "ports.postgres": pg_listener.getsockname()[1],
+                            "traces.enabled": False,
+                        },
+                    }
+                    (deploy / "deploy-state.json").write_text(json.dumps(state), encoding="utf-8")
+                    (secrets / "postgres.env").write_text("POSTGRES_PASSWORD=secret\n", encoding="utf-8")
+                    env = {
+                        "HOME": tmp,
+                        "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
+                        "MEGA2_DEPLOY_DIR": str(deploy),
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    }
+                    out = io.StringIO()
+                    code = runner.main(["--json"], stdout=out, environ=env)
+                    return code, json.loads(out.getvalue())
+            finally:
+                stop_pg.set()
+                httpd.shutdown()
+                httpd.server_close()
+                pg_listener.close()
+
+        foreign_code, foreign_payload = run_with_growth("foreign-live")
+        self.assertEqual(foreign_code, 0, foreign_payload)
+        self.assertEqual(foreign_payload["status"], "pass")
+        self.assertEqual(foreign_payload["ignored"], 1)
+        owned_code, owned_payload = run_with_growth("dltest-leak")
+        self.assertEqual(owned_code, 1, owned_payload)
+        self.assertEqual(owned_payload["status"], "fail")
+
+    def test_dl127_transient_owned_tombstone_after_advertisement_fails(self):
+        server = FakeServer()
+        original = server.snapshot
+        seen = []
+
+        def snapshot():
+            doc = original()
+            if server.git_calls and not seen:
+                seen.append(True)
+                doc["tombstones"] = [{"path": "/", "ref_name": "refs/heads/dltest-gone"}]
+                doc["tombstones_count"] = 1
+            return doc
+
+        server.snapshot = snapshot
+        result = runner.run_mode(make_plan(), "read-only", transport=server)
+        self.assertTrue(seen)
+        self.assertEqual(server.git_calls, 1)
+        self.assertEqual(result["status"], "fail")
+        rows = {row["case"]: row for row in result["cases"]}
+        self.assertEqual(rows["git.tombstones"]["status"], "fail")
+
+    def test_dl127_transient_foreign_tombstone_after_advertisement_is_ignored(self):
+        server = FakeServer()
+        original = server.snapshot
+        seen = []
+
+        def snapshot():
+            doc = original()
+            if server.git_calls and not seen:
+                seen.append(True)
+                doc["tombstones"] = [{"path": "/other", "ref_name": "refs/heads/foreign-gone"}]
+                doc["tombstones_count"] = 1
+            return doc
+
+        server.snapshot = snapshot
+        result = runner.run_mode(make_plan(), "read-only", transport=server)
+        self.assertTrue(seen)
+        self.assertEqual(server.git_calls, 1)
+        self.assertEqual(result["status"], "pass")
+        self.assertGreaterEqual(result["ignored"], 1)
+
+    def test_dl127_unidentified_rows_are_listing_incomplete(self):
+        server = FakeServer()
+        before = ro.capture_snapshot(make_plan(), server)
+        server.users.append({})
+        with self.assertRaises(ro.ProbeError) as raised:
+            ro.capture_snapshot(make_plan(), server)
+        self.assertEqual(raised.exception.code, "LISTING_INCOMPLETE")
+        self.assertEqual(before["users"]["count"], 0)
+        baseline = FakeServer(users=[{}])
+        summary = runner.run_mode(make_plan(), "read-only", transport=baseline)
+        self.assertEqual(summary["status"], "fail")
+        self.assertEqual(baseline.requests, [])
+        self.assertIn("LISTING_INCOMPLETE", summary["cases"][0]["detail"])
+        live = FakeServer()
+        original = live.snapshot
+        grown = {"done": False}
+
+        def after_http():
+            document = original()
+            if live.requests and not grown["done"]:
+                document = dict(document)
+                document["users"] = [{}]
+                document["users_count"] = 1
+                grown["done"] = True
+            return document
+
+        live.snapshot = after_http
+        failed = runner.run_mode(make_plan(), "read-only", transport=live)
+        self.assertEqual(failed["status"], "fail")
+        self.assertTrue(any("LISTING_INCOMPLETE" in (row.get("detail") or "") for row in failed["cases"]))
+
+    def test_dl127_nested_owned_path_is_in_scope(self):
+        self.assertTrue(ro.is_owned("repos", {"repo_path": "/team/dltest-app"}, "dltest-"))
+        self.assertTrue(ro.is_owned("refs", {"path": "/team/dltest-app", "ref_name": "refs/heads/main"}, "dltest-"))
+        self.assertFalse(ro.is_owned("refs", {"path": "/other", "ref_name": "refs/cl/dltest-x"}, "dltest-"))
+        before = {
+            "refs": {"rows": []},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": []},
+        }
+        after = {
+            "refs": {"rows": []},
+            "tombstones": {"rows": []},
+            "users": {"rows": []},
+            "repos": {"rows": [{"repo_path": "/team/dltest-app"}]},
+        }
+        with self.assertRaises(AssertionError):
+            ro.reconcile_scope(before, after, "dltest-")
+
+    def test_dl127_failed_window_keeps_transient_ignored_count(self):
+        server = FakeServer()
+        original = server.snapshot
+        phase = {"after_git": 0}
+
+        def snapshot():
+            document = dict(original())
+            if server.git_calls:
+                phase["after_git"] += 1
+                if phase["after_git"] == 3:
+                    document["users"] = [{"username": "foreign-transient"}]
+                    document["users_count"] = 1
+                elif phase["after_git"] >= 4:
+                    document["users"] = [{"username": "dltest-leak"}]
+                    document["users_count"] = 1
+            return document
+
+        server.snapshot = snapshot
+        summary = runner.run_mode(make_plan(), "read-only", transport=server)
+        self.assertEqual(summary["status"], "fail")
+        self.assertGreaterEqual(summary["ignored"], 1)
+
+    def test_dl127_live_cli_honors_configured_prefix(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/api/v1/status":
+                    body = b'"http ready"'
+                elif self.path == "/api/openapi.json":
+                    body = b'{"openapi":"3.0.0","paths":{}}'
+                elif self.path.startswith("/info/refs?service=git-upload-pack"):
+                    body = advertisement()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def run_prefix(prefix, username):
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            pg_listener = socket.socket()
+            pg_listener.bind(("127.0.0.1", 0))
+            pg_listener.listen(16)
+            pg_listener.settimeout(0.2)
+            stop_pg = threading.Event()
+
+            def _accept_pg():
+                while not stop_pg.is_set():
+                    try:
+                        conn, _addr = pg_listener.accept()
+                    except OSError:
+                        continue
+                    conn.close()
+
+            threading.Thread(target=_accept_pg, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    deploy = Path(tmp) / "deploy"
+                    secrets = deploy / "secrets" / "mega2"
+                    secrets.mkdir(parents=True)
+                    shim = Path(tmp) / "bin"
+                    shim.mkdir()
+                    count = Path(tmp) / "psql.count"
+                    count.write_text("0", encoding="utf-8")
+                    (Path(tmp) / "psql.user").write_text(username, encoding="utf-8")
+                    psql = shim / "psql"
+                    psql.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, os, sys\n"
+                        "root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+                        "sys.stdin.read()\n"
+                        "path = os.path.join(root, 'psql.count')\n"
+                        "n = int(open(path, encoding='utf-8').read() or '0') + 1\n"
+                        "open(path, 'w', encoding='utf-8').write(str(n))\n"
+                        "users = []\n"
+                        "if n > 1:\n"
+                        "    users = [{'username': open(os.path.join(root, 'psql.user'), encoding='utf-8').read()}]\n"
+                        "print(json.dumps({'complete': True, 'repos': [], 'refs': [], 'tombstones': [], 'users': users}))\n",
+                        encoding="utf-8",
+                    )
+                    psql.chmod(0o755)
+                    state = {
+                        "schema_version": 1,
+                        "values": {
+                            "deployment.deploy_dir": str(deploy),
+                            "deployment.mode": "storage-only",
+                            "deployment.platform": "linux",
+                            "deployment.project_name": "mega2",
+                            "access.scope": "local",
+                            "database.mode": "local",
+                            "ports.mega2_http": httpd.server_address[1],
+                            "ports.postgres": pg_listener.getsockname()[1],
+                            "traces.enabled": False,
+                        },
+                    }
+                    (deploy / "deploy-state.json").write_text(json.dumps(state), encoding="utf-8")
+                    (secrets / "postgres.env").write_text("POSTGRES_PASSWORD=secret\n", encoding="utf-8")
+                    env = {
+                        "HOME": tmp,
+                        "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
+                        "MEGA2_DEPLOY_DIR": str(deploy),
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    }
+                    out = io.StringIO()
+                    document = {
+                        "mode": "storage-only",
+                        "targets": {"core": "http://127.0.0.1:%d" % httpd.server_address[1]},
+                        "test_scope": {"prefix": prefix},
+                    }
+                    code = runner.main(["--json"], stdin=io.StringIO(json.dumps(document)), stdout=out, environ=env)
+                    return code, json.loads(out.getvalue())
+            finally:
+                stop_pg.set()
+                httpd.shutdown()
+                httpd.server_close()
+                pg_listener.close()
+
+        foreign_code, foreign_payload = run_prefix("dltest-run-", "dltest-other")
+        self.assertEqual(foreign_code, 0, foreign_payload)
+        self.assertEqual(foreign_payload["status"], "pass")
+        self.assertGreaterEqual(foreign_payload["ignored"], 1)
+        owned_code, owned_payload = run_prefix("dltest-run-", "dltest-run-leak")
+        self.assertEqual(owned_code, 1, owned_payload)
+        self.assertEqual(owned_payload["status"], "fail")
+        out = io.StringIO()
+        code = runner.main(
+            ["--json"],
+            stdin=io.StringIO(json.dumps({"test_scope": {"prefix": ""}})),
+            stdout=out,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "INVALID_TEST_SCOPE")
 
 
 if __name__ == "__main__":

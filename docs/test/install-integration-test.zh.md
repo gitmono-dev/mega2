@@ -1161,11 +1161,17 @@ fi
 | `GET /api/v1/status` | HTTP 200，正文为 `http ready` |
 | `GET /api/openapi.json` | HTTP 200，且含 `paths` 对象 |
 | Git v2 | 恰好一次 `GET /info/refs?service=git-upload-pack`，带 `Git-Protocol: version=2`，至少一行能力，不含 ref 行，且只有一个最终 flush |
-| `mega_refs` / `mega_ref_tombstones` | 这一次能力广告前后行数与摘要不变 |
-| 用户身份 | `access_token` 与 `ssh_keys` 上的用户名保持不变 |
+| `mega_refs` / `mega_ref_tombstones` | 这一次能力广告前后，作用域内身份保持不变；作用域外行计入 `ignored` |
+| 用户身份 | `access_token` 与 `ssh_keys` 上作用域内的 `username` 保持不变 |
 | 快照 | 对 `git_repo`、`mega_refs`、`mega_ref_tombstones`、`access_token`、`ssh_keys` 执行 `BEGIN READ ONLY`；基线缺失时零 HTTP 调用。外部快照使用应用库并保留 `sslmode` |
 | Traces | traces 关闭时为 `SKIP(traces-disabled)`；开启且设置了 `secrets.push_token` 或 `MEGA2_TRACES_BEARER` 时一次带授权的 `GET /api/v1/traces/capabilities`，未设置时不发请求 |
 | 未启用模块 | 关闭的 `oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web` 打印 `SKIP(reason)` |
 | 方法 | 不出现 `DELETE`、`POST`、`PUT` 或 `PATCH` |
 
-`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。
+`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。作用域过滤本身见下面的 DL-127 一节。
+
+### 作用域过滤快照检查（DL-127）
+
+共享实例可以新增指定身份字段之外的行。用户看 `username`，仓库看路径段，ref 看 `refs/heads/<前缀>…` 或 `refs/tags/<前缀>…`。仓库路径属于作用域时（例如 `/dltest-app` 或 `/team/dltest-app`），即使 ref 叶名本身不属于作用域，`refs/heads/main` 仍算作用域内。`refs/heads/fix-dltest-parser`、`/team/notdltest-wiki`，以及落在作用域外路径上的 `refs/cl/dltest-x`，仍是作用域外。这些行使 `ignored` 增加，只读运行仍然通过，包括每个探测窗口内部。新增或缺失的作用域内身份、重复身份，或缺少可用身份字段的行，会使运行失败。前缀是共享的 `dltest-` 名字空间，或其中更窄的 `test_scope.prefix`。省略前缀时仍使用 `dltest-`。显式空前缀被拒绝。实况显式测试文档会挂上生产快照。Git 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 都复用这对快照。人类可读汇总与 JSON 汇总都报告 `ignored`，失败的运行也保留该计数。基线缺失时零 HTTP 调用，并报告 `ignored` 为 0。
+
+检查会读取快照的每一页。丢失 `items` 字段属于无法判定的失败，而不是空列表。
