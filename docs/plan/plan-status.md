@@ -1625,7 +1625,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
-| [plan-20261226-docs-workspace.md](plan-20261226-docs-workspace.md) | Doc 工作区 | 实施中 | 2026-12-27 00:33:43 UTC · FIX-DW-01 本地验收通过，DW-10 重启全量门 |
+| [plan-20261226-docs-workspace.md](plan-20261226-docs-workspace.md) | Doc 工作区 | 实施中 | 2026-12-27 04:18:38 UTC · DW-10 本地门通过，待核验两仓 main 质量门 |
 | [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | Traces 会话归属与完整快照读取 | 实施中 | 2026-12-25 19:13:13 UTC · Traces v0.3.2 · MTS-13 in-progress / locally-accepted · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 3c9ddb56f474b9765139f287a908e481d697652d |
 | [`plan-20260727.md`](plan-20260727.md) | 集成测试基建（PT-01 承接） | **已完成** | IT-01..IT-13 与 GM-* 全部收口；承接 PT-01；完成判据 10/10 勾选 |
 | [`plan-20260731.md`](plan-20260731.md) | 服务拆退（chat/notes 退场 + website 用户系统） | **已完成** | AU-* / RM-* / ITW-* / MN-* / DOC-01 / REL-01 全部落地；完成判据 12/12 勾选。`DEP-06` 已由 `plan-20260802.md` 关闭 |
@@ -1841,6 +1841,8 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 ## 三、实施中的计划、待退役的历史方案与当前卡
 
 ### [plan-20261226-docs-workspace.md](plan-20261226-docs-workspace.md)
+
+REL-01 · 2026-12-27 04:18:38 UTC · DW-10 本地门通过，待核验两仓 main 质量门。
 
 REL-01 · 2026-12-27 00:33:43 UTC · FIX-DW-01 本地验收通过，DW-10 重启全量门。
 
