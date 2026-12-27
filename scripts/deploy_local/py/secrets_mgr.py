@@ -1,6 +1,5 @@
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
-import codecs
 import contextlib
 import copy
 import errno
@@ -3283,7 +3282,7 @@ def _infer_legacy_mode(root, mode, overlay_text, gateway_doc):
     return None
 
 
-def _resolve_base_compose(root, mode, overlay_text, gateway_doc, base_compose=None, fallback_base_compose=None):
+def _resolve_base_compose(root, mode, overlay_text, gateway_doc, base_compose=None):
     root = Path(root)
     ignored = {
         str((root / 'deploy-local.compose.yml').resolve()),
@@ -3352,12 +3351,6 @@ def _resolve_base_compose(root, mode, overlay_text, gateway_doc, base_compose=No
             return candidates[0]
         if len(candidates) > 1:
             raise Refusal('LEGACY_CREDENTIAL_MISSING')
-    if fallback_base_compose:
-        cand = Path(fallback_base_compose)
-        if str(cand.resolve()) not in ignored:
-            _assert_safe_path(cand)
-            if cand.is_file():
-                return cand
     return None
 
 
@@ -4039,15 +4032,6 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
     def _record_nonsecret(norm_svc, ek, ev):
         if ek in SERVICE_KEYS:
             return
-        if (
-            norm_svc == 'mega2'
-            and ek == 'MEGA_OCI__ENABLED'
-            and explicit_options
-            and 'oci.enabled' in explicit_options
-            and values is not None
-            and 'oci.enabled' in values
-        ):
-            return
         if seen_nonsecret.setdefault(norm_svc, {}).setdefault(ek, ev) != ev:
             raise Refusal('CREDENTIAL_CONFLICT')
         if ek in gw_nonsecret.get(norm_svc, {}) and gw_nonsecret[norm_svc][ek] != ev:
@@ -4317,18 +4301,6 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
             elif str(dst_env[ek]) != str(ev):
                 raise Refusal('CREDENTIAL_CONFLICT')
         dst_spec['environment'] = dst_env
-
-    if (
-        explicit_options
-        and 'oci.enabled' in explicit_options
-        and values is not None
-        and 'oci.enabled' in values
-        and 'mega2' in dst_services
-    ):
-        m2_spec = dst_services['mega2']
-        m2_env = _extract_json_env_dict(m2_spec.get('environment'))
-        m2_env['MEGA_OCI__ENABLED'] = 'true' if values.get('oci.enabled') else 'false'
-        m2_spec['environment'] = m2_env
 
     return effective_model
 
@@ -7118,17 +7090,7 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 database='mega2', address=address, published_ports=published_ports
             ):
                 return False
-            saved_requires_pt = False
-            if root is not None and AUTH not in values:
-                try:
-                    saved_requires_pt = _compose_requires_push_token(root)
-                except Refusal as exc:
-                    if exc.code == 'UNSAFE_CREDENTIAL_FILE':
-                        raise
-                    saved_requires_pt = True
-            if current.get('MEGA_GIT__PUSH_AUTH') == 'token' or current.get('MEGA_PROFILE') == 'gateway' or saved_requires_pt:
-                if current.get('MEGA_GIT__PUSH_AUTH') != 'token':
-                    return False
+            if current.get('MEGA_GIT__PUSH_AUTH') == 'token' or current.get('MEGA_PROFILE') == 'gateway':
                 if 'secrets.push_token' not in values:
                     return False
                 try:
@@ -7144,23 +7106,6 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                         return False
                     raise
                 if token_val != values['secrets.push_token']:
-                    return False
-                profile = str(current.get('MEGA_PROFILE') or '').strip()
-                has_token_source = False
-                if profile:
-                    profile_path = f'/etc/mega2/config.{profile}.toml'
-                    if any(isinstance(m, dict) and m.get('Destination') == profile_path for m in mounts):
-                        try:
-                            profile_text = quiet(['docker', 'exec', cid, 'cat', profile_path])
-                        except Refusal as exc:
-                            if exc.code == 'PROBE_FAILED':
-                                return False
-                            raise
-                        if '/run/secrets/mega2-push-token' in profile_text:
-                            has_token_source = True
-                if not has_token_source and '/run/secrets/mega2-push-token' in str(current.get('MEGA_GIT__PUSH_TOKENS') or ''):
-                    has_token_source = True
-                if not has_token_source:
                     return False
         elif name == 'megaui-next':
             if not _runtime_dsn_matches(current.get('DATABASE_URL'), values[PG],
@@ -7360,65 +7305,18 @@ def _model_sources(root, values, model=None, *, include_previous=True):
     return sources
 
 
-def _resolve_previous_compose_model(root, project, values, previous, *, prior_values=None, base_compose=None, fallback_base_compose=None):
-    try:
-        return json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(previous), 'config', '--format', 'json']))
-    except Refusal:
-        try:
-            overlay_text = read_regular_text(previous)
-            gw_path = root / 'gateway.json'
-            gateway_doc = None
-            if gw_path.exists() or gw_path.is_symlink():
-                if gw_path.is_symlink():
-                    return None
-                gw_text = read_regular_text(gw_path)
-                if gw_text.lstrip().startswith('{'):
-                    gateway_doc = _parse_json_compose(gw_text)
-            base_mode = (prior_values or values).get('deployment.mode') or values.get('deployment.mode') or 'storage-only'
-            base_cand = base_compose or (prior_values or {}).get('compose.file') or values.get('compose.file')
-            resolved_base = _resolve_base_compose(
-                root,
-                base_mode,
-                overlay_text,
-                gateway_doc,
-                base_compose=base_cand,
-                fallback_base_compose=fallback_base_compose,
-            )
-        except Refusal:
-            return None
-        if resolved_base is None:
-            return None
-        try:
-            return json.loads(quiet([
-                'docker', 'compose', '-p', project, '-f', str(resolved_base), '-f', str(previous), 'config', '--format', 'json',
-            ]))
-        except (Refusal, json.JSONDecodeError):
-            return None
-    except json.JSONDecodeError:
-        return None
-
-
-def _resolved_models(root, values, model=None, *, saved_model=None, prior_values=None, base_compose=None, fallback_base_compose=None):
+def _resolved_models(root, values, model=None, *, saved_model=None):
     project = values.get('deployment.project_name') or root.name
-    previous = root / 'deploy-local.compose.yml'
     models = []
     if model is not None:
         models.append(model)
     if saved_model is not None:
         models.append(saved_model)
     for source in _model_sources(root, values, model=model, include_previous=(saved_model is None)):
-        if source == previous:
-            cfg = _resolve_previous_compose_model(
-                root, project, values, previous,
-                prior_values=prior_values, base_compose=base_compose, fallback_base_compose=fallback_base_compose,
-            )
-            if cfg is None:
-                return None
-        else:
-            try:
-                cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
-            except (Refusal, json.JSONDecodeError):
-                return None
+        try:
+            cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
+        except (Refusal, json.JSONDecodeError):
+            return None
         models.append(cfg)
     return models
 
@@ -7761,7 +7659,7 @@ def retained_bind_storage(root, values, existing=False, *, model=None, saved_mod
     return any(retained_mounts(cfg, values) for cfg in models)
 
 
-def retained_project(root, values, existing, *, model=None, saved_model=None, prior_values=None, prior_model=None, base_compose=None, fallback_base_compose=None):
+def retained_project(root, values, existing, *, model=None, saved_model=None, prior_values=None, prior_model=None):
     root = Path(root)
     project = values.get('deployment.project_name') or root.name
     if existing or any(retained(values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
@@ -7778,7 +7676,7 @@ def retained_project(root, values, existing, *, model=None, saved_model=None, pr
         configure_binds(prior_cfg, prior_values)
         if inspect_model_storage(project, prior_cfg, prior_values):
             return True
-    models = _resolved_models(root, values, model=model, saved_model=saved_model, prior_values=prior_values, base_compose=base_compose, fallback_base_compose=fallback_base_compose)
+    models = _resolved_models(root, values, model=model, saved_model=saved_model)
     if models is None:
         return True
     for cfg in models:
@@ -7945,8 +7843,7 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
                        address='postgres:5432', dry_run=False, expected_address=None,
                        allow_pg_path_fallback=True, prior_values=None, prior_model=None,
                        explicit_compose=False, explicit_pg_override=False,
-                       explicit_options=None, explicit_pg_port=None,
-                       base_compose=None, fallback_base_compose=None):
+                       explicit_options=None, explicit_pg_port=None):
     root = Path(root)
     project = values.get('deployment.project_name') or root.name
     expected_addr = expected_address if expected_address is not None else (
@@ -8105,8 +8002,7 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
         finally:
             _PG_STORAGE_TLS.expected = prev_storage
     if retained_project(root, values, existing, model=model, saved_model=saved_model,
-                        prior_values=prior_values, prior_model=prior_model,
-                        base_compose=base_compose, fallback_base_compose=fallback_base_compose):
+                        prior_values=prior_values, prior_model=prior_model):
         raise Refusal('ROTATION_REQUIRED')
     explicit = {k: v for k, v in values.items() if k in WEB_SECRETS.values() and v is not None} if mode == 'megaui' else None
     return adopt(root, None, mode, empty=True, regenerate=True, dry_run=dry_run, explicit_secrets=explicit,
@@ -8835,65 +8731,7 @@ def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retain
     return retained(cur / parts[-1])
 
 
-def _extract_mount_volume_subpath(mount):
-    """Return (valid, vol_subpath) for Compose long-form mount volume.subpath."""
-    if 'volume' not in mount or mount['volume'] is None:
-        return True, None
-    if mount.get('type') != 'volume':
-        return False, None
-    vol_opts = mount['volume']
-    if not isinstance(vol_opts, dict):
-        return False, None
-    if 'subpath' not in vol_opts or vol_opts['subpath'] is None:
-        return True, None
-    raw_subpath = vol_opts['subpath']
-    if not isinstance(raw_subpath, str):
-        return False, None
-    if not raw_subpath or re.search(r'[\x00-\x1f\x7f-\x9f]', raw_subpath) or '\\' in raw_subpath:
-        return False, None
-    decoded = _resolve_compose_string(raw_subpath)
-    if not decoded or not decoded.strip() or re.search(r'[\x00-\x1f\x7f-\x9f]', decoded):
-        return False, None
-    if decoded.startswith('/') or posixpath.isabs(decoded):
-        return False, None
-    trimmed = decoded.rstrip('/')
-    if not trimmed:
-        return False, None
-    parts = trimmed.split('/')
-    if any(part in ('', '.', '..') for part in parts):
-        return False, None
-    return True, trimmed
-
-
-def _resolve_bind_subpath(base_path, vol_subpath):
-    """Resolve validated vol_subpath under base_path without crossing symlinks."""
-    cur = Path(base_path)
-    try:
-        info = cur.lstat()
-    except OSError:
-        return None
-    if stat.S_ISLNK(info.st_mode):
-        raise Refusal('UNSAFE_BIND')
-    if not stat.S_ISDIR(info.st_mode):
-        return None
-    if not vol_subpath:
-        return cur
-    for part in vol_subpath.split('/'):
-        if part in ('', '.', '..'):
-            return None
-        cur = cur / part
-        try:
-            info = cur.lstat()
-        except OSError:
-            return None
-        if stat.S_ISLNK(info.st_mode):
-            raise Refusal('UNSAFE_BIND')
-        if not stat.S_ISDIR(info.st_mode):
-            return None
-    return cur
-
-
-def _volume_spec_retained(vol_spec, rel_subpath=None, vol_subpath=None):
+def _volume_spec_retained(vol_spec, rel_subpath=None):
     if vol_spec is None:
         return False
     if not isinstance(vol_spec, dict):
@@ -8917,7 +8755,7 @@ def _volume_spec_retained(vol_spec, rel_subpath=None, vol_subpath=None):
     device = opts.get('device')
     bind_like = bool(o_tokens & {'bind', 'rbind'})
     if opt_type == 'tmpfs' and not bind_like:
-        return vol_subpath is not None
+        return False
     if opt_type not in ('', 'none') or not bind_like:
         return True
     if not isinstance(device, str) or not device or '\x00' in device:
@@ -8927,10 +8765,7 @@ def _volume_spec_retained(vol_spec, rel_subpath=None, vol_subpath=None):
         return True
     if not os.path.isabs(device):
         return True
-    effective_device = _resolve_bind_subpath(device, vol_subpath)
-    if effective_device is None:
-        return True
-    return _retained_bind_target(effective_device, rel_subpath=rel_subpath, missing_root_is_retained=True)
+    return _retained_bind_target(device, rel_subpath=rel_subpath, missing_root_is_retained=True)
 
 
 DATA_MOUNT_SERVICES = (
@@ -9284,11 +9119,10 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
     top_volumes = model.get('volumes') or {}
     if not isinstance(top_volumes, dict):
         return True
-    checked_top_volumes = set()
-    active_logical = set()
-    active_physical = set()
-    excluded_sources = set()
     if exclude_pg:
+        active_logical = set()
+        active_physical = set()
+        excluded_sources = set()
         for svc_name, svc in (model.get('services') or {}).items():
             refs = _service_volume_sources(svc)
             if svc_name in excluded:
@@ -9297,6 +9131,21 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
             active_logical.update(refs)
             for src in refs:
                 active_physical.update(_resolve_volume_names('', src, top_volumes))
+        for vol_key, vol_cfg in top_volumes.items():
+            vol_phys = _resolve_volume_names('', vol_key, top_volumes)
+            is_excluded_only = (
+                vol_key not in active_logical
+                and not (vol_phys & active_physical)
+                and (vol_key in ('postgres', 'mega2-postgres') or vol_key in excluded_sources)
+            )
+            if is_excluded_only:
+                continue
+            if _volume_spec_retained(vol_cfg):
+                return True
+    else:
+        for vol_cfg in top_volumes.values():
+            if _volume_spec_retained(vol_cfg):
+                return True
     data_prefixes = dict(DATA_MOUNT_SERVICES)
     for service, svc_spec in (model.get('services') or {}).items():
         if service in excluded:
@@ -9309,9 +9158,6 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
             if isinstance(mount, dict):
                 tgt = str(mount.get('target') or '')
                 is_ro = bool(mount.get('read_only', False))
-                subpath_ok, vol_subpath = _extract_mount_volume_subpath(mount)
-                if not subpath_ok:
-                    return True
                 mtype = mount.get('type')
                 src = mount.get('source')
                 if mtype == 'tmpfs':
@@ -9338,15 +9184,9 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
                     if isinstance(src, str) and src:
                         decoded_src = _resolve_compose_string(src)
                         vol_key = decoded_src if decoded_src in top_volumes else decoded_src.strip()
-                        if vol_key in top_volumes:
-                            checked_top_volumes.add(vol_key)
-                            for rel_subpath in subpaths:
-                                if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath, vol_subpath=vol_subpath):
-                                    return True
-                        elif vol_subpath is not None:
-                            return True
-                    elif vol_subpath is not None:
-                        return True
+                        for rel_subpath in subpaths:
+                            if vol_key in top_volumes and _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
+                                return True
                 elif mtype in ('npipe', 'cluster', 'image'):
                     return True
                 elif src:
@@ -9382,22 +9222,9 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
                             return True
                 elif src in top_volumes or decoded_src in top_volumes:
                     vol_key = src if src in top_volumes else decoded_src
-                    checked_top_volumes.add(vol_key)
                     for rel_subpath in subpaths:
                         if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
                             return True
-    for vol_key, vol_cfg in top_volumes.items():
-        if exclude_pg:
-            vol_phys = _resolve_volume_names('', vol_key, top_volumes)
-            is_excluded_only = (
-                vol_key not in active_logical
-                and not (vol_phys & active_physical)
-                and (vol_key in ('postgres', 'mega2-postgres') or vol_key in excluded_sources)
-            )
-            if is_excluded_only:
-                continue
-        if vol_key not in checked_top_volumes and _volume_spec_retained(vol_cfg):
-            return True
     return False
 
 
@@ -9531,13 +9358,7 @@ def _resolve_cli_local_endpoint(root, project, values, provenance, *, load_defau
     saved_model = None
     if os.path.lexists(saved_compose):
         _assert_safe_path(saved_compose)
-        try:
-            fb_src = _resolve_compose_source(values)
-        except Refusal:
-            fb_src = None
-        saved_model = _resolve_previous_compose_model(
-            root, project, values, saved_compose, fallback_base_compose=fb_src,
-        )
+        saved_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(saved_compose), 'config', '--format', 'json']))
     check_storage_override = (
         (caller_compose_override or has_pg_override)
         if on_resume
@@ -9631,16 +9452,6 @@ def _resolve_cli_local_endpoint(root, project, values, provenance, *, load_defau
         address = fallback_addr
     if saved_published is not None and address and live_rotation_target and not _host_endpoints_compatible(address, saved_published):
         raise Refusal('CREDENTIAL_CONFLICT')
-    if (
-        not on_resume
-        and saved_model is not None
-        and not (root.exists() and (os.path.lexists(root / 'postgres.env') or any(root.glob('*.env'))))
-        and (
-            _classify_pgdata_mount(saved_model, values, project=project) == 'retained_bind'
-            or inspect_model_storage(project, saved_model, values)
-        )
-    ):
-        raise Refusal('ROTATION_REQUIRED')
     if check_storage_override and model is not None and saved_model is not None:
         if isinstance((saved_model.get('services') or {}).get('postgres'), dict) or isinstance(
             (model.get('services') or {}).get('postgres'), dict
@@ -10170,21 +9981,15 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         return True
 
     if has_pub_id:
-        # Recognize a finished publication from phase and generation first.
-        # A missing live Compose file is then a post-state failure, not an
-        # incomplete transaction that rollback may undo. Explicit
-        # rolling_back recovery stays on the unresolved path.
-        completed_generation = bool(
+        is_committed = bool(
             phase != 'rolling_back'
             and isinstance(gen_doc, dict)
             and gen_doc.get('complete') is True
             and gen_doc.get('publication_id') == pub_id
+            and os.path.lexists(live_compose_path)
         )
-        if completed_generation:
+        if is_committed:
             _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs)
-            is_committed = True
-        else:
-            is_committed = False
     else:
         is_committed = _legacy_first_install_committed()
 
@@ -10831,17 +10636,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
             configure_binds(model, values)
             saved_model = None
             address = 'postgres:5432'
-        _vs5 = state.get('value_states') or {}
-        _eo5 = {
-            k for k in set(_vs5) | set(provenance)
-            if _vs5.get(k) == 'explicit' or provenance.get(k) not in (None, 'default', 'saved')
-        }
-        if 'oci.enabled' in _eo5 and model is not None:
-            mega2_spec = (model.get('services') or {}).get('mega2')
-            if isinstance(mega2_spec, dict):
-                dst_env = _extract_json_env_dict(mega2_spec.get('environment'))
-                dst_env['MEGA_OCI__ENABLED'] = 'true' if values.get('oci.enabled') else 'false'
-                mega2_spec['environment'] = dst_env
         prior_model = None
         if prior_values:
             eff_prior_values = dict(prior_values)
@@ -10991,7 +10785,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
             explicit_pg_override=explicit_pg_override,
             explicit_options=explicit_options,
             explicit_pg_port=effective_pg_port,
-            fallback_base_compose=source,
         )
 
     private_root(root, create=False)
@@ -11406,16 +11199,8 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     post_otp_bytes = None
                     post_otp_sha = None
                     if needs_otp:
-                        if need_otp_write:
-                            post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
-                            post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
-                        else:
-                            # Reused keys keep their live bytes, including a
-                            # missing LF or a CRLF ending. Journal that raw digest.
-                            if not isinstance(prior_otp_sha, str) or not prior_otp_sha:
-                                raise Refusal('INVALID_PUBLISH_RECORD', 'Reused OTP key digest is missing.')
-                            post_otp_bytes = prior_otp_bytes
-                            post_otp_sha = prior_otp_sha
+                        post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
+                        post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
                         # Every active Feishu publication journals the expected key
                         # digest, including a reused key that rollback does not own.
                         pub_record['expected_otp_key_sha256'] = post_otp_sha
@@ -12415,6 +12200,7 @@ def main(args):
     return 0
 
 
+
 _RUNTIME_SECRETS = []
 _DECODE_LIMIT = 8
 _ENCODE_DEPTH = 4
@@ -12531,7 +12317,7 @@ def _literal_plus_space(decoded, mapping, source):
     return "".join(chars), list(mapping)
 
 
-def _decode_views(text, *, partial=False):
+def _decode_views(text):
     """Raw text plus every decode layer, each mapped back to the source.
 
     Nested percent-decoding stops at a fixed limit. A layer that is still
@@ -12543,10 +12329,6 @@ def _decode_views(text, *, partial=False):
     mapping = _identity_map(text)
     exhausted = False
     for _step in range(_DECODE_LIMIT):
-        # Keep the pending source span in this view. Decode only the complete
-        # prefix so the next layer can still match the preceding secret text.
-        if partial:
-            current = current[:_incomplete_percent_start(current)]
         decoded, inner = _percent_decode_once(current)
         if decoded == current:
             break
@@ -12619,8 +12401,7 @@ def _secret_spans(text, secrets_list):
                 if end > limit:
                     break
                 spans.append((mapping[found][0], mapping[end - 1][1]))
-                # An overlapping occurrence may straddle a record or chunk boundary.
-                start = found + 1
+                start = found + max(len(form), 1)
     return spans
 
 
@@ -12757,24 +12538,13 @@ def _prefix_suffix_size(decoded, form, cap):
 
 
 def _incomplete_percent_start(text):
-    """Locate an unfinished triplet or UTF-8 character at this layer's end."""
-    end = len(text)
+    if not text:
+        return None
     if text.endswith("%"):
-        end -= 1
-    elif end >= 2 and text[-2] == "%" and text[-1] in _HEX:
-        end -= 2
-    # At most three bytes of a four-byte character can still be pending.
-    # A non-final decoder consumes malformed bytes but leaves valid prefixes.
-    tail = bytearray()
-    pos = end
-    while (pos >= 3 and len(tail) < 3 and text[pos - 3] == "%"
-           and text[pos - 2] in _HEX and text[pos - 1] in _HEX):
-        tail.append(int(text[pos - 2:pos], 16))
-        pos -= 3
-    if tail:
-        _, consumed = codecs.utf_8_decode(tail[::-1], "replace", False)
-        end -= 3 * (len(tail) - consumed)
-    return end if end < len(text) else None
+        return len(text) - 1
+    if len(text) >= 2 and text[-2] == "%" and text[-1] in _HEX:
+        return len(text) - 2
+    return None
 
 
 def _map_index(mapping, index, text_len):
@@ -12803,7 +12573,7 @@ def _decoded_edge_spans(text, secrets_list):
     chosen = [secret for secret in secrets_list if secret]
     if not text or not chosen:
         return spans
-    views, exhausted = _decode_views(text, partial=True)
+    views, exhausted = _decode_views(text)
     if exhausted:
         return [(0, len(text))]
     for decoded, mapping in views:
@@ -12842,7 +12612,7 @@ def _tail_hold_start(text, secrets_list):
     if not text:
         return 0
     start = len(text)
-    views, exhausted = _decode_views(text, partial=True)
+    views, exhausted = _decode_views(text)
     if exhausted and secrets_list:
         return 0
     for decoded, mapping in views:
@@ -12876,8 +12646,7 @@ _KEY_VALUE_OPEN = re.compile(
 _URI_SCHEME = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
 _URI_OPEN = re.compile(r"postgres(?:ql)?://\S*$", re.IGNORECASE)
 _URL_CREDS = re.compile(r"(https?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE)
-# The authority can still become userinfo before the colon arrives.
-_URL_OPEN = re.compile(r"https?://([^:\s/@]*(?::[^\s@]*)?)\Z", re.IGNORECASE)
+_URL_OPEN = re.compile(r"https?://[^:\s/@]+:", re.IGNORECASE)
 _URL_OPEN_TAIL = re.compile(r"(https?://[^:\s/@]+:)([^\s@]+)$", re.IGNORECASE)
 
 # A discarded span resumes at the first character that cannot belong to it.
@@ -12895,11 +12664,21 @@ def _redact_open_userinfo(text):
     return _URL_OPEN_TAIL.sub(lambda match: match.group(1) + "<redacted>", text)
 
 
+def _open_userinfo_at(text):
+    """Return the match of an unterminated `scheme://user:` prefix, if any."""
+    found = None
+    for match in _URL_OPEN.finditer(text):
+        rest = text[match.end():]
+        if "@" not in rest and not re.search(r"\s", rest):
+            found = match
+    return found
+
+
 def _open_span_mode(text):
     """Name the sensitive span that is still open at the end of `text`."""
     if not text:
         return None
-    if _URL_OPEN.search(text) is not None:
+    if _open_userinfo_at(text) is not None:
         return "userinfo"
     if _URI_OPEN.search(text):
         return "uri"
@@ -12922,9 +12701,30 @@ def contains_secret(text, secrets=None):
     return False
 
 
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
+    r"|\x1b[PX^_][^\x1b\n]*(?:\x07|\x1b\\)"
+    r"|\x1b[PX^_]"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[0-9:;<=>?@-OQ-WYZ\\`a-z{-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|[\x80-\x9f]"
+)
+_INCOMPLETE_TERMINAL = re.compile(
+    r"(?:\x1b[ -/]*|(?:\x1b\[|\x9b)[0-?]*[ -/]*|\x1b\][^\x07\x1b\n]*\x1b?|\x1b[PX^_][^\x1b\n]*\x1b?)\Z"
+)
+
+
+def strip_terminal_escapes(text):
+    """Strip terminal controls before matching secrets, including split literals."""
+    return _TERMINAL_ESCAPE_RE.sub("", text).replace("\x1b", "")
+
+
 def redact_text(text, secrets=None):
     if not isinstance(text, str):
         return text
+    text = strip_terminal_escapes(text)
     chosen = list(runtime_secrets() if secrets is None else secrets)
     views, exhausted = _decode_views(text)
     if exhausted and chosen:
@@ -12948,6 +12748,7 @@ class StreamingRedactor:
     def __init__(self, secrets=()):
         self.secrets = []
         self.buf = ""
+        self._escape_tail = ""
         self._drop_mode = None
         for secret in list(secrets) + list(runtime_secrets()):
             self.add(secret)
@@ -12974,6 +12775,19 @@ class StreamingRedactor:
     def push(self, chunk, final=False):
         if not isinstance(chunk, str):
             chunk = str(chunk)
+        chunk = self._escape_tail + chunk
+        self._escape_tail = ""
+        if not final:
+            partial = _INCOMPLETE_TERMINAL.search(chunk)
+            if partial:
+                self._escape_tail = chunk[partial.start():]
+                chunk = chunk[:partial.start()]
+                if len(self._escape_tail) > self._buffer_cap():
+                    self._escape_tail = ""
+                    self.buf = ""
+                    self._drop_mode = "secret"
+                    return "<redacted>"
+        chunk = strip_terminal_escapes(chunk)
         if self._drop_mode is not None:
             stop = _DROP_TERMINATORS[self._drop_mode]
             cut = None
@@ -13041,16 +12855,26 @@ class StreamingRedactor:
         return "<redacted>"
 
     def _bound_open_userinfo(self):
-        match = _URL_OPEN.search(self.buf)
-        if match is None or len(match.group(1)) <= self._userinfo_limit():
+        open_at = self._open_userinfo_start(self.buf)
+        if open_at is None:
             return None
-        head = self.buf[:match.start(1)]
+        match = None
+        for found in _URL_OPEN.finditer(self.buf):
+            if found.start() == open_at:
+                match = found
+                break
+        if match is None:
+            return None
+        userinfo = self.buf[match.end():]
+        if len(userinfo) <= self._userinfo_limit():
+            return None
+        head = self.buf[:match.end()]
         self.buf = ""
         self._drop_mode = "userinfo"
         return redact_text(head, self.secrets) + "<redacted>"
 
     def _open_userinfo_start(self, text):
-        found = _URL_OPEN.search(text)
+        found = _open_userinfo_at(text)
         return None if found is None else found.start()
 
     def _safe_cut(self, cut):
@@ -13117,11 +12941,18 @@ class StreamingRedactor:
         """True when previous tail plus current text rebuilds a secret."""
         if not previous or current is None:
             return False
-        previous = str(previous)
-        boundary = len(previous)
-        return any(start < boundary < end for start, end in
-                   _secret_spans(previous + str(current), self.secrets))
-
+        joined = str(previous) + str(current)
+        views, exhausted = _decode_views(joined)
+        if exhausted and self.secrets:
+            return True
+        for decoded, _mapping in views:
+            for secret in self.secrets:
+                if secret and secret in decoded:
+                    return True
+                for form in _edge_forms(secret):
+                    if form and form in decoded:
+                        return True
+        return False
 
 if __name__ == '__main__':
     if not __package__:

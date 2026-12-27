@@ -4,10 +4,14 @@ import importlib
 import json
 import math
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import threading
+import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,6 +103,230 @@ def total_from_headers(headers):
             parsed = int(text, 10)
             return parsed if parsed >= 0 else None
     return None
+
+
+_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def display_width(text):
+    return sum(char_width(ch) for ch in strip_ansi(text) if ch != "\t")
+
+
+def strip_ansi(text):
+    return secrets_mgr.strip_terminal_escapes(text)
+
+
+def strip_controls_keep_sgr(text):
+    held = []
+
+    def save(match):
+        held.append(match.group(0))
+        return "\ue000{0}\ue001".format(len(held) - 1)
+
+    cleaned = strip_ansi(_SGR_RE.sub(save, text))
+    for index, seq in enumerate(held):
+        cleaned = cleaned.replace("\ue000{0}\ue001".format(index), seq)
+    return cleaned
+
+
+def expand_tabs(text, start=0, tabstop=8):
+    out = []
+    column = start
+    for ch in str(text):
+        if ch == "\n":
+            out.append(ch)
+            column = start
+            continue
+        if ch == "\t":
+            spaces = tabstop - (column % tabstop)
+            if spaces == 0:
+                spaces = tabstop
+            out.append(" " * spaces)
+            column += spaces
+            continue
+        out.append(ch)
+        column += char_width(ch)
+    return "".join(out)
+
+
+def wrap_text(text, width, start=0):
+    width = max(int(width), 1)
+    text = expand_tabs(strip_ansi(text), start=start)
+    lines = []
+    for paragraph in text.split("\n"):
+        current = []
+        used = 0
+        for ch in paragraph:
+            needed = char_width(ch)
+            if needed > width and not current:
+                lines.append(ch)
+                continue
+            if current and used + needed > width:
+                lines.append("".join(current))
+                current = [ch]
+                used = needed
+            else:
+                current.append(ch)
+                used += needed
+        if current or not paragraph:
+            lines.append("".join(current))
+    return lines or [""]
+
+
+def _parse_columns(raw, default=80):
+    try:
+        value = int(str(raw).strip())
+        return value if value >= 1 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def detect_columns(env=None, stream=None, default=80):
+    """Prefer a positive COLUMNS value, otherwise measure the destination terminal."""
+    env = os.environ if env is None else env
+    raw = env.get("COLUMNS")
+    if raw not in (None, ""):
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            value = 0
+        if value >= 1:
+            return value
+    if stream is not None:
+        try:
+            fd = stream.fileno()
+            measured = os.get_terminal_size(fd).columns
+            if measured >= 1:
+                return measured
+        except (AttributeError, OSError, ValueError):
+            pass
+    try:
+        measured = shutil.get_terminal_size(fallback=(default, 24)).columns
+        if measured >= 1:
+            return measured
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+def plain_terminal(columns, no_color, term, tty):
+    if no_color or not term or term == "dumb" or not tty:
+        return True
+    return _parse_columns(columns) < 60
+
+
+def render_human(message, *, columns, no_color, term, tty, conflict=False):
+    if plain_terminal(columns, no_color, term, tty):
+        text = strip_ansi(message)
+        return "\n".join(wrap_text(text, columns))
+    text = strip_controls_keep_sgr(message)
+    if conflict:
+        text = "\033[31m" + strip_ansi(text) + "\033[0m"
+    return text
+
+
+class RedrawThrottle:
+    """Coalesce only consecutive progress frames that share phase and kind.
+
+    Human redraws stay at or below 10 Hz. A terminal emit does not burst-drain
+    earlier queued frames at the same timestamp. Ordinary ok/note/warn frames
+    are never coalesced. Retained frames stay queued until a later tick, flush,
+    or the final close drain.
+    """
+
+    def __init__(self, clock=None, sleep=None):
+        self.clock = clock or time.monotonic
+        self.sleep = sleep
+        self.interval = 0.1
+        self.last_draw = None
+        self.pending = None
+        self.queue = []
+        self.rendered = []
+
+    def _coalescible(self, pending, frame):
+        return (
+            pending is not None
+            and pending.get("coalesce")
+            and frame.get("coalesce")
+            and not frame.get("terminal")
+            and not pending.get("terminal")
+            and pending.get("kind") == frame.get("kind")
+            and pending.get("phase") == frame.get("phase")
+        )
+
+    def submit(self, frame):
+        if self._coalescible(self.pending, frame):
+            self.pending = frame
+            return self._draw_ready()
+        if self.pending is not None:
+            self.queue.append(self.pending)
+            self.pending = None
+        if self.queue:
+            self.pending = frame
+            return self._draw_ready()
+        now = self.clock()
+        if self.last_draw is None or now - self.last_draw + 1e-9 >= self.interval:
+            self.last_draw = now
+            self.rendered.append(frame)
+            return [frame]
+        self.pending = frame
+        return []
+
+    def _draw_ready(self):
+        now = self.clock()
+        if self.last_draw is not None and now - self.last_draw + 1e-9 < self.interval:
+            return []
+        return self._take_frame(now)
+
+    def _take_frame(self, now):
+        if not self.retained():
+            return []
+        frame = self.queue.pop(0) if self.queue else self.pending
+        if frame is self.pending:
+            self.pending = None
+        if frame is None:
+            return []
+        self.last_draw = now
+        self.rendered.append(frame)
+        return [frame]
+
+    def flush(self):
+        return self._draw_ready()
+
+    def force_one(self):
+        """A nested flush may consume the interval while the sleeper runs."""
+        sleeper = self.sleep or getattr(self.clock, "sleep", None) or time.sleep
+        while self.retained():
+            ready = self._draw_ready()
+            if ready:
+                return ready
+            last = self.last_draw
+            before = self.clock()
+            delay = last + self.interval - before
+            if delay <= 0:
+                continue
+            deadline = time.monotonic() + delay
+            sleeper(delay)
+            if self.clock() == before and self.last_draw == last:
+                # A frozen injected clock still needs a real, bounded wait.
+                time.sleep(max(0, deadline - time.monotonic()))
+                if self.last_draw == last:
+                    return self._take_frame(self.clock())
+        return []
+
+    def retained(self):
+        return bool(self.queue) or self.pending is not None
+
+    def mark_drawn(self):
+        self.last_draw = self.clock()
 
 
 def _owned_by_us(st):
@@ -213,8 +441,7 @@ def _repair_log_tail(fd):
 class EventBus:
     def __init__(self, *, log_dir=None, log_name="deploy-local.log", persist=True, events=False,
                  json_mode=False, columns=80, no_color=False, term="xterm", tty=True,
-                 clock=None, stdout=None, stderr=None, secrets=()):
-        import time
+                 clock=None, stdout=None, stderr=None, secrets=(), sleep=None):
         self.clock = clock or time.monotonic
         self.started = self.clock()
         self.run_id = uuid.uuid4().hex
@@ -222,19 +449,20 @@ class EventBus:
         self.records = []
         self.events = bool(events or json_mode)
         self.json_mode = bool(json_mode)
-        self.columns = columns
+        self.columns = _parse_columns(columns)
         self.no_color = bool(no_color)
         self.term = term or ""
         self.tty = bool(tty)
         self.stdout = sys.stdout if stdout is None else stdout
         self.stderr = sys.stderr if stderr is None else stderr
         self.human_lines = []
-        supplied = tuple(secrets)
-        for secret in supplied + secrets_mgr.runtime_secrets():
+        for secret in list(secrets) + list(secrets_mgr.runtime_secrets()):
             refuse_unprotectable_secret(secret)
-        self.redactor = secrets_mgr.StreamingRedactor(supplied)
+        self.redactor = secrets_mgr.StreamingRedactor(secrets)
         self._failed = False
-        self._emit_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._closing = False
+        self.throttle = RedrawThrottle(self.clock, sleep)
         self._field_tails = {}
         self._reserved = {
             "schema_version", "seq", "ts", "run_id", "elapsed", "total",
@@ -249,9 +477,17 @@ class EventBus:
             self._log_fd = open_private_log(self.log_path)
 
     def close(self):
-        if self._log_fd is not None:
-            os.close(self._log_fd)
-            self._log_fd = None
+        fd = None
+        try:
+            with self._lock:
+                self._closing = True
+                try:
+                    self._drain_ui_locked(final=True)
+                finally:
+                    fd, self._log_fd = self._log_fd, None
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _append_log(self, payload):
         fd = self._log_fd
@@ -306,7 +542,7 @@ class EventBus:
         return self._clean_text(value, field="message")
 
     def _clean_text(self, value, field="message"):
-        raw = "" if value is None else str(value)
+        raw = strip_ansi("" if value is None else str(value))
         sealed = self.redactor.seal(raw)
         previous = self._field_tails.get(field, "")
         if previous and self.redactor.masks_join(previous, raw):
@@ -350,20 +586,23 @@ class EventBus:
         raise TypeError("unsupported extra")
 
     def emit(self, *, phase, event, status, message, total=None, percent=None, kind=None, terminal=None, **extra):
-        with self._emit_lock:
+        extra.pop("coalesce", None)
+        with self._lock:
             return self._emit_locked(
                 phase=phase, event=event, status=status, message=message,
                 total=total, percent=percent, kind=kind, terminal=terminal, **extra
             )
 
-    def _emit_locked(self, *, phase, event, status, message, total=None, percent=None, kind=None, terminal=None, **extra):
+    def _emit_locked(self, *, phase, event, status, message, total=None, percent=None, kind=None,
+                     terminal=None, coalesce=False, **extra):
+        if self._closing:
+            raise OSError("event writer closed")
         if self._failed:
             raise OSError("event writer already failed")
         if isinstance(total, bool) or (total is not None and type(total) is not int):
             raise TypeError("total must be an int or null")
-        extra.pop("conflict", None)
-        extra.pop("phase_change", None)
-        extra.pop("coalesce", None)
+        conflict = extra.pop("conflict", False)
+        phase_change = extra.pop("phase_change", False)
         elapsed = self._elapsed()
         if isinstance(elapsed, bool) or not isinstance(elapsed, float) or not math.isfinite(elapsed):
             raise TypeError("elapsed must be a finite float")
@@ -423,11 +662,41 @@ class EventBus:
         except Exception:
             self._failed = True
             raise
-        self._write_human(record["message"])
+        is_terminal = bool(terminal) or phase_change or record["status"] in ("error", "fail", "final")
+        frame = {
+            "kind": kind or record["event"],
+            "phase": record["phase"],
+            "terminal": is_terminal,
+            "coalesce": bool(coalesce) and not is_terminal,
+            "text": render_human(
+                record["message"], columns=self.columns, no_color=self.no_color,
+                term=self.term, tty=self.tty, conflict=conflict,
+            ),
+            "seq": record["seq"],
+        }
+        for item in self.throttle.submit(frame):
+            self._draw_frame(item)
         return record
 
     def flush_ui(self):
-        return None
+        with self._lock:
+            self._drain_ui_locked(final=False)
+
+    def _drain_ui_locked(self, final=False):
+        while True:
+            drawn = self.throttle.flush()
+            if not drawn and final and self.throttle.retained():
+                drawn = self.throttle.force_one()
+            if not drawn:
+                break
+            for item in drawn:
+                if item is None:
+                    continue
+                self._draw_frame(item)
+
+    def _draw_frame(self, item):
+        self._write_human(item["text"])
+        self.throttle.mark_drawn()
 
     def _write_human(self, text):
         self.human_lines.append(text)
@@ -446,14 +715,13 @@ class EventBus:
                 raise TypeError("missing " + key)
 
     def progress(self, *, phase, event, message, current, total, kind):
-        if total is None:
-            return self.emit(phase=phase, event=event, status="running", message=message,
-                             total=None, kind=kind, terminal=False)
-        current = int(current)
-        total = int(total)
-        percent = int((current * 100) / total) if total else 0
-        return self.emit(phase=phase, event=event, status="running", message=message,
-                         total=total, percent=percent, kind=kind, terminal=False)
+        percent = None
+        if total is not None:
+            current, total = int(current), int(total)
+            percent = int((current * 100) / total) if total else 0
+        with self._lock:
+            return self._emit_locked(phase=phase, event=event, status="running", message=message,
+                                     total=total, percent=percent, kind=kind, terminal=False, coalesce=True)
 
 
 KNOWN_FLAGS = ("--events", "--json", "--non-interactive", "--dry-run", "--print-config")
@@ -549,6 +817,53 @@ def _structured_error(code, message, key=None):
     sys.stderr.flush()
 
 
+def _events_requested(argv):
+    saw_events = False
+    saw_json = False
+    leading = ""
+    skip = False
+    value_opts = {
+        "--config", "--set", "--unset", "--secret-file", "--secret-fd", "--mode",
+        "--project", "--deploy-dir",
+    }
+    for arg in argv:
+        if skip:
+            skip = False
+            continue
+        if arg == "--":
+            break
+        if arg in value_opts:
+            skip = True
+            continue
+        if arg.startswith("--events"):
+            saw_events = True
+            continue
+        if arg == "--json" or arg.startswith("--json="):
+            saw_json = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if not leading:
+            leading = arg
+    if saw_events:
+        return True
+    if saw_json and leading in ("", "deploy"):
+        return True
+    return False
+
+
+def _validate_secret_key(spec):
+    key, sep, raw_path = spec.partition("=")
+    if not sep or not key or not raw_path:
+        raise CliUsageError("SECRET_FILE_FORMAT", "the secret file was refused")
+    canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+    if canonical not in schema.OPTIONS:
+        raise CliUsageError("UNKNOWN_OPTION", "The option is not declared.")
+    if not schema.OPTIONS[canonical].get("secret"):
+        raise CliUsageError("NOT_A_SECRET_OPTION", "Secret input requires a secret option.")
+    return canonical, raw_path
+
+
 def _docker_version():
     try:
         return subprocess.run(["docker", "version"], capture_output=True, text=True, check=False)
@@ -560,12 +875,20 @@ def _docker_version():
         return _Down()
 
 
-def _load_secret_specs(references, env):
+def _read_installer_secret(spec, env):
+    key, _raw = _validate_secret_key(spec)
+    value = config_loader.read_secret_file(spec, environ=env)
+    refuse_unprotectable_secret(value, key)
+    secrets_mgr.register_runtime_secret(value)
+    return key, value
+
+
+def _load_secret_specs(specs, env):
     loaded = []
-    for key, spec in references:
-        body = config_loader.read_secret_file(spec, environ=env)
-        refuse_unprotectable_secret(body, key)
-        secrets_mgr.register_runtime_secret(body)
+    for spec in specs:
+        _validate_secret_key(spec)
+    for spec in specs:
+        key, body = _read_installer_secret(spec, env)
         loaded.append((key, body))
     return loaded
 
@@ -635,11 +958,12 @@ def _narrow_fault_shape(parsed, events):
 
 def run_cli(argv, env=None):
     env = os.environ if env is None else env
-    # The shell has already selected this handler. A second routing pass can
-    # mistake an option operand for a subcommand and swallow a parse error.
+    events_requested = _events_requested(argv)
     try:
         parsed = parse_argv(argv)
     except CliUsageError as exc:
+        if not events_requested:
+            return 0
         _structured_error(exc.code, exc.message)
         return 2
     if "--print-config" in parsed["flags"]:
@@ -649,22 +973,25 @@ def run_cli(argv, env=None):
     if events and parsed["passthrough"]:
         _structured_error("UNKNOWN_ARGUMENT", "installer options are not accepted with --events or --json")
         return 2
+    columns = detect_columns(env, sys.stderr)
+    no_color = bool(env.get("NO_COLOR"))
+    term = env.get("TERM", "xterm")
     if not events and not _narrow_fault_shape(parsed, events):
         return 0
-    try:
-        mode = parsed["values"].get("--mode")
-        if mode is not None:
-            config_loader.validate_non_interactive_mode(mode)
-        references = [(config_loader._secret_key(spec)[0], spec) for spec in parsed["secret_files"]]
-    except schema.ConfigError as exc:
-        _structured_error(exc.code, exc.message, exc.key)
-        return 2
     if not events:
+        try:
+            for spec in parsed["secret_files"]:
+                _validate_secret_key(spec)
+        except CliUsageError as exc:
+            _structured_error(exc.code, exc.message)
+            return 2
         probe = _docker_version()
         if probe.returncode == 0:
             return 0
         try:
-            loaded = _load_secret_specs(references, env)
+            mode = parsed["values"].get("--mode")
+            config_loader.validate_non_interactive_mode(mode)
+            loaded = _load_secret_specs(parsed["secret_files"], env)
             log_dir = _resolve_log_target(parsed, env)
         except schema.ConfigError as exc:
             _structured_error(exc.code, exc.message, getattr(exc, "key", None))
@@ -675,7 +1002,7 @@ def run_cli(argv, env=None):
         try:
             bus = EventBus(
                 log_dir=log_dir, persist=True, events=False, json_mode=False,
-                tty=sys.stderr.isatty(), secrets=[body for _key, body in loaded],
+                columns=columns, no_color=no_color, term=term, tty=sys.stderr.isatty(), secrets=[body for _key, body in loaded],
             )
         except schema.ConfigError as exc:
             _structured_error(exc.code, exc.message, getattr(exc, "key", None))
@@ -692,7 +1019,12 @@ def run_cli(argv, env=None):
         finally:
             bus.close()
     try:
-        loaded = _load_secret_specs(references, env)
+        # An explicit mode is validated before the probe and before any log
+        # directory or log file is created.
+        mode = parsed["values"].get("--mode")
+        if mode is not None:
+            config_loader.validate_non_interactive_mode(mode)
+        loaded = _load_secret_specs(parsed["secret_files"], env) if parsed["secret_files"] else []
         log_dir = None if dry_run else _resolve_log_target(parsed, env)
     except schema.ConfigError as exc:
         _structured_error(exc.code, exc.message, getattr(exc, "key", None))
@@ -706,7 +1038,7 @@ def run_cli(argv, env=None):
             persist=not dry_run,
             events=events,
             json_mode="--json" in parsed["flags"],
-            tty=sys.stderr.isatty(),
+            columns=columns, no_color=no_color, term=term, tty=sys.stderr.isatty(),
             secrets=[body for _key, body in loaded],
         )
     except schema.ConfigError as exc:

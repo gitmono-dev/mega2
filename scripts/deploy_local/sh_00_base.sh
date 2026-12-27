@@ -16,9 +16,10 @@ ui_line() {
 }
 
 # Terminal UI. tui_init picks rich mode for an interactive terminal of at least 60
-# columns (TERM other than dumb): menus, prompts and progress redraw in place on a
-# left rail. Everything else gets plain mode with the same structure, line by line.
-# NO_COLOR keeps the layout and drops colors. Until tui_init runs, output goes to stderr.
+# columns (TERM other than dumb, and NO_COLOR unset): menus, prompts and progress
+# redraw in place on a left rail. Everything else gets plain mode with the same
+# structure, line by line, and no cursor or erase controls. Until tui_init runs,
+# output goes to stderr.
 TUI_FD=2
 TUI_RICH=0
 TUI_COLOR=0
@@ -29,6 +30,7 @@ TUI_LOG_KEPT=0
 TUI_SPIN_PID=""
 TUI_TASK_LABEL=""
 TUI_TASK_START=0
+TUI_HAS_DRAWN=0
 TMP_DIR=""
 SCRIPT_RUNTIME_DIR=""
 TEST_SRV_PID=""
@@ -87,21 +89,41 @@ T_RESET="" T_BOLD="" T_DIM="" T_GRAY="" T_CYAN="" T_GREEN="" T_YELLOW="" T_RED="
 tui_cols() {
   local size cols=""
   if size=$(stty size 2>/dev/null <&3); then cols=${size#* }; fi
-  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=${COLUMNS:-80}
+  if [[ ! "$cols" =~ ^[0-9]+$ || "$cols" -le 0 ]]; then
+    cols=""
+    if [[ "${COLUMNS:-}" =~ ^[1-9][0-9]*$ ]]; then cols=$COLUMNS; fi
+  fi
+  [[ -n "$cols" ]] || cols=80
   printf '%s' "$cols"
+}
+
+# The spinner inherits the start draw. After wait, the parent waits a full
+# interval because the child could have drawn immediately before it exited.
+tui_pace() {
+  [[ "$TUI_HAS_DRAWN" == 1 ]] || return 0
+  sleep "$TUI_TICK" 2>/dev/null || sleep 1 || return 1
+}
+
+tui_task_line() {
+  if [[ "$TUI_RICH" == 1 ]]; then
+    printf '%s\n' "$1" >&"$TUI_FD"
+  else
+    printf '%s' "$1" | tui_plain_wrap "$(tui_cols)" 0 >&"$TUI_FD"
+  fi
 }
 
 tui_init() {
   TUI_FD=4
   TUI_RICH=0
   TUI_COLOR=0
-  if [[ -t 4 && -n "${TERM:-}" && "${TERM:-}" != dumb && "$(tui_cols)" -ge 60 ]]; then TUI_RICH=1; fi
+  if [[ -t 4 && -n "${TERM:-}" && "${TERM:-}" != dumb && -z "${NO_COLOR:-}" && "$(tui_cols)" -ge 60 ]]; then TUI_RICH=1; fi
   if [[ "$TUI_RICH" == 1 && -z "${NO_COLOR:-}" ]]; then
     TUI_COLOR=1
     T_RESET=$'\033[0m' T_BOLD=$'\033[1m' T_DIM=$'\033[2m' T_GRAY=$'\033[90m' T_CYAN=$'\033[36m'
     T_GREEN=$'\033[32m' T_YELLOW=$'\033[33m' T_RED=$'\033[31m' T_BADGE=$'\033[1;30;46m'
   fi
-  if sleep 0.01 2>/dev/null; then TUI_TICK=0.08; fi
+  # 100 ms pacing keeps real spinner redraws at or below 10 Hz.
+  if sleep 0.01 2>/dev/null; then TUI_TICK=0.10; fi
   MEGA2_TUI_MODE=plain
   [[ "$TUI_RICH" != 1 ]] || MEGA2_TUI_MODE=rich
   MEGA2_TUI_COLOR=$TUI_COLOR
@@ -110,6 +132,82 @@ tui_init() {
 
 tui_bar() {
   printf '%s│%s' "$T_GRAY" "$T_RESET"
+}
+
+# Strip CSI/OSC escapes and wrap one log line to the terminal display width.
+# The failure tail is printed after a three-column rail, so tabs expand from
+# that starting column.
+tui_plain_wrap() {
+  local width="$1"
+  local start="${2:-3}"
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -W error -c '
+import re, sys, unicodedata
+width = max(int(sys.argv[1]), 1)
+start = max(int(sys.argv[2]), 0)
+raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+ansi = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
+    r"|\x1b[PX^_][^\x1b\n]*(?:\x07|\x1b\\)"
+    r"|\x1b[PX^_]"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[0-9:;<=>?@-OQ-WYZ\\`a-z{-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|[\x80-\x9f]"
+)
+text = raw
+for _step in range(16):
+    nxt = ansi.sub("", text).replace("\x1b", "")
+    if nxt == text:
+        break
+    text = nxt
+else:
+    text = text.replace("\x1b", "")
+text = text.replace("\r", "")
+
+def char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+def expand_tabs(paragraph, column):
+    out = []
+    for ch in paragraph:
+        if ch == "\t":
+            spaces = 8 - (column % 8)
+            out.append(" " * spaces)
+            column += spaces
+        else:
+            out.append(ch)
+            column += char_width(ch)
+    return "".join(out)
+
+written = []
+for paragraph in text.split("\n"):
+    paragraph = expand_tabs(paragraph, start)
+    current = []
+    used = 0
+    if paragraph == "":
+        written.append("\n")
+        continue
+    for ch in paragraph:
+        needed = char_width(ch)
+        if needed > width and not current:
+            written.append(ch + "\n")
+            continue
+        if current and used + needed > width:
+            written.append("".join(current) + "\n")
+            current = [ch]
+            used = needed
+        else:
+            current.append(ch)
+            used += needed
+    if current:
+        written.append("".join(current) + "\n")
+sys.stdout.buffer.write("".join(written).encode("utf-8"))
+' "$width" "$start"
 }
 
 # A validation message waits for the next prompt, which redraws itself in place
@@ -209,6 +307,7 @@ tui_spinner() {
   # Byte length over-counts CJK and symbols, so the line never wraps.
   width=$(printf '%s' "$label" | LC_ALL=C wc -c | tr -d '[:space:]')
   while :; do
+    tui_pace || return 1
     if [[ $((tick % 4)) == 0 && -n "$TUI_LOG" ]]; then
       latest=$(tail -c +$((offset + 1)) "$TUI_LOG" 2>/dev/null | tail -n 1 | LC_ALL=C tr -c '\040-\176' ' ')
       latest=$(trim "$latest")
@@ -221,7 +320,7 @@ tui_spinner() {
       line="${line}  ${T_DIM}${latest}${T_RESET}"
     fi
     printf '\r\033[K%s' "$line" >&"$TUI_FD"
-    sleep "$TUI_TICK"
+    TUI_HAS_DRAWN=1
     i=$(((i + 1) % 10))
     tick=$((tick + 1))
   done
@@ -233,13 +332,16 @@ tui_task_start() {
   TUI_TASK_LABEL=$1
   TUI_TASK_START=$SECONDS
   TUI_TASK_OFFSET=$(tui_log_size)
+  tui_pace
   printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
   if [[ "$TUI_RICH" == 1 ]]; then
     printf '\033[?25l' >&"$TUI_FD"
+    TUI_HAS_DRAWN=1
     tui_spinner "$1" "$TUI_TASK_OFFSET" &
     TUI_SPIN_PID=$!
   else
-    printf '◆  %s …\n' "$1" >&"$TUI_FD"
+    tui_task_line "◆  $1 …"
+    TUI_HAS_DRAWN=1
   fi
 }
 
@@ -248,12 +350,14 @@ tui_stop_spinner() {
   kill "$TUI_SPIN_PID" 2>/dev/null || true
   wait "$TUI_SPIN_PID" 2>/dev/null || true
   TUI_SPIN_PID=""
+  tui_pace
   printf '\r\033[K\033[?25h' >&"$TUI_FD"
+  TUI_HAS_DRAWN=1
 }
 
 # tui_task_end ok|warn|fail [detail]
 tui_task_end() {
-  local status="$1" detail="${2:-}" elapsed color glyph line
+  local status="$1" detail="${2:-}" elapsed color glyph line piece
   [[ -n "$TUI_TASK_LABEL" ]] || return 0
   tui_stop_spinner
   elapsed=$((SECONDS - TUI_TASK_START))
@@ -265,11 +369,19 @@ tui_task_end() {
   line="${color}${glyph}${T_RESET}  ${TUI_TASK_LABEL}"
   [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
   [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
-  printf '%s\n' "$line" >&"$TUI_FD"
+  tui_pace
+  tui_task_line "$line"
+  TUI_HAS_DRAWN=1
   TUI_TASK_LABEL=""
   if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
-    while IFS= read -r line; do
-      printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$line" "$T_RESET" >&"$TUI_FD"
+    local cols room
+    cols=$(tui_cols)
+    room=$((cols - 3))
+    [[ "$room" -ge 1 ]] || room=1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      while IFS= read -r piece || [[ -n "$piece" ]]; do
+        printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$piece" "$T_RESET" >&"$TUI_FD"
+      done < <(printf '%s' "$line" | tui_plain_wrap "$room" 3)
     done < <(tail -c +$((TUI_TASK_OFFSET + 1)) "$TUI_LOG" | tail -n 12)
   fi
 }
@@ -325,7 +437,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_SSH_ENABLED    Expose Mega2 SSH port via service multi (true/false)
   MEGA2_SSH_PORT       External/local Mega2 SSH port (1024-65535, default: 2222)
   MEGA2_OCI_MAX_LAYER_SIZE  Largest pushable OCI image layer, e.g. 512M or 4G (default 1G)
-  NO_COLOR             Turn off colors (TERM=dumb or under 60 columns: line-by-line output)
+  NO_COLOR             Use plain line-by-line output without color or cursor controls
 
 EN_HELP
   fi
@@ -367,7 +479,7 @@ EN_HELP
       MEGA2_SSH_ENABLED       启用并暴露 Mega2 SSH 端口（true/false）
       MEGA2_SSH_PORT          对外/本机 Mega2 SSH 端口（1024–65535，默认 2222）
       MEGA2_OCI_MAX_LAYER_SIZE 可推送的 OCI 单层镜像上限，如 512M、4G（默认 1G）
-      NO_COLOR                关闭颜色（TERM=dumb 或不足 60 列时逐行输出）
+      NO_COLOR                使用纯文本逐行输出，关闭颜色和光标控制
   - macOS 安装带 .orb.local 的 OrbStack 栈，Linux 安装带 network_mode: host 的栈。
   - 默认仅本机访问。允许外部访问时仅发布 Nginx HTTPS，使用 IP 或指定域名及自动生成的私有 CA 证书。
 EOF
