@@ -884,6 +884,27 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL77
 dl_update() { dl_ops_module updater "$@"; }
 
+# Migrate adapters (DL-22). The `migrate export` and `migrate unfreeze` CLI
+# entries stay closed until their unlock cards, so every reachable path goes
+# through the Python module and its `*_NOT_YET_ENABLED` gate codes.
+dl_migrate() { dl_ops_module migrator "$@"; }
+
+# dl_migrate_export [--intent=cutover|drill]: the gated export entry.
+dl_migrate_export() { dl_ops_module migrator export "$@"; }
+
+# dl_migrate_unfreeze: the gated unfreeze entry.
+dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
+
+# dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.
+dl_freeze_state_path() {
+  printf '%s/pre_freeze_state.json\n' "${1%/}"
+}
+
+# dl_freeze_rollback_compose <authority-root> <tx_id>: fixed pre-stop rollback file.
+dl_freeze_rollback_compose() {
+  printf '%s/rollback-compose-%s.yml\n' "${1%/}" "$2"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -891,6 +912,11 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
     update)
       shift
       dl_update "$@"
+      exit $?
+      ;;
+    migrate)
+      shift
+      dl_migrate "$@"
       exit $?
       ;;
   esac

@@ -5552,6 +5552,11 @@ def postdeploy_sync_marker(path):
     return path.with_name(path.name + SYNC_MARKER_SUFFIX)
 
 
+def sync_marker(path):
+    """Alias kept for the DL-77 durability tests."""
+    return postdeploy_sync_marker(path)
+
+
 def pending_sync(path):
     return postdeploy_sync_marker(path).exists() or manifest_sync_pending(path)
 

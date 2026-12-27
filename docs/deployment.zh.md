@@ -3446,3 +3446,60 @@ DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 拉取这些摘要，执行升级事务，重启候选服务，并且只在 `writes-open`
 解锁且服务读回一致之后打印 JSON 结果。缺少 DSN 或候选摘要时失败关闭。
 数据库密码通过客户端环境传递，不进入进程参数列表。
+
+#### 冷数据回滚与重绑定闸门（DL-113）
+
+没有 `DEP-DL-07` 的物理绑定在任何复制之前以
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，目标保持未动。同主机上的内置 PostgreSQL
+按字节回滚冷 `PGDATA`。桥接 IP 漂移、GC-06 桩不匹配与 SQL 目录不匹配都在复制之前拒行。
+真正的正例重绑定返回 `DEFER-DL-04` 并且不复制。
+
+回滚永不修改另一个项目的 `:latest` 标签。回滚排空期间 `pg_prepared_xacts` 必须为零，
+否则在任何部分应用之前抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。
+
+#### 钉住旧镜像并清除过渡残留（DL-141）
+
+回滚原子重写 `pinned-images-override.yml`，钉住旧镜像标识，且 `pull_policy: never`。
+复位之后，`mega2-rollback` 标签、`mega2-candidate` 标签、回滚 Compose、候选 Compose
+与 `update-fence-state.json` 的残留为零。钉扎文件保留。
+
+记录的重启策略被恢复。只有 `was_running` 为真的服务被启动。
+`mega2-active/<project>/<service>:current` 与 `manifest.pinned_images` 指向
+`old_image_id`。世代不递增。受管角色会话被终止，写入者归零。
+
+#### 切换前锁定候选摘要（DL-69）
+
+在 `stage_a`、`before_start` 与 `start`，候选摘要必须始终等于 `candidate_image_id`。
+不一致时抛出 `IMAGE_DRIFT_BLOCKED`，消息点名 `deploy-local.sh update`。零增量的
+storage-only 与 megaui 布局的 `data_restore_entries` 为空。
+
+切换前 `stage_b_helpers` 残留为零。阶段为 `stage_b_mutating` 时，外置 PostgreSQL
+写锁仍然持有。verify-clone 不改变 `cl_webhook_outbox`。拉取候选镜像永不触碰
+`:latest`。网站命令为 `["exit", "0"]`。`update` 保持关闭。
+
+#### 写入开放的稳态与 update 命令（DL-77）
+
+成功时把 `mega2-active/<project>/<service>:current` 与 `manifest.pinned_images`
+改指向 `candidate_image_id`，并递增世代。钉扎覆盖包含 `pull_policy: never`、
+`env_file: !override []`、`environment: !override {}` 与 `command: ["exit", "0"]`。
+加载 shell 适配器时，钉扎拉取标志打印 `never`。
+
+只有持久同步完成之后才解锁。`os.replace` 之后目录同步失败时授权保持为空，直到
+`complete_pending_sync`；再次进入后只解锁一次，恢复已保存的 outbox，并且只打开生产
+一次。第二次续跑是重复，不再授权。漂移指引点名 `deploy-local.sh update`。
+`update --dry-run` 打印 `UPDATE_DRY_RUN_PREFLIGHT`。成功后不留围栏、过渡 Compose、
+回滚标签或候选标签。稳态钉扎文件保留。回滚不递增世代。
+
+#### `migrate export` 写前预检：写权、外置 PostgreSQL SQL 证明与唯一 `freeze_manifest`（DL-22）
+
+**先持锁并扫残留（正式步骤 1）。** `assert_export_entry_clear()` 在任何目录查询之前执行。`locks_held` 必须为真（否则 `FREEZE_LOCKS_REQUIRED`），并且必须提供带 `orphan_freeze_tags()` 的 Docker 读者（否则 `MIGRATE_RESIDUAL_READER_REQUIRED`）。已存在的 `pre_freeze_state.json`、`rollback-compose-*.yml` 或孤儿冻结标签以 `FREEZE_RESIDUAL_PRESENT` 拒行。
+
+**其次才是只读写权准入。** `migrate_export_authority()` 调用 `inspect_local_write_authority(manifest, "migrate_export", read_only=True)`。仅洁净活跃部署（或已完成切主的 `cutover_committed`）且没有 `active_grant` 时放行。`cutover-frozen`、`migrated-out`、`revoke_unfreezing`、`PENDING`、`committing`、`REVOKED` 与 `freezing_failed` 在查询前以 `AUTHORITY_STATE_BLOCKED` 拒行。`freezing_failed` 只用于保持导出关闭，不是 `migrate unfreeze` 的准入态；解冻仍只接受 `cutover-frozen`。
+
+**外置 PostgreSQL SQL 证明。** `ReadOnlyPg.query` 在驱动看到文本之前拒绝一切非单条 `SELECT`，包括 `UPDATE`、`TRUNCATE`、`SET ROLE` 以及 `WITH d AS (DELETE ...) SELECT 1`（`WRITE_BEFORE_FREEZE`）。管理员（第一个控制角色）必须是持有 `CREATEROLE` 的非超级用户。专用导出读者可以没有 `CREATEROLE`，但不得是超级用户，且必须持有 `pg_signal_backend`。每个受管库（含 `views`）都必须对该施权前提可见。`$managed_roles ∩ $control_and_migrator_roles == ∅`。每个控制角色以及导出角色（即使调用方漏写了导出角色）都必须在每个受管库上持有直接、非 `PUBLIC` 的 `CONNECT`。同一被授予者的多条 ACL 会合并，带引号的角色名也能匹配。
+
+**无关库 `B` 隔离证明。** 缺省 `B` 是 `BACKUP_CONSISTENCY_UNPROVABLE`，不是静默通过。成员关系用 `pg_get_userbyid(roleid/member)` 读取（`pg_auth_members` 没有 `rolname` 列）。仅与库同名的角色不被豁免；受管角色的控制角色成员可以。受管角色继承的组会在 ACL、会话与所有权检查之前展开。所有权使用 `pg_shdepend.refobjid` 且 `refclassid = 'pg_authid'::regclass`，并另查 `pg_database.datdba`。`B` 上的 `PUBLIC` `CONNECT` 会被记录，但本身不构成通过或失败。每个受管库都检查 schema `CREATE`，且 `current_database()` 必须等于该库（`EXTERNAL_PG_SCHEMA_CREATE_MISSING`）。
+
+**唯一 `freeze_manifest`。** 采样真实查询 `orig_schema_table_acl`、`orig_default_acl`、`orig_role_memberships`、`orig_role_connlimits`、按库的 `pg_settings` 以及角色级 `pg_db_role_setting`。采样 `datacl` 与 `CONNECT` 证明不一致则为 `PREIMAGE_DRIFT`。`project`、`deployment_id` 与 `generation` 必须匹配已检视的权威（`FREEZE_MANIFEST_IDENTITY`）。库条目重复为 `FREEZE_MANIFEST_DUPLICATE`；库映射不等于 `apply_order` 为 `FREEZE_MANIFEST_INCOMPLETE`。维护库 `postgres` 永不是受管库，且不接受 ACL 写。
+
+**零痕迹拒签。** 预检失败时盘上零改动：不写 `pre_freeze_state.json`、不打回滚标签、不执行 `rename`、不触碰容器。本快照内公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。模块适配器 `dl_migrate` / `dl_migrate_export` / `dl_migrate_unfreeze` 对同一关闭入口分别以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 与 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行。

@@ -4308,3 +4308,58 @@ the update transaction, restarts the candidate services, and prints a JSON
 result only after `writes-open` unlocks and the service readback matches.
 A missing DSN or candidate digest fails closed. The database password is
 passed through the client environment, not the process argument list.
+
+#### Cold data rollback and rebind gates (DL-113)
+
+A physical binding without `DEP-DL-07` raises
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` before any copy, leaving the destination
+untouched. Builtin PostgreSQL on the same host rolls cold `PGDATA` back
+byte-for-byte. Bridge IP drift, a GC-06 stub mismatch, and a SQL catalog
+mismatch all refuse before the copy. The real positive rebind returns
+`DEFER-DL-04` and does not copy.
+
+Rollback never modifies another project's `:latest` tag. During rollback drain,
+`pg_prepared_xacts` must be zero or the entry raises
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` before any partial apply.
+
+#### Candidate digest lock before the switch (DL-69)
+
+At `stage_a`, `before_start`, and `start`, the candidate digest must stay equal
+to `candidate_image_id`. A mismatch raises `IMAGE_DRIFT_BLOCKED`, and the
+message names `deploy-local.sh update`. Zero-delta storage-only and megaui
+layouts have empty `data_restore_entries`.
+
+`stage_b_helpers` residue is zero before the switch. While the phase is
+`stage_b_mutating`, the external PostgreSQL write lock stays held. Verify-clone
+leaves `cl_webhook_outbox` unchanged. Pulling candidates never touches
+`:latest`. The website command is `["exit", "0"]`. `update` stays closed.
+
+#### Writes-open steady state and the update command (DL-77)
+
+Success retargets `mega2-active/<project>/<service>:current` and
+`manifest.pinned_images` to `candidate_image_id` and increments generation.
+The pinned override carries `pull_policy: never`, `env_file: !override []`,
+`environment: !override {}`, and `command: ["exit", "0"]`. Sourcing the shell
+adapter prints `never` for the pinned pull flag.
+
+Unlock runs only after the durable sync. A directory sync that fails after
+`os.replace` leaves grants empty until `complete_pending_sync`; re-entry then
+unlocks once, restores the saved outbox, and opens production a single time.
+A second resume is a duplicate and does not grant again. Drift guidance names
+`deploy-local.sh update`. `update --dry-run` prints `UPDATE_DRY_RUN_PREFLIGHT`.
+Success leaves no fence, no transition Compose, and no rollback or candidate
+tag. The steady pin file is kept. Rollback does not increment generation.
+
+#### `migrate export` preflight: write authority, external PostgreSQL SQL proofs and the single `freeze_manifest` (DL-22)
+
+**Locks and residual scan first (canonical step 1).** `assert_export_entry_clear()` runs before any catalog query. `locks_held` must be true (`FREEZE_LOCKS_REQUIRED` otherwise) and a Docker reader with `orphan_freeze_tags()` is required (`MIGRATE_RESIDUAL_READER_REQUIRED`). An existing `pre_freeze_state.json`, a `rollback-compose-*.yml` file, or an orphan freeze tag refuses with `FREEZE_RESIDUAL_PRESENT`.
+
+**Read-only write authority second.** `migrate_export_authority()` calls `inspect_local_write_authority(manifest, "migrate_export", read_only=True)`. Only a clean active deployment (or a completed `cutover_committed` one) with no `active_grant` is admitted. `cutover-frozen`, `migrated-out`, `revoke_unfreezing`, `PENDING`, `committing`, `REVOKED` and `freezing_failed` refuse with `AUTHORITY_STATE_BLOCKED` before a query. `freezing_failed` is recognized so export stays closed; it is not an `migrate unfreeze` admission state. Unfreeze still admits only `cutover-frozen`.
+
+**External PostgreSQL SQL proofs.** `ReadOnlyPg.query` rejects anything that is not a single `SELECT`, including `UPDATE`, `TRUNCATE`, `SET ROLE` and `WITH d AS (DELETE ...) SELECT 1`, before the driver sees the text (`WRITE_BEFORE_FREEZE`). The administrator (the first control role) must be a non-superuser with `CREATEROLE`. The dedicated export reader may omit `CREATEROLE`, must not be a superuser, and must hold `pg_signal_backend`. Every managed database, including `views`, must be visible to that grantor premise. `$managed_roles ∩ $control_and_migrator_roles == ∅`. Every control role and the export role, even when the caller omitted the export role from `control_roles`, must hold a direct non-`PUBLIC` `CONNECT` grant on each managed database. Repeated ACL entries for one grantee are combined, and quoted grantees match.
+
+**Unrelated database `B` isolation proof.** Omitting `B` is `BACKUP_CONSISTENCY_UNPROVABLE`, not a silent pass. Membership is read with `pg_get_userbyid(roleid/member)` (there is no `pg_auth_members.rolname`). A role that merely shares a database name is not exempt; a control-role member of a managed role is. Groups inherited by managed roles are expanded before the ACL, session and ownership checks. Ownership uses `pg_shdepend.refobjid` with `refclassid = 'pg_authid'::regclass`, plus `pg_database.datdba` for database `B` itself. `PUBLIC` `CONNECT` on `B` is reported and is not by itself a pass or a fail. Schema `CREATE` is checked on each managed database and `current_database()` must equal that database (`EXTERNAL_PG_SCHEMA_CREATE_MISSING`).
+
+**One `freeze_manifest`.** Sampling actually queries `orig_schema_table_acl`, `orig_default_acl`, `orig_role_memberships`, `orig_role_connlimits`, per-database `pg_settings` and role-specific `pg_db_role_setting` rows. A sampled `datacl` that disagrees with the `CONNECT` proof is `PREIMAGE_DRIFT`. `project`, `deployment_id` and `generation` must match the inspected authority (`FREEZE_MANIFEST_IDENTITY`). A duplicated database entry is `FREEZE_MANIFEST_DUPLICATE`; a database map that does not equal `apply_order` is `FREEZE_MANIFEST_INCOMPLETE`. The maintenance database `postgres` is never a managed database and receives no ACL write.
+
+**Zero-trace refusal.** A preflight refusal touches nothing on disk: no `pre_freeze_state.json`, no rollback tag, no `rename` and no container action. The public installer CLI stays closed in this snapshot: `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED` and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, both with exit 78, after argument parsing. The module adapters `dl_migrate` / `dl_migrate_export` / `dl_migrate_unfreeze` refuse the same closed entries with `MIGRATE_EXPORT_NOT_YET_ENABLED` and `MIGRATE_UNFREEZE_NOT_YET_ENABLED`.
