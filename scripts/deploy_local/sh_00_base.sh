@@ -30,7 +30,7 @@ TUI_LOG_KEPT=0
 TUI_SPIN_PID=""
 TUI_TASK_LABEL=""
 TUI_TASK_START=0
-TUI_HAS_DRAWN=0
+TUI_PACE_FILE=""
 TMP_DIR=""
 SCRIPT_RUNTIME_DIR=""
 TEST_SRV_PID=""
@@ -97,18 +97,36 @@ tui_cols() {
   printf '%s' "$cols"
 }
 
-# The spinner inherits the start draw. After wait, the parent waits a full
-# interval because the child could have drawn immediately before it exited.
-tui_pace() {
-  [[ "$TUI_HAS_DRAWN" == 1 ]] || return 0
-  sleep "$TUI_TICK" 2>/dev/null || sleep 1 || return 1
+tui_now_ms() {
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c 'import time; print(int(time.monotonic() * 1000))'
 }
 
-tui_task_line() {
-  if [[ "$TUI_RICH" == 1 ]]; then
-    printf '%s\n' "$1" >&"$TUI_FD"
-  else
-    printf '%s' "$1" | tui_plain_wrap "$(tui_cols)" 0 >&"$TUI_FD"
+tui_pace_ready() {
+  [[ "$TUI_TICK" == 0.10 || "$TUI_TICK" == 0.1 ]]
+}
+
+tui_mark_draw() {
+  tui_pace_ready || return 0
+  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
+    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
+  fi
+  tui_now_ms >"$TUI_PACE_FILE" 2>/dev/null || true
+}
+
+tui_pace() {
+  local now last delta wait
+  tui_pace_ready || return 0
+  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
+    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
+  fi
+  [[ -f "$TUI_PACE_FILE" ]] || return 0
+  last=$(cat "$TUI_PACE_FILE" 2>/dev/null || true)
+  [[ "$last" =~ ^[0-9]+$ ]] || return 0
+  now=$(tui_now_ms)
+  delta=$((now - last))
+  if [[ "$delta" -lt 100 ]]; then
+    wait=$((100 - delta))
+    sleep "$(printf '0.%03d' "$wait")" 2>/dev/null || sleep 0.1
   fi
 }
 
@@ -140,7 +158,7 @@ tui_bar() {
 tui_plain_wrap() {
   local width="$1"
   local start="${2:-3}"
-  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -W error -c '
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
 import re, sys, unicodedata
 width = max(int(sys.argv[1]), 1)
 start = max(int(sys.argv[2]), 0)
@@ -307,7 +325,7 @@ tui_spinner() {
   # Byte length over-counts CJK and symbols, so the line never wraps.
   width=$(printf '%s' "$label" | LC_ALL=C wc -c | tr -d '[:space:]')
   while :; do
-    tui_pace || return 1
+    tui_pace
     if [[ $((tick % 4)) == 0 && -n "$TUI_LOG" ]]; then
       latest=$(tail -c +$((offset + 1)) "$TUI_LOG" 2>/dev/null | tail -n 1 | LC_ALL=C tr -c '\040-\176' ' ')
       latest=$(trim "$latest")
@@ -320,7 +338,7 @@ tui_spinner() {
       line="${line}  ${T_DIM}${latest}${T_RESET}"
     fi
     printf '\r\033[K%s' "$line" >&"$TUI_FD"
-    TUI_HAS_DRAWN=1
+    tui_mark_draw
     i=$(((i + 1) % 10))
     tick=$((tick + 1))
   done
@@ -336,12 +354,12 @@ tui_task_start() {
   printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
   if [[ "$TUI_RICH" == 1 ]]; then
     printf '\033[?25l' >&"$TUI_FD"
-    TUI_HAS_DRAWN=1
+    tui_mark_draw
     tui_spinner "$1" "$TUI_TASK_OFFSET" &
     TUI_SPIN_PID=$!
   else
-    tui_task_line "◆  $1 …"
-    TUI_HAS_DRAWN=1
+    printf '◆  %s …\n' "$1" >&"$TUI_FD"
+    tui_mark_draw
   fi
 }
 
@@ -352,7 +370,7 @@ tui_stop_spinner() {
   TUI_SPIN_PID=""
   tui_pace
   printf '\r\033[K\033[?25h' >&"$TUI_FD"
-  TUI_HAS_DRAWN=1
+  tui_mark_draw
 }
 
 # tui_task_end ok|warn|fail [detail]
@@ -370,8 +388,8 @@ tui_task_end() {
   [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
   [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
   tui_pace
-  tui_task_line "$line"
-  TUI_HAS_DRAWN=1
+  printf '%s\n' "$line" >&"$TUI_FD"
+  tui_mark_draw
   TUI_TASK_LABEL=""
   if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
     local cols room
@@ -418,7 +436,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
   platform volumes         Probe writable binds and return SELinux or read-only labels
   platform-preflight       Check RAM, disk, Compose and optional image digests
-  --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
+  --regenerate-secrets --non-interactive  Regenerate 32-byte secrets for empty disposable volumes
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
   MEGA2_COMPOSE_REF, MEGA2_COMPOSE_BASE_URL   Select the Compose download source
@@ -437,7 +455,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_SSH_ENABLED    Expose Mega2 SSH port via service multi (true/false)
   MEGA2_SSH_PORT       External/local Mega2 SSH port (1024-65535, default: 2222)
   MEGA2_OCI_MAX_LAYER_SIZE  Largest pushable OCI image layer, e.g. 512M or 4G (default 1G)
-  NO_COLOR             Use plain line-by-line output without color or cursor controls
+  NO_COLOR             Turn off colors (TERM=dumb or under 60 columns: line-by-line output)
 
 EN_HELP
   fi
@@ -453,7 +471,7 @@ EN_HELP
   ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
   ./deploy-local.sh platform volumes  探测可写绑定并返回 SELinux 或只读标签
   ./deploy-local.sh platform-preflight  检查内存、磁盘、Compose 与可选镜像摘要
-  ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
+  ./deploy-local.sh --regenerate-secrets --non-interactive  仅为可重建空卷重新生成 32 字节凭据
   ./deploy-local.sh -h                   显示帮助
 
 说明：
@@ -479,7 +497,7 @@ EN_HELP
       MEGA2_SSH_ENABLED       启用并暴露 Mega2 SSH 端口（true/false）
       MEGA2_SSH_PORT          对外/本机 Mega2 SSH 端口（1024–65535，默认 2222）
       MEGA2_OCI_MAX_LAYER_SIZE 可推送的 OCI 单层镜像上限，如 512M、4G（默认 1G）
-      NO_COLOR                使用纯文本逐行输出，关闭颜色和光标控制
+      NO_COLOR                关闭颜色（TERM=dumb 或不足 60 列时逐行输出）
   - macOS 安装带 .orb.local 的 OrbStack 栈，Linux 安装带 network_mode: host 的栈。
   - 默认仅本机访问。允许外部访问时仅发布 Nginx HTTPS，使用 IP 或指定域名及自动生成的私有 CA 证书。
 EOF
@@ -1968,8 +1986,8 @@ dl_has_print_config() {
 
 dl_fault_preflight_requested() {
   # Only the narrow non-interactive + one --secret-file + --mode shape is a
-  # fault preflight. Any positional action or flag outside that allowlist stays
-  # on the real CLI.
+  # fault preflight. Installer flags, including a repeated --secret-file, stay
+  # on the real CLI and are not parsed here.
   local arg skip=0 saw_non=1 saw_secret=0 saw_mode=1
   for arg in "$@"; do
     if [[ "$skip" == 1 ]]; then
@@ -1977,7 +1995,9 @@ dl_fault_preflight_requested() {
       continue
     fi
     case "$arg" in
-      --non-interactive) saw_non=0 ;;
+      --print-config|--dry-run|--events|--json|--events=*|--json=*) return 1 ;;
+      --yes|--confirm-wipe|--regenerate-secrets|--accept-drift|--accept-image-drift) return 1 ;;
+      --set|--unset|--config|--secret-fd|--set=*|--unset=*|--config=*|--secret-fd=*) return 1 ;;
       --secret-file)
         saw_secret=$((saw_secret + 1))
         skip=1
@@ -1992,9 +2012,9 @@ dl_fault_preflight_requested() {
       --mode=*)
         saw_mode=0
         ;;
-      --) return 1 ;;
-      -*) return 1 ;;
-      *) return 1 ;;
+      --non-interactive) saw_non=0 ;;
+      --project|--deploy-dir|-p) skip=1 ;;
+      --project=*|--deploy-dir=*) ;;
     esac
   done
   [[ "$saw_non" == 0 && "$saw_secret" -eq 1 && "$saw_mode" == 0 ]]
@@ -2026,7 +2046,51 @@ dl_strip_event_selectors() {
   done
 }
 
+# download and watch are owned by the later adapter in sh_30_tui.sh. Direct
+# execution of this file exits before that adapter runs, so those requests
+# re-enter the built script only when the adapter marker is present. hub stays
+# with its own card. Without the marker the request falls through.
+dl_download_requested() {
+  local arg skip=0
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --) return 1 ;;
+      --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
+        skip=1
+        ;;
+      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
+        ;;
+      -*)
+        ;;
+      download|watch) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+dl_sh30_handoff() {
+  local dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
+    return 1
+  fi
+  if ! grep -q '^# @@DL_SH30_ENTRY@@$' "$dl_self"; then
+    return 1
+  fi
+  DL_SH30_DISPATCH=1
+  export DL_SH30_DISPATCH
+  exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh30-entry "$dl_self" "$@"
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  unset DL_SH30_DISPATCH || true
+  if dl_download_requested "$@" && dl_sh30_handoff "$@"; then
+    exit 0
+  fi
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"
     set -- "${DL_STRIPPED_ARGS[@]}"
@@ -2061,7 +2125,6 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
-    dl44_oci_size_precheck "$@" || exit $?
     if dl45_has_dry_run "$@"; then
       dl45_run_dry "$@"
       exit $?

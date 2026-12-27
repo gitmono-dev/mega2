@@ -69,7 +69,7 @@ After Compose is rendered and digests are resolved, `apply_stack` pipes the pinn
 
 ### Project credentials and service isolation
 
-`MEGA2_DEPLOY_DIR` sets `$DEPLOY_DIR`. Check `paths.secrets_dir` with `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with `0700` only when `--secret-file` / `--secret-fd` inputs are supplied, rejecting an empty `paths.secrets_dir`; plain `--print-config`, `--dry-run`, and `config show` remain strictly read-only). On first install each unspecified credential gets 32 independent random bytes. Each service reads only its own `0600` file under `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`). Back up the whole directory and restrict access. All CLI `--print-config` / `config show` outputs replace secret values (including `database.password`, `secrets.*`, and `database.external_*_url`) with `"<redacted>"` (and JSON keys under `secrets.*` escape underscores as `\u005f`, e.g. `"secrets.rustfs\u005fsecret\u005fkey"`, so JSON parsers decode the exact key while preventing raw-text substring collisions with template defaults), and the interactive install summary panel likewise masks the provisioned test-account password and HTTP token to `"<redacted>"` while displaying the private `test-account.json` path. Standalone `./deploy-local.sh --secret-file database.password=/private/pg` validates the owner-only `0600` credential file and applies any `--unset` operations without running Docker or provisioning `$DEPLOY_DIR/secrets/$PROJECT/`. The narrow fault preflight (`--non-interactive`, `--mode`, and exactly one `--secret-file`) first checks the secret key against the schema, and only then probes Docker; a key that is not a declared secret is `UNKNOWN_OPTION` before any Docker call or log write. That fault shape is the only `--secret-file` path that probes Docker; interactive installation (`./deploy-local.sh`) provisions `$DEPLOY_DIR/secrets/$PROJECT/` under the install lock (or preserves existing managed `*.env` files).
+`MEGA2_DEPLOY_DIR` sets `$DEPLOY_DIR`. Check `paths.secrets_dir` with `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with `0700` only when `--secret-file` / `--secret-fd` inputs are supplied, rejecting an empty `paths.secrets_dir`; plain `--print-config`, `--dry-run`, and `config show` remain strictly read-only). On first install each unspecified credential gets 32 independent random bytes. Each service reads only its own `0600` file under `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`). Back up the whole directory and restrict access. All CLI `--print-config` / `config show` outputs replace secret values (including `database.password`, `secrets.*`, and `database.external_*_url`) with `"<redacted>"` (and JSON keys under `secrets.*` escape underscores as `\u005f`, e.g. `"secrets.rustfs\u005fsecret\u005fkey"`, so JSON parsers decode the exact key while preventing raw-text substring collisions with template defaults), and the interactive install summary panel likewise masks the provisioned test-account password and HTTP token to `"<redacted>"` while displaying the private `test-account.json` path. Standalone `./deploy-local.sh --secret-file database.password=/private/pg` validates the owner-only `0600` credential file and applies any `--unset` operations without running Docker or provisioning `$DEPLOY_DIR/secrets/$PROJECT/`; interactive installation (`./deploy-local.sh`) provisions `$DEPLOY_DIR/secrets/$PROJECT/` under the install lock (or preserves existing managed `*.env` files).
 
 Use Docker Compose v2.30+ (with `env_file` `format: raw` support). Load only the generated `deploy-local.compose.yml`. Merging in the original template lets explicit `environment` defaults override the private settings. The installer URI-encodes the PostgreSQL password once when building a DSN. For example, `$%@` becomes `%24%25%40`. Control characters fail validation before writing. RustFS and S3 clients receive the raw key. Redis, Nginx and RustFS receive no PG password. When a retained populated host or template bind mount (for example a PostgreSQL data directory containing `PG_VERSION`, a non-empty RustFS bind mount, or a Compose long-form local bind `volume.subpath` resolved to `device/subpath`, where invalid or symlinked subpaths fail closed with `UNMANAGED_VOLUME`/`UNSAFE_BIND`) has existing data: managed `keep` reuse is permitted when the complete saved volume-bound key set and consistent DSNs exist under `$DEPLOY_DIR/secrets/$PROJECT/` (partial or missing saved keys fail closed with `UNMANAGED_VOLUME`, inconsistent DSNs fail with `CREDENTIAL_CONFLICT`, and unmanaged `create` against a populated bind refuses with `UNMANAGED_VOLUME`); `wipe` always refuses retained populated bind mounts (`UNMANAGED_VOLUME`) because `docker compose down -v` does not clear host bind directories—stop and locate the original credentials, or clean the bind directory explicitly before a fresh install. External volumes (`external: true`, e.g., from an `EXTRA_COMPOSE_FILE` or override) are likewise never removed by `docker compose down -v`, so `wipe` always refuses them with `UNMANAGED_VOLUME` and a fresh `create` treats them as existing data (remove the external volume or supply its original saved credentials). If an unmanaged named Docker volume contains data, stop and locate its original credentials, or confirm `wipe` to preflight all existing live credential files (including `website-db-init.env`), stage and validate the full candidate generation privately before removing named volumes (`docker compose down -v`), verify volume absence, and then publish the validated generation via per-file atomic replacement under the installer locks and retire obsolete service env files (with rollback on handled errors or `INT`/`TERM` covering `FINAL_COMPOSE_FILE`, `tls/`, and newly created `ca`/`gateway-*` releases while preserving pre-existing CA/releases, and releasing unreferenced `tls-releases/<id>/` reservations for cleanup on the next successful `prune-releases`; if rollback is incomplete, a verified private recovery backup is preserved outside `TMP_DIR` cleanup—transferred to `$STATE_DIR/.dl07-recovery.*` or, if that transfer fails, retained at the original `dl07-bak.*` directory; after an abrupt interruption such as power loss or `SIGKILL`, verify the complete generation and any preserved recovery backup before retrying); within the secrets helper (`ensure_project_secrets`), upgrading `storage-only` to `megaui` generates the new Web credentials while keeping volume-bound PG and RustFS guards intact (the interactive wizard itself enforces `STACK_MODE_MISMATCH` isolation for existing projects). Keep the secrets directory intact.
 
@@ -224,6 +224,197 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
 
 Env file contents: [`config/compose.env.storage-only.local`](../config/compose.env.storage-only.local); backend contract: [`architecture.md`](./architecture.md).
 
+
+### Project credentials and service isolation
+
+`MEGA2_DEPLOY_DIR` sets `$DEPLOY_DIR`. Check `paths.secrets_dir` with `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with `0700` only when `--secret-file` / `--secret-fd` inputs are supplied, rejecting an empty or non-matching `paths.secrets_dir` outside the derived `$DEPLOY_DIR/secrets/$PROJECT/` target; plain `--print-config`, `--dry-run`, and `config show` remain strictly read-only). On first install each unspecified credential gets 32 independent random bytes. Each service reads only its own `0600` file under `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`). Back up the whole directory and restrict access. All CLI `--print-config` / `config show` outputs replace secret values (including `database.password`, `secrets.*`, and `database.external_*_url`) with `"<redacted>"`, and the interactive install summary panel likewise masks the provisioned test-account password and HTTP token to `"<redacted>"` while displaying the private `test-account.json` path. Standalone `./deploy-local.sh --secret-file database.password=/private/pg` validates the owner-only `0600` credential file and applies any `--unset` operations without running Docker or provisioning `$DEPLOY_DIR/secrets/$PROJECT/`; interactive installation (`./deploy-local.sh`) provisions `$DEPLOY_DIR/secrets/$PROJECT/` under the install lock (or preserves existing managed `*.env` files).
+
+Use Docker Compose v2.30+ (with `env_file` `format: raw` support). Load only the generated `deploy-local.compose.yml`. Merging in the original template lets explicit `environment` defaults override the private settings. The installer URI-encodes the PostgreSQL password once when building a DSN. For example, `$%@` becomes `%24%25%40`. Control characters fail validation before writing. RustFS and S3 clients receive the raw key. Redis, Nginx and RustFS receive no PG password. When a retained populated host or template bind mount (for example a PostgreSQL data directory containing `PG_VERSION` or a non-empty RustFS bind mount) has existing data: managed `keep` reuse is permitted when the complete saved volume-bound key set and consistent DSNs exist under `$DEPLOY_DIR/secrets/$PROJECT/` (partial or missing saved keys fail closed with `UNMANAGED_VOLUME`, inconsistent DSNs fail with `CREDENTIAL_CONFLICT`, and unmanaged `create` against a populated bind refuses with `UNMANAGED_VOLUME`); `wipe` always refuses retained populated bind mounts (`UNMANAGED_VOLUME`) because `docker compose down -v` does not clear host bind directories—stop and locate the original credentials, or clean the bind directory explicitly before a fresh install. External volumes (`external: true`, e.g., from an `EXTRA_COMPOSE_FILE` or override) are likewise never removed by `docker compose down -v`, so `wipe` always refuses them with `UNMANAGED_VOLUME` and a fresh `create` treats them as existing data (remove the external volume or supply its original saved credentials). If an unmanaged named Docker volume contains data, stop and locate its original credentials, or confirm `wipe` to preflight all existing live credential files (including `website-db-init.env`), stage and validate the full candidate generation privately before removing named volumes (`docker compose down -v`), verify volume absence, and then atomically publish the validated generation and retire obsolete service env files (with rollback covering `FINAL_COMPOSE_FILE`, `tls/`, and newly created `ca`/`gateway-*` releases while preserving pre-existing CA/releases, and releasing unreferenced `tls-releases/<id>/` reservations for cleanup on the next successful `prune-releases`; if rollback is incomplete on error or `INT`/`TERM`, a verified private recovery backup is preserved outside `TMP_DIR` cleanup—transferred to `$STATE_DIR/.dl07-recovery.*` or, if that transfer fails, retained at the original `dl07-bak.*` directory); within the secrets helper (`ensure_project_secrets`), upgrading `storage-only` to `megaui` generates the new Web credentials while keeping volume-bound PG and RustFS guards intact (the interactive wizard itself enforces `STACK_MODE_MISMATCH` isolation for existing projects). Keep the secrets directory intact.
+
+### Adopting legacy volumes
+
+Both a normal rerun and `keep` retain working credentials, and generation completion tracking prevents a partial `.env` write (or failed credential rollback) from suppressing legacy conflict checks on retry. For first adoption preserve the historical base Compose template, `deploy-local.compose.yml`, `gateway.json`, `test-account.json`, and random key files (`rustfs-secret`, `rustfs-access`, `postgres-password`, `admin-token`, `auth-secret`, `collab-token`, `mail-token`, `push-token`). Before writing `0600` `.env` files, the installer compares resolved effective sources (refusing conflicting Compose `environment` website credentials against verified values, and rejecting base-template `env_file` entries that point out of tree, lack a `.env` name, or are group-/world-writable with `UNSAFE_CREDENTIAL_FILE`, or use quoted/`$` values in a non-raw file with `UNSUPPORTED_LEGACY_FORMAT`), runs a non-loopback PostgreSQL read-only login verifying password authentication in `pg_hba_file_rules` (rejecting loopback `trust` and indeterminate rules such as unverified `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` entries), authenticates RustFS with the collected `(access, secret)` pair against the project endpoint without mutating persistent client aliases, and verifies applicable container/auxiliary credentials (`push-token` and `test-account.json`, requiring a complete `username`/`email`/`password`/`http_token` record when `test-account.json` is present during first `megaui` adoption and verifying inside `BEGIN READ ONLY` PostgreSQL queries with zero persistent writes or login sessions that both `password` via `megaui` `user`/`account` scrypt and `http_token` via `mega2` `access_token` active non-expired rows resolve to the same non-banned user—`name`, else the email local part before `@`—while refusing tokens shared across multiple users with `LEGACY_AUTH_UNPROVEN`). Every saved `.env`, inline Compose, `gateway.json`, and runtime DSN must target that service's own database (`mega2`, `megaui`, or `postgres`) and expected port (the published Postgres port for loopback hosts, or `5432` for `postgres`), otherwise failing closed with `CREDENTIAL_CONFLICT`. Missing sources (`LEGACY_CREDENTIAL_MISSING`), ambiguous baselines, conflicting values (`CREDENTIAL_CONFLICT`), or failed probes (`LEGACY_AUTH_UNPROVEN`, including incomplete `test-account.json` records during first `megaui` adoption or unverified `pg_hba_file_rules` / RustFS / `test-account.json` authentication checks) stop adoption. Restore trusted files and the original services before retrying. `wipe` leaves host data in place and does not prove host directories or external volumes are empty. Top-level `./deploy-local.sh` wires `--non-interactive --dry-run` through `app.py` (running the read-only legacy adoption probe when `paths.secrets_dir` or legacy deployment state exists with zero writes to `secrets/`, while leaving clean `--dry-run` previews without legacy artifacts unblocked) and wires `--non-interactive --regenerate-secrets` (also available via standalone `python3 -I -B scripts/deploy_local/py/secrets_mgr.py` for `--regenerate-secrets`, interrupted WAL recovery, `--dry-run`, and `--print-config`; omitting `--non-interactive` on non-dry `--regenerate-secrets` refuses with `NON_INTERACTIVE_REQUIRED`, and setting `deployment.regenerate_secrets=true` via `--config`, `deploy-state.json`, or environment without passing `--regenerate-secrets` refuses with `CLI_FLAG_REQUIRED`). Both paths refuse contradictory dry-run arguments (`--dry-run` vs `--set deployment.dry_run=false` in either order) and combining `--regenerate-secrets` with `--set deployment.regenerate_secrets=false` with `CONFLICTING_ARGUMENT` (exit `2`) before creating directories or `install.lock`; top-level `./deploy-local.sh` (`app.py`) additionally refuses combining `wipe` with `--regenerate-secrets` or `--regenerate-secrets` with `--unset deployment.regenerate_secrets` with `CONFLICTING_ARGUMENT` (exit `2`), whereas standalone `secrets_mgr.py` rejects unsupported `wipe` subcommands or `--unset` flags with `UNKNOWN_ARGUMENT` (exit `2`), and neither path ever creates the project directory on `--dry-run` or plain `--print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` with `0700` only when `--secret-file` or `--secret-fd` inputs are supplied, as noted above). If a fresh install with zero retained volumes, containers, bind data, or legacy artifacts is interrupted mid-publish leaving an incomplete `.generation.json`, the installer treats that incomplete marker as disposable and re-stages on retry; if an install or `keep` rerun is interrupted between `commit-staged` and `finalize-staged` leaving `.generation.json` with `"complete": false` and `"publication_pending": true`, a subsequent managed `keep` retry against an already canonical `deploy-local.compose.yml` finishes recovery via `finalize-staged` without re-probing or marking the generation adopted (preserving verified unchanged regular gateway key files whose SHA-256 digests were recorded in `managed_push_token_sha256` for `push-token` and `managed_gateway_keys_sha256` for `rustfs-secret`, `admin-token`, `auth-secret`, `collab-token`, and `mail-token`, while refusing or requiring adoption for unrecorded, modified, or symlinked gateway key files or other legacy files, and refusing active `.env` byte drift via `pending_env_sha256`), whereas an interrupted first adoption or pre-compose write without a canonical `deploy-local.compose.yml` stays incomplete until trusted legacy sources re-verify; for a blocked directory where you have explicitly confirmed zero retained data, remove `.generation.json` only after verifying no data remains. `paths.secrets_dir` must always match the derived `$DEPLOY_DIR/secrets/$PROJECT` path: any non-matching override fails closed with `UNSAFE_PATH` (exit `2`) across all `app.py` commands including `--print-config`, `config show`, and `--dry-run` (clear any legacy saved override first with `--unset paths.secrets_dir`). Non-dry `--regenerate-secrets` default-project selection requires Docker container/volume inventory and fails closed with `PROBE_FAILED` if Docker inventory probing fails; `--regenerate-secrets` resolves saved `deploy-state.json` storage paths alongside CLI/env inputs (combining `--regenerate-secrets` with `--unset` for a key currently persisted in `deploy-state.json` refuses with `CONFLICTING_ARGUMENT` exit `2` before probing or writes—run `--unset` separately first), checks both prior and candidate effective storage (including named volumes with `driver`/`driver_opts` bind devices) under `install.lock`, requires empty disposable volumes for offline regeneration (refusing retained data such as nonempty named volumes or retained non-`PGDATA` binds with `ROTATION_REQUIRED`, and likewise failing closed with `ROTATION_REQUIRED` when regenerating across modes without saved state, `deploy-local.compose.yml`, or the prior-mode template, whereas running nonempty host-bound `PGDATA` or external PostgreSQL is handled by [live online rotation](#rotating-postgresql-credentials-with-retained-data)), preserves non-random `WEB_SECRETS` and user-customized non-secret service fields/overrides across saved `megaui-next.env`, `deploy-local.compose.yml`, and `gateway.json` in `megaui` mode (isolating user Compose overrides from the prior-mode template render so cross-mode regeneration neither leaks prior-mode defaults nor raises false conflicts, while failing closed with `CREDENTIAL_CONFLICT` or `UNSUPPORTED_LEGACY_FORMAT` on conflicting values, lossy overrides, or Compose `extends`, `include`, and YAML `<<` merge keys before replacing `deploy-local.compose.yml`), atomically retires obsolete MegaUI `.env` files and prior-mode Compose defaults when regenerating offline in `storage-only` mode, and sanitizes any legacy credential-bearing JSON `gateway.json` atomically alongside updated credentials (preserving unrelated gateway metadata, refusing non-JSON credential-bearing `gateway.json` files with `UNSUPPORTED_LEGACY_FORMAT`, and leaving a `ROLLBACK_FAILED` incomplete `.generation.json` marker if credential rollback fails). Successful non-dry-run `--regenerate-secrets` also atomically retires superseded legacy random key files (`postgres-password`, `rustfs-access`, `rustfs-secret`, `admin-token`, `auth-secret`, `collab-token`, and `mail-token`) within the same rollback-protected publication transaction (rotating `push-token` in `storage-only` mode when present), so no stale historical key file remains on disk to raise `CREDENTIAL_CONFLICT` and any subsequent interrupted `keep` run recovers cleanly via `finalize-staged`. Completed `external` `storage-only` generations also persist `persistent_push_token_sha256` (and inspect prior gateway/Compose mounts referencing `/run/secrets/mega2-push-token`), refusing missing or mismatched `push-token` on `keep` before gateway generation runs instead of silently replacing it.
+
+### Rotating PostgreSQL credentials with retained data
+
+Changing `POSTGRES_PASSWORD` has no effect on nonempty `PGDATA`. Schedule maintenance and retain the original project, mode and paths. PostgreSQL must be running and enforcing password authentication (non-`trust`) during live rotation (`--regenerate-secrets`), which applies only to retained host-bind `PGDATA` (backing the container's `PGDATA` path, respecting explicit `PGDATA` and implicit PostgreSQL 18+ `/var/lib/postgresql/<major>/docker` defaults and nested mounts without letting a parent bind or volume hide a nested mount—for versionless image tags such as `postgres:alpine` without explicit `PGDATA`, live rotation resolves `PGDATA` from the single running project container's `Config.Env` or image tag fallback before selecting the longest matching mount, and refuses with `ROTATION_REQUIRED` when offline—and checking only the resolved `PGDATA` subdirectory beneath a parent bind) or external PostgreSQL (nonempty named volumes or retained non-`PGDATA` binds refuse with `ROTATION_REQUIRED` unless a retained `PGDATA` bind is being rotated). All required local service consumer files (`postgres.env`, `mega2.env`, plus `megaui-next.env` and `website-db-init.env` in `megaui` mode) must be present and consistent—and every selected saved consumer DSN (`mega2.env`, `megaui-next.env`, `megaui-collab.env`, `website-db-init.env`) must be free of conflicting `user`/`password`/`passfile` or libpq routing (`hostaddr`/`host`/`port`/`service`) query parameters (`INVALID_PG_ADDRESS`), and every prospective serialized `.env` payload must stay within the `1,048,576`-byte credential file limit (`UNSAFE_CREDENTIAL_FILE`)—before rotation starts and on recovery. Live rotation also requires active Compose consumers (`deploy-local.compose.yml` and `gateway.json`) to consume rotated database credentials via managed `.env` files rather than inline `environment` overrides or unsupported YAML syntax (failing closed with `CREDENTIAL_CONFLICT` or `UNSUPPORTED_LEGACY_FORMAT` before `ALTER`, and before clearing the WAL on resume; before a journal exists you may re-run the normal installer first to regenerate canonical `deploy-local.compose.yml` / `gateway.json` and then rotate—and if a prior install or `keep` stopped mid-publication (`UNMANAGED_VOLUME` on `--regenerate-secrets`), re-run the normal installer first without `--regenerate-secrets` and then rotate—whereas if `secrets-rotation.pending.json` is already pending—because the normal installer is blocked while a WAL exists—retain the journal and restore the verified canonical managed-`.env` consumer bindings in `deploy-local.compose.yml` / `gateway.json` for that same project and storage before rerunning recovery). External loopback targets are rejected if `postgres.env` still exists for the project so a managed local generation cannot be split. When `postgres.env` is absent alongside a saved business DSN (including loopback or external endpoints), pass the explicit target business DSN via `--secret-file` so fresh rotation never silently selects a target by file order or overwrites it offline. External PostgreSQL targets must report authentication failures in English (`lc_messages` = `C`/`en_US.utf8`) or one of the supported locales so rejected logins are distinguished from transport failures (`PROBE_FAILED`). Before writing `secrets-rotation.pending.json` or issuing `ALTER ROLE`, a first run verifies reachability, old-credential login, password-auth enforcement, container `PGDATA`/mount identity (for local rotation), and any supplied external admin connection. Explicit rotation syncs the `0600` file `secrets-rotation.pending.json` (which records a fixed `'stage': 'pre-alter'` schema tag, while resume distinguishes pre-commit vs post-commit purely by probing `pending_new_secret`) and its parent before `ALTER ROLE` (with a client-side SCRAM-SHA-256 verifier, never sending the plaintext password in SQL). Once a password-authenticated direct login succeeds with the new password (distinguishing authentication rejection from inconclusive transport errors, which keep the journal intact without retrying `ALTER`), the installer atomically replaces each service file (preserving adoption metadata across recovery), then removes the pending record. `--dry-run` and `--print-config` redact all secret values, write no journal, and change no password (`--dry-run` cannot be disabled with `--set deployment.dry_run=false`, and missing option values before another switch fail immediately before directory creation). For retained macOS OrbStack (`postgres:5432`) or custom-port Linux projects, `secrets_mgr.py` resolves the effective saved endpoint from `deploy-local.compose.yml` (and refuses with `CREDENTIAL_CONFLICT` before `ALTER`—retaining any pending WAL on recovery—if a host-network consumer DSN port differs from PostgreSQL's published host port); use explicit `--set deployment.platform=macos|linux`, `--set ports.postgres=<port>`, or `--set compose.file=<path>` overrides when validating or targeting a specific deployment configuration. Top-level `./deploy-local.sh --non-interactive --regenerate-secrets` wires initial rotation (and bundle-only / pipe-mode recovery when paired with `--set deployment.resume_secrets_rotation=true` if no repository checkout is present, safely resuming `pending_new_secret` under `install.lock` and exiting as a no-op if the WAL was already cleared without generating a third password) via `app.py`, while standalone `secrets_mgr.py` from a repository checkout also supports resuming an interrupted rotation journal without `--regenerate-secrets` (if another caller already completed recovery or the WAL is already cleared with a complete local or external generation before `install.lock` is acquired, rerunning the `--non-interactive` recovery-only invocation exits cleanly as a no-op without generating another password or issuing `ALTER ROLE`); run from the repository root:
+
+```bash
+export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" --regenerate-secrets
+```
+
+For external PostgreSQL, pass the target business DSN (and optional admin DSN with `CREATEROLE` or superuser privileges) via `0600` `--secret-file` files from the repository root so only the matching `(role, host:port)` targets are rotated:
+
+```bash
+export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" --regenerate-secrets \
+  --secret-file database.external_mega2_url=/private/external-mega2-dsn \
+  --secret-file database.external_admin_url=/private/external-admin-dsn
+```
+
+After interruption following a commit, keep the pending file and repeat the matching `secrets_mgr.py` command above from the repository root with the same `-p "$PROJECT"`, `--mode "$MODE"`, `MEGA2_DEPLOY_DIR`, and external `--secret-file` options (if used; omit `--regenerate-secrets` during checkout recovery, or in bundle-only / pipe mode rerun `./deploy-local.sh --non-interactive --regenerate-secrets --set deployment.resume_secrets_rotation=true --set deployment.project_name="$PROJECT" --mode "$MODE"` with the same `MEGA2_DEPLOY_DIR` and external `--secret-file` options). If an interrupted pre-commit retry finds neither the pending password nor the old business password works (for example, an external maintenance change), recovery refuses with `CREDENTIAL_CONFLICT` without issuing another `ALTER` (and rechecks any admin connection before retrying). Confirm the record is gone before recreating clients with the updated settings, and securely synchronize the caller’s business DSN with the published `mega2.env` before subsequent deployments. Never print the pending record or reset the backend to its old password.
+
+### External PostgreSQL connections
+
+Install `psql` on the installer host (a missing `psql` binary refuses fail-closed with `PSQL_NOT_FOUND` before creating project files). Use `--non-interactive --set database.mode=external`. Supply each DSN through its own `--secret-file`. Existing query parameters and percent escapes are preserved (accepted libpq query keys: `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `application_name`, `connect_timeout`, `channel_binding`, `target_session_attrs`; unsupported keys fail closed with `INVALID_EXTERNAL_DSN`). `database.sslmode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`) fills in a missing `sslmode` only and is validated even when the DSN already specifies one. All URLs have `secret=True`. `database.external_admin_url` is marked `required_external=True` and enforced at the schema layer across every mode (including `storage-only`, failing closed with `EXTERNAL_PG_MISSING_ADMIN_URL`). On a persisted external install (`database.mode=external` in `deploy-state.json` without `postgres.env`), `wipe`, `--regenerate-secrets`, pending-WAL resume, and non-dry-run `config show` do not require re-supplying `database.external_admin_url` (whereas `--print-config`, `--dry-run`, reprovisioning, and admin-assisted rotation still require it). External mode removes the internal `postgres` service, its dependencies, and top-level volumes exclusive to removed services (refusing ambiguous shared-volume ownership between removed and active services) from the startup graph, and generates no local database password.
+
+| Setting | Purpose |
+|---|---|
+| `database.external_mega2_url`, `database.external_views_url` | Required application database and optional separate views database |
+| `database.external_admin_url`, `database.external_export_url` | Control and restore identity required in every mode, including `storage-only`. The optional exporter defaults to the control identity |
+| `database.external_megaui_url`, `database.external_migrator_url` | Website application identity (required for `megaui`) and website migration identity (required only for `megaui` when `database.external_prebuilt=false`; omitted when `database.external_prebuilt=true`) |
+| `database.external_db_init_admin_url` | Database creation by `website-db-init` when `database.external_prebuilt=false`. If the website target database does not exist yet, preflight confirms its absence via `pg_database` using this identity so `website-db-init` can create and migrate it. Set `--set database.external_prebuilt=true` when the database is already prebuilt and migrated to omit `website-db-init` (and `database.external_migrator_url`) and probe all business targets directly; in prebuilt mode the installer runs NO MegaUI schema migrations (neither on first install nor on later image upgrades), so the operator must pre-create and migrate the schema |
+| `database.external_mega2_migrator_url`, `database.external_object_owner_role` | Dedicated DSN for engine migration (when supplied, persisted in `mega2-migrator.env` for forward-compatible / custom `mega2-migrator` Compose services and retired when omitted; required whenever the active Compose graph declares `mega2-migrator`, failing with `EXTERNAL_PG_MISSING_MEGA2_MIGRATOR_URL` across `--print-config`, `--dry-run`, and install and probed during `--dry-run`; preflight requires `CONNECTION LIMIT` `-1` or `>= 4` and otherwise refuses with `EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW`) and optional website object owner role name |
+
+```bash
+./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control" --print-config
+```
+
+Both top-level `./deploy-local.sh --non-interactive --set database.mode=external ...` (`app.py`) and standalone `secrets_mgr.py` execute full non-interactive external PostgreSQL provisioning (enforcing `EXTERNAL_PG_MISSING_ADMIN_URL` at the schema layer, probing `admin`, optional `export`, and business targets via `psql`, validating the Compose service graph, volume ownership against the full excluded-service set using the explicit project name, and inspecting storage on the non-excluded graph, reconciling any confirmed project-owned excluded-service containers, applying image/pull/port/bind overrides and refusing unsupported `access.scope=external` gateway overrides, rendering the filtered Compose graph without local `POSTGRES_PASSWORD`, and running `docker compose up -d --wait`), while plain `--print-config` validates the external plan and DSN configuration and outputs a redacted result without reading retained `secrets/` state, and `--dry-run` (as well as `--print-config --dry-run`) runs read-only external plan, credential, and retained-state validation on fresh or retained state without false local-host conflicts (requiring a reachable Docker daemon to inspect live volumes via `docker volume ls`, failing with `DOCKER_UNAVAILABLE` if unavailable; `UNMANAGED_VOLUME` / `EXTERNAL_PG_STATE_CONFLICT` also block switching over existing local `postgres.env`, a pending rotation WAL, unresolved active publication journals, or incomplete install state during `--dry-run` or rotation/resume (while valid already-committed `.install-publish.pending.json` journals reconcile cleanly, malformed `.install-publish.pending.json` records refuse with `INVALID_PUBLISH_RECORD`, and live external provisioning reconciles valid journals under `install.lock`), and the interactive wizard `apply_stack` refuses `database.mode=external` fail-closed with `DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED`):
+
+```bash
+export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control"
+# Or via standalone secrets_mgr.py:
+python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control"
+```
+
+Each business connection probes its own target database (with `website-db-init` handling initial creation of an absent `megaui` target when `external_prebuilt=false`). All enabled databases must share one instance.
+
+> Note on non-prebuilt `website-db-init` commands: When `database.external_prebuilt=false` in `megaui` mode, `website-db-init` must run the stock migration entrypoint (failing closed with `INVALID_WEBSITE_DB_INIT_COMMAND` on customized `website-db-init` commands in both `--dry-run` and install).
+
+> Note on external lifecycle scope: Non-interactive `database.mode=external` installations publish the Compose graph and finish via `docker compose up -d --wait`, without running the interactive local `apply_stack` post-start hooks (legacy local `website-next` container removal, dev test-account/Cedar bootstrap, or `MEGA2_DEPLOY_PULL_POLICY` image-pull preflight).
+
+### External PostgreSQL roles and precheck
+
+Business logins form `$managed_roles`, along with any `LOGIN`-capable `database.external_object_owner_role` or existing website relation owner that is distinct from the configured control and migration identities. Keep business logins separate from the administrators, exporters, initializers, and migrators in `$control_and_migrator_roles`. Split shared logins before proceeding. Use non-superusers. The administrator must own existing managed databases and hold `CREATEROLE` plus unconditional administration-only (`ADMIN OPTION` with inheritance disabled, `NOINHERIT` / `INHERIT FALSE`) grants over every managed role, regardless of unrelated databases. Grant every role in `$control_and_migrator_roles` direct `CONNECT` on each existing managed database (checked by role OID against nonzero `aclexplode` grantees alongside explicit `grantee = 0` `PUBLIC` separation, so even a role literally named `"PUBLIC"` is verified independently). Grants to SQL `PUBLIC` and unrelated roles fail validation. Business roles need `CREATE` in the `public` target schema of existing managed databases; additionally, when `database.external_prebuilt=false` with an existing website target database, the website migrator must hold `CREATE` on that target database (`EXTERNAL_PG_DB_CREATE_REQUIRED`, used by `drizzle-kit migrate` to initialize schema `drizzle`), the `megaui` login, website migrator, and any configured `database.external_object_owner_role` must all hold both `USAGE` and `CREATE` on schema `public` (`EXTERNAL_PG_SCHEMA_PRIV_REQUIRED`, checked at preflight before publication and re-verified at container startup alongside effective `CONNECT` for the `megaui` login), and the DBA must grant the `megaui` login DML privileges (`SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT` on sequences created by the migrator or optional/inferred owner, via `ALTER DEFAULT PRIVILEGES` — verified at preflight as `EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED` and on any existing tables/sequences). Each existing managed database must also contain a `public` schema, and all relation owners in existing managed databases must be non-superusers. When `database.external_prebuilt=false` (where the website migrator is active; `external_prebuilt=true` omits the website migrator and skips owner inference and owner-reachability checks), existing website relation owners and any designated `database.external_object_owner_role` are classified after the `pg_roles` lookup: a distinct `LOGIN` owner joins `$managed_roles` (so it is fenced by `REVOKE CONNECT ... FROM PUBLIC, <managed_roles>`, terminated on drain, requires administrator `ADMIN OPTION` with `NOINHERIT`, and must stay isolated from unrelated database `B`), whereas a `NOLOGIN` owner or an owner aliasing a configured control/migration identity belongs to `$control_and_migrator_roles` (requiring direct `CONNECT` on all existing managed databases, and allowed to lack `LOGIN` only when not used as a configured DSN identity); in every case, owners must remain disjoint from business DSN logins and be held directly or via effective inheritance (`INHERIT=true`) from the website migrator (`SET ROLE`-only chains are rejected because Drizzle runs its migration session without automatic `SET ROLE`). Note: when `database.external_prebuilt=false`, if `database.external_mega2_url` and `database.external_megaui_url` share the same database, all relation owners in that shared database are classified into `$managed_roles` or `$control_and_migrator_roles`, so creating `mega2`-owned engine tables will cause `EXTERNAL_PG_ROLE_OVERLAP` on subsequent runs; use separate databases for `mega2` and `megaui`. Allow at least four engine migrator connections (`-1` unlimited or `>= 4`).
+
+When `database.external_prebuilt=false` and `database.external_db_init_admin_url` confirms via `pg_database` that the website target database does not exist yet, preflight skips per-database ownership, `CONNECT`, database `CREATE`, ACL, schema `CREATE`/`USAGE`, and `REVOKE CONNECT` checks for that absent database and records it in `absent_dbs`, while still checking all existing managed databases, all configured roles, and database B isolation, and requiring `db_init_admin` to hold `CREATEDB` (`EXTERNAL_PG_CREATEDB_REQUIRED`), `db_init_admin`, the website `migrator`, and the `megaui` login to allow `CONNECTION LIMIT` `-1` or `>= 1` (`EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW`), plus, when `db_init_admin` differs from `admin`, `SET ROLE` reachability to `admin` (`EXTERNAL_PG_OWNER_TRANSFER_REQUIRED`). On container startup, before creating a database, granting privileges, or running migrations, `website-db-init` verifies that every role in `$managed_roles` and `$control_and_migrator_roles` exists in `pg_roles` with `rolsuper = false` and `rolcanlogin` matching its preflight-verified login state (`true` for configured roles and `LOGIN` owners, `false` for `NOLOGIN` owner-only roles; `WEBSITE_DB_UNEXPECTED_STATE` otherwise, requiring a fresh precheck on drift). Next, if `rowCount === 0` (`CREATE DATABASE "<target>" WITH ALLOW_CONNECTIONS false`), `website-db-init` verifies the target was expected absent (`WEBSITE_DB_MISSING_AFTER_PRECHECK` otherwise), transfers ownership FIRST when `db_init_admin` differs from `admin` (`ALTER DATABASE "<target>" OWNER TO "<admin>"` followed by `SET ROLE "<admin>"`, because PostgreSQL's `aclnewowner` rewrites old owner ACLs on transfer), then executes `REVOKE CONNECT ON DATABASE "<target>" FROM PUBLIC`, `GRANT CONNECT ON DATABASE "<target>" TO <control_and_migrator_roles + megaui_role>` (strictly the verified `$control_and_migrator_roles` plus `<megaui_role>`, omitting any distinct `LOGIN` `database.external_object_owner_role`), `GRANT CREATE ON DATABASE "<target>" TO "<migrator>"`, stamps `COMMENT ON DATABASE "<target>" IS 'mega2:website-db-init:<project>:<target>'`, and ONLY AFTER all database-level ACLs succeed executes `ALTER DATABASE "<target>" WITH ALLOW_CONNECTIONS true` (calling `RESET ROLE` in `finally` on exit or error), closes that maintenance connection before opening the target-database connection so roles with `CONNECTION LIMIT 1` never exceed one concurrent session, inside `<target>` runs `GRANT USAGE, CREATE ON SCHEMA public TO <megaui_role + migrator [+ owner]>` (and default table/sequence DML privileges `FOR ROLE <admin>` when distinct, resetting role in `finally`), closes that connection, and as `<migrator>` runs `ALTER DEFAULT PRIVILEGES FOR ROLE <migrator>` (plus `FOR ROLE <owner>` when configured and distinct) in schema `public` granting `SELECT, INSERT, UPDATE, DELETE ON TABLES` and `USAGE, SELECT ON SEQUENCES` to `<megaui_role>`, closing the `<migrator>` session before the verification probes (and closing the verification maintenance session before connecting to `<target>` for schema/default-privilege/relation-owner checks or running `drizzle-kit migrate`). Before invoking `drizzle-kit migrate`—on initial bootstrap, repeat `docker compose up` restarts when `absent_dbs` recorded the database absent, AND pre-existing website targets—`website-db-init` validates the target database identity (`pg_database.oid` matching the preflight-verified `website_db_oid` on existing targets, or matching the `mega2:website-db-init:<project>:<target>` `shobj_description` comment on bootstrapped/absent-mode targets), `datallowconn = true`, the target database owner, non-`PUBLIC` direct `CONNECT` grants (strictly verified control/migrator roles plus `megaui` login for bootstrapped targets; verified control/migrator/NOLOGIN-owner set and allowed `$managed_roles` subset including any verified `LOGIN` owner for pre-existing targets), effective `CONNECT` for the `megaui` login (`has_database_privilege`), `migrator` `CREATE ON DATABASE`, `USAGE, CREATE ON SCHEMA public` for `<megaui_role + migrator [+ owner]>`, and `pg_default_acl` table (`SELECT, INSERT, UPDATE, DELETE`) / sequence (`USAGE, SELECT`) default DML grants for the `megaui` login on schema `public`, and non-system relation owners in the website target database (refusing any business login, superuser, unverified role, or owner lacking effective `USAGE` inheritance from `<migrator>` via `pg_has_role`, while permitting verified `NOLOGIN` or `LOGIN` object owners—where a distinct `LOGIN` owner joins `$managed_roles` for `REVOKE`/drain/`ADMIN OPTION`+`NOINHERIT`/B-isolation and is omitted from bootstrap `GRANT CONNECT`, yet remains allowed as a relation owner when verified owner membership and default grants hold—within `<migrator>`, `<admin>`, and optional `<external_object_owner_role>` on bootstrapped targets, or `<migrator>` plus preflight-verified `<external_object_owner_role>` / inferred owners on pre-existing targets), failing closed (`WEBSITE_DB_UNEXPECTED_STATE`) before `drizzle-kit migrate` on any unexpected state, closed interrupted database (`datallowconn = false`), incomplete interrupted bootstrap, business-login/unverified/superuser/uninheritable relation owner, or post-preflight drift. If a bare `CREATE DATABASE` or interrupted initialization leaves the database closed (`datallowconn = false`), owned by the wrong role, open to `PUBLIC`, lacking migrator database `CREATE` or `public` schema `USAGE`/`CREATE` privileges, missing default DML privileges, or holding tables/sequences owned by a business login, superuser, or unverified role, installer re-runs against a closed website target database fail closed with `EXTERNAL_PG_BUSINESS_UNREACHABLE` (before role preflight runs), while existing-target installer re-runs and `docker compose up` restarts fail closed with `EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED`, `EXTERNAL_PG_DIRECT_CONNECT_REQUIRED`, `EXTERNAL_PG_DB_CREATE_REQUIRED`, `EXTERNAL_PG_SCHEMA_PRIV_REQUIRED`, `EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED`, or `WEBSITE_DB_UNEXPECTED_STATE`; a DBA can recover with the statements below (and reassign any business-login, superuser, or unverified relation owners via `ALTER TABLE ... OWNER TO` / `REASSIGN OWNED BY ... TO`, noting that restarting the already-rendered `docker compose up` configuration with `expectAbsent=true` requires both `<migrator>` and `<admin>` default grants plus any `<external_object_owner_role>` default grants, whereas re-running installer preflight reclassifies the database as existing and requires `<migrator>` plus any `<external_object_owner_role>` / inferred-owner default grants):
+
+```sql
+ALTER DATABASE "<target>" OWNER TO "<admin>";
+REVOKE CONNECT ON DATABASE "<target>" FROM PUBLIC;
+GRANT CONNECT ON DATABASE "<target>" TO "<control_and_migrator_roles>", "<megaui_role>";
+GRANT CREATE ON DATABASE "<target>" TO "<migrator>";
+-- Also set this database comment when restarting a persisted expectAbsent=true Compose config:
+COMMENT ON DATABASE "<target>" IS 'mega2:website-db-init:<project>:<target>';
+ALTER DATABASE "<target>" WITH ALLOW_CONNECTIONS true;
+\c "<target>"
+GRANT USAGE, CREATE ON SCHEMA public TO "<megaui_role>", "<migrator>" /* , "<external_object_owner_role>" if configured */;
+ALTER DEFAULT PRIVILEGES FOR ROLE "<migrator>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>";
+ALTER DEFAULT PRIVILEGES FOR ROLE "<migrator>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>";
+-- Required when restarting the persisted expectAbsent=true Compose config with admin != migrator:
+ALTER DEFAULT PRIVILEGES FOR ROLE "<admin>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>";
+ALTER DEFAULT PRIVILEGES FOR ROLE "<admin>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>";
+-- Required for both installer preflight rerun and compose retry when database.external_object_owner_role is configured:
+/* ALTER DEFAULT PRIVILEGES FOR ROLE "<external_object_owner_role>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>"; */
+/* ALTER DEFAULT PRIVILEGES FOR ROLE "<external_object_owner_role>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>"; */
+-- If a business login, superuser, or unverified role owns existing tables/sequences in "<target>":
+/* ALTER TABLE "<schema>"."<table>" OWNER TO "<migrator>"; */
+/* REASSIGN OWNED BY "<unexpected_owner>" TO "<migrator>"; */
+```
+
+Across the sampling window, the installer uses batched read-only `BEGIN READ ONLY ... ROLLBACK` `psql` sessions (one batched query per `(identity, database)` sample) to verify sample-point consistency of roles, memberships (capturing `grantor_oid` and version-appropriate direct `inherit`/`set` options `direct_inherit` and `direct_set` alongside effective `inherit` and `set_option`), dependencies, per-database role settings (`pg_db_role_setting` nonzero `setrole` resolved via `pg_roles.oid`, keeping database-wide `setrole = 0` defaults separate), ACLs, `pg_default_acl`, and sessions—and re-reads roles, memberships, default ACLs, and databases after the per-database ACL re-reads—to rule out shared logins, member logins of groups granted access, or inherited groups in unrelated database B (excluding the maintenance database `postgres`). Note that default `PUBLIC CONNECT` on unrelated database B is permitted (as refusing PostgreSQL's cluster-default `PUBLIC` grant on unrelated databases would block standard clusters), and non-inheriting (`inherit=false`) `admin -> managed` edges (including PostgreSQL 16+ `createrole_self_grant='set'` rows where `admin=false, inherit=false`) are excluded from unrelated-B expansion when `admin` owns or accesses B; only managed roles, shared groups, or role settings linked to B fail isolation. `external_pg_lock_state` captures the full read-only preimage (`orig_managed_db_acl` for `datacl`, `orig_managed_db_settings` for `pg_db_role_setting`, `orig_connlimit` for per-database `datconnlimit`, `orig_schema_table_acl`, `orig_default_acl`, `orig_role_connlimits`, `orig_role_privs`, `orig_role_memberships`, `absent_dbs`, `lock_phase="unmodified"`, and `apply_order`). The sole planned connection fence uses `REVOKE CONNECT` on existing managed databases. Preflight leaves it unexecuted and preserves the maintenance database `postgres`.
+
+Redacted precheck refusal codes: `EXTERNAL_PG_BUSINESS_UNREACHABLE` (unreachable business target, including an existing website target database left closed with `datallowconn = false` during installer re-runs), `EXTERNAL_PG_ROLE_OVERLAP` (role set or membership overlap), `EXTERNAL_PG_SUPERUSER_FORBIDDEN` (managed, control, or relation-owner superuser), `EXTERNAL_PG_LOGIN_REQUIRED` (non-owner-only role lacks `LOGIN`), `EXTERNAL_PG_CREATEROLE_REQUIRED` (`admin` lacks `CREATEROLE`), `EXTERNAL_PG_ADMIN_OPTION_REQUIRED` (`admin` lacks `ADMIN OPTION` on a managed role), `EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN` (`admin` holds inheritance-enabled grant on a managed role), `EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED` (`admin` lacks usable `pg_signal_backend` privilege), `EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW` (`mega2_migrator` connection limit is `0..3`), `EXTERNAL_PG_CREATEDB_REQUIRED` (`db_init_admin` lacks `CREATEDB` when website DB is absent), `EXTERNAL_PG_OWNER_TRANSFER_REQUIRED` (`db_init_admin` cannot `SET ROLE` to `admin`), `EXTERNAL_PG_PUBLIC_SCHEMA_REQUIRED` (managed DB lacks `public` schema), `EXTERNAL_PG_OWNER_UNREACHABLE` (website owner not directly held or effectively inherited by migrator), `EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED` (managed DB not owned by `admin`), `EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED` (migrator lacks direct `CONNECT` on an existing managed DB), `EXTERNAL_PG_DIRECT_CONNECT_REQUIRED` (missing direct control/migrator `CONNECT`, `PUBLIC` `CONNECT`, or extra direct `CONNECT` grants), `EXTERNAL_PG_SCHEMA_CREATE_REQUIRED` (business role lacks `CREATE` on `public`), `EXTERNAL_PG_DB_CREATE_REQUIRED` (website migrator lacks `CREATE` on existing website target DB), `EXTERNAL_PG_SCHEMA_PRIV_REQUIRED` (`megaui` login, website migrator, or optional `database.external_object_owner_role` lacks `USAGE` or `CREATE` on schema `public` of existing website target DB), `EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED` (existing non-prebuilt website target DB lacks default `public` schema table/sequence DML grants for `megaui`), `EXTERNAL_PG_SHARED_ROLE` (role/group/setting link to unrelated DB `B`), `EXTERNAL_PG_CATALOG_CHANGED` (drift across sampling window), `EXTERNAL_PG_CATALOG_UNREADABLE` (malformed catalog output), `BACKUP_CONSISTENCY_UNPROVABLE` (export/restore precheck cannot prove a lockable, readable, consistent backup preimage), `EXTERNAL_PG_PREPARED_XACTS_PRESENT` (pending 2PC prepared transaction in a managed database), and `EXTERNAL_PG_ROLE_PRECHECK_FAILED` (missing/unregistered role such as an unknown `database.external_object_owner_role` or missing database row).
+
+The administrator must also hold `pg_signal_backend` membership (`USAGE`, inheritable on PostgreSQL 16+; on PostgreSQL 15 and earlier, `MEMBER` when using `NOINHERIT`, activating it with `SET ROLE pg_signal_backend` before signaling backends). Missing usable `pg_signal_backend` privilege, inherited-only migrator `CONNECT`, or granting a managed role to any role outside the managed set and the designated administrator (including logins used in unrelated database B, and limiting website migrator owner-reachability grants to object owners rather than business DSN logins) stops the operation before writes. On PostgreSQL 16+, if another `CREATEROLE` role created a managed role, revoke its stale creator grant or recreate the role through the designated administrator; ask the database administrator to separate logins and confirm direct grants before retrying.
+
+### Export and restore preflight
+
+`database.external_admin_url` is required even in `storage-only` mode. Optional `database.external_export_url` sets a dedicated read-only export role. Before `REVOKE CONNECT`, each existing managed database (including `views` when enabled) runs export schema, table, lock, and RLS checks inside one `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` transaction that rolls back (`ROLLBACK`) (the explicit `READ COMMITTED` isolation level overrides any stricter session default such as `REPEATABLE READ` so the post-lock re-read observes concurrently committed DDL): verifying `USAGE` on every non-system schema (always including `public`), `SELECT` on every table, partitioned table, and materialized view, `ACCESS SHARE` (`NOWAIT`) `LOCK TABLE` on every managed table and partitioned table, `SELECT ... LIMIT 0` (which acquires `AccessShareLock` under `lock_timeout='2s'`) on populated materialized views, `pg_catalog.pg_relation_size(c.oid)` (which acquires `AccessShareLock` under `lock_timeout='2s'` without scanning rows) on unpopulated materialized views, post-lock OID, population state (`c.relispopulated`), permission and RLS consistency, and exact schema and eligible relation (`r`/`p`/`m`, excluding non-table/materialized-view kinds) parity against the administrator catalog inventory (while preserving valid schemas with zero eligible tables). PostgreSQL rejects `LOCK TABLE` on materialized views and rejects `SELECT ... LIMIT 0` on unpopulated materialized views, so probing unpopulated materialized views via `pg_relation_size` plus comparing `c.relispopulated` across the pre-lock and post-lock snapshots verifies lockability and rejects concurrent population drift. RLS tables require `BYPASSRLS` or an exact table owner (`c.relowner = r.oid`, without relying on inherited role privileges) exporting a table without forced RLS. Never use `--enable-row-security` (including abbreviated forms such as `--enable-row-sec`), which can silently omit rows (`precheck(..., dump_args=...)` validates any supplied `dump_args`; `pg_dump` invocation itself and runtime `--enable-row-security` enforcement wiring remain bound in `DL-105`). Then the separate restore and sequence probes run. For existing external PostgreSQL deployments, configure a dedicated read-only `database.external_export_url` role granted `pg_read_all_data` plus `USAGE` on all non-system sequences (or `USAGE` on every non-system schema plus `SELECT` on all managed tables, partitioned tables, and materialized views, plus `USAGE` and `SELECT` on all non-system sequences) and `BYPASSRLS` (or direct ownership without `FORCE ROW LEVEL SECURITY` on any RLS-protected tables).
+
+After the exporter transaction rolls back, separate read-only queries verify both restore authority and sequence access per existing managed database: the administrator checks database `CREATE` — which is what PostgreSQL requires of the *current* role when replaying `ALTER SCHEMA ... OWNER TO`, so schema owners themselves need no database `CREATE` — plus object ownership (`SET` membership on PostgreSQL 16+, or `MEMBER` membership on PostgreSQL < 16, for the database owner and every non-system schema, non-extension relation (`pg_class`, excluding indexes `relkind IN ('i', 'I')` which follow their parent table's owner, and including composite type backing relations `relkind = 'c'` except when their `pg_type` row `c.reltype` carries `deptype = 'e'`), routine (`pg_proc`, which must not be marked `LEAKPROOF` (`proleakproof = true`) or declare a planner `SUPPORT` function (`prosupport::oid <> 0::oid`), and whose language `pg_language` must also be trusted with `lanpltrusted = true` and grant `USAGE` to the administrator, except aggregates `prokind = 'a'` which record `prolang = internal` even when user-defined and still verify `proleakproof`, `prosupport`, owner, and schema checks), standalone non-array type (`pg_type` with `typrelid = 0`), foreign server (`pg_foreign_server`; for every non-extension server, both the administrator and the target `srvowner` must also hold effective `USAGE` on the referenced foreign-data wrapper via `srvfdw`, including an extension-owned wrapper such as `postgres_fdw` with a default NULL `fdwacl`), foreign table (`pg_foreign_table`; for every non-extension foreign table `relkind = 'f'`, the administrator must hold effective `USAGE` via `has_server_privilege` on the referenced `pg_foreign_server` `ftserver`, including an extension-owned server), user mapping (`pg_user_mapping`, read via the public `pg_user_mappings` view inspecting only existence/identity `umid`, `srvid`, and `umuser` without reading `umoptions`/credentials; for every non-extension mapping joined to `pg_foreign_server`, `PUBLIC` (`umuser = 0`) and third-party mappings require effective inherited `USAGE` on `srvowner`, while self mappings for `current_user` require effective `USAGE` on the server via `has_server_privilege` or effective `USAGE` on `srvowner`), publication (`pg_publication`; each non-extension publication's owner must also hold effective `CREATE` on the current database, and for ordinary `FOR TABLE` publications (`pg_publication_rel`), the administrator must hold effective `USAGE` on both the publication owner (`pub.pubowner`) and the owner of every published table (`c_pub.relowner`), while `FOR ALL TABLES` and PostgreSQL 15+ schema-wide `FOR TABLES IN SCHEMA` publications are refused), and non-system-schema extended statistic (`pg_statistic_ext`), collation (`pg_collation`), conversion (`pg_conversion`), operator (`pg_operator`), and text search configuration/dictionary (`pg_ts_config`, `pg_ts_dict`) owner including empty schemas; furthermore, under non-superuser `pg_restore` replay (`COPY ... FROM stdin`, `ADD CONSTRAINT`, `CREATE TRIGGER`, `ALTER ... ALTER COLUMN ... SET DEFAULT`, `COMMENT ON ...`, `SECURITY LABEL ON ...`, `REFRESH MATERIALIZED VIEW`, `setval`, `CREATE INDEX`, `CREATE STATISTICS`, and `CREATE USER MAPPING` execute as `current_user` after `ALTER ... OWNER TO`), the administrator must ALSO hold effective inherited ownership (`pg_has_role(..., 'USAGE')`) on every non-extension relation with `relkind IN ('r', 'p', 'm', 'S')`, on every non-extension view (`relkind = 'v'`) that carries a non-`_RETURN` `pg_rewrite` rule, a `_RETURN` `pg_rewrite` rule with a comment or security label, a non-extension, non-internal `pg_trigger` trigger (such as `INSTEAD OF` triggers), a column default (`pg_attrdef`), or participates in a rewrite/object dependency cycle (`pg_rewrite`/`pg_depend`, where `pg_dump` can emit a dummy view and deferred `CREATE OR REPLACE VIEW`), on every non-extension foreign table (`relkind = 'f'`) that is a partition (`relispartition = true`) or `pg_inherits` inheritance child (and on each `pg_inherits` parent's owner `par.relowner` via `inhparent`, including extension-owned parents) or carries a non-extension, non-internal `pg_trigger` trigger, a column default (`pg_attrdef`), or an unvalidated (`NOT VALID` / `convalidated = false`), commented/security-labeled, or dependency-cycle-participating `pg_constraint` constraint (`pg_depend` through routines/internal types back to the foreign table, where `pg_dump` defers `ALTER FOREIGN TABLE ... ADD CONSTRAINT` after `ALTER ... OWNER TO`, whereas acyclic foreign tables with ordinary inline validated checks still require only `SET`/`MEMBER`), on any non-extension standalone domain (`pg_type` with `typrelid = 0`) that carries an unvalidated (`NOT VALID` / `convalidated = false`) `pg_constraint` row (via `contypid`) or participates via a domain constraint or default in a dependency cycle (`pg_depend` through routines/internal types back to the domain, where `pg_dump` defers `ALTER DOMAIN` after `ALTER ... OWNER TO`, whereas acyclic domains with ordinary inline validated checks still require only `SET`/`MEMBER`), on any non-extension database (`pg_database`), non-system schema (`pg_namespace`), relation/column (`pg_class` with `relkind IN ('v', 'f', 'c')`, including `objsubid > 0` columns), composite type (`pg_type` via `c.reltype` for `relkind = 'c'`), or checked catalog object (`pg_type` with `typrelid = 0` including domain `pg_constraint` rows via `contypid`, `pg_proc`, `pg_statistic_ext`, `pg_collation`, `pg_conversion`, `pg_operator`, `pg_ts_config`, `pg_ts_dict`, `pg_foreign_server`, `pg_publication`) that carries a comment (`pg_description`/`pg_shdescription`) or security label (`pg_seclabel`/`pg_shseclabel`), on the parent table's owner (`parent.relowner`) through `pg_index.indrelid` for non-extension indexes (`relkind IN ('i', 'I')` whose parent table is not an extension member), and on the parent table's owner (`parent.relowner`) through `pg_statistic_ext.stxrelid` for non-extension extended statistics (`pg_statistic_ext`), and on `srvowner` for non-extension `PUBLIC` (`umuser = 0`) or third-party `pg_user_mapping` entries (or `has_server_privilege` / `srvowner` `USAGE` for self mappings); for every populated non-system schema containing checked objects, the administrator itself must hold `USAGE` and `CREATE` on that schema, and each checked object's owner must hold `CREATE` on it, and for every populated non-`public` custom schema (`n.nspname <> 'public'`) containing checked non-extension relations (`pg_class`), standalone types (`pg_type`), routines (`pg_proc`), or other checked schema objects (`pg_statistic_ext`, `pg_collation`, `pg_conversion`, `pg_operator`, `pg_ts_config`, `pg_ts_dict`), both the administrator (`pg_has_role(current_user, n.nspowner, 'USAGE')`) and each checked object's owner (`pg_has_role(owner, n.nspowner, 'USAGE')`) must also hold effective `USAGE` membership in the schema owner (`n.nspowner`) because `pg_dump` emits `CREATE SCHEMA` and `ALTER SCHEMA ... OWNER TO` before schema ACLs and an empty target does not pre-create custom schemas — while any non-extension base/shell type (`pg_type.typtype IN ('b', 'p')`), routine in an untrusted language, marked `LEAKPROOF` (`pg_proc.proleakproof`), or declaring a planner `SUPPORT` function (`pg_proc.prosupport::oid <> 0::oid`), foreign data wrapper (`pg_foreign_data_wrapper`), event trigger (`pg_event_trigger`), non-builtin access method (`pg_am` with `oid >= 16384`), non-builtin procedural language (`pg_language` with `oid >= 16384`), `FOR ALL TABLES` (`puballtables`) or PostgreSQL 15+ schema-wide (`pg_publication_namespace`) publication, or non-system-schema operator class (`pg_opclass`), operator family (`pg_opfamily`), or text search parser/template (`pg_ts_parser`, `pg_ts_template`) is refused outright because PostgreSQL requires superuser authority to create or alter them under a non-superuser control role; extension-member rows (`deptype = 'e'`, and internal `deptype = 'i'` range-type constructors for `pg_proc`) remain exempt), ACL restoration privileges (any non-NULL ACL on an extension-member object — `pg_depend.deptype = 'e'`, including `pg_type` backed by an extension-owned `pg_class` via `typrelid`, plus internal `deptype = 'i'` range-type constructors for `pg_proc` — regardless of schema, including extensions installed in `pg_catalog` or `information_schema`, while `pg_dump`-skipped non-extension `information_schema` / `pg_toast*` / `pg_temp*` objects and unchanged non-extension `pg_catalog` built-ins (whose effective ACL matches `pg_init_privs` with `privtype = 'i'` — keyed under `pg_class` + `objsubid = attnum` for column ACLs — or, when absent from `pg_init_privs`, `acldefault(...)` — or `'{}'::aclitem[]` for `pg_attribute`) remain exempt, is conservatively refused outright with `BACKUP_CONSISTENCY_UNPROVABLE` even if its source owner was changed to `admin` or a non-superuser role `admin` inherits, because `pg_dump` omits `ALTER ... OWNER TO` for extension members and a fresh target `CREATE EXTENSION` recreates them under the target bootstrap owner; for any non-extension object — `pg_database`, non-system `pg_namespace`, `pg_class`, live non-dropped `pg_attribute.attacl`, non-system `pg_proc`, standalone/composite non-array `pg_type` (`typrelid = 0` or backed by a `pg_class` row with `relkind = 'c'`, excluding ordinary relation rowtypes and companion array types), `pg_foreign_data_wrapper.fdwacl`, `pg_foreign_server.srvacl`, or `pg_language.lanacl` — carrying a non-NULL ACL, as well as any non-extension `pg_catalog` built-in (`pg_namespace`, `pg_class`, `pg_attribute`, `pg_proc`, `pg_type`) whose effective ACL (`COALESCE(acl, default)`) differs from its `pg_init_privs` (`privtype = 'i'`, with column privileges keyed under `pg_class` + `objsubid = attnum`) or `acldefault(...)` (`'{}'::aclitem[]` for `pg_attribute`) initial privilege (while non-extension `information_schema`, `pg_toast*`, and `pg_temp*` objects are skipped by `pg_dump` and thus exempt), and for any database-wide (`defaclnamespace = 0`) or non-system-schema `pg_default_acl` entry (`defaclrole`), the administrator must hold `USAGE` membership in the object owner or `defaclrole`, plus `USAGE` on the containing schema for any schema-qualified object (`pg_class`, `pg_attribute`, `pg_proc`, `pg_type`) or schema-scoped default ACL, and any `aclitem` whose grantor is neither `current_user` nor that owner/`defaclrole` is refused outright because `pg_dump`/`pg_restore` replays delegated grantors via `SET SESSION AUTHORIZATION`, which requires a superuser session user), and absence of PostgreSQL large objects (`pg_largeobject_metadata` is unsupported and refused if any exist), while the exporter checks both `USAGE` and `SELECT` on every non-system sequence and verifies that every returned `(schema, name)` sequence identity is unique and matches the administrator catalog `kind = 'S'` sequence inventory. Because `admin -> managed` uses `ADMIN OPTION` with `INHERIT FALSE` (giving `SET`/`MEMBER` without `USAGE`; on PostgreSQL 16+ the default `SET` membership option must be preserved so `RESTORE` object ownership checks can pass), an exporter cannot hold `USAGE` on a managed-role-owned sequence without an unreplayable non-NULL ACL (`relacl` grantor check). Any non-extension `r`/`p`/`m`/`S` relation (table, partitioned table, materialized view, or sequence) or other checked object whose non-NULL ACL or post-transfer operations require inherited owner `USAGE` (such as views with non-`_RETURN` rules, triggers, defaults, comments, security labels, or rewrite/object dependency cycles) owned directly by a business login role (`external_mega2_url`, `external_views_url`, `external_megaui_url`) therefore refuses with `BACKUP_CONSISTENCY_UNPROVABLE` because `admin` has `INHERIT FALSE` on managed roles (by contrast, an acyclic plain uncommented, unlabeled `public` view without non-`_RETURN` rules, triggers, or column defaults and with NULL `relacl` only requires `SET`/`MEMBER` in `storage-only` mode, while `megaui`/`views` mode website role-overlap checks are enforced earlier by role precheck) — transfer ownership of such objects to a separate non-managed owner/migrator role inherited by `admin` on PostgreSQL 16+, or to `admin` on PostgreSQL 15. On PostgreSQL 16+, per-grant membership options allow the administrator to hold `ADMIN OPTION` + `INHERIT FALSE` on `$managed_roles` alongside `SET` + `USAGE` on a separate non-managed owner role (such as `mega2_migrator` or an unconfigured `NOLOGIN` owner role) that owns all tables, `SERIAL`/identity sequences, routines, types, and any objects carrying non-NULL ACLs or `pg_default_acl` entries, with `USAGE, SELECT` granted on all non-system sequences to the dedicated export role; for stock Compose external deployments (which have no `mega2-migrator` service so `mega2` runs automatic migrations over its business DSN), use the sustainable PostgreSQL 16+ `NOLOGIN` owner topology `CREATE ROLE mega2_owner NOLOGIN; GRANT mega2_owner TO <admin>, <app> WITH SET TRUE, INHERIT TRUE; ALTER ROLE <app> IN DATABASE <db> SET role = mega2_owner; GRANT CREATE ON SCHEMA public TO mega2_owner; ALTER DEFAULT PRIVILEGES FOR ROLE mega2_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO <export_role>;` (and the same for any separate `views` database if configured) so `mega2` migrations create objects owned by `mega2_owner` with replayable default sequence privileges and both initial installs and subsequent installer re-runs pass without hitting `BACKUP_CONSISTENCY_UNPROVABLE` or `EXTERNAL_PG_ROLE_OVERLAP`. On PostgreSQL 15, however, `INHERIT` / `NOINHERIT` is a role-level attribute that applies uniformly to all direct memberships rather than per-grant `WITH INHERIT`, and the SQL `MEMBER` fallback does not satisfy `r/p/m/S` relations, views with replayable or commented/security-labeled `pg_rewrite` rules, non-internal triggers, column defaults (`pg_attrdef`), or rewrite/object dependency cycles (`pg_rewrite`/`pg_depend`), foreign tables (`relkind = 'f'`) that are partitions (`relispartition = true`) or `pg_inherits` inheritance children (whose `pg_inherits` parent owners `par.relowner` must also hold effective `USAGE`), or carry non-extension, non-internal triggers, column defaults (`pg_attrdef`), or unvalidated (`NOT VALID` / `convalidated = false`), commented/security-labeled, or dependency-cycle-participating `pg_constraint` constraints, standalone domains (`pg_type` with `typrelid = 0`) with unvalidated (`NOT VALID` / `convalidated = false`) `pg_constraint` rows or constraint/default dependency cycles (`pg_depend`), any non-extension database, schema, relation/column, composite type (`pg_type` via `c.reltype`), or checked catalog object (including domain `pg_constraint` rows) carrying a comment (`pg_description`/`pg_shdescription`) or security label (`pg_seclabel`/`pg_shseclabel`), `pg_index.indrelid` indexes, `pg_statistic_ext.stxrelid` extended statistics, non-extension `PUBLIC` (`umuser = 0`) or third-party `pg_user_mapping` entries (which require `srvowner` `USAGE`; self mappings require `has_server_privilege` or `srvowner` `USAGE`), or objects carrying non-NULL ACLs (all of which require `USAGE`; acyclic plain uncommented, unlabeled views without non-`_RETURN` rules, triggers, or column defaults, acyclic unattached non-inherited foreign tables, acyclic domains including those with ordinary inline validated checks, and other non-table objects without those clauses, dependency cycles, or `NOT VALID` constraints require `SET` on PostgreSQL 16+ / `MEMBER` on PostgreSQL <= 15): a `NOINHERIT` administrator cannot hold `USAGE` on another role, while an `INHERIT` administrator fails the `admin -> managed` non-inherited check. A realizable PostgreSQL 15 configuration therefore requires migrations to run as the administrator role (`database.external_admin_url`) itself — or object ownership to be transferred to `admin` before any installer re-run — so `admin` owns all `r/p/m/S` tables, partitioned tables, materialized views, `SERIAL`/identity sequences, and any objects carrying non-NULL ACLs or `pg_default_acl` entries (in practice, having `admin` own the tables, `SERIAL`/identity sequences, routines, and types directly, with `USAGE, SELECT` granted on all non-system sequences to the dedicated export role; PostgreSQL 16+ is recommended for stock external deployments). Extension member objects (`pg_depend.deptype = 'e'`, such as `pg_trgm` functions and extension-owned composite types `relkind = 'c'` via `c.reltype`, plus `deptype = 'i'` internal range-type constructors for `pg_proc`) are excluded from the owner check because `pg_dump` does not emit `ALTER ... OWNER TO` for them (note that the superuser relation-owner rule above still refuses any superuser-owned relation, extension members included), whereas ANY non-NULL ACL on an extension-member object (`pg_depend.deptype = 'e'`, plus internal `deptype = 'i'` for `pg_proc`, including `EXECUTE` grants applied by `scripts/traces_pg_trgm_bootstrap.sh --apply`) regardless of schema (including extensions installed in `pg_catalog` or `information_schema`, while `pg_dump`-skipped non-extension `information_schema` / `pg_toast*` / `pg_temp*` objects and unchanged non-extension `pg_catalog` built-ins matching `pg_init_privs` — keyed under `pg_class` + `objsubid = attnum` for column privileges — or `acldefault` remain exempt, whereas modified `pg_catalog` built-in ACLs require replayable owner `USAGE` and grantor authority) — even if its source owner was changed to a non-superuser role `admin` inherits — is conservatively refused outright with `BACKUP_CONSISTENCY_UNPROVABLE` because `pg_dump` omits `ALTER ... OWNER TO` for extension members and a fresh target `CREATE EXTENSION` recreates them under the target bootstrap owner (default/stock extension members with `acl IS NULL`, such as untouched `pg_trgm` with schema `USAGE` and `proacl IS NULL`, pass cleanly). On PostgreSQL 14 and earlier, the default `public` schema is owned by the bootstrap superuser and cannot pass non-superuser ownership/ACL restore checks unless re-owned (or using PostgreSQL 15+). Each `RESTORE` query embeds the normalized `pg_namespace`/`pg_class` ACL inventory (`acls`) and `pg_default_acl` inventory (`default_acls`) alongside `create_db`, `owners`, `acl`, and `no_large_objects` inside one single PostgreSQL statement snapshot and compares `acls` and `default_acls` against the saved preimages (`EXTERNAL_PG_CATALOG_CHANGED` on any drift); once all export and initial sequence batches complete, the exporter connection re-verifies `USAGE`, `SELECT`, and `(schema, name)` inventory parity across `SEQUENCES` for every existing managed database first, and after all final exporter sequence probes finish, the administrator connection re-runs that single-statement `RESTORE` + `acls` + `default_acls` snapshot check per managed database and re-compares the `pg_auth_members` role-membership snapshot against the validated initial role-check preimage both before and after the export/sequence probes (`EXTERNAL_PG_CATALOG_CHANGED` on any drift) before re-verifying the managed database inventory in `pg_database` (including expected absence of any database recorded in `absent_dbs`). Note that superuser-only `FOR ALL TABLES` / `FOR TABLES IN SCHEMA` publications and standalone non-extension `pg_language` (`oid >= 16384`) are refused outright in `RESTORE.owners`, while untrusted extensions (`pg_extension`, such as `postgres_fdw`, which require superuser authority for `CREATE EXTENSION` on a fresh target unless pre-installed, whereas `pg_trgm` used by Mega2 is trusted), user-defined casts (`pg_cast`), transforms (`pg_transform`), and logical replication subscriptions (`pg_subscription`) remain outside the non-superuser restore scope. Furthermore, schema `CREATE` checks inspect the source database; because `pg_dump` emits schema ACLs after `ALTER ... OWNER TO`, restoring into a new empty target database requires pre-granting schema `CREATE` (such as `GRANT CREATE ON SCHEMA public TO <owner>`) on the pre-existing `public` schema when objects in `public` are owned by another non-managed role, whereas populated non-`public` custom schemas (which do not exist in a fresh empty target before `pg_dump` creates them) require both `current_user` and each checked object's owner to hold effective `USAGE` membership in `n.nspowner` (`pg_has_role(current_user, n.nspowner, 'USAGE')` and `pg_has_role(owner, n.nspowner, 'USAGE')`) rather than relying on source-only schema `GRANT` ACLs. Because preflight runs independent per-database read-only (`ROLLBACK`) probes and leaves `REVOKE CONNECT` unexecuted, multi-database export, sequence, and restore checks establish pre-cutover sample-point consistency rather than an atomic cross-database snapshot; live cross-database quiescence and cutover revalidation are enforced by the actual fence in `DL-105`+. Investigate missing privileges, large objects, or snapshot drift on `BACKUP_CONSISTENCY_UNPROVABLE`. Separately on `postgres` before and after the per-database checks, the administrator queries `pg_prepared_xacts WHERE database = ANY($managed_dbs)` — bound to the full managed database list, including any database recorded in `absent_dbs`; a prepared transaction in a managed database yields `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. Confirm the outcome with the transaction coordinator before retrying. Prepared transactions in unrelated database B leave preflight unaffected.
+
+### 2.1 Evaluation stacks (local trial, recommended entry)
+
+The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
+
+- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Uses OrbStack's `*.orb.local` DNS so that the RustFS endpoint (`http://mega2-rustfs.orb.local:9000`) resolves both on the host and inside containers.
+- [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml) — Linux Docker. Publishes Postgres/Redis/RustFS on the host loopback and runs mega2 with `network_mode: host`, so `http://127.0.0.1:29000` is reachable from both sides.
+
+The two variants exist because artifact **presigned URLs** carry the object-storage endpoint host in their SigV4 signature: one address must serve both the mega2 process (SDK + presigning) and clients on the host (direct blob download), and each platform provides a different mechanism for that shared name.
+
+Both files are self-contained — images and named volumes only, with no source build or bind mounts — so no checkout of this repository is needed: download the file of the same name from gitmega.ai and start it from any directory.
+
+```bash
+# Download the file for your platform (no checkout needed), then run docker compose from the same directory
+curl -fsSLO https://gitmega.ai/macos-orbstack-storage-only-compose.yml   # macOS + OrbStack
+curl -fsSLO https://gitmega.ai/linux-storage-only-compose.yml            # Linux Docker
+docker compose -f <file> up -d --wait
+docker compose -f <file> logs -f mega2
+docker compose -f <file> down      # named volumes keep the data; down -v wipes it
+```
+
+Both stacks are a **local-only, anonymous setup**: `push_auth=none`, anonymous reads and writes, and HTTP bound to `127.0.0.1:9000`. Do not rebind to `0.0.0.0` or expose the service through a reverse proxy. For a shared deployment, start from the token-authenticated lab stack below and configure networking and TLS for your environment; for public deployment, use your own orchestration. Start with the [Quick Start](./quick-start.md), then try the [usage recipes](./recipes.md).
+
+For the full mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) workspace, use [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) or [`linux-megaui-compose.yml`](../linux-megaui-compose.yml). These files keep the storage-only variants unchanged, run mega2 in `review` mode (`config-review.toml`, enabling Change Lists), add `megaui-next`, `megaui-collab`, and `website-db-init`, and create separate `mega2` and `megaui` databases on the shared PostgreSQL service. Both stacks pull their release images from Docker Hub with `pull_policy: always`: mega2 defaults to `genedna/mega2:latest`, and MegaUI uses `genedna/megaui:latest`, `genedna/megaui-db-init:latest`, and `genedna/megaui-collab:latest`. Start them from the mega2 repository root with `docker compose -f <file> up -d --wait`. Web is at `http://127.0.0.1:7001/en/signin`, mega2 API at `http://127.0.0.1:9000`, and collab at `http://127.0.0.1:7002`.
+
+**Coordinated releases:** mega2 and MegaUI must publish the same stable version. Both repositories need the matching tag and successful latest CI on `main`; `.github/workflows/docker.yml` blocks image publication when either side is missing the tag or has failing or incomplete CI. The same tag (and its minor channel and `latest`) is published to `genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, and `genedna/megaui-collab`.
+
+### 2.2 Source-built test / lab stack: `docker/docker-compose-storage-only.yml`
+
+[`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, mounting [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).
+
+Services and host ports (authoritative source is the compose file):
+
+| Service | Container port | Host publish | Notes |
+| --- | --- | --- | --- |
+| mega2 HTTP | 8000 | `127.0.0.1:9000` | Git smart HTTP + LFS + storage-only API + Swagger UI |
+| mega2 SSH | 2222 | `127.0.0.1:2222` | upload-pack only (receive-pack disabled via config) |
+| postgres | 5432 | `127.0.0.1:25432` | |
+| redis | 6379 | `127.0.0.1:26379` | |
+| rustfs API | 9000 | `127.0.0.1:29000` | default S3-compatible object store |
+| rustfs console | 9001 | `127.0.0.1:29001` | |
+| git-smoke | — | no published ports | `--profile smoke` black-box smoke (see [Observability](#7-observability)) |
+
+First start and bootstrap:
+
+```bash
+# First build (context = repo root)
+docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build mega2
+
+# Start (default RustFS; do NOT add --env-file)
+docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
+
+# Empty-volume bootstrap (one-shot; creates the initial graph, starts no listeners)
+docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
+  mega2 --config /etc/mega2/config.toml service init --yes
+```
+
+**Push token secret**: compose mounts the token file as `/run/secrets/mega2-push-token`, defaulting to `./secrets/mega2-push-token.local` (`secrets/` is gitignored — create it yourself). For real deployments point `MEGA2_PUSH_TOKEN_FILE=/path/to/secret` at the real secret file; never commit plaintext. See the [User Guide](./user-guide.md) for the write-auth model and path-scoped token behavior.
+
+### 2.2.1 `push_auth=none` override variant
+
+[`docker/docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) is an opt-in override: compose it with the base file via two `-f` flags to remount mega2's config as `config/config-storage-only.none.toml`, and `--force-recreate mega2`:
+
+```bash
+docker compose -p mega2-trunk \
+  -f docker/docker-compose-storage-only.yml \
+  -f docker/docker-compose-storage-only.auth-none.yml \
+  up -d --wait --force-recreate mega2
+```
+
+> **Warning**: `push_auth=none` means anonymous receive-pack **and anonymous LFS upload**. It is only suitable for controlled internal networks, loopback, or deployments behind a Unix socket front. Never expose it publicly. To revert to token auth: drop the second `-f` and `--force-recreate mega2` again.
+
+### 2.2.2 Object storage switch
+
+The default backend is RustFS (`s3compatible`) — plain `up` works. Add `--env-file` only when switching mega2 to the local filesystem backend (the RustFS container still starts; only mega2's `storage_type` changes):
+
+```bash
+docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
+  --env-file config/compose.env.storage-only.local up -d --wait
+```
+
+Env file contents: [`config/compose.env.storage-only.local`](../config/compose.env.storage-only.local); backend contract: [`architecture.md`](./architecture.md).
+
 ## 3. Binary / container deployment
 
 If you don't want to build from source, use the official release image on Docker Hub, `genedna/mega2:latest` (the same image the evaluation compose stacks pull). To build the binary yourself:
@@ -254,7 +445,7 @@ Process management: mega2 is a single long-running process; manage it with syste
 **PostgreSQL notes:**
 
 - **Extension setup:** A fresh storage-only database runs [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql), which installs `pg_trgm` 1.6 in schema `mega2_extensions`, owned by the NOLOGIN role `mega2_traces_ext_owner`. An existing volume does not rerun that init. [`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) does not replace the Postgres service, so it keeps the init mount.
-- **Bootstrap script:** Set `MEGA2_TRACES_PG_ADMIN_URL` to the target database and `MEGA2_TRACES_PG_APP_ROLE` to the application role, then run `scripts/traces_pg_trgm_bootstrap.sh --check` or `--apply`. `--apply` grants that role `USAGE` on the schema and `EXECUTE` on its functions. It does not grant `CREATE` or ownership. If `pg_trgm` is already in another schema, the script stops with `wrong_namespace` and does not move or drop it. The views database `mega2_hp25_views` is separate: point the admin URL at that database and run the same script.
+- **Bootstrap script:** Set `MEGA2_TRACES_PG_ADMIN_URL` to the target database and `MEGA2_TRACES_PG_APP_ROLE` to the application role, then run `scripts/traces_pg_trgm_bootstrap.sh --check` or `--apply`. `--apply` grants that role `USAGE` on the schema and `EXECUTE` on its functions. It does not grant `CREATE` or ownership. If `pg_trgm` is already in another schema, the script stops with `wrong_namespace` and does not move or drop it. The views database `mega2_hp25_views` is separate: point the admin URL at that database and run the same script. Note that the external export preflight conservatively refuses ANY non-NULL ACL on ANY extension-member object (`pg_depend.deptype = 'e'`, plus internal `deptype = 'i'` for `pg_proc`, including those `EXECUTE` grants added by `--apply`) with `BACKUP_CONSISTENCY_UNPROVABLE` — even if its source owner was changed to `admin` or another non-superuser role `admin` inherits — because `pg_dump` omits `ALTER ... OWNER TO` for extension members and a fresh target `CREATE EXTENSION` recreates them under the target bootstrap owner. Because PostgreSQL materializes default privileges into a non-NULL `proacl` array on the first `GRANT`/`REVOKE` and subsequent `REVOKE` statements keep `proacl` non-NULL, neither revoking the app role nor source-side `ALTER FUNCTION ... OWNER TO` can restore `proacl IS NULL` or prove target ACL replay authority. On an external database where `--apply` already ran as a superuser (materializing `proacl`), note that `DROP EXTENSION pg_trgm` defaults to `RESTRICT` and fails if any dependent objects exist; operators must inventory all dependencies in `pg_depend` first and prepare an explicit recovery plan for every dependent object before running `DROP EXTENSION pg_trgm CASCADE` and recreating `pg_trgm` cleanly in `mega2_extensions` without per-function `GRANT EXECUTE` (schema `USAGE` plus default `proacl IS NULL` suffices, and `Controlled recovery` below rebuilds only the application's own trace fragment GIN index and cannot recover arbitrary unrelated objects removed by a cascading drop).
 - **Search index:** The trace fragment GIN index is built by a background task after startup, not by the ordinary migration: a missing or wrong-namespace extension, or a role that cannot create the index, leaves search unavailable but does not stop ordinary startup or traces Git publication. After the operator completes the extension setup, the same running service picks up a valid catalog on its next 60-second check.
 - **Controlled recovery:** Run `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"` with `MEGA2_TRACES_PG_ADMIN_URL` pointing at the target database, then `--action repair --execution-timeout 1800` (allowed range 60..7200 seconds). `repair` rebuilds only a missing index or an exact own invalid index; an unknown or mismatched object is never dropped.
 
@@ -322,16 +513,19 @@ declares its type, default, environment mapping, derivation rule, validator
 metadata, `secret` and `persist` flags and an `aliases` list. The global boolean
 `deployment.accept_image_drift` is preregistered with the `--accept-image-drift`
 CLI spelling so later cards can parse it without touching the schema.
-`deployment.accept_image_drift`, `deployment.non_interactive`, `deployment.dry_run`
-and `deployment.confirm_wipe` are one-shot operational flags (`persist=false`) and
-are never reloaded from saved state.
+`deployment.accept_image_drift`, `deployment.non_interactive`, `deployment.dry_run`,
+`deployment.confirm_wipe`, and `deployment.regenerate_secrets` (accepted only
+through the `--regenerate-secrets` CLI flag) are one-shot operational flags
+(`persist=false`) and are never reloaded from saved state.
 
 Each scalar carries a `value_states` label: `unset`, `explicit`, `explicit-empty`
 or `auto`. Only `explicit` and `explicit-empty` values of `persist=true` keys are
 written to the saved state; auto-derived URLs and paths are never frozen into the
 saved JSON and are recomputed on every load. `paths.*` covers the shared data root,
-the per-service bind directories and `paths.secrets_dir`, which resolves to
-`$DEPLOY_DIR/secrets/$PROJECT` unless it is explicitly overridden. When `config show`
+the per-service bind directories and `paths.secrets_dir`, which must match the derived
+`$DEPLOY_DIR/secrets/$PROJECT` path (any non-matching override is rejected with
+`UNSAFE_PATH`, exit `2`, including `--print-config`, `config show`, and `--dry-run`; clear
+legacy saved overrides with `--unset paths.secrets_dir`). When `config show`
 or `--print-config` runs, `deployment.deploy_dir` expands `~` and relative paths
 against `HOME`/working directory (default `$HOME/.mega2`), `compose.base_url` derives
 from `compose.ref`, empty fallback `MEGA2_*` environment variables (`${VAR:-}`) fall back
@@ -343,8 +537,9 @@ service directories even when `MEGA2_DATA_DIR` is set).
 Inspection reports a `provenance` label for every scalar. The six precedence
 layers are `schema defaults < saved explicit state < --config < MEGA2_* env <
 CLI flags/--set/--secret-* < TUI edits`; the winning labels are `default`,
-`saved`, `config`, `env`, `secret-file`, `secret-fd`, `cli` and `tui`, and the three
-CLI/secret inputs share one precedence tier.
+`saved`, `config`, `env`, `secret-file`, `secret-fd`, `cli`, `tui` and
+`generated` (assigned when `traces.server_id` is auto-generated on first
+enable), and the three CLI/secret inputs share one precedence tier.
 
 ```bash
 ./deploy-local.sh config defaults
@@ -446,8 +641,10 @@ registered as Schema aliases:
 | `MEGA2_SSH_PORT` | `ssh.port` (strict decimal integer `1024..65535`, no surrounding whitespace) |
 | `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes` (`oci.max_layer_size` mirrors the canonical value, provenance and value state; accepts exact integer-scaled integer/decimal/unit spellings such as `1.5G`, `1 G`, `1048576B`, `01048576`, `1048576.0` within `1M..64G`) |
 
-Unless explicitly overridden, `paths.secrets_dir` resolves to
-`$DEPLOY_DIR/secrets/$PROJECT`.
+`paths.secrets_dir` must match the derived `$DEPLOY_DIR/secrets/$PROJECT` path
+(any non-matching override fails closed with `UNSAFE_PATH`, exit `2`, including
+`--print-config`, `config show`, and `--dry-run`; clear legacy saved overrides with
+`--unset paths.secrets_dir`).
 
 ## 11. External configuration and generic overrides (DL-05)
 
@@ -486,8 +683,12 @@ schema derivation. The target saved-state file `<deploy_dir>/deploy-state.json`
 is resolved from CLI `--set deployment.deploy_dir`, else `MEGA2_DEPLOY_DIR`, else
 `--config` `deployment.deploy_dir`, else `~/.mega2` (`--unset deployment.deploy_dir`
 clears the key inside that selected state file rather than switching the target
-to `~/.mega2`). `--print-config` / `config show` reads `<deploy_dir>/deploy-state.json`
-read-only without modifying disk, while invoking `--unset KEY` without an export
+to `~/.mega2`). `config show` and plain or `--dry-run` `--print-config` read
+`<deploy_dir>/deploy-state.json` read-only without modifying disk (never writing
+`deploy-state.json`, Compose fragments, or `*.env` files; non-dry `--print-config`
+with `--secret-file` / `--secret-fd` only ensures `$DEPLOY_DIR/secrets/$PROJECT/`
+exists with mode `0700` while still writing no state file, Compose fragment, or
+secret file), while invoking `--unset KEY` without an export
 action validates all inputs first and atomically removes that key (unless a later
 `--set` re-establishes it) from `<deploy_dir>/deploy-state.json`, leaving unrelated
 saved overrides intact. When `deploy-state.json` does not exist on disk, symlinked
@@ -617,7 +818,9 @@ current-user-owned `mktemp` preview directory (`$TMPDIR/mega2-preview.*`) with
 mode `0700` holding `0600` files (`config.json` and `stdout.json`). Secret
 values remain redacted in preview output (`<redacted>`). Combining `--dry-run`
 with `--set deployment.dry_run=false` or `--unset deployment.dry_run` is rejected
-before any state probe with `CONFLICTING_ARGUMENT` (exit `2`).
+before any state probe with `CONFLICTING_ARGUMENT` (exit `2`), as is combining
+`--regenerate-secrets` with `--unset` for a setting currently persisted in
+`deploy-state.json` (run `--unset` separately first).
 
 The real `$DEPLOY_DIR` / `secrets/$PROJECT` tree and any existing
 `deploy-state.json` are never created or modified (even if `--unset KEY` is
@@ -642,7 +845,36 @@ inside a management group) fails closed with
 `DRY_RUN_CONTAINER_MUTATION_FORBIDDEN` (exit `78`). `wipe --confirm-wipe --dry-run`
 fails closed with exit `78` before container mutation even if saved
 `deploy-state.json` is malformed. Read-only rendering never contacts the Docker
-daemon.
+daemon, except during `--non-interactive --dry-run` (when legacy evidence,
+incomplete local state, or omitted default-project auto-detection applies)
+or `--regenerate-secrets --dry-run`: plain `--non-interactive --dry-run` on an
+already-complete local generation (whether recorded in `.generation.json` or
+holding a complete marker-less DL-07-era `.env` set with canonical
+`deploy-local.compose.yml`, including installer-written `test-account.json`)
+uses the offline fast path with zero Docker calls when the project is
+explicitly named via `--set deployment.project_name=<project>` on top-level
+`./deploy-local.sh` (where `-p` is not a `./deploy-local.sh` flag) or
+`-p <project>` on standalone `secrets_mgr.py`, or unambiguously resolved from
+saved `deploy-state.json` (or when only unified `mega2` disk state matching the
+requested mode exists)—whereas omitting explicit project selection
+(`--set deployment.project_name=<project>` on `./deploy-local.sh` or
+`-p <project>` on standalone `secrets_mgr.py`) with no saved project (including
+when legacy YAML-named state exists on disk such as `secrets/mega2-linux`)
+performs read-only `docker ps -aq` / `docker volume ls` discovery to guard
+against legacy/unified project ambiguity before reaching `generation_complete`, and a non-canonical
+`deploy-local.compose.yml`, a secret-bearing `gateway.json`, `test-account.json`
+without canonical `deploy-local.compose.yml`, legacy credential evidence, or
+incomplete local state routes back through legacy probing and runs strictly
+read-only `docker volume ls`, `docker ps -aq` / `docker ps -q`, container
+`docker inspect`, or `docker exec` checks directly via Python. Separately, `--regenerate-secrets
+--dry-run` evaluates checks in stages—running `docker compose config` to
+resolve Compose models (unless it exits early with `ROTATION_REQUIRED` on
+retained host binds) and checking existing project containers/volumes via
+`docker ps -aq` and `docker volume ls` (refused up front during staged checks if present) before any applicable live checks, or
+proceeding to read-only live rotation checks as needed—and external
+`--regenerate-secrets --dry-run` validates
+eligibility and returns before Compose, volume, or container checks—without
+mutating containers, volumes, client aliases, or `secrets/`.
 
 An `EXIT` trap removes the complete private preview directory tree (including
 Python's `config.json`) after normal success or error exit. `SIGINT` (`130`)
@@ -837,11 +1069,11 @@ When `access.scope=local` and `ssh.enabled=true`, `mega2` exposes/listens on `po
 
 ## 16. Active host port conflict probing, reinstall exemption, and dependent URL recomputation (DL-83)
 
-Before `docker compose up` (or gateway removal / volume mutations) runs via `main()` (`apply_stack --probe-ports`), `compose_gen.py probe-ports` reconciles `--base-json $TMP_DIR/final.json` (both matching exact normalized `(service, tcp, target, bind_ip, published)` bridge endpoints after expanding port ranges—deriving TCP probing strictly from services and published TCP targets present in the Compose config (excluding schema roles whose owning service is absent from `services` or carries empty `ports: []` / UDP-only entries before overlap checking, validation, probing, and avoidance allocation—matching empty publications in strict/`--auto-avoid` modes while rejecting absent or unpublished schema-active roles with `INVALID_VALUE` under `--apply-avoidance`, and preserving schema-only probing when no Compose config is supplied), preserving exact matches for explicit roles, calibrating non-explicit bridge roles deterministically to the first declared publication per target while deferring cross-role schema validation whenever partial `< 1024` or unpublished roles exist so former default port reuse never causes false `PORT_CONFLICT`, and probing/reserving all extra or alternative publications including retained TCP endpoints down to port `1` and active schema rules such as `ports.rustfs_console` under `local`—and calibrating non-explicit `network_mode: host` services including `mega2`, `megaui-next`, `megaui-collab`, and labeled `nginx` gateway ports/bind address to the Compose `command`/environment/labels while keeping distinct multi-service endpoints separate and treating publications for roles inactive in the selected mode/scope as unmanaged retained endpoints that refuse `--apply-avoidance`, carrying all calibrated roles and recomputed `auto` URLs—including all host-dependent `auto` URLs whenever calibrating `access.bind_ip` changes the effective host, while preserving `explicit` and `explicit-empty` overrides—into `--apply-avoidance` state (and preserving an already-probed implicit `ports.mega2_ssh` at `12222` or `12223` (recorded as explicit) whenever `ports.gateway_ssh` avoidance alone moves across `12222` on a non-overlapping `access.bind_ip`) while verifying every active `(role, bind_ip, port)` round-trip matches its probed or re-probed avoided endpoint and rejecting contradictory explicit selections with `PORT_CONFLICT` and unrepresentable `< 1024` ports, non-loopback internal service bind addresses, or split gateway bind addresses with `INVALID_VALUE` instead of returning a stale default port, bind IP, or URL unless replaced with a `1024..65535` avoidance port) and performs a live IPv4 TCP `bind()` probe on every active host `(bind_ip, host_port)` pair while ignoring inactive schema-only defaults (`storage-only`, `local`, disabled SSH, or unconfigured macOS internal bridge ports). For retained privileged TCP ports (`< min(1024, ip_unprivileged_port_start)`) when invoked by a non-root caller whose unprivileged `bind()` receives `EACCES` (never `EPERM`, never `root`, and never ports `>= 1024`, whereas Docker daemon / OrbStack can publish privileged ports), `probe-ports` requires an affirmative privilege-independent availability/listener check (on Linux, a succeeding `ss` exit `0` or readable `/proc/net/tcp{,6}` scan rather than binary presence alone; on macOS/BSD, `INADDR_ANY` kernel bind probing plus `netstat -an -p tcp` merged with `lsof` so root daemons such as `cupsd` are detected even when non-root `lsof` or `netstat` cannot list them) and project reinstall exemption (`exempt_self` for owned containers, `PORT_IN_USE` with `>= 1024` suggestions for foreign listeners, non-blocking `available` when privilege-independent inspection confirms no conflicting listener, and fail-closed `PORT_EXEMPTION_CHECK_FAILED` if privilege-independent inspection fails or is unavailable), whereas `EPERM` or `EACCES` on unprivileged ports (`>= 1024`) or as `root` always fails closed with `PORT_BIND_PERMISSION_DENIED`. Interactive `assign_ports` / `choose_port` tracks reservations by normalized `(bind_ip, port)` (preserving distinct specific IP bindings while rejecting wildcard overlaps and forwarding original `ip:port` reservations to `dl83_suggest_port`) and shares `compose_gen.py check-port` (`dl83_check_port`) for address-aware and project-aware availability checks BEFORE any bare-port `OUR_PORTS` fallback—even when `lsof`/`ss` return empty output or fail (using process listings for blocker diagnostics), failing closed on `BIND_ADDRESS_UNAVAILABLE` (exit code `3`) and unexpected non-zero probe errors while keeping exit code `4` for deferred strict pre-start verification—and strict pre-up `apply_stack --probe-ports` always enforces final ownership before teardown or volume changes. Probing avoids false positives on kernel `TIME_WAIT`-only ports (using `SO_REUSEADDR` on Linux, and `SO_REUSEADDR` + peer `0.0.0.0`/`127.0.0.1` + listener disambiguation on `EADDRINUSE` on macOS) without ever enabling `SO_REUSEPORT` or `listen()`, and immediately closes every probe socket (both host-network pre-start extraction, bridge target resolution in reconciliation/rendering, `ports_override_model` command rewriting, and reinstall discovery combine container `entrypoint` and `command` into the effective `mega2` argv via the same `mega2` CLI parser for `service http`, `service ssh`, and `service multi <services...>`—peeling recognized init/env wrappers such as `tini`, `dumb-init`, `docker-init`, `catatonit`, and `env` (excluding `env -S` and `--split-string`, including GNU long-option prefix abbreviations such as `--split=`/`--s=`) while keeping host-network `mega2` invocations with unrecognized wrappers (like `/bin/sh -c` or `env -S`), unknown subcommands, or absent/`null` `command` with no resolving `entrypoint` (inherited image default) fail-closed—still probing retained active schema roles so proven conflicts on known endpoints surface as `PORT_IN_USE`, and rejecting with keyed `INVALID_CONFIG` (`compose.mega2`) before reporting `ok=True` (without executing wrapper text, while bridge `mega2` and no-Compose schema-only calls remain unaffected)—resolving Clap defaults such as `127.0.0.1:8000` for HTTP and `127.0.0.1:2222` for SSH when `--host`/`-p`/`--port`/`--ssh-port` are omitted, activating HTTP/SSH strictly from the selected service subcommand or positional service list so an unused `--ssh-port` on HTTP-only `service multi http` neither falsely blocks startup nor falsely claims reinstall ownership, excluding unselected schema roles when a host-network `mega2` command explicitly selects a subset such as standalone `service ssh` or HTTP-only `service http`/`service multi http` with `ssh.enabled=true`, preserving `entrypoint` boundaries across `ports_override_model` command rewrites, and rejecting unrepresentable absent roles or unrewritable `entrypoint` splits with `INVALID_VALUE` before `--apply-avoidance` returns; likewise, host-network `nginx` resolves its effective root configuration file, relative `include` prefix (`dirname(root_conf)`), and last `-g` global directive from container `entrypoint`/`command` (peeling recognized init/env wrappers and `/docker-entrypoint.sh`, supporting `nginx`/`nginx-debug` with last-wins `-c`/`-p`/`-g` and `-e`, ignoring an inactive default `/etc/nginx/nginx.conf` when `-c` selects another root, and rejecting entrypoint-only overrides without a resolved command, unsupported binaries/wrappers/flags, or unresolved `-c` targets with `INVALID_CONFIG` `compose.nginx` before mutation) and always reconciles supported mounted configs (that effective root config resolved across declared file and directory container mounts honoring Docker longest-prefix bind-mount precedence—following an explicit root's `include` graph exclusively via bounded, symlink-safe `include` resolution matching `glob(3)` components (including directory wildcard components across mixed directory and file mounts, while preserving longest-mount precedence) without crossing `/` or matching leading `.` unless specified, rejecting matched symlinks, directory walks exceeding the bounded depth limit, directory mounts that shadow `/etc/nginx/nginx.conf` without a readable root config, or non-bind mounts (such as named volumes or `tmpfs`) that shadow an active config or `include` path with `INVALID_CONFIG` `compose.nginx`, and falling back to `/etc/nginx/conf.d/*.conf` only when the image root is inherited, while ignoring standard non-listener built-ins such as `/etc/nginx/mime.types` only when uncovered by any declared container mount; resolving an `http { server { ... } }` block that has no explicit `listen` directive directly or via nested `include` to its startup-identity default wildcard TCP listener `0.0.0.0:80` for root/omitted Compose `user` (including zero-padded UID `0` such as `00`) or `0.0.0.0:8000` for positive ASCII numeric UIDs while rejecting ambiguous named startup users with `INVALID_CONFIG` `compose.nginx` and never adding implicit listeners to `stream` blocks or `server` blocks with any explicit `listen`, supporting `include` directives across `http`/`stream`/`mail`/`server` contexts, and collapsing same-protocol/address-family wildcard and specific-address `listen` entries onto the single `0.0.0.0:<port>` socket unless socket-level options such as `bind` or `backlog=` require a separate bind while keeping `[::]:port ipv6only=off` distinct from IPv4 `listen` entries) alongside any `ai.gitmega.*` labels and active schema gateway roles by normalized `(bind_ip, port)` so matching endpoints count once, extra retained `listen` ports are probed under distinct `compose.nginx.port.<port>` keys, and cross-protocol, explicit-bind, or cross-service bind-address contradictions fail closed with `PORT_CONFLICT`—parsing complete Nginx directives across newlines, quotes, escapes, and `#` comments in `server` or top-level context, ignoring non-TCP (`udp`, `quic`, `unix:`) and IPv6-only listeners while counting dual-stack `[::]:port ipv6only=off` and IPv4-mapped `[::ffff:ipv4]:port ipv6only=off` (normalized to that exact IPv4 address), accepting dotted-quad IPv4 (`ip:port` or bare `ip` defaulting to `80`), `*:port`, port-only, and `< 64`-port ranges, and rejecting hostnames, `$` variables, bare `*`, non-standard/shorthand IPv4, IPv4-mapped IPv6 without `ipv6only=off`, `>= 64`-port ranges, unresolved listener-bearing `include` directives, or malformed TCP `listen` directives with `INVALID_CONFIG` (`compose.nginx`) before mutation while sharing resolved mounted/`include` endpoints cleanly and failing closed without fabricating exemptions during reinstall discovery):
+Before `docker compose up` (or gateway removal / volume mutations) runs via `main()` (`apply_stack --probe-ports`), `compose_gen.py probe-ports` reconciles `--base-json $TMP_DIR/final.json` (both matching exact normalized `(service, tcp, target, bind_ip, published)` bridge endpoints after expanding port ranges—deriving TCP probing strictly from services and published TCP targets present in the Compose config (excluding schema roles whose owning service is absent from `services` or carries empty `ports: []` / UDP-only entries before overlap checking, validation, probing, and avoidance allocation—matching empty publications in strict/`--auto-avoid` modes while rejecting absent or unpublished schema-active roles with `INVALID_VALUE` under `--apply-avoidance`, and preserving schema-only probing when no Compose config is supplied), preserving exact matches for explicit roles, calibrating non-explicit bridge roles deterministically to the first declared publication per target while deferring cross-role schema validation whenever partial `< 1024` or unpublished roles exist so former default port reuse never causes false `PORT_CONFLICT`, and probing/reserving all extra or alternative publications including retained TCP endpoints down to port `1` and active schema rules such as `ports.rustfs_console` under `local`—and calibrating non-explicit `network_mode: host` services including `mega2`, `megaui-next`, `megaui-collab`, and labeled `nginx` gateway ports/bind address to the Compose `command`/environment/labels while keeping distinct multi-service endpoints separate and treating publications for roles inactive in the selected mode/scope as unmanaged retained endpoints that refuse `--apply-avoidance`, carrying all calibrated roles and recomputed `auto` URLs—including all host-dependent `auto` URLs whenever calibrating `access.bind_ip` changes the effective host, while preserving `explicit` and `explicit-empty` overrides—into `--apply-avoidance` state (and preserving an already-probed implicit `ports.mega2_ssh` at `12222` or `12223` (recorded as explicit) whenever `ports.gateway_ssh` avoidance alone moves across `12222` on a non-overlapping `access.bind_ip`) while verifying every active `(role, bind_ip, port)` round-trip matches its probed or re-probed avoided endpoint and rejecting contradictory explicit selections with `PORT_CONFLICT` and unrepresentable `< 1024` ports, non-loopback internal service bind addresses, or split gateway bind addresses with `INVALID_VALUE` instead of returning a stale default port, bind IP, or URL unless replaced with a `1024..65535` avoidance port) and performs a live IPv4 TCP `bind()` probe on every active host `(bind_ip, host_port)` pair while ignoring inactive schema-only defaults (`storage-only`, `local`, disabled SSH, or unconfigured macOS internal bridge ports). For retained privileged TCP ports (`< min(1024, ip_unprivileged_port_start)`) when invoked by a non-root caller whose unprivileged `bind()` receives `EACCES` (never `EPERM`, never `root`, and never ports `>= 1024`, whereas Docker daemon / OrbStack can publish privileged ports), `probe-ports` requires an affirmative privilege-independent availability/listener check (on Linux, a succeeding `ss` exit `0` or readable `/proc/net/tcp{,6}` scan rather than binary presence alone; on macOS/BSD, `INADDR_ANY` kernel bind probing plus `netstat -an -p tcp` merged with `lsof` so root daemons such as `cupsd` are detected even when non-root `lsof` or `netstat` cannot list them) and project reinstall exemption (`exempt_self` for owned containers, `PORT_IN_USE` with `>= 1024` suggestions for foreign listeners, non-blocking `available` when privilege-independent inspection confirms no conflicting listener, and fail-closed `PORT_EXEMPTION_CHECK_FAILED` if privilege-independent inspection fails or is unavailable), whereas `EPERM` or `EACCES` on unprivileged ports (`>= 1024`) or as `root` always fails closed with `PORT_BIND_PERMISSION_DENIED`. Interactive `assign_ports` / `choose_port` tracks reservations by normalized `(bind_ip, port)` (preserving distinct specific IP bindings while rejecting wildcard overlaps and forwarding original `ip:port` reservations to `dl83_suggest_port`) and shares `compose_gen.py check-port` (`dl83_check_port`) for address-aware and project-aware availability checks BEFORE any bare-port `OUR_PORTS` fallback—even when `lsof`/`ss` return empty output or fail (using process listings for blocker diagnostics), failing closed on `BIND_ADDRESS_UNAVAILABLE` (exit code `3`) and unexpected non-zero probe errors while keeping exit code `4` for deferred strict pre-start verification—and strict pre-up `apply_stack --probe-ports` always enforces final ownership before teardown or volume changes. Probing avoids false positives on kernel `TIME_WAIT`-only ports (using `SO_REUSEADDR` on Linux, and `SO_REUSEADDR` + peer `0.0.0.0`/`127.0.0.1` + listener disambiguation on `EADDRINUSE` on macOS) without ever enabling `SO_REUSEPORT` or `listen()`, and immediately closes every probe socket (both host-network pre-start extraction, bridge target resolution in reconciliation/rendering, `ports_override_model` command rewriting, and reinstall discovery combine container `entrypoint` and `command` into the effective `mega2` argv via the same `mega2` CLI parser for `service http`, `service ssh`, and `service multi <services...>`—peeling recognized init/env wrappers such as `tini`, `dumb-init`, `docker-init`, `catatonit`, and `env` (excluding `env -S` and `--split-string`, including GNU long-option prefix abbreviations such as `--split=`/`--s=`) while keeping host-network `mega2` invocations with unrecognized wrappers (like `/bin/sh -c` or `env -S`), unknown subcommands, absent/`null` `command` with no resolving `entrypoint` (inherited image default), or `volumes`/`configs`/`secrets`/`tmpfs`/`volumes_from` mounts covering or replacing the resolved executable, wrapper binary, or inherited `/usr/local/bin/mega2` entrypoint fail-closed—still probing retained active schema roles so proven conflicts on known endpoints surface as `PORT_IN_USE`, and rejecting with keyed `INVALID_CONFIG` (`compose.mega2`) before reporting `ok=True` (without executing wrapper text or granting reinstall exemptions, while bridge `mega2` and no-Compose schema-only calls remain unaffected)—resolving Clap defaults such as `127.0.0.1:8000` for HTTP and `127.0.0.1:2222` for SSH when `--host`/`-p`/`--port`/`--ssh-port` are omitted, activating HTTP/SSH strictly from the selected service subcommand or positional service list so an unused `--ssh-port` on HTTP-only `service multi http` neither falsely blocks startup nor falsely claims reinstall ownership, excluding unselected schema roles when a host-network `mega2` command explicitly selects a subset such as standalone `service ssh` or HTTP-only `service http`/`service multi http` with `ssh.enabled=true`, preserving `entrypoint` boundaries across `ports_override_model` command rewrites, and rejecting unrepresentable absent roles or unrewritable `entrypoint` splits with `INVALID_VALUE` before `--apply-avoidance` returns; likewise, host-network `nginx` resolves its effective root configuration file, relative `include` prefix (`dirname(root_conf)`), and last `-g` global directive from container `entrypoint`/`command` (peeling recognized init/env wrappers and `/docker-entrypoint.sh`, supporting `nginx`/`nginx-debug` with last-wins `-c`/`-p`/`-g` and `-e`, ignoring an inactive default `/etc/nginx/nginx.conf` when `-c` selects another root, and rejecting entrypoint-only overrides without a resolved command, unsupported binaries/wrappers/flags, or unresolved `-c` targets with `INVALID_CONFIG` `compose.nginx` before mutation) and always reconciles supported mounted configs (that effective root config resolved across declared file, `configs`, and directory container mounts honoring Docker longest-prefix bind-mount precedence—following an explicit root's `include` graph exclusively via bounded, symlink-safe `include` resolution matching `glob(3)` components (including directory wildcard components across mixed directory and file mounts, while preserving longest-mount precedence) without crossing `/` or matching leading `.` unless specified, rejecting matched symlinks, directory walks exceeding the bounded depth limit, directory mounts that shadow `/etc/nginx/nginx.conf` without a readable root config, or non-bind/opaque mounts (such as named volumes, `tmpfs`, `secrets`, `volumes_from`, or inline/external `configs` without a local `file` path) that shadow an active config or `include` path with `INVALID_CONFIG` `compose.nginx`, and falling back to `/etc/nginx/conf.d/*.conf` only when the image root is inherited, while ignoring standard non-listener built-ins such as `/etc/nginx/mime.types` only when uncovered by any declared container mount; resolving an `http { server { ... } }` block that has no explicit `listen` directive directly or via nested `include` to its startup-identity default wildcard TCP listener `0.0.0.0:80` for root/omitted Compose `user` (including zero-padded UID `0` such as `00`) or `0.0.0.0:8000` for positive ASCII numeric UIDs while rejecting ambiguous named startup users with `INVALID_CONFIG` `compose.nginx` and never adding implicit listeners to `stream` blocks or `server` blocks with any explicit `listen`, supporting `include` directives across `http`/`stream`/`mail`/`server` contexts, and collapsing same-protocol/address-family wildcard and specific-address `listen` entries onto the single `0.0.0.0:<port>` socket unless socket-level options such as `bind` or `backlog=` require a separate bind while keeping `[::]:port ipv6only=off` distinct from IPv4 `listen` entries) alongside any `ai.gitmega.*` labels and active schema gateway roles by normalized `(bind_ip, port)` so matching endpoints count once, extra retained `listen` ports are probed under distinct `compose.nginx.port.<port>` keys, and cross-protocol, explicit-bind, or cross-service bind-address contradictions fail closed with `PORT_CONFLICT`—parsing complete Nginx directives across newlines, quotes, escapes, and `#` comments in `server` or top-level context, ignoring non-TCP (`udp`, `quic`, `unix:`) and IPv6-only listeners while counting dual-stack `[::]:port ipv6only=off` and IPv4-mapped `[::ffff:ipv4]:port ipv6only=off` (normalized to that exact IPv4 address), accepting dotted-quad IPv4 (`ip:port` or bare `ip` defaulting to `80`), `*:port`, port-only, and `< 64`-port ranges, and rejecting hostnames, `$` variables, bare `*`, non-standard/shorthand IPv4, IPv4-mapped IPv6 without `ipv6only=off`, `>= 64`-port ranges, unresolved listener-bearing `include` directives, or malformed TCP `listen` directives with `INVALID_CONFIG` (`compose.nginx`) before mutation—also rejecting with `INVALID_CONFIG` (`compose.nginx`) any host-network `nginx` (even when `ai.gitmega.*-port` labels are set) whose inherited root or active `include` glob still leaves the image's unmounted `/etc/nginx/conf.d/default.conf` reachable instead of mounting/overriding `default.conf`, `/etc/nginx/conf.d`, or a root/include set excluding it, or whose default `/docker-entrypoint.sh` (honoring `env -i`/`-`/`--ignore-environment`, `-u`/`--unset`, `-C`/`--chdir`, and `NAME=VALUE` wrapper assignments) mounts `${NGINX_ENVSUBST_TEMPLATE_DIR:-/etc/nginx/templates}` while `${NGINX_ENVSUBST_OUTPUT_DIR:-/etc/nginx/conf.d}` is not covered read-only, or mounts `/docker-entrypoint.d` (directly, as a child, `tmpfs`/non-bind, or via an ancestor mount) or overrides `/docker-entrypoint.sh` (whereas a direct `nginx`/`nginx-debug` entrypoint bypasses startup hooks and is accepted), while omitting raw command/entrypoint argv text from `compose.mega2` and `compose.nginx` error diagnostics—and, when the effective mounted configuration is completely resolved (with no unmounted envsubst templates), excluding unclaimed non-explicit `ports.gateway_*` defaults from probing while refusing `--apply-avoidance` with `INVALID_VALUE` and still probing explicit gateway roles—while sharing resolved mounted/`include` endpoints cleanly and failing closed without fabricating exemptions during reinstall discovery):
 
-- **External listener blocking & auto-avoidance**: If an active `(bind_ip, port)` is held by a live listener and is not exempted, strict `probe-ports` and `probe-ports --auto-avoid` fail closed with exit code `2` and structured JSON `PORT_IN_USE` identifying every conflicting key (and attaching `suggestions` under `--auto-avoid`), while `--auto-avoid --apply-avoidance` resolves schema-managed conflicts and returns exit code `0`. `compose_gen.py suggest-port` (used by wizard conflict prompts via `dl83_suggest_port`) finds free TCP ports on that `bind_ip` while respecting reserved active bindings (including `0.0.0.0` wildcard overlap). Unassignable bind addresses fail closed immediately with `BIND_ADDRESS_UNAVAILABLE`.
+- **External listener blocking & auto-avoidance**: If an active `(bind_ip, port)` is held by a live listener and is not exempted, strict `probe-ports` and `probe-ports --auto-avoid` fail closed with exit code `2` and structured JSON `PORT_IN_USE` identifying every conflicting key (and attaching `suggestions` under `--auto-avoid`), while `--auto-avoid --apply-avoidance` resolves schema-managed conflicts and returns exit code `0`. `compose_gen.py suggest-port` (used by wizard conflict prompts via `dl83_suggest_port`) finds free TCP ports on that `bind_ip` while respecting reserved active bindings (including `0.0.0.0` wildcard overlap). Unassignable bind addresses fail closed immediately with `BIND_ADDRESS_UNAVAILABLE`. Services scaled to zero replicas (`scale: 0` / `deploy.replicas: 0`) are excluded from both port probing and mode/network inference, whereas services with more than one replica sharing a fixed host endpoint (bridge or `network_mode: host`) fail closed with `PORT_CONFLICT`. Host-network `megaui-next`/`website-next` and `megaui-collab` services resolve `env` wrapper mutations (`-i`/`-`/`--ignore-environment`, `-u`/`--unset`, `-C`/`--chdir`, `NAME=VALUE`) onto their effective container environment only when launched with supported service-specific invocations (`node`/`nodejs` with `server.js` or `apps/web/server.js`, `next start` (which ignores `HOSTNAME`, always binds wildcard `0.0.0.0`, and fails closed with `INVALID_CONFIG` unless a non-empty `PORT` is explicitly set), `megaui-collab`/`collab`, or `docker-entrypoint.sh pnpm --filter @megaui/collab-server start`) inside supported working directories (`/app`, `/app/apps/web`, `/app/apps/collab-server`) whose runtime entry scripts, packages, and interpreter binaries are not shadowed/replaced by Compose `configs`, `volumes`, `volumes_from`, `secrets`, `tmpfs`, or container mounts (and where neither Compose `environment` nor an `env` wrapper leaves the required port variable blank or unsets it, nor cross-binds `PORT` via `env` on `megaui-collab` without `MEGA_COLLAB_PORT`), unconditionally resolving and enforcing recognized image default endpoints (`0.0.0.0:7001` for web, `0.0.0.0:7002` from the collab image `ENV`, falling back to `127.0.0.1` when `MEGA_COLLAB_BIND` is explicitly blank or unset via `env -i`/`-u`) when listener environment variables are omitted so pre-start probing and reinstall discovery reject held defaults (`PORT_IN_USE`) and contradictory explicit `--set` ports (`PORT_CONFLICT`), drop host listener probing and schema defaults for recognized non-listening jobs (`node -v`/`--version`/`-h`/`--help`, `megaui-collab`/`collab` version/help flags, `true`/`false`, and safe `prisma`/`drizzle-kit` maintenance subcommands such as `migrate`/`generate`/`db push`, while refusing `studio`/`dev`), reject custom, ambiguous, shadowed, or `env -S` overrides (and blank/unset port values, non-standard `working_dir`/`-C` contexts, or unsupported `NODE_OPTIONS` listener/preload/env-file flags such as `--inspect*`, `--debug*`, `-r`/`--require`, `--import`, `--loader`, `--experimental-loader`, `--env-file*`, or malformed quoting) with `INVALID_CONFIG` (`compose.<service>`) without leaking argv text and without granting reinstall exemptions, and refuse `--apply-avoidance` with `INVALID_VALUE` when an `env` wrapper overrides listener environment variables away from the avoided port. Interactive port selection and override generation likewise treat host-network `web`/`collab` ports fixed by an `env` command wrapper (`PORT` / `MEGA_COLLAB_PORT`) as non-reassignable (failing closed if changed or unavailable), while bind-only wrappers (`HOSTNAME` / `MEGA_COLLAB_BIND`) still allow port avoidance. Interactive port selection (`assign_ports`) and `validate-ports` also exclude non-`mega2` zero-replica and unpublished bridge roles (omitted `ports`, `ports: []`, or UDP-only entries) so they neither reserve host ports nor trigger false `PORT_CONFLICT` errors, while an unpublished bridge `mega2` or host-network SSH-only `mega2` (`service ssh` / `service multi ssh`, or unrewritable SSH-only entrypoints) fails closed pre-start naming `ports.mega2_http` when `ssh.enabled=false` (or when the entrypoint cannot be rewritten) and reserves/publishes its preset or target HTTP port when rewritable under `ssh.enabled=true` (matching `build-override` to `service multi http ssh`), and `apply_stack` omits post-up health checks and displayed URLs for inactive optional `web`/`collab` roles in `megaui` (`ports: []`, UDP-only, or zero replicas) while failing closed pre-mutation naming `ports.web` or `ports.collab` whenever required by `access.scope=external` or test-account provisioning, and both fail closed with the canonical option key (`ports.*`) when a fixed wrapper port or invalid/unavailable bind address conflicts. Active host-network `website-db-init` (excluded when `scale: 0` / `replicas: 0`) is admitted only for its unshadowed shipped database-bootstrap/migration script, omitted image default, or recognized non-listening maintenance commands in supported working directories, rejecting overridden or custom commands (and any unrecognized active `network_mode: host` service, or any active service joining an unresolved `network_mode: container:...` or `service:...` namespace regardless of whether another local host-mode service exists) with `INVALID_CONFIG` (`compose.<service>`) before startup or mutation without leaking raw argv text—while recognized managed services joining an active host-network service via `network_mode: service:<host_service>` are accepted and probed/rendered as host-network listeners.
 - **Self-owned active reinstall exemption**: During an in-place reinstall or upgrade (`RECREATE=1`, `--exempt-project <project>`), `discover_project_active_ports()` inspects non-restarting, non-dead running containers belonging to that exact `com.docker.compose.project` (excluding stopped/restarting containers, `com.docker.compose.oneoff=true`, mismatched `com.mega2.authority_root`, UDP-only ports, and foreign projects) across both Docker bridge `NetworkSettings.Ports` (requiring affirmative runtime IPv4 publication evidence with explicit non-empty IPv4 `HostIp` strings—never defaulting missing, null, empty, or non-string `HostIp` values to `0.0.0.0`—and never crediting IPv6 `::` entries or `HostConfig.PortBindings` alone) and Linux `network_mode: host` listeners (`mega2` via the shared `service http`/`ssh`/`multi` CLI parser combining `Entrypoint` and `Cmd`/`command` identically to pre-start extraction and peeling recognized init/env wrappers such as `tini`, `dumb-init`, `docker-init`, `catatonit`, and `env` (excluding `env -S` and `--split-string`, including GNU long-option prefix abbreviations) so custom init-wrapped `images.mega2` containers retain reinstall exemption and split invocations match, omitted flags resolve Clap defaults `127.0.0.1:8000`/`2222`, unused `--ssh-port` on `service multi http` never claims SSH ownership, and unrecognized shell/script wrappers fail closed without granting exemptions, `megaui-next`, `megaui-collab`, and bounded safely opened mounted/`include` `nginx` configs resolved from the same `entrypoint`/`command` root, last `-g` directive, implicit `http` `server` default, and same-protocol wildcard socket normalization, failing closed without fabricating exemptions when wrapper/flag selection or startup user identity is uncertain, `-c` targets are unmounted, depth bounds trigger, or shadowing non-bind mounts hide content). Host-network exemptions require `State.Pid > 0` and affirmative ownership proof across merged `lsof`, `ss -H -ltnpe`, and `/proc/net/tcp{,6}` records (so partial `lsof` visibility on another address never hides a socket): when listener PIDs are visible, every overlapping `LISTEN` socket must descend from `State.Pid` (failing closed with `PORT_IN_USE` on any foreign or mixed-PID set); when PIDs are hidden from an unprivileged `docker`-group installer, `ss -H -ltnpe` / `/proc/net/tcp{,6}` must match a UID in the container PID subtree AND prove container-namespace socket inode ownership via `docker exec` (running as the container default user first so single non-root images like `megaui-next` uid `1001` succeed directly, then retrying `--privileged -u 0` when multi-UID `fd` reads require privilege, and distinguishing proven absence `PORT_IN_USE` from unreadable or unavailable verification `PORT_EXEMPTION_CHECK_FAILED`). Narrowing `0.0.0.0 -> 127.0.0.1` is exempted, whereas widening `127.0.0.1 -> 0.0.0.0` or switching onto an externally held port is still blocked. Docker/inspect failures fail closed with `PORT_EXEMPTION_CHECK_FAILED`.
-- **Selective dependent `auto` URL recomputation**: Whenever port mappings change (`options_schema.recompute_port_dependent_urls` / `apply_port_updates` / `compose_gen.py recompute-urls`), only `auto` (`value_states == "auto"` or `"unset"`) derived URLs tied to the changed port (`mega2.public_url`, `megaui.app_url`, `megaui.auth_url`, `megaui.trusted_origins`, `megaui.collab_url`, `megaui.collab_public_url`, `mega2.object_storage_url`, `gateway.*_url`) are recomputed—for example keeping macOS `local` `mega2.object_storage_url` pinned to `.orb.local:9000`—while every `explicit` / `explicit-empty` override and all unrelated fields remain untouched. Invalid or lower-precedence updates fail atomically without mutating state.
+- **Selective dependent `auto` URL recomputation**: Whenever port mappings change (`options_schema.recompute_port_dependent_urls` / `apply_port_updates` / `compose_gen.py recompute-urls`), only `auto` (`value_states == "auto"` or `"unset"`) derived URLs tied to the changed port (`mega2.public_url`, `megaui.app_url`, `megaui.auth_url`, `megaui.trusted_origins`, `megaui.collab_url`, `megaui.collab_public_url`, `mega2.object_storage_url`, `gateway.*_url`) are recomputed—for example keeping macOS `local` `mega2.object_storage_url` pinned to `.orb.local:9000`—while every `explicit` / `explicit-empty` override and all unrelated fields remain untouched. Invalid or lower-precedence updates fail atomically without mutating state. Likewise, `app.py build-override` rewrites only exact automatic loopback URLs per key (`http://`/`ws://` origin, comma-separated origin lists including `BETTER_AUTH_TRUSTED_ORIGINS` and `MEGA_OAUTH__ALLOWED_CORS_ORIGINS`, single-segment `S3_PUBLIC_URL`, and loopback `postgres`/`postgresql`/`redis` authorities whose path and query text are preserved while updating the port) while leaving explicit custom hosts, fragments, non-matching schemes, and custom origin paths/queries unchanged.
 
 ## 17. Images and restart policy (DL-26)
 
@@ -903,51 +1135,129 @@ installer and by `compose_gen.py`:
 | `traces.enabled` | boolean | `false` | Enables the Traces archive service. |
 | `traces.server_id` | string | generated | Canonical non-nil UUID; generated on first enable and persisted. |
 | `traces.scope` | string | unset | Optional non-empty scope label injected as `MEGA_TRACES__SCOPE`. |
-| `cedar.enforcement` | enum | `off` | `off`, `shadow` or `enforce`; anything but `off` requires `monorepo.push_policy=review`. |
-| `cedar.policy_path` | path | unset | Optional host Cedar policy file; when set while enforcement is not `off` (or `--non-interactive`), must exist as a readable regular file and is mounted read-only at `/run/mega2/cedar-policy.cedar`. |
-| `monorepo.push_policy` | enum | mode-aware (`review` / `trunk`) | `trunk` or `review`; defaults to `review` in `megaui` and `trunk` in `storage-only`. |
+| `cedar.enforcement` | enum | `off` (`enforce` in external `megaui`) | `off`, `shadow` or `enforce`; anything but `off` requires `megaui` mode and `monorepo.push_policy=review`. With `megaui` + `access.scope=external` (local PostgreSQL), defaults to and requires `enforce` (explicit `off`/`shadow` is refused with `CEDAR_POLICY_CONFLICT`). |
+| `cedar.policy_path` | path | unset | Optional host Cedar policy file; when set while enforcement is not `off` (or `--non-interactive`), must exist as a readable regular file. The installer checks that file locally and does not mount it. `mega2` reads `/.mega_cedar.json` and does not load `/run/mega2/cedar-policy.cedar`. |
+| `monorepo.push_policy` | enum | mode-aware (`review` / `trunk`) | `trunk` or `review`; defaults to `review` in `megaui` and is fixed to `trunk` in `storage-only` (`review` is refused because `/etc/mega2/config.toml` sets `git.push_auth = "none"`). |
 
 A mutating `./deploy-local.sh --set traces.enabled=true` (or `--set=traces.enabled=true`)
 generates a non-nil version 4 UUID, marks it explicit (`provenance: "generated"`),
-and commits it once post-validation under `.dl08-server-id.lock` in the resolved
-`deployment.deploy_dir` so a later command reuses the same `traces.server_id`
-without cross-directory contamination. Concurrent first-enable callers adopt the
-winner. `derive_values`, `state-from-env` (used by wizard seeding before confirmation),
-`--print-config`, `config show`, and `--dry-run` stay pure/read-only and do not
-create `.dl08-server-id.lock` or write `deploy-state.json`. An invalid UUID
-for `traces.server_id` is rejected before any state is written with
-`INVALID_TRACES_SERVER_ID`; an explicit empty or null `traces.server_id` while
-`traces.enabled=true` is rejected with `TRACES_SERVER_ID_REQUIRED`, whereas an
-absent `traces.server_id` is allowed when `traces.enabled=false`.
-Whitespace-only `traces.scope` values are rejected before write with
-`INVALID_VALUE`, and `$` characters in `traces.scope` or bind-mount paths are
-escaped to `$$` at the Compose YAML output boundary. When `traces.enabled` is
-true, `compose_gen.py` injects `MEGA_TRACES__ENABLED`, `MEGA_TRACES__SERVER_ID`
-and optional `MEGA_TRACES__SCOPE` into `mega2` only. When `cedar.enforcement` is
-`shadow` or `enforce`, `compose_gen.py` injects `MEGA_CEDAR__ENFORCEMENT` and
-`MEGA_MONOREPO__PUSH_POLICY=review` into `mega2` (requiring `monorepo.push_policy=review`,
-otherwise refusing with `CEDAR_POLICY_CONFLICT`, so `megaui` works cleanly out of
-the box while `storage-only` requires an explicit `monorepo.push_policy=review`).
-`mega2` reads its Cedar policy from `/.mega_cedar.json` in the repository and
-does not accept `MEGA_CEDAR__POLICY_PATH`, so `compose_gen.py` never injects
+and commits it once post-validation under the shared `deploy-state.json.lock`
+(`locked_saved_state`) in the resolved `deployment.deploy_dir` so a later command
+reuses the same `traces.server_id` without cross-directory contamination.
+Commits also maintain a sibling `0600` generation counter file `.dl08-traces-gen`
+alongside `deploy-state.json` for lock-coordinated rollback verification
+(omitted when no Traces state is committed).
+Concurrent first-enable callers adopt the winner, and concurrent scope-only
+updates preserve the newer locked `traces.server_id` by merging only intentional
+edits into the locked snapshot. `derive_values`, `state-from-env` (used by wizard
+seeding before confirmation), `--print-config`, `config show`, and `--dry-run`
+stay pure/read-only and do not create `deploy-state.json.lock` or write
+`deploy-state.json` (so any previewed `generated` `traces.server_id` is ephemeral
+until a mutating save persists it). Only `traces.enabled`, `traces.server_id`, and
+`traces.scope` auto-persist on mutating CLI invocations; `--set cedar.*` and
+`--set monorepo.push_policy=...` follow standard non-persisting CLI `--set`
+semantics (validating and printing via `--print-config` / `--dry-run` without
+auto-saving `deploy-state.json`). In the interactive wizard (`apply_stack`),
+`commit-traces-identity` resolves and commits the Traces identity under
+`deploy-state.json.lock` after confirmation and before publishing
+`dlwb-override.yml` (skipping `deploy-state.json` and `.dl08-traces-gen`
+creation when Traces is disabled and no Traces keys are persisted; subsequent
+`dl08-state-check` / publication checks still create the `0600`
+`deploy-state.json.lock` file for publication serialization even when disabled
+and empty, while `deploy-state.json` remains absent and the `.lock` file is
+unlinked on lock release when `deploy-state.json` does not exist), re-rendering
+the override if a concurrent writer committed a different UUID and keeping
+`dl07` rollback armed until both `deploy-state.json` and `dlwb-override.yml`
+agree.
+
+An invalid UUID for `traces.server_id` is rejected before any state is written
+with `INVALID_TRACES_SERVER_ID`, and an explicitly supplied empty or null
+`traces.server_id` (`--set 'traces.server_id='` or JSON `null`) is rejected with
+`TRACES_SERVER_ID_REQUIRED` regardless of `traces.enabled` (omitted values
+continue to generate on enable; `--unset traces.server_id` removes a saved
+ID when Traces is disabled and rotates it to a new generated UUID when Traces
+is enabled). Whitespace-only `traces.scope` values are rejected before
+write with `INVALID_VALUE`, and `$` characters in `traces.scope` are
+escaped to `$$` at the Compose YAML output boundary. When
+`traces.enabled` is true, `compose_gen.py` injects `MEGA_TRACES__ENABLED`,
+`MEGA_TRACES__SERVER_ID` and optional `MEGA_TRACES__SCOPE` into `mega2` only
+(across both full and `images_only` override renders). When `cedar.enforcement`
+is `shadow` or `enforce`, `compose_gen.py` injects `MEGA_CEDAR__ENFORCEMENT` and
+`MEGA_MONOREPO__PUSH_POLICY=review` into `mega2` (requiring
+`monorepo.push_policy=review` and `deployment.mode=megaui`, otherwise refusing
+before any write with `CEDAR_POLICY_CONFLICT`). Because the `storage-only`
+templates use `/etc/mega2/config.toml` (which sets `git.push_auth = "none"`),
+`storage-only` with `monorepo.push_policy=review` or active Cedar (`shadow` /
+`enforce`) is refused at the schema layer with `CEDAR_POLICY_CONFLICT` to match
+`validate.rs` (`git.push_auth="none" requires monorepo.push_policy="trunk"`).
+Conversely, switching `megaui` to `monorepo.push_policy=trunk` requires pairing
+an explicit `git.push_auth` (`DL-44`). When `deployment.mode=megaui` and `access.scope=external` (with local PostgreSQL),
+`cedar.enforcement` defaults to `enforce` instead of downgrading the gateway's
+`enforce` setting, and any explicit `cedar.enforcement` other than `enforce`
+is rejected during derivation with `CEDAR_POLICY_CONFLICT`; `compose_gen.py`
+never emits `shadow` or `off` for external `megaui` (across both full and
+`images_only` renders), and `dl08_cedar_install_guard` requires merged
+`MEGA_CEDAR__ENFORCEMENT=enforce` before publication (while keeping
+`access.scope=local` `shadow` support intact). When `database.mode=external`, explicitly
+enabling any DL-08 feature (`traces.enabled=true`, `cedar.enforcement` other
+than `off`, or explicit `monorepo.push_policy=trunk`)
+fails closed before any state mutation or UUID generation with
+`UNSUPPORTED_EXTERNAL_OVERRIDE` (default-off external PostgreSQL installs remain
+supported). `mega2` reads its Cedar policy from
+`/.mega_cedar.json` in the repository and does not accept
+`MEGA_CEDAR__POLICY_PATH`, so `compose_gen.py` never injects
 `MEGA_CEDAR__POLICY_PATH`. When an operator explicitly sets a non-empty
-`cedar.policy_path`, `options_schema.py` fails closed with
-`CEDAR_POLICY_FILE_MISSING` if it is not an existing readable regular file
-(including under `--non-interactive`, where a later `--set deployment.non_interactive=false`
-cannot skip the check), and `compose_gen.py` bind-mounts that host file read-only
-at `/run/mega2/cedar-policy.cedar`. Disabled switches inject nothing into any
-container environment. The install guard `dl08_cedar_install_guard` inspects
-every `MEGA_CEDAR__ENFORCEMENT` entry (in both YAML map and list syntax) for
-`off`, `shadow` or `enforce`, requires `MEGA_MONOREPO__PUSH_POLICY=review`,
-allows `cedar.policy_path` to be omitted, and when a read-only mount or state
-policy path is present, decodes Compose `$$` escaping to `$` before verifying
-that the host file exists as a readable regular file matching state.
+`cedar.policy_path` while `cedar.enforcement` is not `off` or under `--non-interactive`,
+`options_schema.py` fails closed with `CEDAR_POLICY_FILE_MISSING` if it is not an
+existing readable regular file (and under `--non-interactive`, a later
+`--set deployment.non_interactive=false` cannot skip the check). Symlinks (including
+symlinked parent directories) are refused for `cedar.policy_path` with `UNSAFE_PATH`
+(`key: "cedar.policy_path"`). `compose_gen.py` does not bind-mount that host file,
+and `mega2` does not load `/run/mega2/cedar-policy.cedar`. Disabled switches
+inject nothing into any container environment, with two deliberate `mega2`-only
+exceptions: external-access `megaui` with local PostgreSQL pins
+`MEGA_CEDAR__ENFORCEMENT="enforce"` and `MEGA_MONOREPO__PUSH_POLICY="review"` on
+`mega2` to match the base gateway contract, and an explicitly set
+`monorepo.push_policy` injects `MEGA_MONOREPO__PUSH_POLICY` into `mega2` even
+when Traces and Cedar are off. The install guard
+`dl08_cedar_install_guard` merges base and override Compose environments before
+publication (supporting block map, inline YAML map, list syntax, and rendered
+`final.json`), resolves Compose variable substitutions (`${VAR:-default}`,
+`${VAR-default}`, `${VAR:+alt}`, `${VAR:?err}`, `$VAR` while keeping `$$`
+escaped) before inspecting every `MEGA_CEDAR__ENFORCEMENT` entry across
+services (rejecting empty `""` or invalid values), requires
+`MEGA_CEDAR__ENFORCEMENT=enforce` when `MODE=megaui`
+and `ACCESS=external`, rejects `MEGA_MONOREPO__PUSH_POLICY=review`
+paired with `MEGA_GIT__PUSH_AUTH=none`, `MEGA_GIT__PUSH_AUTH=token`, or a `storage-only` base
+(`GIT_PUSH_AUTH_CONFLICT`), rejects effective `MEGA_GIT__PUSH_AUTH` (`token` or `none`, including
+`storage-only`'s implicit `none`) paired with `MEGA_GIT__SSH_RECEIVE_PACK=true`
+(`GIT_PUSH_AUTH_CONFLICT`), rejects effective `MEGA_GIT__PUSH_AUTH=none` (including `storage-only`'s implicit
+`none`) paired with `MEGA_GIT__ANONYMOUS_ACCESS=false` in merged post-override
+checks with `GIT_PUSH_AUTH_CONFLICT` (requiring `--set git.anonymous_access=true`
+to override a private Compose `MEGA_GIT__ANONYMOUS_ACCESS: "false"`), rejects
+trunk mode (or `storage-only` with empty `MEGA_MONOREPO__PUSH_POLICY`) paired
+with `MEGA_GIT__PUSH_AUTH=token` without provisioned `[[git.push_tokens]]`
+(from `MEGA_GIT__PUSH_TOKENS*`, a verified `MEGA_PROFILE=gateway` bind mount
+such as `/etc/mega2/config.gateway.toml` in external `storage-only`, or a
+verified bind-mounted custom `MEGA_CONFIG` regular file; an explicit empty or
+invalid `MEGA_GIT__PUSH_TOKENS*` always takes precedence and fails) with `GIT_PUSH_AUTH_CONFLICT`,
+rejects disabled OCI (`MEGA_OCI__ENABLED` empty or `"false"`/`"0"`/`"no"`/`"off"`)
+paired with `MEGA_OCI__ACCEPT_USER_TOKENS=true` with `OCI_FLAG_CONFLICT`
+(requiring `--set oci.accept_user_tokens=false` or enabling OCI), verifies
+`services.mega2`'s `MEGA_MONOREPO__PUSH_POLICY=review` without cross-service
+leakage when active, allows `cedar.policy_path` to be omitted, and when a state
+policy path is present, verifies that the host file exists as a readable regular
+file. A leftover Compose override that still names
+`/run/mega2/cedar-policy.cedar` is decoded from `$$` to `$` and checked the
+same way; that mount is not loaded by `mega2`. Active Cedar in a custom Compose
+requires an explicit `MEGA_MONOREPO__PUSH_POLICY: review`.
 
 ```bash
 ./deploy-local.sh --set traces.enabled=true
 ./deploy-local.sh --set=traces.enabled=true --print-config
 ./deploy-local.sh --set cedar.enforcement=shadow --print-config
-./deploy-local.sh --mode storage-only --set cedar.enforcement=shadow \
+# Requires an existing readable /etc/mega2/team.cedar (file must exist):
+./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
   --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
 ```
 
@@ -958,82 +1268,209 @@ that the host file exists as a readable regular file matching state.
 
 | Option | Type | Default | Rendered variable |
 | --- | --- | --- | --- |
-| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED` (`"true"` or explicit `"false"`) |
-| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS` (when OCI is enabled) |
-| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES` in bytes (when OCI is enabled) |
-| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED` (reconciled with `features.artifacts_enabled`) |
-| `git.push_auth` | enum `token`/`none` | `none` (`storage-only` local) / `token` (`external`) / omitted (`megaui` review) | `MEGA_GIT__PUSH_AUTH` (local trunk only; omitted under `external` gateway and `review` morphology) |
-| `git.anonymous_access` | boolean | `true` (`local`) / `false` (`external`) | `MEGA_GIT__ANONYMOUS_ACCESS` (local scope; omitted under `external` gateway so `gateway.json` `"false"` applies) |
+| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED` (`"true"` or `"false"` in full renders; in the images-only DLWB override only when explicitly set so unset defaults preserve private Compose values) |
+| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS` (in full renders when OCI is enabled, or whenever explicitly set—even when `oci.enabled=false`, where explicit `false` is emitted to clear an inherited `true` while omission preserves the inherited value) |
+| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES` in bytes (when OCI is enabled: always in full renders, or in the images-only DLWB override only when explicitly set) |
+| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED` (canonical key; legacy `features.artifacts_enabled` reconciles into it; always in full renders, or in the images-only DLWB override only when explicitly set) |
+| `git.push_auth` | enum `token`/`none` | `none` (`storage-only` local) / `token` (`storage-only` `external`) / omitted (`megaui` review) | `MEGA_GIT__PUSH_AUTH` (local trunk when explicitly set, and omitted under `external` gateway and `review` morphology) |
+| `git.anonymous_access` | boolean | `true` (`local`) / `false` (`external`) | `MEGA_GIT__ANONYMOUS_ACCESS` (local scope in full renders, or in the images-only DLWB override when explicitly set; omitted under `external` gateway so `gateway.json` `"false"` applies) |
 
-`oci.max_upload_chunk_bytes` accepts byte counts or `K`/`M`/`G` capacity units
-within `1 MiB` (`1048576` bytes) through `64 GiB` (`68719476736` bytes)
-inclusive, so `1G` resolves to `1073741824` and `64G` is accepted while `65G`
-or `1T` exceeds the `64 GiB` bound and raises `INVALID_VALUE`. The legacy
+`oci.max_upload_chunk_bytes` accepts byte counts or fractional/unit-suffixed
+forms such as `1.5G`, `1GB`, and `1GiB`—all interpreted as case-insensitive
+binary multiples (`K` = `KB` = `KiB` = `1024`, `M` = `MB` = `MiB` = `1024²`,
+`G` = `GB` = `GiB` = `1024³`, `T` = `TB` = `TiB` = `1024⁴`)—within `1 MiB` (`1048576`
+bytes) through `64 GiB` (`68719476736` bytes) inclusive, so `1G` resolves to
+`1073741824` and `64G` is accepted while `65G` or `1T` exceeds the `64 GiB`
+bound and raises `INVALID_VALUE`. The legacy
 `oci.max_layer_size` spelling and the `MEGA2_OCI_MAX_LAYER_SIZE` environment
 alias normalize to `oci.max_upload_chunk_bytes`. An illegal unit such as `1Q`
 is refused with `INVALID_VALUE` before any state file or deployment directory
-is modified, including in `--non-interactive` mode. `MEGA_OCI__ENABLED` is
-explicitly emitted as `"false"` when `oci.enabled=false` (overriding the root
-Compose `"true"` default) while omitting upload-limit and user-token variables.
+is modified, including in `--non-interactive` mode and mutating invocations
+(`wipe` without `--confirm-wipe`/`--yes` still reports
+`WIPE_CONFIRMATION_REQUIRED` first).
+`MEGA_OCI__ENABLED` is explicitly emitted as `"false"` when `oci.enabled=false`
+(overriding the root Compose `"true"` default) while omitting
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`; explicit `oci.accept_user_tokens=false` is
+still emitted as `"false"` even when `oci.enabled=false` so it clears any
+inherited `"true"` in a private Compose file, whereas omitting
+`oci.accept_user_tokens` preserves the inherited value (and any remaining
+`"true"` triggers `OCI_FLAG_CONFLICT` in the pre-publication merged guard). Only canonical `artifacts.enabled` is persisted to
+`deploy-state.json` (never mirroring `features.artifacts_enabled` as explicit
+persisted state), and `--unset` on either key resets cleanly to `true`.
+
 Effective morphology defaults to `review` in `megaui` and `trunk` in
-`storage-only` unless `monorepo.push_policy` is explicitly set. In `local`
-scope, `MEGA_GIT__ANONYMOUS_ACCESS` is emitted directly, while `MEGA_GIT__PUSH_AUTH`
-defaults to `none` in `storage-only` (preserving root Compose `none`) and is
-omitted in `review` morphology; explicit `git.push_auth=token` in local trunk
-mode without provisioned `[[git.push_tokens]]` raises `GIT_PUSH_AUTH_CONFLICT`.
-In `external` scope, the override omits `MEGA_GIT__ANONYMOUS_ACCESS` and
-`MEGA_GIT__PUSH_AUTH` so `gateway.json`'s `false` / `token` settings are never
-overwritten, and explicit `git.anonymous_access=true` or `git.push_auth=none`
-raises `GIT_PUSH_AUTH_CONFLICT`. Effective `git.push_auth=none` with
-`git.anonymous_access=false`, explicit `git.push_auth` in `review` morphology,
-or enabling `oci.accept_user_tokens` while `oci.enabled=false` raises
-`GIT_PUSH_AUTH_CONFLICT` or `OCI_FLAG_CONFLICT`.
+`storage-only`; `storage-only` with `monorepo.push_policy=review` is refused
+with `CEDAR_POLICY_CONFLICT` (aligned with §18, because `/etc/mega2/config.toml`
+sets `git.push_auth = "none"`). Switching `megaui` to `monorepo.push_policy=trunk`
+requires both an explicit `git.push_auth` and `ssh.enabled=false` (otherwise
+`GIT_PUSH_AUTH_CONFLICT`); when `git.push_auth` is active (`"token"` or `"none"`),
+`compose_gen.py` emits `MEGA_GIT__SSH_RECEIVE_PACK: "false"` to satisfy
+`validate.rs` (`git.push_auth` requires `ssh_receive_pack=false`). Full
+`build_model` renders emit `MEGA_OCI__ENABLED`, `MEGA_ARTIFACTS__ENABLED`,
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES` (when OCI is enabled), `MEGA_GIT__ANONYMOUS_ACCESS`
+(in `local` scope), and `MEGA_OCI__ACCEPT_USER_TOKENS` (when OCI is enabled),
+whereas the images-only DLWB override (`_wave1d_overlay_feature_model`) omits
+non-explicit defaults for `oci.enabled`, `oci.max_upload_chunk_bytes`,
+`artifacts.enabled`, `git.anonymous_access`, and `oci.accept_user_tokens` so
+private Compose settings (`MEGA_OCI__ENABLED: "false"`,
+`MEGA_ARTIFACTS__ENABLED: "false"`, custom `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`,
+`MEGA_OCI__ACCEPT_USER_TOKENS: "true"`, and `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
+under `megaui`) are preserved unless explicitly overridden; in local
+`storage-only`, a private Compose setting `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
+(effective `git.push_auth=none` + `git.anonymous_access=false`) is refused
+pre-publication with `GIT_PUSH_AUTH_CONFLICT` unless overridden with
+`--set git.anonymous_access=true`. `MEGA_GIT__PUSH_AUTH` defaults to
+`none` in `storage-only` (preserving root Compose `none`) and is omitted in
+`review` morphology. At schema validation, explicit `--set git.push_auth=token`
+is supported only for external `storage-only` (`access.scope=external` and
+`deployment.mode=storage-only`, where the gateway provisions `[[git.push_tokens]]`),
+and is always refused in `local` scope (or `megaui` `trunk`) with
+`GIT_PUSH_AUTH_CONFLICT`. Locally provisioned `[[git.push_tokens]]` (via
+`MEGA_GIT__PUSH_TOKENS*` or a custom `MEGA_CONFIG` regular file resolved against
+the most specific covering container bind mount, ignoring unmounted host paths)
+must instead be configured in a private Compose file (`MEGA_GIT__PUSH_AUTH: token`)
+with `git.push_auth` left unset in the installer; in the pre-publication merged
+Compose guard, effective `MEGA_GIT__PUSH_AUTH=token` in trunk mode (or
+`storage-only` with empty `MEGA_MONOREPO__PUSH_POLICY`) without provisioned
+`[[git.push_tokens]]` (from `MEGA_GIT__PUSH_TOKENS*`, a verified
+`MEGA_PROFILE=gateway` bind mount such as `/etc/mega2/config.gateway.toml` in
+external `storage-only`, or a verified bind-mounted custom `MEGA_CONFIG` regular
+file; an explicit empty or invalid `MEGA_GIT__PUSH_TOKENS*` always takes
+precedence) raises `GIT_PUSH_AUTH_CONFLICT`.
+In `external` scope, `storage-only` preserves `gateway.json`'s `token` / `false`
+settings and `megaui` (`review`) preserves `gateway.json`'s `false` without
+`MEGA_GIT__PUSH_AUTH` (the DLWB override omits `MEGA_GIT__ANONYMOUS_ACCESS` and
+`MEGA_GIT__PUSH_AUTH`, and explicit `git.anonymous_access=true` or
+`git.push_auth=none` raises `GIT_PUSH_AUTH_CONFLICT`). Combining `megaui` with
+`monorepo.push_policy=trunk` under `access.scope=external` is always refused
+(`git.push_auth=none` is refused under `external` scope, and
+`git.push_auth=token` requires provisioned `[[git.push_tokens]]` that only
+external `storage-only` supplies). Effective `git.push_auth=none` with `git.anonymous_access=false`, explicit
+`git.push_auth` (`token` or `none`) in `review` morphology, effective
+`git.push_auth` (`token` or `none`) with `MEGA_GIT__SSH_RECEIVE_PACK=true`,
+unprovisioned trunk `git.push_auth=token`, or `MEGA_OCI__ACCEPT_USER_TOKENS=true`
+while OCI is disabled raises `GIT_PUSH_AUTH_CONFLICT` or `OCI_FLAG_CONFLICT`
+(pass `--set oci.accept_user_tokens=false` or enable OCI). When
+`database.mode=external`, explicitly setting any DL-44 switch (`oci.enabled`,
+`oci.accept_user_tokens`, `oci.max_upload_chunk_bytes`, `artifacts.enabled`,
+`git.push_auth`, or `git.anonymous_access`, including legacy aliases
+`oci.max_layer_size` and `features.artifacts_enabled`, and ambient env alias
+`MEGA2_OCI_MAX_LAYER_SIZE`) fails closed before any deployment-state
+mutation (`deploy-state.json` or non-secret artifacts) with `UNSUPPORTED_EXTERNAL_OVERRIDE` (default-off
+external PostgreSQL installs remain supported). If an existing state file
+already persisted one of those keys before moving to external database mode,
+pass `--unset <key>` (for example `--unset oci.max_upload_chunk_bytes`) and
+clear any matching environment override such as `MEGA2_OCI_MAX_LAYER_SIZE`
+to revert it to its default.
 
 ```bash
 ./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
 ./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```
 
-
 ## 21. MegaUI automation options and Feishu SSO (DL-28)
 
-`options_schema.py` registers the previously TUI-only MegaUI items with explicit
-`MEGA2_*` environment aliases (never unprefixed ambient shell names such as
-`AI_API_KEY`, `SMTP_PORT` or `AUTH_MODE`) alongside the Feishu-specific
-variables `FEISHU_ENABLED`, `FEISHU_APP_ID`, `FEISHU_APP_SECRET` and
-`ENTERPRISE_OTP_HMAC_KEY`. Wizard `DL_*` selections feed `compose_gen.state_from_env`
-with higher precedence so TUI choices are never overwritten by schema defaults or
-ambient shell variables, and wizard reruns / wipe rebuilds automatically restore
-saved `FEISHU_APP_ID` / `FEISHU_APP_SECRET` from `megaui-next` (or `megaui-next.env`)
-without requiring re-export. `compose_gen.dl28_megaui_env` emits only options with
-non-default provenance into `megaui-next`.
+`options_schema.py` registers 10 new MegaUI / Feishu options and equips the 16
+previously TUI-only MegaUI options with explicit `MEGA2_*` environment aliases
+(never unprefixed ambient shell names such as `AI_API_KEY`, `SMTP_PORT`, or
+`AUTH_MODE`) alongside the Feishu variables `FEISHU_ENABLED`, `FEISHU_APP_ID`,
+`FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` (and their `MEGA2_FEISHU_*` /
+`MEGA2_ENTERPRISE_OTP_HMAC_KEY` / `MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` aliases).
+Wizard `DL_*` selections feed `compose_gen.state_from_env` with higher
+precedence so TUI choices are never overwritten by schema defaults or ambient
+shell variables, and wizard reruns / wipe rebuilds automatically restore saved
+`FEISHU_APP_ID` / `FEISHU_APP_SECRET` from `megaui-next` (or `megaui-next.env`)
+without requiring re-export. When Feishu is later disabled, `secrets_mgr.py`
+drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from
+`megaui-next.env` while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`
+intact on disk so re-enabling later preserves identity bindings.
+`compose_gen.dl28_megaui_env` emits only options with non-default provenance into
+`megaui-next`.
 
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `megaui.feishu.enabled` | boolean | `false` | Requires `megaui.feishu.app_id` and `megaui.feishu.app_secret`; otherwise `FEISHU_CREDENTIALS_REQUIRED` (including on `updates=`). |
-| `megaui.feishu.app_id` | secret string | unset | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_ID` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
-| `megaui.feishu.app_secret` | secret string | unset | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_SECRET` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
-| `megaui.feishu.otp_hmac_key` | secret string | generated | Canonical unpadded base64url of 32 bytes (also published to `megaui-next.env` as `ENTERPRISE_OTP_HMAC_KEY`); non-canonical or invalid input fails with `INVALID_OTP_HMAC_KEY`. |
-| `megaui.auth.mode` | enum `standard`/`enterprise` | `standard` | Emitted only when explicitly configured or forced to `enterprise` with `AUTH_PROVIDER=feishu` while Feishu is enabled. |
+Because `megaui.feishu.enabled=true` is persisted to `deploy-state.json` while
+`megaui.feishu.app_id` and `megaui.feishu.app_secret` are non-persisted secrets,
+non-interactive reruns, standalone `wipe`, and `--print-config` against a
+Feishu-enabled saved state require re-supplying Feishu credentials (for example
+via `FEISHU_APP_ID` / `FEISHU_APP_SECRET` or `--secret-file` / `--secret-fd`)
+or passing `--set megaui.feishu.enabled=false` (unlike the interactive wizard
+rerun/wipe path, which recovers credentials automatically via
+`dl28_load_saved_feishu_creds`).
+
+| Option | Type | Default | Env Aliases | Secret / Persist | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `megaui.feishu.enabled` | boolean | `false` | `FEISHU_ENABLED`, `MEGA2_FEISHU_ENABLED` | non-secret, persisted | Requires `megaui.feishu.app_id` and `megaui.feishu.app_secret`; otherwise `FEISHU_CREDENTIALS_REQUIRED` (including on `updates=`). Normalization in `storage-only` mode (which has no `megaui-next` service): ambient `env` (`FEISHU_ENABLED` / `MEGA2_FEISHU_ENABLED`) and `saved` (`deploy-state.json`) `true` values are ignored and normalized to inactive `false` before output and persistence without requiring credentials, while explicit `cli`/`config`/`tui`/`secret-file`/`secret-fd` `true` without credentials still refuses with `FEISHU_CREDENTIALS_REQUIRED`. |
+| `megaui.feishu.app_id` | string | unset | `FEISHU_APP_ID`, `MEGA2_FEISHU_APP_ID` | `secret`, not persisted | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_ID` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
+| `megaui.feishu.app_secret` | string | unset | `FEISHU_APP_SECRET`, `MEGA2_FEISHU_APP_SECRET` | `secret`, not persisted | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_SECRET` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
+| `megaui.feishu.otp_hmac_key` | string | generated (unset) | `ENTERPRISE_OTP_HMAC_KEY`, `MEGA2_ENTERPRISE_OTP_HMAC_KEY` | `secret`, not persisted | Canonical unpadded base64url of 32 bytes (published to `megaui-next.env` as `ENTERPRISE_OTP_HMAC_KEY`); non-canonical or invalid input fails with `INVALID_OTP_HMAC_KEY`. |
+| `megaui.auth.mode` | enum `legacy`/`enterprise` | `legacy` | `MEGA2_AUTH_MODE` | non-secret, persisted | Emitted only when explicitly configured (`legacy`), forced to `enterprise` with `AUTH_PROVIDER=feishu` while Feishu is enabled, or emitted as `AUTH_MODE=legacy` with `AUTH_PROVIDER=""` when Feishu is explicitly disabled (when `megaui.auth.mode` provenance is `default` or would otherwise be `enterprise`) to neutralize inherited `AUTH_MODE=enterprise` in compose overlays; explicit non-`saved` `enterprise` without `megaui.feishu.enabled=true` is rejected with `INVALID_VALUE`, and disabled-Feishu rendering/publication strips stale `AUTH_MODE=enterprise`, invalid values such as `"standard"`, and `AUTH_PROVIDER=feishu`. Note that `--print-config` continues to report the un-overridden `megaui.auth.mode` schema value (defaulting to `"legacy"`), while Compose rendering emits `AUTH_MODE=enterprise` whenever Feishu is active. |
+| `megaui.email.enabled` | boolean | `false` | `MEGA2_EMAIL_ENABLED` | non-secret, persisted | Enables MegaUI email delivery (`EMAIL_ENABLED`). |
+| `megaui.oauth.enabled` | boolean | `false` | `MEGA2_OAUTH_ENABLED` | non-secret, persisted | Enables MegaUI OAuth providers (`OAUTH_ENABLED`). |
+| `megaui.sms.enabled` | boolean | `false` | `MEGA2_SMS_ENABLED` | non-secret, persisted | Enables MegaUI SMS delivery (`SMS_ENABLED`). |
+| `megaui.sms.account_id` | string | unset | `MEGA2_SMS_ACCOUNT_ID` | non-secret, persisted | SMS provider account ID (`SMS_ACCOUNT_ID`). |
+| `megaui.sms.auth_token` | string | unset | `MEGA2_SMS_AUTH_TOKEN` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `SMS_AUTH_TOKEN` (`megaui-next` only; stripped from inline compose). |
+| `megaui.site_name` | string | `"Mega"` | `MEGA2_SITE_NAME` | non-secret, persisted | Emits `MEGA_SITE_NAME` and `MEGA_WORKSPACE_NAME` when non-default. |
+| `megaui.admin_emails` | string | unset | `MEGA2_ADMIN_EMAILS`, `MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` | non-secret, persisted | Comma-separated initial administrator emails (`MEGAUI_SYSTEM_ADMIN_EMAILS`). |
+| `megaui.email_provider` | enum `test`/`smtp`/`resend` | `"test"` | `MEGA2_EMAIL_PROVIDER` | non-secret, persisted | Selects MegaUI email provider (`EMAIL_PROVIDER`). |
+| `megaui.email_from` | email | `"noreply@mega2-local.test"` | `MEGA2_EMAIL_FROM` | non-secret, persisted | Sender address (`EMAIL_DEFAULT_FROM`). |
+| `megaui.smtp_host` | string | unset | `MEGA2_SMTP_HOST` | non-secret, persisted | SMTP server hostname (`SMTP_HOST`). |
+| `megaui.smtp_port` | integer (`1..65535`) | `587` | `MEGA2_SMTP_PORT` | non-secret, persisted | SMTP server port (`SMTP_PORT`). |
+| `megaui.smtp_user` | string | unset | `MEGA2_SMTP_USER` | non-secret, persisted | SMTP username (`SMTP_USER`). |
+| `megaui.smtp_password` | string | unset | `MEGA2_SMTP_PASS` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `SMTP_PASS`. |
+| `megaui.resend_key` | string | unset | `MEGA2_RESEND_API_KEY` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `RESEND_API_KEY`. |
+| `megaui.google_id` | string | unset | `MEGA2_GOOGLE_CLIENT_ID` | non-secret, persisted | Google OAuth client ID (`GOOGLE_CLIENT_ID`). |
+| `megaui.google_secret` | string | unset | `MEGA2_GOOGLE_CLIENT_SECRET` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `GOOGLE_CLIENT_SECRET`. |
+| `megaui.github_id` | string | unset | `MEGA2_GITHUB_CLIENT_ID` | non-secret, persisted | GitHub OAuth client ID (`GITHUB_CLIENT_ID`). |
+| `megaui.github_secret` | string | unset | `MEGA2_GITHUB_CLIENT_SECRET` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `GITHUB_CLIENT_SECRET`. |
+| `ai.base_url` | url | unset | `MEGA2_AI_BASE_URL` | non-secret, persisted | OpenAI-compatible API base URL (`AI_BASE_URL`). |
+| `ai.api_key` | string | unset | `MEGA2_AI_API_KEY` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `AI_API_KEY`. |
+| `ai.model` | string | unset | `MEGA2_AI_MODEL` | non-secret, persisted | AI model name (`AI_MODEL`). |
+
+Deprecated aliases `feishu.enabled`, `feishu.client_id`, `feishu.client_secret`,
+and `feishu.otp_hmac_key` normalize to `megaui.feishu.enabled`,
+`megaui.feishu.app_id`, `megaui.feishu.app_secret`, and
+`megaui.feishu.otp_hmac_key`, so they enforce the exact same credential, OTP key,
+non-persistence, and redaction rules. Because `megaui.feishu.app_id` is now a
+non-persisted secret, passing `--set feishu.client_id=...` or setting
+`feishu.client_id` in `--config` is now rejected with
+`SECRET_PLAINTEXT_FORBIDDEN`; migrate CLI/config callers to
+`--secret-file megaui.feishu.app_id=...`, `--secret-fd megaui.feishu.app_id=...`,
+or `FEISHU_APP_ID`. Existing `deploy-state.json` files from earlier versions
+that still hold a persisted `feishu.client_id` string are accepted on read and
+migrated in memory to `megaui.feishu.app_id` at `saved` provenance (higher-precedence
+layers still win, `--print-config` redacts it as `"<redacted>"`, and the next
+saved state write drops `feishu.client_id`).
 
 `compose_gen.build_model` and `compose_gen.render_state` stay pure without
-writing files. During `prepare` / `commit_*`, once destination, credential, existing
+writing files (if a crashed `.otp-commit.pending.json` journal is present,
+`_dl28_resolve_otp_key` recovers it under the private directory lock or refuses
+if read-only). During `prepare` / `commit_*` (including `--images-only` overrides
+used by `apply_stack`), once destination, credential, existing
 key file, and port checks succeed, `compose_gen.py` stages both the override and
 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` (`0600` via `fchmod`, 32-byte
-`secrets.token_bytes` encoded with `urlsafe_b64encode` without `=` padding) with a
-recoverable pending commit record under the private directory lock and rolls back
-both outputs atomically on any failure (including directory `fsync` or mid-rename
-interruption); `apply_stack` also snapshots `private/ENTERPRISE_OTP_HMAC_KEY` in its
-rollback manifest. An existing valid key file is reused without rewriting, so a
-normal `wipe` rebuild preserves identity bindings. Dollar signs in secret values
-are escaped as `$$` for Compose interpolation, `secrets_mgr.py` owns publishing
-`FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `ENTERPRISE_OTP_HMAC_KEY`, and
-`SMS_AUTH_TOKEN` into `0600` `megaui-next.env` (`megaui-next` only) while
-`secure_compose` strips them from inline `environment`, `--print-config` and
-`compose_gen.dl28_public_env` redact secrets to `"<redacted>"`, and streaming
-`tui_run` / `dl28_run_stderr_to_log` / install-log capture redact unquoted,
-single/double-quoted, JSON, generated OTP, state-provided, and overlapping secret
-values in a single span pass against each original line before writing `$TUI_LOG`.
+`secrets.token_bytes` encoded with `urlsafe_b64encode` without `=` padding),
+persists a `.otp-commit.pending.json` journal containing `phase` (`committing` vs
+`rolling_back`), expected new digests for both files, and verified-digest durable prior backups
+(storing the prior override in `.otp-commit.prior-override.bak` within bounded size limits)
+for both the OTP key and the override, and performs the two swaps under the
+private directory lock. On any failure (including directory `fsync` or mid-swap
+interruption), rollback marks `phase = "rolling_back"` before touching targets
+and restores both prior files idempotently, unlinking the journal only after
+both outputs are verified and fsynced; `apply_stack` also snapshots
+`private/ENTERPRISE_OTP_HMAC_KEY` in its rollback manifest and performs rollback
+checks, restoration, fsync, and verification under one lock-held Python operation. An existing valid
+key file is reused without rewriting, so a normal `wipe` rebuild preserves
+identity bindings. Providing an explicit OTP key via an environment variable (`ENTERPRISE_OTP_HMAC_KEY` or `MEGA2_ENTERPRISE_OTP_HMAC_KEY`), `--secret-file`, or `--secret-fd` replaces the existing stored key. Dollar signs in secret values are escaped as `$$` for Compose interpolation, `secrets_mgr.py` owns publishing `FEISHU_APP_ID`,
+`FEISHU_APP_SECRET`, `ENTERPRISE_OTP_HMAC_KEY`, and `SMS_AUTH_TOKEN` into `0600`
+`megaui-next.env` (`megaui-next` only) while `secure_compose` and `apply_stack` strip them from
+inline `environment` before persisting `deploy-local.compose.yml` and `$GATEWAY_DIR/dlwb-override.yml`, `--print-config` (`options_schema.state_document`) redacts
+secrets to `"<redacted>"`, and streaming `tui_run` / `dl28_run_stderr_to_log` /
+install-log capture redact unquoted, single/double-quoted, JSON (including JSON string-escaped), generated OTP,
+state-provided, and overlapping secret values in a single span pass against each
+original line before writing `$TUI_LOG`.
+
+On the non-interactive external-PostgreSQL path (`--non-interactive --set database.mode=external --set deployment.mode=megaui`), `secrets_mgr.py` (`_apply_external_compose_overrides` and `install_external_from_state`) applies the same MegaUI / Feishu overrides, manages the `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` lifecycle with lock-held generation checks and rollback, publishes web secrets into `0600` `megaui-next.env`, and strips inline secrets from `deploy-local.compose.yml`. Updating a `WEB_SECRETS` value on an external-PostgreSQL rerun publishes the new value directly rather than refusing with `ROTATION_REQUIRED`. Because external-PostgreSQL mode persists only non-secret topology metadata (`database.mode`, `deployment.project_name`, `deployment.mode`, `database.external_prebuilt`, `database.sslmode`) into `deploy-state.json`, an external rerun where `megaui.feishu.enabled` is effectively `false` (whether omitted at default `false` or set to `megaui.feishu.enabled=false`) strips any inherited `AUTH_PROVIDER=feishu` and stale `AUTH_MODE=enterprise` (or invalid `AUTH_MODE`) from the source Compose file and drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from `megaui-next.env`, while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` intact so re-enabling on a later run restores identity bindings; supply MegaUI/Feishu inputs again on every non-interactive external run.
+
+On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun.
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
@@ -1052,13 +1489,35 @@ or `MEGA2_CONFIG`, environment aliases and `DL_SET_OPS_JSON` when that variable
 is exported, before any install directory or credential state is touched, so
 invalid modes (such as `customm`) fail with `INVALID_VALUE` and
 `tls.mode=custom` without both `tls.cert_file` and `tls.key_file` fails with
-`TLS_CUSTOM_FILES_REQUIRED` before any state is written. The interactive wizard
-reads the same saved state, config path and `MEGA2_TLS_*` aliases; it does not
-currently export `DL_SET_OPS_JSON`. TLS resolution skips unrelated port-role
+`TLS_CUSTOM_FILES_REQUIRED` before any state is written. The interactive wizard (`./deploy-local.sh` with no `--set` or `--config`
+flags) reads saved state, `DL_CONFIG_FILE` or `MEGA2_CONFIG`, and
+`MEGA2_TLS_*` aliases; it does not currently export `DL_SET_OPS_JSON`. Note that
+`deploy-local.sh` does not persist `tls.*` paths or `tls.mode` into
+`deploy-state.json` during custom installs, so on every wizard install or rerun
+(including upgrades or certificate renewals), invoke `./deploy-local.sh` with
+`MEGA2_TLS_*` exported or `DL_CONFIG_FILE` / `MEGA2_CONFIG` pointing at the
+config file to avoid reverting to `auto-ca`. Passing `--print-config`, `config show`, or `--dump-defaults` directly to
+`./deploy-local.sh` routes to `app.py cli` for **read-only inspection** without
+running `apply_stack` or installing/renewing certificates. Separately, passing
+`--config` or `--set` override flags directly to `./deploy-local.sh` also routes
+to `app.py cli` and does not enter wizard `apply_stack` TLS installation or
+renewal (though without `--print-config` or `--dry-run`, non-interactive
+`database.mode=external` overrides can execute external PostgreSQL setup via
+`install_external_from_state`). TLS resolution skips unrelated port-role
 conflict checks so local or storage-only installs are not reported as invalid
-TLS. A public-CA certificate must still cover the bound IP in its SAN; a
-certificate issued only for a public DNS name usually cannot cover a private
-LAN bind address.
+TLS; however, `dl29_resolve_tls` runs in `apply_stack` before the `local` /
+`external` branch, so invalid `tls.mode` values (`INVALID_VALUE`) and
+`tls.mode=custom` with missing `tls.cert_file` or `tls.key_file` settings
+(`TLS_CUSTOM_FILES_REQUIRED`) fail closed even on a `local` install, whereas
+file readability, key-permission, pairing, SAN, and chain-trust preflight
+(`custom-preflight` / `custom-gateway`) are enforced in `external` mode and
+direct custom CLI invocations. A public-CA certificate
+must still cover the bound IP in its SAN; a certificate issued only for a public
+DNS name usually cannot cover a private LAN bind address. If your certificate or
+key paths are symlinks (for example, Let's Encrypt `live/` symlinks into
+`archive/`), copy the real target files to non-symlink regular files and supply
+the fullchain certificate PEM (not a leaf-only certificate) because symlinks
+are rejected and AIA intermediates are not fetched.
 
 `scripts/deploy_local/py/tls_gateway.py` copies and validates the supplied
 material inside a private staging directory before Nginx is mounted, then
@@ -1082,43 +1541,104 @@ those flags.
 | --- | --- |
 | `TLS_CUSTOM_FILES_REQUIRED` | `tls.mode=custom` without certificate/key paths. |
 | `TLS_FILE_UNREADABLE` | Missing, unreadable, symlinked or non-regular input. |
-| `TLS_KEY_PERMISSIONS` | Private key has group/other or execute permission bits. |
+| `TLS_KEY_PERMISSIONS` | Private key mode is not `0600` or `0400` (for example group/other, execute, or special mode bits). |
 | `TLS_CERT_INVALID` / `TLS_KEY_INVALID` | Unparseable certificate or private key (including encrypted keys). |
 | `TLS_CERT_KEY_MISMATCH` | Certificate and private key do not match. |
 | `TLS_CERT_EXPIRED` / `TLS_CERT_NOT_YET_VALID` | Certificate expired or not yet valid. |
 | `TLS_BIND_ADDRESS_INVALID` | Bound external IP is invalid. |
 | `TLS_SAN_MISSING` | SAN does not cover the bound IP or DNS name. |
 | `TLS_CHAIN_INVALID` | Certificate fails `sslserver` trust verification against system or supplied CA. |
+| `TLS_PREFLIGHT_MISMATCH` | Staged or copied TLS material digests differ from the validated preflight digests; publication refuses before activation. |
+| `TLS_GATEWAY_BUSY` | Another installer or TLS gateway operation holds `install.lock` or the gateway lock; wait for the active run to finish before retrying. |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `$GATEWAY_DIR/.tls-activation.pending.json` is malformed, incomplete, or fails path/digest validation; installation stops fail-closed without mutating `tls/` or Compose overlays. |
+| `TLS_RECOVERY_FAILED` | Pending activation recovery, backup restoration, or release pruning could not verify or reconcile `tls/`, `tls-releases/`, or the durable Compose overlay (including missing or conflicting `--overlay` / `--release` inputs). |
+| `TLS_ACTIVATION_JOURNAL_MISSING` | `finalize-gateway` was invoked when no pending activation journal (`.tls-activation.pending.json`) exists. |
+| `TLS_COMMITTED_STATE_INVALID` | `$GATEWAY_DIR/.tls-committed.json` is malformed or contains invalid release fields; pruning refuses without deleting any `tls-releases/` generation. |
+| `TLS_ARGUMENT_INVALID` | Invalid or missing CLI/API argument (such as empty `--gateway-dir`, missing `--durable-dest` with `--defer-finalize`, missing `--overlay` on `prune-releases`, or invalid restore action). |
+| `TLS_COMMAND_UNKNOWN` | `tls_gateway.py` CLI invoked with a missing or unrecognized subcommand. |
+| `TLS_MODE_INVALID` | `resolve_tls()` received an unsupported `tls.mode` value other than `auto-ca` or `custom`. |
 
 With `tls.mode=custom`, private CA generation (`$GATEWAY_DIR/ca/`) is skipped
-completely. `custom-preflight` validates the supplied material and returns the
-validated bytes; it does not write or activate `$GATEWAY_DIR/tls/` and does not
-create a `tls-releases/` generation. The preflight JSON `mounts` field is
-advisory host-source metadata. The CLI process stages those bytes in a
-temporary directory that is removed when the process exits, so the gateway
-command independently rereads and revalidates the original inputs. Only
+completely. `custom-preflight` validates the supplied material and emits JSON
+metadata (certificate summary, SANs, trust-chain mode, advisory host-source
+`mounts`, and temporary `staged_*` paths); it does not write or activate
+`$GATEWAY_DIR/tls/` and does not create a `tls-releases/` generation. Those
+temporary staged files are cleaned up when the CLI process exits, so
+`custom-gateway` independently rereads and revalidates the original inputs. Only
 `custom-gateway` writes one new immutable release under
-`$GATEWAY_DIR/tls-releases/` (`key.pem` mode `0600`) and activates it. The
-Nginx overlay mounts that release read-only (`:ro`) at
-`/etc/mega-tls/server.crt` and `/etc/mega-tls/key.pem`. The overlay JSON is
-staged to a sibling temporary file and synced before the previous destination is
-replaced. The previous TLS release and `$GATEWAY_DIR/tls/` stay intact until
-that overlay is durable and activation succeeds; a failed overlay write
-therefore leaves the prior pair and the prior overlay unchanged. If activation
-renames the new pair into `tls/` and a later directory sync fails, the previous
-`tls/` pair is restored before the error is returned. Older releases are pruned
-only after a successful gateway start, so a later install failure can restore
-the previous overlay and still find the generation that overlay mounts. After
-that successful start, pruning keeps the active generation, one previous
-rollback generation, and any path still referenced by the live overlay. Wizard
-rollback snapshots also restore the active `tls/` release. The post-start HTTPS
-health check and install summary follow the resolved mode: system trust without
-`--cacert` when `tls.ca_file` is omitted, `--cacert` with the supplied CA when
-provided, and `$GATEWAY_DIR/ca/ca.crt` only for `auto-ca`. The summary labels
-the leaf certificate (`tls/server.crt`) and, when a CA file is supplied, the CA
-certificate (`tls/ca.crt`) with separate SHA-256 fingerprints.
+`$GATEWAY_DIR/tls-releases/` (`key.pem` mode `0600`) and activates it. Non-certificate
+PEM blocks (such as private keys embedded in a combined cert+key bundle) are
+rejected in `cert_file` and `ca_file`, and only validated certificate blocks are
+written to `server.crt` and `ca.crt`. The Nginx overlay mounts that release
+read-only (`:ro`) at `/etc/mega-tls/server.crt` and `/etc/mega-tls/key.pem`.
+Before moving `$GATEWAY_DIR/tls/` or replacing the overlay JSON, `tls_gateway.py`
+writes and syncs the sibling temporary overlay file and a strictly validated
+durable pending activation record (`$GATEWAY_DIR/.tls-activation.pending.json`,
+including version, transaction ID, `phase` `activating`/`rolling_back`, explicit
+`pre_exists`, expected digests, and durable destination/prior backup metadata)
+under lock. In `apply_stack`, the pending record stays alive across
+`custom-gateway` until durable Compose publication (`$OVERRIDE_FILE`) is synced
+and finalized via `finalize-gateway`. Ordinary failures mark `phase="rolling_back"`,
+restore `tls/` via staged atomic swap without deleting live `tls/` before the
+replacement is synced, and unlink the journal only after both destinations are
+verified and synced; if an abrupt termination interrupts mid-activation or
+mid-rollback (or immediately after `custom-gateway` before durable Compose
+publication), restart reconciliation (`recover-gateway`) under `install.lock` /
+the gateway lock reconciles against the durable overlay, rejects malformed
+journals fail-closed, and rolls both `tls/` and the overlay back cleanly. Committed release identity (`current` and `previous` in
+`.tls-committed.json`) is updated only on commit after a successful gateway
+start, so a failed candidate rollback cannot displace the last committed
+rollback generation when a later retry succeeds. Older releases are pruned only
+after that successful start, keeping the active generation, the last committed
+rollback generation, and any path still referenced by the live overlay.
+
+If `TLS_GATEWAY_BUSY` is reported, wait for the active installer to exit. For
+`TLS_RECOVERY_FAILED` caused by transient permissions or disk errors, fix the
+host condition and run `python3 -I -B scripts/deploy_local/py/tls_gateway.py
+recover-gateway --gateway-dir <GATEWAY_DIR>` (or rerun `./deploy-local.sh`).
+If a corrupted `.tls-activation.pending.json` (`TLS_RECOVERY_JOURNAL_INVALID`)
+or `.tls-committed.json` (`TLS_COMMITTED_STATE_INVALID`) blocks subsequent
+installs, do not delete `tls-releases/` blindly: inspect
+`$GATEWAY_DIR/deploy-local.compose.yml` to see which `tls-releases/<id>/`
+certificate and key Nginx currently mounts, confirm `$GATEWAY_DIR/tls/` matches
+that pair (with `key.pem` at `0600`), back up and remove only the corrupted
+journal/ledger file, and rerun `./deploy-local.sh`. `prune-releases` runs after
+every external gateway start in both `tls.mode=custom` and `tls.mode=auto-ca`,
+pruning superseded `tls-releases/<id>/` generations via `.tls-committed.json`
+while preserving the active generation referenced by
+`$GATEWAY_DIR/deploy-local.compose.yml`, any active in-flight reservations, and
+the last committed rollback generation (`previous`). Do not delete
+`$GATEWAY_DIR/tls/`, `$GATEWAY_DIR/tls-releases/`, or
+`$GATEWAY_DIR/.tls-committed.json` manually after switching to
+`tls.mode=auto-ca`, because the active `auto-ca` Nginx gateway mounts its leaf
+pair directly from `$GATEWAY_DIR/tls-releases/<id>/` and relies on
+`$GATEWAY_DIR/tls/` and `$GATEWAY_DIR/.tls-committed.json` for reload and
+rollback state. Wizard
+rollback snapshots also restore the active `tls/` release. TLS entries written to
+`$TUI_LOG` are restricted to certificate fingerprints and validity windows
+(never key paths, staged key paths, SANs, or release paths). The post-start
+HTTPS health check and install summary follow the resolved mode: system trust
+without `--cacert` when `tls.ca_file` is omitted, `--cacert` with the supplied
+CA when provided, and `$GATEWAY_DIR/ca/ca.crt` only for `auto-ca`. Note that
+when `tls.ca_file` is omitted, preflight uses OpenSSL's default trust store
+(`SSL_CERT_FILE` / `SSL_CERT_DIR`), whereas the post-start `curl` health check
+uses `curl`'s compiled-in CA bundle without `--cacert`; if those stores differ
+on the host, preflight can pass while the health check fails closed and closes
+the gateway. The summary
+labels the leaf certificate (`tls/server.crt`) and, when a CA file is supplied,
+the CA certificate (`tls/ca.crt`) with separate SHA-256 fingerprints.
 
 ```bash
+# Install or renew via the wizard using MEGA2_TLS_* environment variables:
+MEGA2_TLS_MODE=custom \
+MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
+MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem \
+./deploy-local.sh
+
+# Or point the wizard at a JSON config file via DL_CONFIG_FILE / MEGA2_CONFIG:
+DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
+
+# Read-only inspection (--print-config does NOT enter wizard TLS install/renewal):
 MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
 MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 ```
@@ -1131,33 +1651,76 @@ with root certificate `ca/ca.crt` and private key `ca/key.pem` kept at mode `060
 (`TLS_CA_KEY_PERMISSIONS` otherwise). A conflicting `ca/ca.key` entry (including a
 dangling symlink) aborts immediately with `TLS_CA_KEY_CONFLICT`, and an incomplete CA
 state where only one of `ca/ca.crt` or `ca/key.pem` exists is refused with
-`TLS_CA_INCOMPLETE` without rotating the trust root. The conflict check runs before
-the installer creates the project directory or the writer lock.
+`TLS_CA_INCOMPLETE` without rotating the trust root. Both `apply_stack` and direct
+`app.py gateway` generation run a read-only preflight/conflict check before creating
+the project directory, tightening permissions (`chmod 700`), writing `install.lock`,
+or creating staging directories, and `ensure_auto_ca` re-checks under its gateway lock.
 
 Root ancestors such as a symlinked `$HOME` or `$MEGA2_DEPLOY_DIR` are resolved before
-the project directory is checked. Symlinks are refused from `secrets/$PROJECT`
-downward.
+the project directory is checked. Symlinks from `secrets/$PROJECT` downward
+(including a symlinked `tls-releases/` directory) and non-directory paths at
+`tls-releases/` are refused in both `--dry-run` preview and live execution. Unowned
+entries inside `$GATEWAY_DIR/tls/` (anything outside `server.crt`, `key.pem`, or `ca.crt`, or an
+unrelated pre-existing `tls/` directory lacking `server.crt` and `key.pem`) are also
+refused before staging or directory exchange in both preview and live paths, while
+preserving valid custom-to-auto TLS transitions.
 
-Installs created before this lifecycle wrote `ca/key.pem` with the umask default.
-Stock macOS LibreSSL leaves that file at `0644`. Re-runs refuse that key with
+If an existing `ca/key.pem` has permissions other than `0600` (for example after
+manual edits, external creation, or creation by an earlier `deploy-local`
+version using macOS LibreSSL), re-runs refuse that key with
 `TLS_CA_KEY_PERMISSIONS` because a group- or world-readable CA key may already have
-been exposed. After checking for exposure, tighten it with `chmod 600 ca/key.pem`,
-or rotate the CA. Dry-run reports the same refusal and does not rewrite the key.
+been exposed. After checking for exposure, tighten it with
+`chmod 600 "$GATEWAY_DIR/ca/key.pem"`, or rotate the CA. Dry-run reports the same
+refusal and does not rewrite the key.
 
 Before any issuance the existing CA certificate and `ca/key.pem` must pair
 (`TLS_CA_KEY_MISMATCH` otherwise). The remaining CA validity is measured: with less
-than `398` days left the structured warning `TLS_CA_EXPIRY_WARNING` (remaining days,
+than `398` days left (including expired CAs with `remaining_days <= 0`) the structured warning `TLS_CA_EXPIRY_WARNING` (remaining days,
 required days and CA path) is emitted and automatic renewal is blocked with
-`TLS_CA_RENEWAL_BLOCKED`. With at least `398` days remaining a `397`-day leaf
+`TLS_CA_RENEWAL_BLOCKED` (to recover, back up and remove `ca/` so the next run
+re-initializes the trust root, then redistribute the new `ca/ca.crt` to clients), while not-yet-valid CAs (`notBefore` in the future) raise `TLS_CA_INVALID`. With at least `398` days remaining a `397`-day leaf
 certificate with a unique positive serial is staged and verified as a complete pair
-under `$GATEWAY_DIR/tls-releases/`, then activated by atomically exchanging that
-complete generation with `$GATEWAY_DIR/tls/`. Readers never observe a missing
-`tls/` directory. The previous generation stays in `tls-releases/` until that
-activation commits. `tls/server.crt` and `tls/key.pem` (mode `0600`) are the single
-leaf mounted into Nginx at `/etc/mega-tls`. A failure during activation, or after
-publication, restores the previous pair so the key and certificate cannot diverge.
-A restore failure is returned to the caller. Wizard rollback snapshots also
-restore `$GATEWAY_DIR/tls/`.
+in `$GATEWAY_DIR/tls-releases/<id>/`, replicated to a staging sibling and atomically
+exchanged with `$GATEWAY_DIR/tls/` (requiring filesystem/libc atomic directory
+exchange: `renameat2(..., RENAME_EXCHANGE)` on Linux or `renameatx_np(..., RENAME_SWAP)`
+on macOS, failing closed with `TLS_LEAF_CREATE_FAILED` without a non-atomic
+fallback when unavailable) so readers never observe a missing `tls/`
+directory, and pinned at `$GATEWAY_DIR/tls-releases/<id>/` for the generated Nginx
+gateway overlay `/etc/mega-tls` mount. Because each gateway overlay pins its own
+immutable `$GATEWAY_DIR/tls-releases/<id>/` directory (and a deployment-owned reservation is
+retained across overlay rendering until `prune-releases` commits or rollback/release
+runs—requiring standalone `gateway_overlay` / `app.py gateway` callers whose
+reservation must outlive the renderer process to pass `DL86_GATEWAY_OWNER_PID`
+set to the live owner PID, since an omitted owner PID defaults to the renderer
+process PID and is reaped once that process exits—while stale staging sweeps only remove `.ca-stage-*`, `.tls-stage-*`, and
+`.tls-next-*` directories carrying a verified `.tls-staging.json` disposable-staging
+marker), later `ensure_auto_ca` or `prune_tls_releases` runs cannot mutate
+or empty an existing, rendered, or in-flight overlay's mount source; older releases
+(including legacy unmarked custom releases recorded in `.tls-committed.json`) are
+pruned only after a successful gateway start via committed-release tracking while
+preserving active, reserved, and rollback generations. Legacy pre-upgrade
+`gateway-<id>/tls/key.pem` files outside `tls-releases/` are not removed by
+`prune-releases` and may be removed manually once upgraded. Before atomic directory
+exchange, auto-CA publication records a durable `.tls-auto-ca.pending.json`
+recovery journal; pre-commit rollback reconciles actual on-disk live `tls/` and
+displaced generation digests against `.tls-auto-ca.pending.json` (so even a
+mid-swap interruption such as `KeyboardInterrupt` restores the prior `tls/` pair
+and verifies its digests before deleting the journal or staging directory), and
+if restoration fails or cannot be confirmed, `.tls-auto-ca.pending.json` and both
+generation directories are preserved and new issuance is refused (`TLS_ACTIVATION_PENDING`)
+until recovered. Otherwise a pre-commit failure restores
+the previous `tls/` pair so the key and certificate cannot diverge, and returns a
+structured refusal (`TLS_LEAF_CREATE_FAILED` / `TLS_CA_CREATE_FAILED`) on CLI
+boundaries. Once `tls/` is swapped and parent-directory `fsync` (and post-publication
+verification) succeeds, the new leaf pair is durably committed: if post-commit
+journal `unlink`, parent-directory `fsync`, or displaced staging directory cleanup
+raises `OSError`, `auto-ca` still returns the committed `issued` result and attaches
+a `TLS_CLEANUP_WARNING` entry in `warnings` (preserving the displaced rollback pair
+and reporting recovery status/command whenever journal `unlink` or parent `fsync` did
+not finalize, and allowing subsequent `auto-ca` / `recover-gateway` runs to finalize
+an already-committed forward journal when live `tls/` matches `expected_new_digests`
+rather than blocking with `TLS_ACTIVATION_PENDING`). Wizard
+rollback snapshots also restore `$GATEWAY_DIR/tls/`.
 
 If `ca/` exists without `ca/ca.crt` and `ca/key.pem` but is not empty, both dry-run
 and live mode refuse with `TLS_CA_INVALID` and leave the unrelated contents in place.
@@ -1169,16 +1732,22 @@ and live mode refuse with `TLS_CA_INVALID` and leave the unrelated contents in p
 | `TLS_CA_INCOMPLETE` | Only one of `ca/ca.crt` or `ca/key.pem` exists. |
 | `TLS_CA_KEY_PERMISSIONS` | `ca/key.pem` is not mode `0600`. |
 | `TLS_CA_KEY_MISMATCH` | CA certificate and `ca/key.pem` do not pair. |
-| `TLS_CA_RENEWAL_BLOCKED` | Remaining CA validity is below 398 days (warning emitted). |
-| `TLS_CA_INVALID` | CA directory, certificate or key is unusable, including a nonempty `ca/` that has no CA pair. |
+| `TLS_CA_RENEWAL_BLOCKED` | Remaining CA validity is below 398 days, including expired CAs (`remaining_days <= 0`); warning `TLS_CA_EXPIRY_WARNING` emitted. |
+| `TLS_CA_INVALID` | CA directory, certificate or key is unusable, including a not-yet-valid CA (`notBefore` in the future) or a nonempty `ca/` that has no CA pair. |
 | `TLS_CA_CREATE_FAILED` | Creating the private CA failed. |
-| `TLS_LEAF_CREATE_FAILED` | Creating, publishing or restoring the leaf pair failed. |
+| `TLS_LEAF_CREATE_FAILED` | Creating, publishing or restoring the leaf pair failed, or `tls/` / `tls-releases/` has unowned or non-directory entries. |
 | `TLS_ROOT_REQUIRED` | The gateway root path is missing. |
 | `TLS_ROOT_INVALID` | The gateway root path exists as a non-directory, is a filesystem root/anchor (or resolves to one), or contains control characters or invalid UTF-8. |
 | `TLS_COMMAND_UNKNOWN` | The `tls_gateway.py` subcommand is missing or unknown. |
 | `TLS_ARGUMENT_INVALID` | The `tls_gateway.py` command line is invalid. |
 | `TLS_BIND_ADDRESS_INVALID` | The bind IP is missing or invalid. |
 | `TLS_DOMAIN_INVALID` | The optional DNS name is invalid. |
+| `TLS_ACTIVATION_PENDING` | A `.tls-activation.pending.json` journal or an unfinalized or `rolling_back` `.tls-auto-ca.pending.json` journal (or one whose live `tls/` does not match `expected_new_digests`) is present; direct `ensure_auto_ca` / `gateway_overlay` / dry-run preview refuses until recovered (wizard live `apply_stack` runs `recover-gateway` first before issuance, and an already-committed forward `.tls-auto-ca.pending.json` whose live `tls/` matches `expected_new_digests` does not block subsequent `auto-ca` runs). |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `.tls-auto-ca.pending.json` or `.tls-activation.pending.json` is malformed or fails path/digest validation. |
+| `TLS_RECOVERY_FAILED` | Pending auto-CA/activation recovery, overlay publication rollback, or release pruning could not verify or reconcile `tls/`, `tls-releases/`, `.tls-reservations`, or the destination overlay. |
+| `TLS_FILE_UNREADABLE` | A reservation JSON, `.tls-release.json` marker, overlay file, or destination path is missing, unreadable, symlinked, or non-regular. |
+| `TLS_CLEANUP_WARNING` | Structured `warnings` entry emitted when post-commit journal `unlink`, parent `fsync`, or displaced directory cleanup fails after `tls/` swap; the committed `issued` result is preserved. |
+| `UNSAFE_PATH` | A symlinked project directory, `ca/`, `tls/`, `tls-releases/`, or `.tls-reservations` (or a non-directory `.tls-reservations`), or a symlinked/non-regular file inside `tls/` was detected. |
 
 `tls_gateway.py auto-ca --dry-run` reports `would-initialize` when the CA is absent
 and `validated` when an existing CA passes. `./deploy-local.sh --dry-run` and
@@ -1186,38 +1755,41 @@ and `validated` when an existing CA passes. `./deploy-local.sh --dry-run` and
 external `auto-ca` projects and keep stdout as a single JSON document with an
 `auto_ca_status` field of `would-initialize` or `validated`. Plain
 `--print-config` remains read-only and does not create the project secrets
-directory. `MEGA2_TLS_MODE=auto-ca MEGA2_TLS_DRY_RUN=1` in the installer stops
+directory. For CLI/schema invocations, use `--dry-run` or `deployment.dry_run`;
+`MEGA2_TLS_DRY_RUN` is not a registered `options_schema.py` option—it is only a
+wizard `apply_stack` environment hook (alongside `DL45_DRY_RUN`) that stops
 before any signer or persistent write into `ca/` and prints the same status on
-stdout. None of these preview paths write `ca/`.
+stdout (or an explicit `dry-run-noop` JSON status line for non-external or custom scope).
+None of these preview paths write `ca/`.
 
 ```bash
 python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
   --root ~/.mega2/secrets/mega2 --bind 192.0.2.10 --dry-run
 ```
 
-
 #### NDJSON v1 event bus (DL-11)
 
-One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with no gaps, `schema_version` 1, a UTC `ts`, one immutable `run_id`, and a finite numeric `elapsed`. Every record also requires non-blank string fields `phase`, `event`, `status`, and `message`. `total` is a JSON integer or null; it is null when Content-Length is absent, and `percent` is omitted unless `total` is known. `NaN` and infinity are rejected before `seq` advances. Nested dict and list values are redacted, and so are mapping keys; a key that redacts onto a reserved or duplicate name is rejected instead of being stored. Before a field is queued or appended, each registered secret of at least 4 characters is matched on the raw text and on every percent-decoding layer, up to a fail-closed decode limit. A literal `+` is searched as a space only in a separate form view; `%2B` stays `+` and does not become a space. The same pass redacts `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` assignments, `https://user:secret@host` userinfo, and `postgres://` URLs. Unterminated URL userinfo is held until `@` arrives, and a one-character prefix or suffix of a secret is masked so separately sealed records cannot be joined back into the value. On this slice, `--secret-file` values shorter than 4 characters are refused with `SECRET_TOO_SHORT` and are not stored in the clear; the installer keeps its own credential rules. The archive is `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log`. `$PROJECT` comes from `--project`, `--set deployment.project_name`, or the saved project, and `$DEPLOY_DIR` honors `--set deployment.deploy_dir`. A symlinked `secrets/` or project directory is refused, and the log file must be an owned single-link regular file before its mode is changed or a partial tail is repaired. The directory is created and `fchmod`'d to 0700 before the 0600 file is opened. `--events` owns the bus. `--json` owns the bus only for deploy or a top-level call; `status`, `backup`, and the other subcommands keep their own `--json`. A non-interactive `--mode` plus exactly one `--secret-file`, and no installer-owned flag, validates the key before Docker and writes `secret_resolved` and `DOCKER_UNREACHABLE` only when Docker cannot be reached. `--events` combined with `--config`, `--set`, or another installer-owned flag is refused before any log write. `--print-config` stays on the read-only exporter. `--events` without `--dry-run` still refuses a live deploy with exit 2 after the preflight log exists. Live installer output is not yet wired through this slice.
+One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with no gaps, `schema_version` 1, a UTC `ts`, one immutable `run_id`, and a finite numeric `elapsed`. Every record also requires non-blank string fields `phase`, `event`, `status`, and `message`. `total` is a JSON integer or null; it is null when Content-Length is absent, and `percent` is omitted unless `total` is known. `NaN` and infinity are rejected before `seq` advances. Nested dict and list values are redacted, and so are mapping keys; a key that redacts onto a reserved or duplicate name is rejected instead of being stored. Before a field is queued or appended, each registered secret of at least 4 characters is matched on the raw text and on every percent-decoding layer. A `+` to space view is searched as well and never replaces the plain decode, so a secret that itself contains `+` or `%` still matches a single encoding such as `%2B` or `%25`. The same pass redacts `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` assignments, `https://user:secret@host` userinfo, and `postgres://` URLs. A proper prefix at the end of a field or a proper suffix at the start, including an incomplete `%` escape of the secret or of its percent-encoding, is masked, so concatenating message fields cannot rebuild the value. On this slice, `--secret-file` values shorter than 4 characters are refused with `SECRET_TOO_SHORT` and are not stored in the clear; the installer keeps its own credential rules. The archive is `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log` (`MEGA2_DEPLOY_DIR`, default project `mega2`). The directory is created and `fchmod`'d to 0700 before the 0600 file is opened. An incomplete trailing record is truncated back to the last newline under an exclusive lock before the next append, including after a short write. `--events` and `--json` run this preflight after duplicate-option checks. A non-interactive `--mode` plus exactly one `--secret-file`, and no installer-owned flag, writes `secret_resolved` and `DOCKER_UNREACHABLE` to that log when Docker cannot be reached, and writes nothing when Docker is reachable so the installer continues. `--yes`, `--set`, `--unset`, `--config`, `--secret-fd`, `--confirm-wipe`, `--regenerate-secrets`, `--accept-drift`, `--accept-image-drift`, and a repeated `--secret-file` are not taken by this preflight. A missing operand or an option-like operand (such as `--project --dry-run`) is rejected before any directory is created or Docker is probed, and a repeated `deploy` token is rejected the same way. `--print-config` stays on the read-only exporter and never opens the log or probes Docker. `--events` without `--dry-run` still refuses a live deploy with exit 2 after the preflight log exists.
 
 #### Events channel and 10 Hz fallback (DL-55)
 
-`--events` and `--json` write only NDJSON v1 to stdout. Human text goes to stderr. NDJSON records are emitted immediately. Human redraws, including the interactive `tui_spinner`, a task-end clear, the next task start, and the final `close()` drain, stay at or below 10 Hz. The deadline is updated after the redraw is written. The spinner tick is 100 ms, and each forced frame waits out the rest of that interval instead of burst-draining earlier queued frames at the same timestamp. Only consecutive `progress()` frames that share both phase and kind are coalesced. Ordinary `ok`, `note`, `warn`, and troubleshooting lines are kept even when they share an event name. Terminal, error, and phase-change frames are retained and drawn in order on a later tick, `flush_ui()`, or the paced final `close()` drain. Drain and flush share the writer lock, and a nested flush cannot make `close()` index an empty frame. A queued frame is not drawn by a background timer; a long quiet caller, such as a later download card, must call `flush_ui()` or `close()` to release it. Below 60 columns, `NO_COLOR`, `TERM=dumb`, and a non-tty stream use plain output. `NO_COLOR` selects that plain shell mode even when the terminal is wider than 60 columns. Plain output strips ANSI, CSI (including `>` and colon parameters), OSC, nF sequences such as `ESC ( B`, terminated DCS/SOS/PM/APC, C1 controls, and two-byte finals in `ESC 0` through `ESC ~`, including `ESC 7`, `ESC 8`, `ESC c`, `ESC =`, and `ESC >`. An unterminated DCS, SOS, PM, or APC sequence drops only its two-byte introducer and keeps the following diagnostic text. Nested escapes are stripped until no escape remains. The shell spinner does not emit cursor-hide or erase controls in plain mode. Those controls are removed before the final secret check, including when an escape splits a secret, and the streaming redactor holds an incomplete escape and a secret prefix that is still separated by escapes, so the value is shown as `<redacted>`. Accepted secret values shorter than 8 characters are covered the same way. A failed final stderr write still closes the private log descriptor. Wrapping uses East Asian display width, expands tabs at the current display column before wrapping, measures the stderr terminal when `COLUMNS` is unset, zero, or not a number, and does not split a wide character. The shell failure tail starts after the three-column rail. A failed task log tail is decoded with replacement characters, stripped, and wrapped to the terminal width. stderr and the mode 0600 log show `<redacted>`. Direct `./deploy-local.sh download` re-enters the built script only when the later download adapter marker is present. `watch` and `hub` are not dispatched by this slice. Without that marker, `download` falls through to the existing command handler.
-
-#### Download and pull planning (DL-12)
+`--events` and `--json` write only NDJSON v1 to stdout. Human text goes to stderr. NDJSON records are emitted immediately. Human redraws, including the interactive `tui_spinner` and the final `close()` drain, stay at or below 10 Hz: the spinner tick is 100 ms, and each forced frame waits out the rest of that interval instead of burst-draining earlier queued frames at the same timestamp. Only consecutive `progress()` frames that share both phase and kind are coalesced. Ordinary `ok`, `note`, `warn`, and troubleshooting lines are kept even when they share an event name. Terminal, error, and phase-change frames are retained and drawn in order on a later tick, `flush_ui()`, or the paced final `close()` drain. A queued frame is not drawn by a background timer; a long quiet caller, such as a later download card, must call `flush_ui()` or `close()` to release it. Below 60 columns, `NO_COLOR`, `TERM=dumb`, and a non-tty stream use plain output. `NO_COLOR` selects that plain shell mode even when the terminal is wider than 60 columns. Plain output strips ANSI, CSI (including `>` and colon parameters), OSC, nF sequences such as `ESC ( B`, DCS/SOS/PM/APC, and C1 controls, and the shell spinner does not emit cursor-hide or erase controls. Those controls are removed before the final secret check, including when an SGR sequence splits a secret across chunks, so the value is shown as `<redacted>`. Accepted secret values shorter than 8 characters are covered the same way. A failed final stderr write still closes the private log descriptor. Wrapping uses East Asian display width, measures the stderr terminal when `COLUMNS` is unset, and does not split a wide character. A failed task log tail is stripped and wrapped to the terminal width. stderr and the mode 0600 log show `<redacted>`.
+#### Download and pull planning (DL-12; pinned lifecycle in DL-126)
 
 `sh_10_wizard.sh` is outside this card. It still downloads Compose templates with `curl` and still pulls images inside `docker compose up`. The new commands do not replace that path.
 
-`./deploy-local.sh download --url <url> --dest <file>` streams through an exclusive lock and a private sibling `.part` file. The lock inode stays in place after the download finishes. `--expected-length` and `Content-Length` are both checked, including zero. The URL userinfo, query, and fragment, including `X-Amz-Signature`, are not written into progress events. Each `compose.progress` record carries `bytes_per_sec` and `current`, and `total` is null when Content-Length is absent. A failed download does not rewrite the destination, change its mode or inode, or replace a pre-existing `.restore` sibling. The body must be a YAML mapping with a `services` mapping. A list, a captive-portal HTML page, or a mapping without `services` is rejected before `os.replace`, and the previous destination stays in place. `--events` writes the progress records as NDJSON on stdout.
+`./deploy-local.sh download --url <url> --dest <file>` streams through an exclusive lock and a sibling `.part` file. The URL query and fragment, including `X-Amz-Signature`, are not written into progress events. `expected_length` and `Content-Length` are both checked, including zero. An empty or non-mapping body is rejected before `os.replace`, and the previous destination bytes stay in place. The lock file is removed when the download finishes.
 
-`./deploy-local.sh download plan-pull --images <image> --services <image=service> --policy <always|missing|never> --pinned <file> --local <file>` prints a JSON plan. `docker compose pull` receives the Compose service name, not the image reference. `--candidate <file>` adds `-f <file>` to the planned pull, and a retry repeats that argv unchanged. `--platform` requires positive platform evidence before a local image counts as present. `platform_digest` accepts only a `RepoDigests` `sha256` value, parses the repository name after the last slash, requires `Os` and `Architecture` when a platform is requested, and refuses a bare image `Id` or an ambiguous digest. Digest selection happens before the pull plan. Legacy Compose without `--policy` keeps a present local image. Policy `never` keeps a verified local image or refuses the plan, and it does not emit `pull --policy never`.
+`./deploy-local.sh download plan-pull --images <image> --services <image=service> --policy <always|missing|never> --pinned <file> --local <file>` prints a JSON plan without running Docker. `plan_pull` stays side-effect free. The DL-126 lifecycle consumer, `./deploy-local.sh download up` with the same options, executes that plan through `execute_pinned_up` in `download_pull.py`, entered by the `sh_30_tui.sh` download dispatch. It emits the actual Compose argv and stops before `up` if a pull fails.
 
-A pull is omitted, and `up_argv` gains `--pull never`, only when every image has a real `sha256:` digest, `drift` is exactly false, and the image is present locally. A missing or invalid pin, a drifted pin, or an absent image still pulls. The helper retries a service pull three times and never deletes containers. The wizard does not call that helper and does not read `up_argv`.
+`docker compose pull` receives the Compose service name, not the image reference. `--candidate <file>` adds `-f <file>` for a digest-first candidate compose whose service image is pinned as `@sha256:<digest>`; its pull is still delegated by service name. `platform_digest` accepts only a `RepoDigests` `sha256` value and refuses a bare image `Id`. A local image for another platform does not count as present when the local map records `platform`. Legacy Compose without `--policy` keeps a present local image and refuses `never` when it is missing; its compatibility fallback omits `--policy` and `--platform` and calls `compose pull <service>` directly, matching Compose v5.5 service-name pulls.
 
-#### Pinned lifecycle start (DL-126)
+Each image independently becomes `omit-pull` only with a real `sha256:` digest, `drift` exactly false, and local presence. Only when every image is `omit-pull` (`all_matched`) does the lifecycle issue zero `compose pull` calls and run `docker compose up -d --pull never`. In a mixed set, matching pins stay omitted, each missing or drifted service is pulled separately, and the global `--pull never` bypass is excluded. The download path streams bounded progress through the exclusive `.part` lock and checks expected and reported lengths; service pulls retry three times and never delete containers. The interactive `sh_10_wizard.sh` installer is outside the DL-126 write set and its own `docker compose up` path is unchanged.
 
-`./deploy-local.sh download up` takes the same options as `plan-pull` and is the only command that executes the plan. `plan-pull` still prints JSON and never runs Docker; `--execute` is not accepted. `--help-text`, `--platform`, and `--candidate` are accepted by both commands. Download progress, bounded retries, digest-first `@sha256` candidate compose, and the legacy Compose fallback stay as described above: a candidate service image may be pinned as `@sha256:<digest>`, `compose pull` still receives the service name, and Compose without `--policy` omits `--policy` and `--platform`.
+#### Deploy watch (DL-13)
 
-The lifecycle refuses to start unless the checked image set, the `--services` map, and, when `--candidate` is set, every candidate service and `depends_on` dependency describe the same project. A local JSON string is rejected. A matching pin starts with `--pull never` only when the local record carries the same `sha256` digest as the pin; a different local digest, or a mutable tag with no local digest, is refused before Compose runs. When every image matches, `download up` issues zero pulls and runs `docker compose up -d --pull never`.
+`sh_10_wizard.sh` still starts the stack with its own `up`. `./deploy-local.sh watch` is a separate command. The public entry re-enters through the `sh_30_tui.sh` adapter, the same handoff used by `download`. It snapshots `ps --all` before `docker compose up -d`, then polls `ps --all`. It returns non-zero when `up` exits non-zero, when a service is `Failed`, when a required service is still `Unknown` or pending, when the deadline expires, or when a process group cannot be reaped. A clean `up` exit does not finish the watch while a `depends_on` condition is still unresolved. After `up` exits, one more `ps` runs before the result is computed. `--timeout` is in seconds (default `600`) and `--interval` is the poll interval in seconds (default `1`); for example `./deploy-local.sh watch --timeout 90 --interval 0.5`. The same absolute deadline covers `config`, the baseline `ps`, every later `ps`, and sleeps.
 
-`--policy never` keeps a present local image or refuses a missing one, then runs `up -d --pull never`, so a service `pull_policy: always` cannot contact a registry. A mixed set, a kept local image, or any other non-bypass start pulls only the services that need it and then runs `up -d --pull missing`. The global `--pull never` bypass stays reserved for an all-matched pin set. `--pull` on `up` overrides the service pull policy. Without `--candidate`, the command acts on the Compose project in the current directory and does not add `-p` or `--project-directory`. Docker stdout is redirected to stderr so the JSON result on stdout stays parseable. The interactive `sh_10_wizard.sh` installer is outside this write set.
+`--depends` takes a path to a JSON object mapping services to their dependencies. Otherwise a rendered `docker compose config --format json` `depends_on` is required. A failed, empty, unparseable, or malformed dependency graph fails closed and never starts `up`. A baseline `ps` that exits non-zero, or whose JSON is malformed, also fails before `up` and still emits `diagnostics.order`. Each service is matched by exact container ID once observed. An explicit pin is not replaced by a different ID. A discovered ID may switch only to one unambiguous live replacement that itself has an ID, including a recreate that stops the previous container with exit 137. A row without an ID is `Unknown`. The pre-`up` baseline records already-terminal container IDs and inspects those IDs for `StartedAt`, `FinishedAt`, and `ExitCode`. Compose `ps` rows do not carry those stamps. An old `exited` row stays `Created` only while that same observation is unchanged. A later poll is live when the ID is seen running, when `ExitCode` changes, or when inspect shows a new start or finish identity: `website-db-init` exit 0 is `Completed`, and a `rustfs-init` exit is `Failed`. Matrix states are `Running`, `Running/Healthy`, `Unhealthy`, `Completed`, `Failed`, `Exited`, `Created`/`Restarting` (pending), and `Unknown`. A leaf that is `Unhealthy` or `Exited` is not success. Waiting frames name the downstream service, for example `mega2: Waiting for postgres`, and are emitted only when the blocker changes. A ready transition is emitted when it clears. `up` output is drained while the watch waits, so a large pipe cannot stall the child.
+
+Diagnostics precede a non-zero return, including timeouts, cancellation, baseline `ps` failure, and malformed `ps` JSON. `diagnostics.order` lists every root blocker before its downstream services: if `postgres` and `redis` both fail, both appear before `mega2`. An unhealthy running service is a root cause. Cancellation keeps the last observed matrix and the captured tail, including a cancel during `config` or the baseline `ps` before `up` starts. Signalling the public `./deploy-local.sh watch` PID, or its process group, forwards SIGINT, SIGTERM, or SIGHUP to the watcher. On timeout or those signals the `up` session and every tracked probe process group, including descendants of a timed-out `config` or `ps`, are terminated and then `SIGKILL`ed if still alive. `--secret-file KEY=PATH` may be repeated; each value must be at least four bytes and every value is registered. Output is decoded incrementally and passed through the streaming redactor. The diagnostic tail is taken from that already-redacted stream, including the final flush, and only then bounded to 64 KiB, so a cut cannot expose a secret suffix in NDJSON, stderr, or the persisted log. `--project`, repeated `--compose-file`, `--events`, and `--log-dir` select the project, every compose file, NDJSON, and the 0600 log. This command does not edit `sh_10_wizard.sh`.
