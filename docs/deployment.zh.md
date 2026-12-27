@@ -4562,3 +4562,13 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **COMMITTED 经持久同步落盘，然后才启服。** 重绑定之后，`sync_manifest_durable` 写入 `challenge_state=COMMITTED`、`official_address`、`promotable_active=true`、现役载荷路径以及 `active_grant=null`。清单维持 `0600`。此后才调用可选的最终 `start`。replace 失败或目录同步失败答 `COMMITTED_SYNC_PENDING`，并且不会启服。重入会再同步已持久的 COMMITTED 记录，从磁盘报告地址与现役标志，并可以补做尚未完成的启服。成功路径上 `missing_rebinds` 为 0。
 
 **本卡不递增 generation。** 首次 COMMITTED 提交与再次重入都报告 `bumped=0`。正式地址若被改掉，重入答 `OFFICIAL_ADDRESS_MISMATCH`；磁盘记录缺少现役标志或已存地址时答 `COMMITTED_INCOMPLETE`。唯一的 generation 递增、目标重签与生产 nginx 属于 `DL-153`。生产 outbox、新主日常写与三个切主 CLI 维持禁闭直到 `DL-154`。
+
+#### 目标重签、generation 递增与生产 nginx（DL-153）
+
+**重签绑定目标，且只发生在 committing 已确认之后。** `resign_after_committing()` 取得双锁，先确认清单、authority root 与现有 authority 身份（deployment、项目与根目录）属于同一目标；同步标记未解决时，在替换任何文件前拒行。它写入模式 `0600` 的 `.mega2-authority.json`，签名覆盖 `mega2-authority-v1`，保留 `deployment_id`、项目、authority root 与当前 generation。`source_grant_key_sha256` 标识源端授权，绝不与目标 seed 比较；只有记录的 `target_grant_key_sha256` 必须与目标签名者公钥指纹一致。`provenance/source-authority-anchor.json` 前后按字节比较且保持不变；缺少源锚答 `PROVENANCE_ANCHOR_MISSING`，不写任何文件。提交中断后的重试会重新签名，而不是返回陈旧的假成功。
+
+**覆盖文件同样加锁、绑定目标并要求持久状态。** `write_pinned_images_override()` 要求清单项目与请求项目一致且 committing 已确认，写入模式 `0600` 的 `pinned-images-override.yml`：项目专有的 `mega2-active/...:current` 引用、由 `x-mega2-image-id` 保留的不可变镜像 ID，以及每个服务的 `pull_policy: never`。镜像 ID 必须恰为 `sha256:` 加 64 位小写十六进制；多行或未打标签的值一律拒收。待同步、项目不符或锁忙均使现有产物逐字节不变。文件不出现 `:latest`。
+
+**cutover_committed 经持久写入器只把 generation 加一。** `commit_cutover_committed()` 先完成孤立的待同步，再经 `sync_manifest_durable` 把 `generation` 设为提交前加一。schema 重入不再创建第二个事务并报告 `bumped=0`；重入时传入目标 seed 也会按当前 generation 重签 authority。`open_production_nginx` 在同一组锁内串行完成最终检查与 starter，只接受持久的 `cutover_committed`，不接受中间态 `COMMITTED`。`seal_source_migrated_out` 在锁内验证源端而不重写，较新的源端事务不会被覆盖。
+
+**本卡不开放切主 CLI。** 唯一解锁点是 `DL-154`。在此之前，`authorize-cutover` 与带归档的 `export`/`import --intent=cutover` 仍答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。生产 outbox 与新主日常写也维持禁闭直到 `DL-154`。

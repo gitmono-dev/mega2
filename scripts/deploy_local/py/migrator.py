@@ -18449,5 +18449,286 @@ def activate_promotable(manifest_path, *, official_address, rebind, start=None, 
     finally:
         release_dual_locks(handles)
 
+
+
+AUTHORITY_SIGNING_DOMAIN = b"mega2-authority-v1\x00"
+
+
+PINNED_OVERRIDE_NAME = "pinned-images-override.yml"
+
+
+CUTOVER_COMMITTED_STATE = "cutover_committed"
+
+
+RESIGN_STATES = (COMMITTING_STATE, COMMITTED_STATE, CUTOVER_COMMITTED_STATE)
+
+
+SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _atomic_private_write(path, payload, *, mode=0o600):
+    path = Path(path)
+    if path.is_symlink():
+        raise MigrateError("AUTHORITY_WRITE_FAILED", "%s must not be a symlink" % path.name)
+    parent = path.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise MigrateError("AUTHORITY_WRITE_FAILED", "authority directory is missing")
+    staged = None
+    try:
+        handle, staged = tempfile.mkstemp(dir=str(parent), prefix=".%s." % path.name, suffix=".tmp")
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload if isinstance(payload, bytes) else payload.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, mode)
+        os.replace(staged, str(path))
+        staged = None
+        os.chmod(path, mode)
+        mf.fsync_dir(parent)
+    except PermissionError as exc:
+        raise MigrateError("AUTHORITY_PERMISSION_DENIED", "cannot write %s: %s" % (path.name, exc)) from exc
+    except OSError as exc:
+        raise MigrateError("AUTHORITY_WRITE_FAILED", "cannot write %s: %s" % (path.name, exc)) from exc
+    finally:
+        if staged and os.path.exists(staged):
+            os.unlink(staged)
+    if path.is_symlink() or (path.stat().st_mode & 0o777) != mode:
+        raise MigrateError("AUTHORITY_WRITE_FAILED", "%s must be a %04o regular file" % (path.name, mode))
+    return path
+
+
+def _validate_cutover_target(path, root, document, *, project=None):
+    resolved = Path(root).resolve()
+    if Path(path).parent.resolve() != resolved:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest and authority root are different targets")
+    recorded = (document or {}).get("authority_root")
+    if recorded and Path(str(recorded)).expanduser().resolve() != resolved:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest authority_root does not match the target")
+    if project is not None and str((document or {}).get("project") or "") != str(project):
+        raise MigrateError("AUTHORITY_CONFLICT", "project does not belong to the target manifest")
+
+
+def _refuse_unconfirmed_cutover(path):
+    if mf.pending_sync(path):
+        raise MigrateError("COMMITTED_SYNC_PENDING", "cutover state is not durably confirmed")
+
+
+def resign_after_committing(manifest_path, authority_root, *, seed, locked=False):
+    """Re-sign the target authority with target-bound Ed25519 evidence."""
+    path = Path(manifest_path)
+    root = Path(authority_root)
+    seed = bytes(seed)
+    if len(seed) != ed25519.SEED_BYTES:
+        raise MigrateError("GRANT_KEY_INVALID", "authority re-sign needs a 32-byte seed")
+    handles = None if locked else acquire_dual_locks(root, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        _validate_cutover_target(path, root, document)
+        state = str(document.get("challenge_state") or "")
+        if state not in RESIGN_STATES:
+            raise MigrateError("RESIGN_BEFORE_COMMITTING",
+                               "target re-sign runs only after committing, not from %s" % (state or "clean"))
+        _refuse_unconfirmed_cutover(path)
+        # source_grant_key_sha256 identifies the *source* grant, not the
+        # target signer. Bind the target seed only to a target fingerprint.
+        target_sha = str(document.get("target_grant_key_sha256") or
+                         (document.get(TARGET_PREPARE_SECTION) or {}).get("target_grant_key_sha256") or "")
+        public = ed25519.public_key_from_seed(seed)
+        if target_sha and target_sha != ed25519.public_key_fingerprint(public):
+            raise MigrateError("GRANT_KEY_INVALID", "authority seed does not match the target grant key")
+        destination = root / SOURCE_AUTHORITY_ANCHOR
+        if destination.exists():
+            try:
+                previous = json.loads(destination.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise MigrateError("AUTHORITY_CONFLICT", "existing target authority is unreadable") from exc
+            if str(previous.get("deployment_id") or "") != str(document.get("deployment_id") or ""):
+                raise MigrateError("AUTHORITY_CONFLICT", "existing authority belongs to another deployment")
+            if previous.get("project") and str(previous.get("project")) != str(document.get("project") or ""):
+                raise MigrateError("AUTHORITY_CONFLICT", "existing authority belongs to another project")
+            if previous.get("authority_root") and Path(str(previous["authority_root"])).resolve() != root.resolve():
+                raise MigrateError("AUTHORITY_CONFLICT", "existing authority_root belongs to another target")
+        anchor = root / PROVENANCE_DIR / PROVENANCE_ANCHOR_NAME
+        if anchor.is_symlink() or not anchor.is_file():
+            raise MigrateError("PROVENANCE_ANCHOR_MISSING",
+                               "re-sign keeps provenance/source-authority-anchor.json")
+        before = anchor.read_bytes()
+        deployment_id = str(document.get("deployment_id") or "")
+        if not deployment_id:
+            raise MigrateError("DEPLOYMENT_ID_REQUIRED", "the target manifest has no deployment_id")
+        payload = {
+            "schema": "mega2.authority.v1",
+            "deployment_id": deployment_id,
+            "generation": mf.current_generation(document),
+            "project": str(document.get("project") or ""),
+            "authority_root": str(root.resolve()),
+        }
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        signature = ed25519.sign(seed, AUTHORITY_SIGNING_DOMAIN + body)
+        if not ed25519.verify(public, AUTHORITY_SIGNING_DOMAIN + body, signature):
+            raise MigrateError("AUTHORITY_SIGNATURE_INVALID", "the re-signed authority document does not verify")
+        signed = dict(payload)
+        signed["pubkey"] = public.hex()
+        signed["signature"] = signature.hex()
+        _atomic_private_write(destination, json.dumps(signed, indent=2, sort_keys=True) + "\n")
+        if anchor.read_bytes() != before:
+            raise MigrateError("PROVENANCE_ANCHOR_MUTATED",
+                               "re-sign must not rewrite the provenance anchor")
+        written = json.loads(destination.read_text(encoding="utf-8"))
+        if written.get("deployment_id") != deployment_id:
+            raise MigrateError("DEPLOYMENT_ID_CHANGED", "re-sign must keep deployment_id")
+        if mf.load_manifest(path).get("deployment_id") != deployment_id:
+            raise MigrateError("DEPLOYMENT_ID_CHANGED", "re-sign must keep the manifest deployment_id")
+        if not ed25519.verify(public, AUTHORITY_SIGNING_DOMAIN + body,
+                              bytes.fromhex(str(written.get("signature") or ""))):
+            raise MigrateError("AUTHORITY_SIGNATURE_INVALID", "published authority signature does not verify")
+        return {
+            "path": str(destination),
+            "deployment_id": deployment_id,
+            "anchor": str(anchor),
+            "anchor_unchanged": True,
+        }
+    finally:
+        if not locked:
+            release_dual_locks(handles)
+
+
+IMMUTABLE_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def write_pinned_images_override(authority_root, *, project, services, locked=False):
+    """AC2/AC8: pinned-images-override.yml names project :current refs and pull_policy: never."""
+    root = Path(authority_root)
+    manifest = root / mf.MANIFEST_NAME
+    handles = None if locked else acquire_dual_locks(root, manifest)
+    try:
+        document = mf.load_manifest(manifest) or {}
+        _validate_cutover_target(manifest, root, document, project=project)
+        state = str(document.get("challenge_state") or "")
+        if state not in RESIGN_STATES:
+            raise MigrateError("RESIGN_BEFORE_COMMITTING",
+                               "pinned override is written only after committing, not from %s" % (state or "clean"))
+        _refuse_unconfirmed_cutover(manifest)
+        project = str(project or "")
+        if not SERVICE_NAME.match(project):
+            raise MigrateError("PINNED_OVERRIDE_INVALID", "project name is not a safe identifier")
+        names = sorted(services or ())
+        if not names:
+            raise MigrateError("PINNED_OVERRIDE_INVALID", "pinned override needs at least one service")
+        lines = ["services:"]
+        for service in names:
+            image_id = str(services[service] or "")
+            if not SERVICE_NAME.match(str(service)) or IMMUTABLE_IMAGE_ID.match(image_id) is None:
+                raise MigrateError("PINNED_OVERRIDE_INVALID", "service or image id is not safely pinned")
+            ref = "mega2-active/%s/%s:current" % (project, service)
+            lines.append("  %s:" % service)
+            lines.append("    image: %s" % ref)
+            lines.append("    x-mega2-image-id: %s" % image_id)
+            lines.append("    pull_policy: never")
+        text = "\n".join(lines) + "\n"
+        if ":latest" in text or text.count("pull_policy: never") != len(names):
+            raise MigrateError("PULL_POLICY_REQUIRED",
+                               "pinned-images-override.yml must set pull_policy: never and must not name :latest")
+        path = _atomic_private_write(root / PINNED_OVERRIDE_NAME, text)
+        return {"path": str(path), "text": text}
+    finally:
+        if not locked:
+            release_dual_locks(handles)
+
+
+def commit_cutover_committed(manifest_path, *, dir_sync=None, seed=None):
+    """AC3: syncing cutover_committed makes generation exactly one greater than before the commit.
+
+    A repeat call does not bump generation again.
+    """
+    path = Path(manifest_path)
+    root = path.parent
+    handles = acquire_dual_locks(root, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        state = str(document.get("challenge_state") or "")
+        if state == CUTOVER_COMMITTED_STATE:
+            if mf.pending_sync(path):
+                mf.complete_pending_sync(path, dir_sync=dir_sync)
+                document = mf.load_manifest(path) or {}
+            generation = mf.current_generation(document)
+            resync = None if document.get("schema_version") is not None else document
+            mf.sync_manifest_durable(path, resync, dir_sync=dir_sync)
+            loaded = mf.load_manifest(path) or {}
+            if mf.current_generation(loaded) != generation:
+                raise MigrateError("GENERATION_BUMP", "cutover_committed reentry must not bump generation")
+            result = {"reentry": True, "generation": generation, "bumped": 0}
+            if seed is not None:
+                result["authority"] = resign_after_committing(path, root, seed=seed, locked=True)
+            return result
+        if state != COMMITTED_STATE:
+            raise MigrateError("CUTOVER_COMMITTED_REQUIRES_COMMITTED",
+                               "cutover_committed is written only after COMMITTED, not from %s" % (state or "clean"))
+        if mf.pending_sync(path):
+            mf.complete_pending_sync(path, dir_sync=dir_sync)
+            document = mf.load_manifest(path) or {}
+        before = mf.current_generation(document)
+        staged = copy.deepcopy(document)
+        staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+        staged["challenge_state"] = CUTOVER_COMMITTED_STATE
+        staged["generation"] = before + 1
+        staged["active_grant"] = None
+        mf.sync_manifest_durable(path, staged, dir_sync=dir_sync)
+        if mf.pending_sync(path):
+            raise MigrateError("COMMITTED_SYNC_PENDING", "cutover_committed was not durably synced")
+        loaded = mf.load_manifest(path) or {}
+        generation = mf.current_generation(loaded)
+        if str(loaded.get("challenge_state") or "") != CUTOVER_COMMITTED_STATE:
+            raise MigrateError("COMMITTED_SYNC_PENDING", "cutover_committed did not land in the manifest")
+        if generation != before + 1:
+            raise MigrateError("GENERATION_BUMP",
+                               "cutover_committed generation %s is not %s" % (generation, before + 1))
+        result = {"reentry": False, "generation": generation, "previous": before, "bumped": 1}
+        if seed is not None:
+            result["authority"] = resign_after_committing(path, root, seed=seed, locked=True)
+        return result
+    finally:
+        release_dual_locks(handles)
+
+
+def open_production_nginx(manifest_path, starter, *, locked=False):
+    """Serialize the final durable check and starter through the dual locks."""
+    path = Path(manifest_path)
+    root = path.parent
+    handles = None if locked else acquire_dual_locks(root, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        state = str(document.get("challenge_state") or "")
+        if state != CUTOVER_COMMITTED_STATE or mf.pending_sync(path):
+            raise MigrateError("NGINX_BEFORE_COMMITTED",
+                               "production nginx opens only after cutover_committed is durable")
+        if starter is None:
+            raise MigrateError("NGINX_STARTER_REQUIRED", "production nginx needs a starter")
+        return {"opened": True, "nginx": starter()}
+    finally:
+        if not locked:
+            release_dual_locks(handles)
+
+
+def seal_source_migrated_out(source_manifest, *, dir_sync=None):
+    """Verify an already durable migrated-out record without overwriting newer state."""
+    path = Path(source_manifest)
+    root = path.parent
+    handles = acquire_dual_locks(root, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        if str(document.get("challenge_state") or "") != "migrated-out":
+            raise MigrateError("SOURCE_NOT_MIGRATED_OUT",
+                               "the source stays migrated-out after cutover")
+        if mf.pending_sync(path):
+            mf.complete_pending_sync(path, dir_sync=dir_sync)
+            document = mf.load_manifest(path) or {}
+        if str(document.get("challenge_state") or "") != "migrated-out":
+            raise MigrateError("SOURCE_NOT_MIGRATED_OUT", "the source left migrated-out")
+        return {"challenge_state": "migrated-out", "generation": mf.current_generation(document),
+                "authority_tx_id": int(document.get("authority_tx_id") or 0)}
+    finally:
+        release_dual_locks(handles)
+
 if __name__ == "__main__":
     sys.exit(main())
