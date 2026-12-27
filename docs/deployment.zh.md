@@ -2621,4 +2621,10 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 #### 演练克隆与切代复原（DL-47）
 
-`verify-clone` 使用暂存载荷的一次性副本、唯一的 `internal: true` 网络、固定镜像 ID，且不运行通知 worker。Mega2 在 `0.0.0.0:9000` 监听并配置数据库、Redis、S3 与基础目录；就绪等待 HTTP 健康，而不只是进程运行。核心探针在克隆目标上使用 `/api/v1/status`、OpenAPI、制品发现与 Git 能力。清理跟踪本次拥有的数据与 Compose 文件，保留既有数据，拆除前核验引擎级所有权。切代复原先按逆 `apply_order` 归还 PG 前像，再处理 Docker 标签与重建；维护库 ACL 不触碰。
+`verify-clone` 使用暂存载荷的一次性副本、唯一的 `internal: true` 网络、固定镜像 ID，且不运行通知 worker。Mega2 在 `0.0.0.0:9000` 监听并配置数据库、Redis、S3 与基础目录；就绪等待 HTTP 健康，而不只是进程运行。核心探针在克隆目标上使用 `/api/v1/status`、OpenAPI、制品发现与 Git 能力。克隆在探针之前、探针之后以及拆除期间各读取一次可提升库上的 `cl_webhook_outbox`。比较覆盖五个字段 `id`、`state`、`lease_epoch`、`attempt_count` 与 `updated_at`，并不声称能发现其它列的变化。这五个字段必须保持一致；被比较字段被改动时以 `CLONE_OUTBOX_MUTATED` 拒行。缺少观察者以 `CLONE_OUTBOX_UNCHECKED` 拒行。拆除时再次读取失败，且此前没有更早的克隆失败时，同样以 `CLONE_OUTBOX_UNCHECKED` 拒行；更早的主失败仍然优先。克隆失败时只删除本次创建的数据与 Compose 文件，同一 token 在清理完成后可以重试。既有克隆数据保持不动。清理跟踪本次拥有的数据与 Compose 文件，保留既有数据，拆除前核验引擎级所有权。切代复原先按逆 `apply_order` 归还 PG 前像，再处理 Docker 标签与重建；维护库 ACL 不触碰。随后按记录的本地镜像 ID 就地补回缺失的专有回滚标签。经过校验的钉扎文件是 `rollback-compose-<tx_id>.yml`。Compose 实际使用生成的 `rollback-recovery-<tx_id>.yml`。共享 `:latest` 标签不会被改写、删除或重新指向。
+
+#### 旧镜像预检与缺像复原（DL-135）
+
+切代前，每个记录的 `sha256` 镜像 ID 必须在本地存在且与 inspect 结果一致。缺失或不匹配的镜像以 `ROLLBACK_IMAGE_MISSING` 拒行；不确定的 inspect 不等于缺失。记录的 ID 若不是固定的 `sha256` 摘要，包括共享名 `mega2:latest`，则以 `SHARED_LATEST_MUTATION` 拒行，切代动作不会开始。预检在复原边界内执行，因此包装器按逆 `apply_order` 归还记录的 PG 前像，并且不启动该动作。无效围栏数据（包括浮动镜像 ID）仍会归还该 PG 前像；在记录的 ID 成为固定 `sha256` 摘要之前，Docker 标签修补与重建保持阻断。本地缺失但格式有效的记录摘要报 `ROLLBACK_IMAGE_MISSING`，同样归还 PG 前像。预检本身不执行 Compose。
+
+复原会独立于第一次 inspect 再次核对记录的镜像。若第一次 inspect 报告镜像缺失，而随后的复原 inspect 找到了记录的本地 ID，`repair_restore_rollback_tags` 会用该 ID 补回缺失的专有标签，并且不改动共享 `:latest`。经过校验的钉扎文件是 `rollback-compose-<tx_id>.yml`。重建把生成的 `rollback-recovery-<tx_id>.yml` 传给 Compose `-f`。若镜像仍然不可用，复原以 `ROLLBACK_IMAGE_MISSING` 拒行并跳过 Compose；操作员恢复镜像前，旧服务保持停止。复原失败时保留已持久化的围栏，便于镜像恢复后重试。公开的 `restore --confirm-destroy` 在 DL-136 之前保持 `RESTORE_NOT_YET_ENABLED`。

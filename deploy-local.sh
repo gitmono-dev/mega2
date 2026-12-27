@@ -19402,6 +19402,23 @@ def run_cutover_with_recovery(action, docker, pg, authority_root, fence_state, t
             raise cutover_error from recovery_error
         raise
 
+
+
+def cutover_image_precheck(docker, fence_state):
+    """Every recorded local image id must be present before the cutover."""
+    checked = {}
+    for name in _present_services(fence_state):
+        image_id = fence_state["services"][name]["image_id"]
+        if not _fixed_image_id(image_id):
+            raise BackupError("SHARED_LATEST_MUTATION", "%s has no fixed local image id: %r" % (name, image_id))
+        status, inspected = _inspect_image_id(docker, image_id)
+        if status == "uncertain":
+            raise BackupError("ROLLBACK_TAG_INSPECT_UNCERTAIN", "image %s could not be inspected" % image_id)
+        if status != "present" or inspected != image_id:
+            raise BackupError("ROLLBACK_IMAGE_MISSING", "recorded local image %s for %s is missing" % (image_id, name))
+        checked[name] = image_id
+    return {"checked": checked, "missing": 0, "ok": True}
+
 if __name__ == "__main__":
     sys.exit(main())
 
@@ -19768,6 +19785,8 @@ def _inspect_restore_container(docker, name):
         payload = json.loads(out)
     except json.JSONDecodeError:
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
+DLb650d8ab6f13fb4d
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
     raw = payload[0] if isinstance(payload, list) and payload else payload
     if not isinstance(raw, dict):
         raise BackupError("ROLLBACK_CONTAINER_MISSING", "docker inspect returned no document for %s" % name)
@@ -19794,8 +19813,6 @@ def _recovery_ports(host):
             binding = binding or {}
             host_port = binding.get("HostPort")
             if not host_port:
-DLb650d8ab6f13fb4d
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLc07e71f3500f26e7'
                 continue
             host_ip = binding.get("HostIp") or ""
             prefix = host_ip + ":" if host_ip else ""
@@ -20076,7 +20093,7 @@ def stage_promotable(
         raise
     return {"staged": staged, "aborted": False, "recovery": None}
 DLc07e71f3500f26e7
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "43ed7755d8dec66a262dbb8d7cba3e63cc196a54ccae20974d529bd93fbbb04a"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "8f54731c2d117307193660bc8980bb99f0f5f89916d6e7eca7a25b9e927006df"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'

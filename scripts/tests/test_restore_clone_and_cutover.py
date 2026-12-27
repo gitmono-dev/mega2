@@ -738,6 +738,195 @@ class VerifyCloneTests(unittest.TestCase):
             self.assertTrue(any(call[0] == "compose" and "up" in call for call in docker.calls))
             self.assertFalse(br.RESTORE_CLI_OPEN)
 
+class Dl135Tests(unittest.TestCase):
+    def test_dl135_missing_rollback_image_reports_rollback_image_missing(self):
+        fence = br.restore_fence_document(
+            "tx-missing",
+            [
+                container_doc("mega2", image_id=CLONE_IMAGES["mega2"]),
+                container_doc("rustfs", image_id=CLONE_IMAGES["rustfs"]),
+            ],
+            CLONE_LOCK,
+        )
+        docker = FakeDocker(images={CLONE_IMAGES["mega2"]}, missing_images={CLONE_IMAGES["rustfs"]})
+        with self.assertRaises(br.BackupError) as caught:
+            br.cutover_image_precheck(docker, fence)
+        self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+        self.assertIn("rustfs", caught.exception.message)
+        self.assertEqual(br.cutover_image_precheck(
+            FakeDocker(images=set(CLONE_IMAGES.values())), fence,
+        )["missing"], 0)
+
+    def test_dl135_present_images_pass_the_precheck(self):
+        fence = br.restore_fence_document(
+            "tx-ok", [container_doc("mega2", image_id=CLONE_IMAGES["mega2"])], CLONE_LOCK,
+        )
+        report = br.cutover_image_precheck(FakeDocker(images={CLONE_IMAGES["mega2"]}), fence)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], {"mega2": CLONE_IMAGES["mega2"]})
+        self.assertEqual(report["missing"], 0)
+
+    def test_dl135_cutover_recovery_refuses_when_the_local_image_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FakeDocker(
+                containers={"mega2": container_doc("mega2", image_id=CLONE_IMAGES["mega2"])},
+                images=set(),
+                missing_images={CLONE_IMAGES["mega2"]},
+            )
+            fence = br.restore_fence_document(
+                "tx-gone", [container_doc("mega2", image_id=CLONE_IMAGES["mega2"])], CLONE_LOCK,
+            )
+            fence["rollback_tags"] = {"mega2": br.restore_rollback_tag("mega2", "mega2", "tx-gone")}
+            br.write_restore_rollback_compose(tmp, fence, "tx-gone")
+            br.open_restore_fence_state(tmp, fence)
+            pg = FakePg()
+            with self.assertRaises(br.BackupError) as caught:
+                br.cutover_failure_recovery(docker, pg, tmp, fence, "tx-gone")
+            self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+            self.assertFalse([call for call in docker.calls if call[0] == "compose"])
+            self.assertEqual(pg.executed, [
+                "REVOKE CONNECT ON DATABASE mega2 FROM PUBLIC",
+                "GRANT CONNECT ON DATABASE project TO PUBLIC",
+            ])
+
+    def test_dl135_cutover_does_not_start_when_the_old_image_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FakeDocker(
+                containers={"mega2": container_doc("mega2", image_id=CLONE_IMAGES["mega2"])},
+                images=set(),
+                missing_images={CLONE_IMAGES["mega2"]},
+            )
+            fence = cutover_fence(
+                docker, tmp, "tx-pre",
+                [container_doc("mega2", image_id=CLONE_IMAGES["mega2"])],
+            )
+            started = []
+
+            def action():
+                started.append(True)
+                return "cutover"
+
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_cutover_with_recovery(action, docker, FakePg(), tmp, fence, "tx-pre")
+            self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+            self.assertEqual(started, [])
+            self.assertFalse([call for call in docker.calls if call[0] == "compose" and "up" in call])
+
+
+class Dl135R3AdditionalTests(unittest.TestCase):
+    def test_dl135_missing_image_returns_pg_and_skips_compose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker(missing_images=(CLONE_IMAGES["rustfs"],))
+            fence = cutover_fence(docker, tmp, "tx-missing", [docker.containers["mega2"], docker.containers["rustfs"]])
+            docker.missing_images.add(br.restore_rollback_tag("mega2", "rustfs", "tx-missing"))
+            pg = FakePg()
+            started = []
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_cutover_with_recovery(lambda: started.append(True), docker, pg, tmp, fence, "tx-missing")
+            self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+            self.assertEqual(started, [])
+            self.assertTrue(pg.executed)
+            self.assertFalse(any(call[0] == "compose" and "up" in call for call in docker.calls))
+
+    def test_dl135_overlapping_absent_and_present_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            fence = cutover_fence(docker, tmp, "tx-overlap", [docker.containers["mega2"]])
+            stored = json.loads(br.restore_fence_state_path(tmp).read_text(encoding="utf-8"))
+            stored["absent_services"] = ["mega2"]
+            br.restore_fence_state_path(tmp).write_text(json.dumps(stored), encoding="utf-8")
+            started = []
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_cutover_with_recovery(lambda: started.append(True), docker, FakePg(), tmp, fence, "tx-overlap")
+            self.assertEqual(caught.exception.code, "RESTORE_FENCE_STATE_EMPTY")
+            self.assertEqual(started, [])
+
+    def test_dl135_mismatched_inspect_id_and_caller_fence_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            fence = cutover_fence(docker, tmp, "tx-mismatch", [docker.containers["mega2"]])
+            recorded = fence["services"]["mega2"]["image_id"]
+            original = docker.run
+
+            def wrong_id(argv):
+                if argv and argv[0] == "image" and argv[1] == "inspect" and argv[2] == recorded:
+                    return 0, json.dumps([{"Id": "sha256:wrong"}]), ""
+                return original(argv)
+
+            docker.run = wrong_id
+            with self.assertRaises(br.BackupError) as caught:
+                br.cutover_image_precheck(docker, fence)
+            self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+            docker.run = original
+            other = dict(fence)
+            other["external_pg_lock_state"] = dict(CLONE_LOCK)
+            other["external_pg_lock_state"]["apply_order"] = ["mega2", "project", "postgres"]
+            started = []
+            with self.assertRaises(br.BackupError) as diverged:
+                br.run_cutover_with_recovery(lambda: started.append(True), docker, FakePg(), tmp, other, "tx-mismatch")
+            self.assertEqual(diverged.exception.code, "RESTORE_FENCE_STATE_SCHEMA")
+            self.assertEqual(started, [])
+
+    def test_dl135_floating_image_id_is_refused_before_the_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            fence = cutover_fence(docker, tmp, "tx-float", [docker.containers["mega2"]])
+            stored = json.loads(br.restore_fence_state_path(tmp).read_text(encoding="utf-8"))
+            stored["services"]["mega2"]["image_id"] = "mega2:latest"
+            br.restore_fence_state_path(tmp).write_text(json.dumps(stored), encoding="utf-8")
+            fence["services"]["mega2"]["image_id"] = "mega2:latest"
+            started = []
+            pg = FakePg()
+            before = list(docker.calls)
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_cutover_with_recovery(lambda: started.append(True), docker, pg, tmp, fence, "tx-float")
+            self.assertEqual(caught.exception.code, "SHARED_LATEST_MUTATION")
+            self.assertEqual(started, [])
+            self.assertTrue(pg.executed)
+            recovered = docker.calls[len(before):]
+            self.assertFalse(any(call[0] == "compose" and "up" in call for call in recovered))
+            self.assertFalse(any(call[0] == "tag" for call in recovered))
+
+    def test_dl135_teardown_reread_failure_is_unchecked(self):
+        def rows(n):
+            if n == 3:
+                raise RuntimeError("outbox read failed")
+            return [outbox_row(1, "pending")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(br.BackupError) as caught:
+                run_clone(tmp, pg=CloneOutbox(rows), token="ttear")
+            self.assertEqual(caught.exception.code, "CLONE_OUTBOX_UNCHECKED")
+            self.assertFalse((Path(tmp) / "verify-clone-ttear.yml").exists())
+
+        def query_failed(n):
+            if n == 3:
+                raise br.BackupError("PG_QUERY_FAILED", "promotable outbox query failed")
+            return [outbox_row(1, "pending")]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(br.BackupError) as caught_query:
+                run_clone(tmp, pg=CloneOutbox(query_failed), token="tquery")
+            self.assertEqual(caught_query.exception.code, "CLONE_OUTBOX_UNCHECKED")
+            self.assertIsInstance(caught_query.exception.__cause__, br.BackupError)
+            self.assertEqual(caught_query.exception.__cause__.code, "PG_QUERY_FAILED")
+
+    def test_dl135_uncertain_inspect_is_not_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            fence = cutover_fence(docker, tmp, "tx-uncertain", [docker.containers["mega2"]])
+            original = docker.run
+
+            def uncertain(argv):
+                if argv and argv[0] == "image" and argv[1] == "inspect":
+                    return 1, "", "daemon timeout"
+                return original(argv)
+
+            docker.run = uncertain
+            with self.assertRaises(br.BackupError) as caught:
+                br.cutover_image_precheck(docker, fence)
+            self.assertEqual(caught.exception.code, "ROLLBACK_TAG_INSPECT_UNCERTAIN")
+
 
 class Dl47R3AdditionalTests(unittest.TestCase):
     def test_dl47_clone_requires_the_core_service(self):
@@ -808,4 +997,5 @@ class Dl47R3AdditionalTests(unittest.TestCase):
     def test_dl47_backup_archive_guard_is_retained(self):
         with self.assertRaises(ro.ProbeError):
             ro._case_backup_archive({}, None)
+
 
