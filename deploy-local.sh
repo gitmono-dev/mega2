@@ -40083,8 +40083,8 @@ def _op_state_allowed(manifest, op, supplied_revoke_commit=None):
         if state == "migrated-out" and grant is not None:
             return True, None
         if state == "revoke_unfreezing" and grant is not None:
-            consumed = None
-            if isinstance(grant, dict):
+            consumed = manifest.get("consumed_revoke_commit")
+            if not consumed and isinstance(grant, dict):
                 consumed = grant.get("consumed_revoke_commit")
             if supplied_revoke_commit is not None and consumed == supplied_revoke_commit:
                 return True, None
@@ -40265,9 +40265,9 @@ def _assert_business_ownership(docker, project, authority_root):
     return records
 
 
-def wipe_target_visible(project, authority_root, docker):
 DLc5e0b67c0dd9b7c6
   cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
+def wipe_target_visible(project, authority_root, docker):
     """Read-only: a wipe may proceed only with real deployment evidence.
 
     A compose project label, including a stopped unrelated service, is not
@@ -41058,10 +41058,10 @@ def precheck_write_entry(authority_root, project, op):
             "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
         )
     if not manifest_file.is_file():
-        return {"allowed": True, "state": None}
-    doc = load_manifest(manifest_file)
 DL9035989534dcc72e
   cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
+        return {"allowed": True, "state": None}
+    doc = load_manifest(manifest_file)
     validate_manifest(doc)
     if doc.get("project") != project:
         raise AuthorityError("AUTHORITY_CONFLICT", "manifest project mismatch")
@@ -41846,14 +41846,14 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
         "schema_version": SCHEMA_VERSION,
         "deployment_id": manifest_doc.get("deployment_id"),
         "project": project,
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
         "generation": manifest_doc.get("generation", 0),
         "overall": overall,
         "services": services,
     }
 
 
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
 def _authority_json_conflicts(path, manifest_doc, project, root):
     conflicts = []
     if not _lexists(path):
@@ -42569,10 +42569,10 @@ def pin_services(
         seen_arch = str(image.get("Architecture") or "")
         wanted_os, wanted_arch, _wanted_variant = _platform_parts(platform)
         if seen_os and seen_os != wanted_os:
-            raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_os}, not {wanted_os}")
-        if seen_arch and seen_arch != wanted_arch:
 DL1671af855b4d7f63
   cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
+            raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_os}, not {wanted_os}")
+        if seen_arch and seen_arch != wanted_arch:
             raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_arch}, not {wanted_arch}")
         image_id = _normalize_image_id(info["image_id"])
         if not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
@@ -43366,13 +43366,13 @@ def repin_with_accept(
     if already_locked:
         return body()
     with pinned_images_lock(authority_root):
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         return body()
 
 
 def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker):
     plan = entry.get("pull_plan") or {}
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
     pinned_doc = entry.get("manifest") or {}
     pins = (pinned_doc.get("pinned_images") if isinstance(pinned_doc, dict) else None) or {}
     if not pins:
@@ -44134,10 +44134,10 @@ def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_
         loaded = load_manifest(path)
         if loaded is None:
             raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
-        if not _same_authority_root(loaded, root):
-            raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
 DL27d79b7e86f78fd3
   cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
+        if not _same_authority_root(loaded, root):
+            raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
         if loaded.get("project") != expected_project or loaded.get("deployment_id") != expected_deployment:
             raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different deployment")
         if expected_generation is not None and loaded.get("generation") != expected_generation:
@@ -44603,10 +44603,113 @@ def foreign_active_grant(project, authority_root, *, env=None, home=None, extra_
     return None
 
 
+REVOKE_UNFREEZING_STATE = "revoke_unfreezing"
+
+
+def _sync_error(exc):
+    if isinstance(exc, ManifestSyncError):
+        return exc
+    if isinstance(exc, AuthorityError) and exc.code == "MANIFEST_DIR_SYNC_PENDING":
+        return ManifestSyncError(exc.code, exc.message)
+    return None
+
+
+def commit_revoke_unfreezing(path, document, *, consumed_revoke_commit, tx_id, dir_sync=None,
+                             replace=os.replace):
+    """`migrated-out -> revoke_unfreezing`: persist the receipt commit and bump once.
+
+    A pending directory-sync marker is reconciled first. The call returns
+    without a second bump only when the reconciled manifest is already
+    `revoke_unfreezing` for this commit. A marker left by an earlier
+    `migrated-out` write does not count as the revoke transition.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    supplied = str(consumed_revoke_commit or "")
+    if not supplied:
+        raise ManifestError("REVOKE_RECEIPT_MISMATCH", "consumed_revoke_commit is required")
+    rolled_forward = False
+    if pending_sync(path):
+        on_disk = load_manifest(path) if path.is_file() else {}
+        existing = str((on_disk or {}).get("consumed_revoke_commit") or "")
+        if existing and existing != supplied:
+            raise ManifestError(
+                "REVOKE_RECEIPT_MISMATCH",
+                "revoke_unfreezing already consumed %s" % existing,
+            )
+        try:
+            complete_pending_sync(path, dir_sync=dir_sync)
+        except (ManifestSyncError, AuthorityError) as exc:
+            converted = _sync_error(exc)
+            if converted is None:
+                raise
+            raise converted from exc
+        rolled_forward = True
+        on_disk = load_manifest(path)
+        if (
+            str((on_disk or {}).get("challenge_state") or "") == REVOKE_UNFREEZING_STATE
+            and str((on_disk or {}).get("consumed_revoke_commit") or "") == supplied
+        ):
+            return {
+                "generation": current_generation(on_disk),
+                "bumped": False,
+                "rolled_forward": True,
+                "document": on_disk,
+            }
+    on_disk = load_manifest(path) if path.is_file() else {}
+    if str((on_disk or {}).get("challenge_state") or "") == REVOKE_UNFREEZING_STATE:
+        existing = str(on_disk.get("consumed_revoke_commit") or "")
+        if existing and existing != supplied:
+            raise ManifestError(
+                "REVOKE_RECEIPT_MISMATCH",
+                "revoke_unfreezing already consumed %s" % existing,
+            )
+        return {
+            "generation": current_generation(on_disk),
+            "bumped": False,
+            "rolled_forward": rolled_forward,
+            "document": on_disk,
+        }
+    if str((on_disk or {}).get("challenge_state") or "") != "migrated-out":
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids migrate_unfreeze_revoke" % (on_disk or {}).get("challenge_state"),
+        )
+    staged = copy.deepcopy(on_disk or document or {})
+    staged["schema_version"] = staged.get("schema_version", SCHEMA_VERSION)
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = REVOKE_UNFREEZING_STATE
+    staged["consumed_revoke_commit"] = supplied
+    staged["revoke_unfreezing"] = {"tx_id": str(tx_id), "at": utc_now()}
+    grant = dict(staged.get("active_grant") or {})
+    grant["consumed_revoke_commit"] = supplied
+    staged["active_grant"] = grant
+    generation = int((on_disk or document or {}).get("generation") or 0) + 1
+    staged["generation"] = generation
+    try:
+        committed = sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    except (ManifestSyncError, AuthorityError) as exc:
+        converted = _sync_error(exc)
+        if converted is None:
+            raise
+        raise converted from exc
+    return {
+        "generation": int((committed or {}).get("generation") or 0),
+        "bumped": True,
+        "rolled_forward": False,
+        "document": committed,
+    }
+
+
+def main(argv=None):
+    return cli(sys.argv[1:] if argv is None else argv)
+
+
 if __name__ == "__main__":
-    sys.exit(cli(sys.argv[1:]))
+    raise SystemExit(main())
 DLacf47c1a07863681
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "5807c2fe331d2a23658b78f4aae610641e43af4d561ff4a10b72232162af0a12"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "b8616a124b5f43072903d774dc6c1911f5046a19b89ddabf6e931d111eecdb61"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -55118,10 +55221,400 @@ def require_source_mapping_proofs(authority_root, *, smaps_text=None, lsof_outpu
         results["lsof"] = [assert_darwin_lsof_ftxt(lsof, item) for item in paths]
     return results
 
+
+
+REVOKE_RECEIPT_DOMAIN = "revoke:"
+
+
+REVOKE_RECEIPT_FIELDS = ("target_id", "target_challenge", "revoke_secret")
+
+
+HOST_FSTAB_LOCK_PATH = "/var/run/mega2-fstab.lock"
+
+
+REVOKE_UNFREEZING_STATE = "revoke_unfreezing"
+
+
+MIGRATE_UNFREEZE_REVOKE_OP = "migrate_unfreeze_revoke"
+
+
+def derive_revoke_commit(target_id, target_challenge, revoke_secret):
+    """`SHA256("revoke:" || target_id || challenge || revoke_secret)`."""
+    body = "%s%s%s%s" % (REVOKE_RECEIPT_DOMAIN, target_id, target_challenge, revoke_secret)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def revoke_receipt_commit(receipt):
+    """Derive the commit from the receipt secret and require any recorded commit to match."""
+    missing = [name for name in REVOKE_RECEIPT_FIELDS if not str((receipt or {}).get(name) or "")]
+    if missing:
+        raise MigrateError(
+            "REVOKE_RECEIPT_INVALID", "the revoke receipt lacks %s" % ",".join(missing),
+        )
+    if not str(receipt.get("revoke_commit") or "").strip():
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "revoke_commit must be present and non-empty")
+    derived = derive_revoke_commit(
+        receipt["target_id"], receipt["target_challenge"], receipt["revoke_secret"],
+    )
+    recorded = str(receipt.get("revoke_commit") or derived)
+    if recorded != derived:
+        raise MigrateError(
+            "REVOKE_RECEIPT_MISMATCH",
+            "the derived revoke commit does not match the receipt revoke_commit",
+        )
+    return derived
+
+
+def verify_revoke_receipt(receipt, document):
+    """AC1: the receipt secret hash and target binding must match `active_grant`."""
+    derived = revoke_receipt_commit(receipt)
+    grant = (document or {}).get("active_grant")
+    if not isinstance(grant, dict):
+        raise MigrateError(
+            "REVOKE_RECEIPT_NOT_APPLICABLE", "no active_grant is recorded for --revoke-receipt",
+        )
+    if derived != str(grant.get("revoke_commit") or ""):
+        raise MigrateError(
+            "REVOKE_RECEIPT_MISMATCH",
+            "the revoke receipt commit does not match active_grant.revoke_commit",
+        )
+    if not str(receipt.get("revoke_commit") or "").strip():
+        raise MigrateError("REVOKE_RECEIPT_MISMATCH", "revoke_commit must be present and non-empty")
+    if str(receipt.get("revoke_commit") or derived) != str(grant.get("revoke_commit") or ""):
+        raise MigrateError(
+            "REVOKE_RECEIPT_MISMATCH",
+            "the receipt revoke_commit does not match active_grant.revoke_commit",
+        )
+    for field in ("target_id", "target_challenge"):
+        if str(receipt.get(field)) != str(grant.get(field) or ""):
+            raise MigrateError(
+                "REVOKE_RECEIPT_MISMATCH", "the revoke receipt %s does not match active_grant" % field,
+            )
+    return {
+        "revoke_commit": derived,
+        "target_id": str(receipt.get("target_id")),
+        "target_challenge": str(receipt.get("target_challenge")),
+    }
+
+
+def _revoke_authority_root(manifest_path, authority_root, document):
+    root = Path(str(authority_root)).expanduser().absolute()
+    manifest = Path(str(manifest_path)).expanduser().absolute()
+    if manifest.parent != root or manifest.name != mf.MANIFEST_NAME:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest path is not the canonical authority manifest")
+    recorded = Path(str((document or {}).get("authority_root") or "")).expanduser().absolute()
+    if recorded != root:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest authority_root mismatch")
+    return root
+
+
+def _hold_revoke_locks(document, authority_root, *, env=None, home=None):
+    project = str((document or {}).get("project") or "")
+    if not project:
+        raise MigrateError("AUTHORITY_CONFLICT", "project is required for revoke unfreeze")
+    try:
+        return upd.lock_all_state_roots(project, env=env, home=home, extra_roots=[authority_root])
+    except upd.LockError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+
+
+def _reconcile_revoke_manifest(manifest_path, *, dir_sync=None):
+    if not mf.pending_sync(manifest_path):
+        return mf.load_manifest(manifest_path)
+    try:
+        mf.sync_manifest_durable(manifest_path, dir_sync=dir_sync)
+    except mf.ManifestSyncError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    except mf.AuthorityError as exc:
+        if exc.code == "MANIFEST_DIR_SYNC_PENDING":
+            raise MigrateError(exc.code, exc.message) from exc
+        raise
+    return mf.load_manifest(manifest_path)
+
+
+def revoke_unfreezing_authority(manifest_path, authority_root, supplied_revoke_commit):
+    """`inspect_local_write_authority(manifest, "migrate_unfreeze_revoke", read_only=True)`."""
+    info = mf.inspect_local_write_authority(
+        manifest_path,
+        MIGRATE_UNFREEZE_REVOKE_OP,
+        read_only=True,
+        authority_root=authority_root,
+        supplied_revoke_commit=str(supplied_revoke_commit),
+    )
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise MigrateError(
+            error.get("code") or "AUTHORITY_STATE_BLOCKED",
+            error.get("message") or "write authority refused migrate_unfreeze_revoke",
+        )
+    return info
+
+
+def _load_revoke_freeze_state(authority_root, document):
+    state = read_pre_freeze_state(authority_root)
+    if state.get("project") != (document or {}).get("project"):
+        raise MigrateError("FREEZE_STATE_SCHEMA", "pre_freeze_state project does not match the manifest")
+    grant = (document or {}).get("active_grant") or {}
+    if int(state.get("freeze_seq") or 0) != int(grant.get("freeze_seq") or 0):
+        raise MigrateError("FREEZE_STATE_SCHEMA", "pre_freeze_state freeze_seq does not match active_grant")
+    lvm = state.get("lvm") or {}
+    if lvm and (not lvm.get("lv_path") or not lvm.get("lv_uuid")):
+        raise MigrateError("FREEZE_STATE_SCHEMA", "LVM restoration data is incomplete")
+    fstab = state.get("fstab") or {}
+    if fstab and "path" not in fstab:
+        raise MigrateError("FREEZE_STATE_SCHEMA", "fstab path is missing")
+    if fstab and ("owned_entries" not in fstab or not isinstance(fstab.get("owned_entries"), list)
+                  or "created_by_mega2" not in fstab):
+        raise MigrateError("FREEZE_STATE_SCHEMA", "fstab restoration data is incomplete")
+    return state
+
+
+def _assert_revoke_project(document, locks):
+    intended = str((locks or {}).get("project") or "")
+    actual = str((document or {}).get("project") or "")
+    if not intended or actual != intended:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest project changed while the dual lock was held")
+
+
+def _advance_revoke_unfreezing_locked(manifest_path, root, receipt, *, tx_id, dir_sync=None):
+    """Verify and persist `revoke_unfreezing` while the caller holds the dual lock."""
+    _reconcile_revoke_manifest(manifest_path, dir_sync=dir_sync)
+    derived = revoke_receipt_commit(receipt)
+    authority = revoke_unfreezing_authority(manifest_path, root, derived)
+    document = mf.load_manifest(manifest_path)
+    verification = verify_revoke_receipt(receipt, document)
+    try:
+        committed = mf.commit_revoke_unfreezing(
+            manifest_path,
+            document,
+            consumed_revoke_commit=verification["revoke_commit"],
+            tx_id=tx_id,
+            dir_sync=dir_sync,
+        )
+    except mf.ManifestSyncError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    except mf.ManifestError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    persisted = mf.load_manifest(manifest_path)
+    if (
+        str(persisted.get("challenge_state") or "") != REVOKE_UNFREEZING_STATE
+        or str(persisted.get("consumed_revoke_commit") or "") != verification["revoke_commit"]
+    ):
+        raise MigrateError(
+            "REVOKE_UNFREEZING_UNPROVEN",
+            "the authority manifest did not persist revoke_unfreezing",
+        )
+    return {
+        "ok": True,
+        "tx_id": tx_id,
+        "verification": verification,
+        "challenge_state": persisted["challenge_state"],
+        "consumed_revoke_commit": persisted["consumed_revoke_commit"],
+        "generation": mf.current_generation(persisted),
+        "bumped": committed["bumped"],
+        "rolled_forward": committed["rolled_forward"],
+        "document": persisted,
+        "authority": {"op": authority["op"], "state": authority["state"], "allowed": True},
+    }
+
+
+def advance_revoke_unfreezing(manifest_path, authority_root, receipt, *, tx_id, dir_sync=None,
+                              env=None, home=None):
+    """AC1-AC3: verify the receipt under the dual lock, then persist `revoke_unfreezing`."""
+    document = mf.load_manifest(manifest_path)
+    root = _revoke_authority_root(manifest_path, authority_root, document)
+    locks = _hold_revoke_locks(document, root, env=env, home=home)
+    try:
+        _assert_revoke_project(mf.load_manifest(manifest_path), locks)
+        return _advance_revoke_unfreezing_locked(
+            manifest_path, root, receipt, tx_id=tx_id, dir_sync=dir_sync,
+        )
+    finally:
+        upd.release_all_state_roots(locks)
+
+
+def resume_pending_revoke_unfreezing(manifest_path, receipt, *, tx_id=None, env=None, home=None,
+                                     dir_sync=None, project=None, extra_roots=()):
+    """AC4: restart under the dual locks and converge with `sync_manifest_durable`."""
+    document = mf.load_manifest(manifest_path)
+    root = Path(str(manifest_path)).expanduser().absolute().parent
+    root = _revoke_authority_root(manifest_path, root, document)
+    if extra_roots:
+        extras = {Path(str(item)).expanduser().absolute() for item in extra_roots}
+        if root not in extras and Path(str(manifest_path)).expanduser().absolute().parent not in extras:
+            raise MigrateError("AUTHORITY_CONFLICT", "revoke resume must lock the manifest authority root")
+    locks = _hold_revoke_locks(document, root, env=env, home=home)
+    try:
+        _assert_revoke_project(mf.load_manifest(manifest_path), locks)
+        pending = mf.pending_sync(manifest_path)
+        try:
+            if pending:
+                mf.sync_manifest_durable(manifest_path, dir_sync=dir_sync)
+        except mf.ManifestSyncError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        except mf.AuthorityError as exc:
+            if getattr(exc, "code", "") == "MANIFEST_DIR_SYNC_PENDING":
+                raise MigrateError(exc.code, exc.message) from exc
+            raise
+        converged = mf.load_manifest(manifest_path)
+        verification = verify_revoke_receipt(receipt, converged)
+        consumed = str(converged.get("consumed_revoke_commit") or "")
+        if consumed and consumed != verification["revoke_commit"]:
+            raise MigrateError(
+                "REVOKE_RECEIPT_MISMATCH",
+                "the supplied revoke receipt does not match consumed_revoke_commit",
+            )
+        return {
+            "rolled_forward": bool(pending),
+            "generation": mf.current_generation(converged),
+            "challenge_state": str(converged.get("challenge_state") or "clean"),
+            "consumed_revoke_commit": converged.get("consumed_revoke_commit"),
+            "tx_id": tx_id,
+            "manifest_generation": mf.current_generation(converged),
+            "project": project or converged.get("project"),
+        }
+    finally:
+        upd.release_all_state_roots(locks)
+
+
+def lvm_readings_consistent(lvm_state, result):
+    """AC6: `lv_uuid`, `lv_attr` (`-w`), `blockdev --getro == 0` and `writable` agree."""
+    checks = {
+        "lv_uuid": str(result.get("lv_uuid") or "") == str(lvm_state.get("lv_uuid") or ""),
+        "lv_attr": len(str(result.get("lv_attr") or "")) >= 2 and str(result.get("lv_attr"))[1] == "w",
+        "getro": str(result.get("getro")) == "0",
+        "writable": bool(result.get("writable")),
+    }
+    if not all(checks.values()):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "the LVM readings disagree after unfreeze: %s" % checks,
+        )
+    return checks
+
+
+def restore_lvm_after_revoke(document, *, host):
+    """AC5/AC6: call the shared `unfreeze_lvm_group_rw` and verify all three readings."""
+    lvm_state = document.get("lvm") or {}
+    if not lvm_state.get("lv_path"):
+        return {"lvm": None, "readings": None}
+    result = unfreeze_lvm_group_rw(lvm_state, host=host)
+    readings = lvm_readings_consistent(lvm_state, result)
+    return {"lvm": result, "readings": readings}
+
+
+def acquire_host_lock(path=HOST_FSTAB_LOCK_PATH, *, open_fn=os.open):
+    """The host-wide fstab lock (`0600`, `flock(LOCK_EX)`), refusing a symlink."""
+    target = Path(str(path))
+    if target.is_symlink():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "host lock path must not be a symlink")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = open_fn(str(target), flags, 0o600)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "host lock open failed: %s" % exc) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "host lock is not a regular file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:
+        os.close(fd)
+        raise
+    return {"path": str(target), "fd": fd}
+
+
+def release_host_lock(handle):
+    fd = (handle or {}).get("fd")
+    if fd is None:
+        return {"released": False}
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    handle["fd"] = None
+    return {"released": True}
+
+
+def restore_fstab_after_revoke(document, *, host, host_lock_path=HOST_FSTAB_LOCK_PATH,
+                               open_fn=os.open, fsync_dir=mf.fsync_dir):
+    """AC7/AC8: restore the host fstab under the host lock, then fsync unconditionally."""
+    fstab_state = document.get("fstab") or {}
+    if not fstab_state.get("path"):
+        return {"fstab": None, "host_lock": None, "fsynced": False}
+    fstab_path = Path(str(fstab_state["path"]))
+    if fstab_path.is_symlink():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab path must not be a symlink")
+    lock = acquire_host_lock(host_lock_path, open_fn=open_fn)
+    darwin_lock = None
+    try:
+        darwin_lock = acquire_darwin_fstab_lock(fstab_state["path"])
+        restored = restore_fstab_host(
+            fstab_state["path"],
+            fstab_state.get("owned_entries") or [],
+            created_by_mega2=bool(fstab_state.get("created_by_mega2")),
+        )
+DL3c1f8184578b2379
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL96084d1d6b4182e3'
+        fsynced = safe_fsync_dir(fstab_path.parent, fsync_dir=fsync_dir)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "fstab parent sync failed: %s" % exc) from exc
+    finally:
+        if darwin_lock is not None:
+            release_darwin_fstab_lock(darwin_lock)
+        release_host_lock(lock)
+    return {
+        "fstab": restored,
+        "host_lock": str(host_lock_path),
+        "fsynced": True,
+        "fsync_path": fsynced,
+    }
+
+
+def revoke_cold_fencing_restore(manifest_path, authority_root, receipt, *, tx_id, host,
+                                dir_sync=None, host_lock_path=HOST_FSTAB_LOCK_PATH,
+                                open_fn=os.open, fsync_dir=mf.fsync_dir, env=None, home=None):
+    """DL-52 revoke unfreeze: prove freeze state, advance, then restore LVM and fstab."""
+    document = mf.load_manifest(manifest_path)
+    root = _revoke_authority_root(manifest_path, authority_root, document)
+    locks = _hold_revoke_locks(document, root, env=env, home=home)
+    try:
+        _assert_revoke_project(mf.load_manifest(manifest_path), locks)
+        document = _reconcile_revoke_manifest(manifest_path, dir_sync=dir_sync)
+        freeze_state = _load_revoke_freeze_state(root, document)
+        advanced = _advance_revoke_unfreezing_locked(
+            manifest_path, root, receipt, tx_id=tx_id, dir_sync=dir_sync,
+        )
+        persisted = mf.load_manifest(manifest_path)
+        if (
+            str(persisted.get("challenge_state") or "") != REVOKE_UNFREEZING_STATE
+            or str(persisted.get("consumed_revoke_commit") or "") != advanced["consumed_revoke_commit"]
+        ):
+            raise MigrateError(
+                "REVOKE_UNFREEZING_UNPROVEN",
+                "storage restore requires a persisted revoke_unfreezing manifest",
+            )
+        lvm = restore_lvm_after_revoke(freeze_state, host=host)
+        fstab = restore_fstab_after_revoke(
+            freeze_state, host=host, host_lock_path=host_lock_path, open_fn=open_fn, fsync_dir=fsync_dir,
+        )
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "generation": advanced["generation"],
+            "bumped": advanced["bumped"],
+            "consumed_revoke_commit": advanced["consumed_revoke_commit"],
+            "challenge_state": persisted["challenge_state"],
+            "lvm": lvm,
+            "fstab": fstab,
+        }
+    finally:
+        upd.release_all_state_roots(locks)
+
 if __name__ == "__main__":
     sys.exit(main())
-DL3c1f8184578b2379
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "7fe0ccc365ddf5be07dc94f36fa3ed6e5bb3db5c0fa47c440c9932d92b7a7fe4"
+DL96084d1d6b4182e3
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "fe851a2b9f4522d03e1db418a9b31573df14a15bab35b4cb524d4a57ad3bdc57"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -102143,6 +102636,11 @@ dl_grant_key_path() {
 dl_grant_receipt_path() {
   printf '%s/cutover-grant-receipt.json\n' "${1%/}"
 }
+
+# DL-52: revoke-receipt adapter. The entry stays closed with
+# MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED until DL-94.
+dl_migrate_unfreeze_revoke() { dl_ops_module migrator unfreeze --revoke-receipt "$@"; }
+dl_revoke_unfreezing_state() { printf '%s\n' "revoke_unfreezing"; }
 
 # dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.
 dl_freeze_state_path() {

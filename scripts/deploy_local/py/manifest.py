@@ -1484,8 +1484,8 @@ def _op_state_allowed(manifest, op, supplied_revoke_commit=None):
         if state == "migrated-out" and grant is not None:
             return True, None
         if state == "revoke_unfreezing" and grant is not None:
-            consumed = None
-            if isinstance(grant, dict):
+            consumed = manifest.get("consumed_revoke_commit")
+            if not consumed and isinstance(grant, dict):
                 consumed = grant.get("consumed_revoke_commit")
             if supplied_revoke_commit is not None and consumed == supplied_revoke_commit:
                 return True, None
@@ -5992,5 +5992,108 @@ def foreign_active_grant(project, authority_root, *, env=None, home=None, extra_
     return None
 
 
+REVOKE_UNFREEZING_STATE = "revoke_unfreezing"
+
+
+def _sync_error(exc):
+    if isinstance(exc, ManifestSyncError):
+        return exc
+    if isinstance(exc, AuthorityError) and exc.code == "MANIFEST_DIR_SYNC_PENDING":
+        return ManifestSyncError(exc.code, exc.message)
+    return None
+
+
+def commit_revoke_unfreezing(path, document, *, consumed_revoke_commit, tx_id, dir_sync=None,
+                             replace=os.replace):
+    """`migrated-out -> revoke_unfreezing`: persist the receipt commit and bump once.
+
+    A pending directory-sync marker is reconciled first. The call returns
+    without a second bump only when the reconciled manifest is already
+    `revoke_unfreezing` for this commit. A marker left by an earlier
+    `migrated-out` write does not count as the revoke transition.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    supplied = str(consumed_revoke_commit or "")
+    if not supplied:
+        raise ManifestError("REVOKE_RECEIPT_MISMATCH", "consumed_revoke_commit is required")
+    rolled_forward = False
+    if pending_sync(path):
+        on_disk = load_manifest(path) if path.is_file() else {}
+        existing = str((on_disk or {}).get("consumed_revoke_commit") or "")
+        if existing and existing != supplied:
+            raise ManifestError(
+                "REVOKE_RECEIPT_MISMATCH",
+                "revoke_unfreezing already consumed %s" % existing,
+            )
+        try:
+            complete_pending_sync(path, dir_sync=dir_sync)
+        except (ManifestSyncError, AuthorityError) as exc:
+            converted = _sync_error(exc)
+            if converted is None:
+                raise
+            raise converted from exc
+        rolled_forward = True
+        on_disk = load_manifest(path)
+        if (
+            str((on_disk or {}).get("challenge_state") or "") == REVOKE_UNFREEZING_STATE
+            and str((on_disk or {}).get("consumed_revoke_commit") or "") == supplied
+        ):
+            return {
+                "generation": current_generation(on_disk),
+                "bumped": False,
+                "rolled_forward": True,
+                "document": on_disk,
+            }
+    on_disk = load_manifest(path) if path.is_file() else {}
+    if str((on_disk or {}).get("challenge_state") or "") == REVOKE_UNFREEZING_STATE:
+        existing = str(on_disk.get("consumed_revoke_commit") or "")
+        if existing and existing != supplied:
+            raise ManifestError(
+                "REVOKE_RECEIPT_MISMATCH",
+                "revoke_unfreezing already consumed %s" % existing,
+            )
+        return {
+            "generation": current_generation(on_disk),
+            "bumped": False,
+            "rolled_forward": rolled_forward,
+            "document": on_disk,
+        }
+    if str((on_disk or {}).get("challenge_state") or "") != "migrated-out":
+        raise ManifestError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids migrate_unfreeze_revoke" % (on_disk or {}).get("challenge_state"),
+        )
+    staged = copy.deepcopy(on_disk or document or {})
+    staged["schema_version"] = staged.get("schema_version", SCHEMA_VERSION)
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = REVOKE_UNFREEZING_STATE
+    staged["consumed_revoke_commit"] = supplied
+    staged["revoke_unfreezing"] = {"tx_id": str(tx_id), "at": utc_now()}
+    grant = dict(staged.get("active_grant") or {})
+    grant["consumed_revoke_commit"] = supplied
+    staged["active_grant"] = grant
+    generation = int((on_disk or document or {}).get("generation") or 0) + 1
+    staged["generation"] = generation
+    try:
+        committed = sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    except (ManifestSyncError, AuthorityError) as exc:
+        converted = _sync_error(exc)
+        if converted is None:
+            raise
+        raise converted from exc
+    return {
+        "generation": int((committed or {}).get("generation") or 0),
+        "bumped": True,
+        "rolled_forward": False,
+        "document": committed,
+    }
+
+
+def main(argv=None):
+    return cli(sys.argv[1:] if argv is None else argv)
+
+
 if __name__ == "__main__":
-    sys.exit(cli(sys.argv[1:]))
+    raise SystemExit(main())

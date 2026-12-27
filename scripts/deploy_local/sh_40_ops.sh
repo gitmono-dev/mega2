@@ -977,6 +977,11 @@ dl_grant_receipt_path() {
   printf '%s/cutover-grant-receipt.json\n' "${1%/}"
 }
 
+# DL-52: revoke-receipt adapter. The entry stays closed with
+# MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED until DL-94.
+dl_migrate_unfreeze_revoke() { dl_ops_module migrator unfreeze --revoke-receipt "$@"; }
+dl_revoke_unfreezing_state() { printf '%s\n' "revoke_unfreezing"; }
+
 # dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.
 dl_freeze_state_path() {
   printf '%s/pre_freeze_state.json\n' "${1%/}"

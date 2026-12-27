@@ -4053,28 +4053,24 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 - 模块入口 `migrate_cli(["show-grant-pubkey", "--dry-run"])` 与
   `dl_migrate_show_grant_pubkey --dry-run` 不写盘：密钥路径、权威根和每个候选
-  锁根都保持原样。公开的 `migrate show-grant-pubkey` 现在由 `migrator.py`
-  分派；非 dry-run 时会创建或重新证明密钥。
+  锁根都保持原样。本快照里公开命令
+  `./deploy-local.sh migrate show-grant-pubkey` 仍返回 `UNKNOWN_SUBCOMMAND`。
 - 不带 `--dry-run` 时，只有在持有 `(DaemonID, project)` 双锁期间才会创建缺失
   的密钥。临时文件以 `os.O_CREAT | os.O_EXCL | os.O_WRONLY` 打开，完整写入并
   `fsync`，再用 `os.link` 发布。已有密钥不会被覆盖。新密钥权限为 `0600`。
-  写入长度为 0 时报 `GRANT_KEY_WRITE_SHORT`。只清理由本次尝试成功打开的临时
-  inode；排他打开失败绝不会删除其他写者的哨兵文件。清理失败报
-  `GRANT_KEY_CLEANUP_FAILED`。非 dry-run 重试会在双锁内重新证明文件与父目录
-  持久性，然后返回已有密钥。
+  写入长度为 0 时报 `GRANT_KEY_WRITE_SHORT`。任何失败都会删除临时文件，重试
+  可以建成密钥。
 - `authorize-cutover` 仅在六项证明都存在且为真时签发：Stage 2 完成、Stage 3
   的 `storage_fence_verified` 与 `frozen`、`D(unit)` 的 live options 含 `ro`
   且不含 `rw`、外置 Redis 与 RustFS 的 `t0 -> t1`、`pg_controldata`，以及冻结
-  由 Stage 3 从每个暂存挂载树重算的 `tree_digest`（不是仅凭 64 位十六进制
-  字符串）。`run_stage3()` 记录授权所需的 `pg_controldata` 与树摘要字段。证明缺失
-  报 `GRANT_PRECONDITION_MISSING`，证明失败或不匹配报
+  清单树摘要。证明缺失报 `GRANT_PRECONDITION_MISSING`，证明失败报
   `GRANT_PRECONDITION_FAILED`。两条路径都不签发回执。
 - 源端 `smaps` 证据必须给出每个源映射及其 `VmFlags`。证据为空或映射缺少
   `VmFlags` 时报 `SOURCE_SMAPS_UNPROVEN`。源映射的 `VmFlags` 含 `mw` 时报
   `SOURCE_WRITABLE_MAPPING`。无关映射不参与判定。
-- Darwin `lsof -n -P -F ftpan` 在所有必需源路径下都不得出现 `ftxt` 或空 `a`
-  记录，出现即报 `DARWIN_LSOF_FTXT_PRESENT`。`/usr/lib/dyld` 等无关记录不能证明
-  也不阻断源端。每个暂存源都会检查，而非只检查第一个。
+- Darwin `lsof -n -P -F ftpan` 必须在同一条文件记录上同时给出 `ftxt` 与源路径
+  或其子路径。`ftxt` 落在另一个文件或另一个进程时报
+  `DARWIN_LSOF_FTXT_MISSING`。
 - `commit_fstab_once` 与 `stage1_linux_fstab` 在替换前复核 fstab 的 inode 与
   摘要。`vi` 替换报 `FSTAB_ENTRY_CONFLICT`，外部文件保持原字节。创建时
   `os.link` 遇到 `EEXIST` 报 `FSTAB_CREATE_CONFLICT`，不覆盖先到的文件。
@@ -4087,4 +4083,37 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   冲突回执仍报 `GRANT_CONFLICT`。`migrate authorize-cutover` 保持
   `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate import --intent=drill` 保持
   `MIGRATE_DRILL_NOT_YET_ENABLED`，`migrate unfreeze --revoke-receipt` 保持
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+## migrate unfreeze --revoke-receipt 推进与冷围栏复原（DL-52）
+
+- `migrate unfreeze --revoke-receipt` 按
+  `SHA256("revoke:" || target_id || challenge || revoke_secret)` 派生摘要，并要求
+  该摘要同时等于 `active_grant.revoke_commit` 与回执中的 `revoke_commit`。
+  该字段必须存在且非空，缺失或空值不会用派生值替代。不匹配时报
+  `REVOKE_RECEIPT_MISMATCH`。已知答案输入 `target-001` / `challenge-abc` /
+  `s3cret-revoke` 哈希的字节是 `revoke:target-001challenge-abcs3cret-revoke`。
+- `(DaemonID, project)` 双锁在初次读取后取得，并在任何待同步或写入前于锁内
+  再次核对清单项目。项目变化报 `AUTHORITY_CONFLICT`，不会使用另一个项目的锁
+  进行收敛。待同步的目录标记先用 `sync_manifest_durable` 收敛，再复核回执。
+  校验通过后，清单经 `sync_manifest_durable` 从 `migrated-out` 推进到
+  `revoke_unfreezing`，持久化
+  `consumed_revoke_commit`，源端 `generation` 只递增一次。目标端保持 `REVOKED`。
+  同一提交的重入不再递增。
+- 若 `os.replace` 成功而父目录 `fsync` 失败，schema-v1 清单报
+  `MANIFEST_DIR_SYNC_PENDING` 并留下待同步标记。重启时持有同一组双锁，先用
+  `sync_manifest_durable` 收敛，再决定是否递增。先前 `migrated-out` 写入留下的标记
+  会被收敛，撤销推进仍会执行；在 `revoke_unfreezing` 与 `consumed_revoke_commit`
+  落盘之前，调用方不会报告该状态。
+- 存储复原读取 `pre_freeze_state.json`，不读取部署清单。适用的 LVM 与 fstab
+  段必须完整（`lv_path`/`lv_uuid`、fstab `path`、`owned_entries`、
+  `created_by_mega2`）；记录不完整时报 `FREEZE_STATE_SCHEMA`，不会先修改宿主
+  或递增 generation。记录缺失时报 `FREEZE_STATE_MISSING`。随后共享
+  `unfreeze_lvm_group_rw` 恢复卷可写，并证明 `lv_uuid`、`lv_attr` 含 `-w`、
+  `blockdev --getro == 0`。宿主 `fstab` 在同时持有 `/var/run/mega2-fstab.lock`
+  与 Darwin 表锁（`0600`，独占 `flock`）期间复原，父目录在释放锁之前无条件 `fsync`。
+- 五态 `dropin_unfreeze_phase` 行走
+  （`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`）仍由 `DL-147`
+  交付。本卡不卸除冷 drop-in。
+- `migrate unfreeze --revoke-receipt` 在 `DL-94` 之前继续返回
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。

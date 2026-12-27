@@ -5047,35 +5047,28 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 
 - The module entry `migrate_cli(["show-grant-pubkey", "--dry-run"])` and
   `dl_migrate_show_grant_pubkey --dry-run` write nothing: the key path, the
-  authority root and every candidate lock root stay untouched. The same public
-  `migrate show-grant-pubkey` command is now dispatched by `migrator.py` and
-  creates or re-proves the key when not dry.
+  authority root and every candidate lock root stay untouched. The public
+  `./deploy-local.sh migrate show-grant-pubkey` parser still returns
+  `UNKNOWN_SUBCOMMAND` in this snapshot.
 - Without `--dry-run`, a missing key is created only while the
   `(DaemonID, project)` dual lock is held. The temporary file is opened with
   `os.O_CREAT | os.O_EXCL | os.O_WRONLY`, written completely, fsynced, and
   published with `os.link`. An existing key is never overwritten. The new
-  key is mode `0600`. A zero-length write is `GRANT_KEY_WRITE_SHORT`. Only the
-  temporary inode successfully opened by this attempt is cleaned up; a failed
-  exclusive open never deletes another writer's sentinel. Cleanup errors are
-  `GRANT_KEY_CLEANUP_FAILED`. A non-dry retry re-proves file and parent
-  durability under the dual lock before returning the existing key.
+  key is mode `0600`. A zero-length write is `GRANT_KEY_WRITE_SHORT`. The
+  temporary file is removed on every failure, and a retry can create the key.
 - `authorize-cutover` signs only after six proofs are present and true:
   Stage 2 complete, Stage 3 `storage_fence_verified` and `frozen`, `D(unit)`
   with live options `ro` and not `rw`, external Redis and RustFS `t0 -> t1`,
-  `pg_controldata`, and the Stage 3 `tree_digest` recomputed from every staged
-  mount tree (not merely a 64-hex string). `run_stage3()` records the
-  `pg_controldata` and tree digest fields consumed by authorization. A missing
-  proof is `GRANT_PRECONDITION_MISSING`. A failed or mismatched proof is
+  `pg_controldata`, and the freeze-manifest tree digest. A missing proof is
+  `GRANT_PRECONDITION_MISSING`. A failed proof is
   `GRANT_PRECONDITION_FAILED`. Neither path signs a receipt.
 - Source `smaps` evidence must name each source mapping and its `VmFlags`.
   Empty evidence or a mapping without `VmFlags` is `SOURCE_SMAPS_UNPROVEN`.
   A source mapping whose `VmFlags` contain `mw` is
   `SOURCE_WRITABLE_MAPPING`. An unrelated mapping is ignored.
-- Darwin `lsof -n -P -F ftpan` must contain no `ftxt` or empty-`a` record
-  under any required source path. Such a record is
-  `DARWIN_LSOF_FTXT_PRESENT`; unrelated records such as `/usr/lib/dyld` do
-  not prove or block the source. Every staged source is checked, not only the
-  first one.
+- Darwin `lsof -n -P -F ftpan` must show `ftxt` on the same file record as
+  the source path or a child of that directory. A `ftxt` flag on another
+  file or another process is `DARWIN_LSOF_FTXT_MISSING`.
 - `commit_fstab_once` and `stage1_linux_fstab` recheck the fstab inode and
   digest immediately before replace. A `vi` replacement is
   `FSTAB_ENTRY_CONFLICT` and the external file stays byte-for-byte. A create
@@ -5094,3 +5087,46 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   `migrate import --intent=drill` stays `MIGRATE_DRILL_NOT_YET_ENABLED`, and
   `migrate unfreeze --revoke-receipt` stays
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
+
+## migrate unfreeze --revoke-receipt advancement and cold fencing restore (DL-52)
+
+- `migrate unfreeze --revoke-receipt` derives
+  `SHA256("revoke:" || target_id || challenge || revoke_secret)` and requires
+  that digest to equal both `active_grant.revoke_commit` and the receipt
+  `revoke_commit`. The field must be present and non-empty; a missing or empty
+  value is not replaced by the derived value. A mismatch is
+  `REVOKE_RECEIPT_MISMATCH`. The known-answer
+  input `target-001` / `challenge-abc` / `s3cret-revoke` hashes the bytes
+  `revoke:target-001challenge-abcs3cret-revoke`.
+- The `(DaemonID, project)` dual lock is taken after the initial read, and the
+  manifest project is verified again under it before any pending sync or
+  write. A project change fails with `AUTHORITY_CONFLICT` instead of
+  reconciling under another project's locks. A pending directory-sync marker
+  is reconciled with `sync_manifest_durable` before the receipt is rechecked.
+  After a successful check the manifest advances
+  `migrated-out -> revoke_unfreezing` through `sync_manifest_durable`,
+  persists `consumed_revoke_commit`, and bumps the source `generation`
+  exactly once. The target stays `REVOKED`. Re-entry with the same commit
+  does not bump again.
+- If `os.replace` succeeds and the parent directory `fsync` fails, the
+  schema-v1 manifest raises `MANIFEST_DIR_SYNC_PENDING` and leaves the
+  pending marker. A restart takes the same dual locks and converges with
+  `sync_manifest_durable` before any second generation bump. A marker left
+  by an earlier `migrated-out` write is reconciled and the revoke advance
+  still runs; the caller does not report `revoke_unfreezing` until that
+  state and `consumed_revoke_commit` are on disk.
+- Storage restore reads `pre_freeze_state.json`, not the deployment
+  manifest. Applicable LVM and fstab sections must be complete (`lv_path` /
+  `lv_uuid`, fstab `path`, `owned_entries`, and `created_by_mega2`); a partial
+  record refuses with `FREEZE_STATE_SCHEMA` before any host mutation or
+  generation bump. A missing record is `FREEZE_STATE_MISSING`. The shared
+  `unfreeze_lvm_group_rw` then restores the volume and proves `lv_uuid`,
+  `lv_attr` `-w`, and `blockdev --getro == 0`. The host `fstab` is restored
+  while `/var/run/mega2-fstab.lock` and the Darwin table lock are both held
+  (`0600`, exclusive `flock`), and the
+  parent directory is fsynced unconditionally before the lock is released.
+- The five-state `dropin_unfreeze_phase` walk
+  (`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`) stays with
+  `DL-147`. This card does not remove the cold drop-in.
+- `migrate unfreeze --revoke-receipt` keeps returning
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until `DL-94`.
