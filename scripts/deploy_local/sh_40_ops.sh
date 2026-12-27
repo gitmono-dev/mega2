@@ -613,3 +613,21 @@ dl_install_post_deploy_summary_hook() {
 }
 
 dl_sh40_dispatch_test "$@" || true
+
+# dl_external_probe <connect-host> <port> [ca-file] [--sni NAME] [--host-header NAME] [--object-port PORT] [--web-port PORT] [--mode megaui|storage-only] [--gateway-config PATH]
+# Source this file, or the bundled installer, before calling the function.
+# The public command ./deploy-local.sh test --external-probe stays unregistered.
+dl_external_probe() {
+  local root="" rc=0
+  if declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules
+    root="$SCRIPT_RUNTIME_DIR"
+  else
+    root="$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)"
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from deploy_local.py import tls_gateway
+raise SystemExit(tls_gateway.dispatch(["--external-probe", *sys.argv[2:]]))' "$root" "$@" || rc=$?
+  return "$rc"
+}

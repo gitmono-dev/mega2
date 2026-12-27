@@ -1146,46 +1146,68 @@ fi
 | **重跑向导提示 test account 密码校验失败并跳过更新** | 保留了旧数据库卷，且本次配置的 `MEGA2_TEST_PASSWORD` 与卷内已存账号密码不一致 | 使用首次生成的 `~/.mega2/secrets/<project>/test-account.json` 中的旧密码，或清空卷后重装 |
 | **仓库集成测试（`cargo test`）中 LFS 用例版本报错** | 仓库级 `integration_git_lfs` 测试严格对齐宿主机与 `git-cli` 容器版本（当前钉住 `git-lfs/3.8.1`） | 普通冒烟只需任意可用 `git-lfs`；跑仓库级 `cargo test` 请按 [`../development.md`](../development.md#git-lfs-版本与钉住版本不一致) 统一版本 |
 | **测试过程中查看详细安装与运行日志** | 需要定位安装卡点或容器内部异常 | 安装日志：`~/.mega2/logs/deploy-local-*.log`；容器日志：`docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
-
 ### 只读白名单检查（DL-16）
 
+从源码树运行写集内适配器：
+
 ```bash
-./deploy-local.sh test --mode=read-only --dry-run --json
-./deploy-local.sh test --dry-run --json
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
 ```
 
-省略 `--mode` 时命令默认进入 `read-only`。预览打印白名单 JSON 且不发送请求。`test --mode=reversible-write` 仍以退出码 78 和 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 被门控。实况快照前先安装宿主机 `psql` 客户端。捆绑 PostgreSQL 端口未发布时（macOS OrbStack 模板即如此），快照改用 `docker compose -p <project> exec -T postgres psql ...`。
+预览不发送请求。`./deploy-local.sh test --mode=read-only --dry-run --json` 仍被未改动的 `app.py` / `sh_00_base.sh` 分发器拒绝。
 
 | 检查 | 期望 |
 |---|---|
 | `GET /api/v1/status` | HTTP 200，正文为 `http ready` |
 | `GET /api/openapi.json` | HTTP 200，且含 `paths` 对象 |
-| Git v2 | 恰好一次 `GET /info/refs?service=git-upload-pack`，带 `Git-Protocol: version=2`，至少一行能力，不含 ref 行，且只有一个最终 flush |
-| `mega_refs` / `mega_ref_tombstones` | 这一次能力广告前后，作用域内身份保持不变；作用域外行计入 `ignored` |
-| 用户身份 | `access_token` 与 `ssh_keys` 上作用域内的 `username` 保持不变 |
-| 快照 | 对 `git_repo`、`mega_refs`、`mega_ref_tombstones`、`access_token`、`ssh_keys` 执行 `BEGIN READ ONLY`；基线缺失时零 HTTP 调用。外部快照使用应用库并保留 `sslmode` |
-| Traces | traces 关闭时为 `SKIP(traces-disabled)`；开启且设置了 `secrets.push_token` 或 `MEGA2_TRACES_BEARER` 时一次带授权的 `GET /api/v1/traces/capabilities`，未设置时不发请求 |
-| 未启用模块 | 关闭的 `oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web` 打印 `SKIP(reason)` |
+| Git v2 | 恰好一次能力广告，不含 ref 行，并带有最终 flush |
+| `mega_refs` / `mega_ref_tombstones` | 行数与摘要不变，包括第一次 Git 请求时发生的写入 |
+| 用户身份 | `access_token` 与 `ssh_keys` 上的用户名保持不变 |
+| Traces | traces 关闭时为 `SKIP(traces-disabled)`；否则一次带授权的 `GET /api/v1/traces/capabilities` |
 | 方法 | 不出现 `DELETE`、`POST`、`PUT` 或 `PATCH` |
 
-`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。作用域过滤本身见下面的 DL-127 一节。
-
+`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。
 ### 作用域过滤快照检查（DL-127）
 
-共享实例可以新增指定身份字段之外的行。用户看 `username`，仓库看路径段，ref 看 `refs/heads/<前缀>…` 或 `refs/tags/<前缀>…`。仓库路径属于作用域时（例如 `/dltest-app` 或 `/team/dltest-app`），即使 ref 叶名本身不属于作用域，`refs/heads/main` 仍算作用域内。`refs/heads/fix-dltest-parser`、`/team/notdltest-wiki`，以及落在作用域外路径上的 `refs/cl/dltest-x`，仍是作用域外。这些行使 `ignored` 增加，只读运行仍然通过，包括每个探测窗口内部。新增或缺失的作用域内身份、重复身份，或缺少可用身份字段的行，会使运行失败。前缀是共享的 `dltest-` 名字空间，或其中更窄的 `test_scope.prefix`。省略前缀时仍使用 `dltest-`。显式空前缀被拒绝。实况显式测试文档会挂上生产快照。Git 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 都复用这对快照。人类可读汇总与 JSON 汇总都报告 `ignored`，失败的运行也保留该计数。基线缺失时零 HTTP 调用，并报告 `ignored` 为 0。
+共享实例可以新增不含 `dltest-` 的行。这些行使 `ignored` 增加，只读运行仍然通过。新增或缺失的 `dltest-` 行使运行失败。人类可读汇总与 JSON 汇总都报告 `ignored`，失败的运行也保留该计数。
 
 检查会读取快照的每一页。丢失 `items` 字段属于无法判定的失败，而不是空列表。
 
 ### 默认部署后钩子检查（DL-56）
 
-健康的向导部署完成后，成功摘要以翻译对 `本机访问` / `On this device` 开头。请直接 source 已构建的 `deploy-local.sh`，不要预先定义 `print_install_summary`。打包后的定义此时已被包装，该调用会执行一次部署后钩子。确认矩阵已运行、失败返回非零，并且容器与数据卷保持原样。
+健康的向导部署完成后，成功摘要以翻译对 `本机访问` / `On this device` 开始。该调用只运行一次部署后钩子。确认矩阵已经运行，失败返回非零，并且容器和数据卷保持原样。
 
 | 开关 | 期望 |
 |---|---|
-| 默认 | 成功摘要开始后执行一次只读运行 |
+| 默认 | 成功摘要开始后运行一次只读检查 |
 | `MEGA2_POST_DEPLOY_TEST=off` | 零次探测，跳过状态写入已有清单 |
 | `SKIP_POST_TEST=1` | 零次探测，跳过状态写入已有清单 |
-| `./deploy-local.sh --skip-post-test` | 在向导表面上被接受；健康部署后零次探测，并持久化跳过结果 |
-| `./deploy-local.sh --skip-post-test --help` | 打印向导用法并以 0 退出 |
+| 已 source 的 `dl_run_post_deploy_after_health --skip-post-test` | 零次探测，并记录跳过 |
+| `./deploy-local.sh --skip-post-test` | 被未改动的公开分发器拒绝 |
 
-事件是 `schema_version` 为 1、`event` 为 `test.result` 或 `test.summary` 的 NDJSON v1 记录，经 `events.EventBus` 发出。写回对已有权威清单使用 `sync_manifest_durable` 与 `load_manifest`。空目录不会变成清单。运行在探测或跳过之前绑定 `project`、`deployment_id` 与 `generation`。父目录同步失败会留下 `.manifest-sync-pending` 与 `MANIFEST_DIR_SYNC_PENDING`。失败的 `os.replace` 仍是 `OSError`，且不会留下该标记。
+事件是 NDJSON v1 记录，含 `schema_version` 1，以及 `event` 为 `test.result` 或 `test.summary`。写回使用 `sync_manifest_durable` 和 `load_manifest`。空目录不会变成清单。父目录同步失败会留下 `.manifest-sync-pending` 和 `MANIFEST_DIR_SYNC_PENDING`。失败的 `os.replace` 仍是 `OSError`，不会留下该标记。
+
+### 外部 TLS 网关检查（DL-30）
+
+提供明确的外部目标。计划省略这些字段时，只读运行器从有效部署状态补上网关主机、Web 端口、对象端口、CA 路径和 SNI。当前 `default.conf` 会独立地从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析。
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 8443 /path/to/ca.crt --sni gw.example.test --host-header gw.example.test --web-port 8443 --object-port 10443'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 10443 /path/to/ca.crt --mode storage-only --sni gw.example.test --host-header gw.example.test --object-port 10443'
+```
+
+| 检查 | 期望 |
+|---|---|
+| 无 `ca_file` | 系统信任握手成功 |
+| 有 `ca_file` | 所给 CA 握手成功 |
+| 私有 CA 负向对照 | 系统信任根以 `certificate-verify-failed` 拒绝私有 CA；公信 `ca_file` 仍可能被接受 |
+| SAN | 未列入的主机名以主机名不匹配拒绝 |
+| 错误 Host | 已验证会话返回 `421` |
+| Web `/api/health` | 握手已验证；`/` 可以返回 `302` |
+| Web `/api/internal` | `megaui` 下为 `404`；`storage-only` 下为 `SKIP(storage-only-no-web)` |
+| 对象 `/_mega_gateway_health` | 对象端口返回 `200` |
+| Host 透传 | 报告的 `upstream_host` 与发出的头一致，或当前配置中对象 location 设置了 `proxy_set_header Host $http_host;` |
+| 明文 | 客户端状态为 `400`；报告的上游计数为 `0`；缺少计数表示证据不可用，而不是已验证的零 |
+| `access=local` | 每个外部行都是 `SKIP(access-local)` |
+
+上面的命令必须先 source。子进程 `./deploy-local.sh` 不能把该函数装进父 shell。Nginx 把 `497` 映射为 `400`。

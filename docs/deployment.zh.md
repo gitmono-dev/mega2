@@ -1481,9 +1481,7 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 ### 首次部署摘要先拉与项目专有镜像标签（DL-87）
 
-已钉运维入口是 `deploy-local.sh manifest deploy|start|rebuild`。`scripts/deploy_local/sh_40_ops.sh` 接受同一组命令。每次调用必须提供 `--authority-root`、`--project`、`--config-refs`（服务到镜像引用的 JSON 对象）以及至少一个 `--compose-file`，并可传入 `--pull always`、`--pull missing` 或 `--pull never`。`deploy` 执行 `compose up -d --wait`，`start` 执行 `compose up -d`，`rebuild` 额外加上 `--force-recreate`。
-
-该入口发现尚无 `pinned_images` 时，绝不对共享浮动 `:latest` 执行 `docker compose pull`。它在权威钉锁下重读磁盘清单，拒绝过期事务、项目或权威根不匹配，并拒绝覆盖已有钉集。对每个服务按配置标签解析目标平台不可变 `<repo>@sha256:<digest>`（`missing` 可保留本地已存在且带有该仓库摘要的目标；`always` 查询配置标签的远端摘要；`never` 只检查本地镜像，缺失时以 `PINNED_IMAGE_MISSING` 失败且不拉取）。显式 `@sha256` 引用先做本地检查，在 `never` 下不会拉取。随后写入私有 `0600` 的 `$AUTHORITY_ROOT/candidate-compose-<tx_id>.yml`，固定 `image: <repo>@sha256:<digest>` 与 `pull_policy: missing`，仅通过该候选 compose 拉取。拉取得到的镜像 ID 打为项目专有标签 `mega2-active/<project>/<service>:current`。候选文件清理失败报 `CANDIDATE_CLEANUP_FAILED`；若拉取本身已失败，则保留该主错误。
+首次部署尚无 `pinned_images` 时，`deploy-local.sh` 绝不对共享浮动 `:latest` 执行 `docker compose pull`。对每个服务先解析目标平台不可变 `<repo>@sha256:<digest>`（经 registry 解析器；`missing` 策略可保留本地已存在的安全目标，`always` 必查远端摘要），写入私有 `0600` 的 `$AUTHORITY_ROOT/candidate-compose-<tx_id>.yml` 固定 `image: <repo>@sha256:<digest>` 与 `pull_policy: missing`，仅通过该候选 compose 拉取。拉取得到的镜像 ID 随后打为项目专有标签 `mega2-active/<project>/<service>:current`，并删除过渡候选 compose 文件。
 
 随后原子写出 `0600` 的 `$AUTHORITY_ROOT/pinned-images-override.yml`，每个运行时服务一项：
 
@@ -1496,63 +1494,65 @@ services:
 
 清单在 `manifest.pinned_images[service]` 记录原始 `image_ref`、解析得到的 `image_id`、摘要与 repo digest。整个首次部署流程绝不改写或重打宿主共享浮动 `:latest` 引用，只会创建或移动 `mega2-active/<project>/<service>:current` 标签。
 
-当已钉服务与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或调用方传入 `--pull always` / `--pull missing`），同一 `deploy`、`start`、`rebuild` 入口会跳过显式 `docker compose pull`，以 `--pull never` 执行 `compose up`，并挂载 `-f $AUTHORITY_ROOT/pinned-images-override.yml`。这三个已注册命令在已钉且引用仍匹配的部署上，不会留下任何启用拉取的显式参数。
+当已钉服务列表与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或用户传入 `deploy --pull always` / `--pull missing`），`deploy-local.sh` 会跳过显式 `docker compose pull`，把传给每次 `compose up` 的 CLI 参数统一下调为 `--pull never`，并挂载 `-f $AUTHORITY_ROOT/pinned-images-override.yml`。`deploy`、`start`、`rebuild` 子命令均在操作表中登记，并统一下调为 `--pull never`；已钉部署不会残留任何启用拉取的显式参数。
 
 ### 镜像漂移守卫与项目标签补回（DL-120）
 
-任何拉取或容器变更之前，已注册入口 `deploy-local.sh manifest deploy|start|rebuild` 会在权威钉锁下重读清单，并把配置镜像引用与 `manifest.pinned_images` 比对。清单中的项目与 `authority_root` 必须和请求的项目及权威根一致。若已钉服务的配置 `image_ref` 发生漂移且未传入 `--accept-image-drift`，入口会在触碰 registry 或启动容器之前以 `IMAGE_DRIFT_BLOCKED` 失败关闭。在已交付的操作表启用 `update` 之前，错误文案只提示 `--accept-image-drift`；调用方不能用 CLI 开关打开 `update` 指引。`--accept-image-drift` 可以传给 `image-check` 以报告漂移。同一开关传给 `deploy`、`start`、`rebuild` 时，按 DL-104 一节以远端摘要重钉；这些命令不会回退到未钉的浮动拉取。
+任何拉取或容器变更之前，常规入口（`deploy`、`start`、`rebuild`）都会将配置镜像引用与 `manifest.pinned_images` 比对。若已钉服务的配置 `image_ref` 相对已钉 `image_ref` 发生漂移且未传入 `--accept-image-drift`，入口会在触碰 registry 或 Docker 之前以 `IMAGE_DRIFT_BLOCKED` 失败关闭。在 `DL-77` 开放 `update` 之前，错误文案仅提示 `--accept-image-drift`，绝不误导调用被禁用的 `update` 命令。
 
-`deploy-local.sh manifest image-check` 与 `deploy-local.sh image-check` 只读，绝不补回 `:current` 标签，也绝不重钉。常规 `deploy`、`start`、`rebuild` 若发现引用一致但本地项目标签 `mega2-active/<project>/<service>:current` 被剪除，会在钉锁下依据仍在本地且已核对镜像 ID 的钉住镜像就地补打该标签。补回过程不检查、移动或重打共享浮动 `:latest`。若钉住的镜像 ID 本身已不在，即使传入 `--accept-image-drift`，也以 `PINNED_IMAGE_MISSING` 失败关闭，并且只给出经过校验的不可变恢复命令 `docker pull <repo>@sha256:<digest>`。钉数据不完整时失败关闭，不建议浮动标签。
+若配置引用一致，但本地项目标签 `mega2-active/<project>/<service>:current` 被剪除，`deploy-local.sh` 会依据本地尚存的 `pinned_image_id` 就地补打 `mega2-active/<project>/<service>:current`。补回全过程绝不检查、移动或重打宿主共享浮动 `:latest` 标签。若 `pinned_image_id` 本身也已被剪除，则以 `PINNED_IMAGE_MISSING` 失败关闭，并给出不可变摘要恢复指引 `docker pull <repo>@sha256:<digest>`，绝不自动拉取。
 
-在 `compose up` 之前，入口会在同一把锁下再次读取钉住的标签。`:current` 丢失或被改指向时以 `IMAGE_DRIFT_BLOCKED` 失败关闭，不会丢掉钉覆盖文件，也不会改成 `--pull always`。本地 `:current` 指向其他镜像 ID 时，同样以 `IMAGE_DRIFT_BLOCKED` 拒绝；除非操作入口传入 `--accept-image-drift` 后对该服务重钉，或该错配仅由只读的 `image-check --accept-image-drift` 报告。
+若本地 `:current` 标签存在但指向的镜像 ID 与 `pinned_image_id` 不同，且未传入 `--accept-image-drift`，同样以 `IMAGE_DRIFT_BLOCKED` 拒绝。
 
 ### 漂移授权重钉与切形态扩服（DL-104）
 
-向 `deploy-local.sh manifest deploy|start|rebuild` 传入 `--accept-image-drift` 后，会对漂移、标签改指向或新增服务按摘要重钉。入口解析配置标签的远端摘要，经私有 `candidate-compose-<tx_id>.yml` 拉取 `<repo>@sha256:<digest>`，并把拉取到的镜像 ID 打为 `mega2-active/<project>/<service>:current`。重钉持有权威钉锁，重读磁盘清单，并在任何标签变更之前拒绝过期事务。只有重钉服务的 `manifest.pinned_images` 条目会改变；`$AUTHORITY_ROOT/pinned-images-override.yml` 会按当前全部活跃服务重新生成。部分标签失败会恢复先前的 `:current` 标签，并保持先前清单不变。整个重钉过程绝不修改共享浮动 `:latest` 引用。只读的 `image-check --accept-image-drift` 只报告同样的漂移，不会重钉。
+传入 `--accept-image-drift` 后，会对漂移服务按摘要重钉：逐个解析远端 `<repo>@sha256:<digest>`，经私有 `candidate-compose-<tx_id>.yml` 拉取，并把拉取到的镜像 ID 打为项目专有标签 `mega2-active/<project>/<service>:current`。只有重钉服务的 `manifest.pinned_images` 与 `$AUTHORITY_ROOT/pinned-images-override.yml` 被更新；整个重钉过程绝不修改共享浮动 `:latest` 引用。
 
-已钉部署切换配置形态时（例如 `storage-only -> megaui` 扩出 `megaui-next`、`website-db-init`、`views`），新增服务在 `pinned_images` 中没有键。未传 `--accept-image-drift` 时，入口会在任何拉取或容器变更之前以 `UNPINNED_SERVICE_DRIFT` 失败关闭，并提示 `--accept-image-drift`。传入 `--accept-image-drift` 后仅对新增或漂移服务按 `@sha256` 解析、摘要先拉、打 `:current` 标签并登记进 `manifest.pinned_images`；仍活跃的已钉服务保持原镜像 ID 与标签不变。离开活跃配置的服务会移入 `inactive_pinned_images`，覆盖文件与拉取下调按剩余活跃集合计算，入口不能回退到 `--pull always`。
+已钉部署切换配置形态时（例如 `storage-only -> megaui` 扩出 `megaui-next`、`website-db-init`、`views`），新增服务在 `pinned_images` 中没有键。未传 `--accept-image-drift` 时，入口会在任何拉取或容器变更之前以 `UNPINNED_SERVICE_DRIFT` 失败关闭，并提示 `--accept-image-drift`。传入 `--accept-image-drift` 后仅对新增或漂移服务按 `@sha256` 解析、摘要先拉、打 `:current` 标签并登记进 `manifest.pinned_images`；已钉服务保持原镜像 ID 与标签不变。
 
 若本地 `mega2-active/<project>/<service>:current` 标签指向的镜像 ID 与 `pinned_image_id` 不符，且未传入 `--accept-image-drift`，则以 `IMAGE_DRIFT_BLOCKED` 拒绝。同 daemon 下项目 B 刷新共享 `:latest` 时，已钉项目 A 仍以自身 `:current` 镜像 ID 与 `--pull never` 运行与规划，全程不检查、不重打也不拉取 `:latest`。
 
-钉定与旁路契约适用于 `deploy-local.sh manifest deploy|start|rebuild` 以及 `scripts/deploy_local/sh_40_ops.sh` 构造的命令行。脱离该入口、未加载 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 的原始 `docker compose up` 不在该契约范围内：只有已注册的操作入口负责生成并挂载钉定覆写，同时把 CLI 参数下调为 `--pull never`。
+钉定与旁路契约仅适用于 `deploy-local.sh` 构造的全部命令行调用。脱离 `deploy-local.sh` 裸跑且未加载 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 的原始 `docker compose up` 不在该契约范围内：由安装器负责生成并挂载钉定覆写，同时把 CLI 参数下调为 `--pull never`。
 
 `--pull never` 下调已用真实非 stub Docker Compose 实证：对声明 `pull_policy: always` 的服务执行 `docker compose up --no-start --pull never` 时不发生任何拉取即完成容器创建；同卡对照组以 `docker compose up --no-start --pull always` 对同一份 Compose 尝试拉取不可达的 registry 引用并失败。
-
 ### 部署后只读测试矩阵（DL-16）
 
-`./deploy-local.sh test` 默认进入 `--mode=read-only`。`./deploy-local.sh test --mode=read-only --dry-run --json` 与 `./deploy-local.sh test --dry-run --json` 打印白名单矩阵且不打开网络连接。不带 `--json` 的 `--dry-run` 会打印同样的判定文本。`test --mode=reversible-write` 仍被门控为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`（退出码 78）。`test --mode=full-disposable` 仍走现有的未注册模式门控。公开命令经 `scripts/deploy_local/sh_00_base.sh` 的 `dl_sh40_subcommand` / `dl_sh40_handoff` 重入，因此 `--json` 不会被当成事件请求。写集内分发器是 `scripts/deploy_local/sh_40_ops.sh` 的 `dl_test_public`，由它运行 `scripts/deploy_local/py/test_runner.py`。
+`scripts/deploy_local/py/test_runner.py` 执行只读白名单。默认模式是 `read-only`。矩阵来自 `config_loader` 与 `deploy-state.json` 的有效配置。功能开关的字符串 `false` 保持关闭。Linux 上，除非显式设置了 `ports.mega2_http`，核心探测使用 `http://127.0.0.1:8000`。macOS 上发布的核心端口是 `9000`。
 
-矩阵来自有效部署配置（`config_loader`、嵌套 JSON、dotenv 与 `deploy-state.json`）。模式已经映射的环境变量优先于文件。功能开关的字符串 `false` 保持关闭。Linux 上，除非显式设置了 `ports.mega2_http`，核心探测使用 `http://127.0.0.1:8000`。macOS 上发布的核心端口是 `9000`；显式端口则使用该端口。
+公开命令 `./deploy-local.sh test` 仍由 `scripts/deploy_local/py/app.py` 与 `scripts/deploy_local/sh_00_base.sh` 解析。这两个文件不在本卡写集内并保持不变，因此公开 CLI 仍拒绝 `test --mode=read-only`。写集内入口是 `scripts/deploy_local/sh_40_ops.sh` 的 `dl_test_cli`，由它运行 `test_runner.py`。
 
 本套件使用的已注册只读路由：
 
 | 探测 | 来源 |
 |---|---|
 | 健康 | `GET /api/v1/status` 返回 JSON 字符串 `http ready` |
-| OpenAPI | `GET /api/openapi.json` 必须包含 `paths` 对象 |
-| Git | 恰好一次 `GET /info/refs?service=git-upload-pack`，带 `Git-Protocol: version=2`，并由前后快照括住。路径是仓库根，不是 Compose 项目名。正文是单一 v2 段：`version 2`、至少一行能力、以及唯一的最终 flush。提前 flush、service 头、ref 行、仅有 version 的正文或畸形能力行会使运行失败。该次能力广告（包括失败请求）只在同一次运行内复用。 |
-| Traces | 仅当 `traces.enabled` 为真且存在已批准的 bearer（`secrets.push_token` 或 `MEGA2_TRACES_BEARER`）时请求 `GET /api/v1/traces/capabilities`。没有该 bearer 时，用例在发出请求前失败。 |
+| OpenAPI | `GET /api/openapi.json` |
+| Git | 一次 `GET /{project}/info/refs?service=git-upload-pack`，并带 `Git-Protocol: version=2` |
+| Traces | 仅当 `traces.enabled` 为真且带有授权令牌时请求 `GET /api/v1/traces/capabilities` |
 
-Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/users`、`GET /api/v1/refs` 或 `GET /api/v1/tombstones`。仓库、用户、ref 与 tombstone 的增长，用一次只读 PostgreSQL 快照（`BEGIN READ ONLY` … `ROLLBACK`）测量 `git_repo`、`access_token` 与 `ssh_keys` 上的用户名、`mega_refs` 和 `mega_ref_tombstones`。同一次快照在第一次探测之前采集，并在最后一次探测之后再采集，探测失败时也采集。基线缺失或不完整时，运行在任何 HTTP 调用之前停止。只有 `complete` 为真且没有 `next` 的页才是终止页；缺链接、跳页、游标停滞或计数不一致都会使运行失败。`GET`、`HEAD`、`OPTIONS` 以外的方法在发出请求前被拒绝。重定向被拒绝。
+Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/users`、`GET /api/v1/refs` 或 `GET /api/v1/tombstones`。仓库、用户、ref 与 tombstone 的增长，从 `git_repo`、`access_token` 与 `ssh_keys` 上的用户名、`mega_refs`、`mega_ref_tombstones` 的完整快照测量。快照在第一次探测之前采集，并在最后一次探测之后再采集。缺页、游标不前进或不完整列表会使本次运行失败。`GET`、`HEAD`、`OPTIONS` 以外的方法在发出请求前被拒绝。重定向被拒绝。
 
-当捆绑 PostgreSQL 端口发布在回环地址上时，宿主机需要 `psql` 客户端。macOS OrbStack Compose 模板不发布该端口；此时快照改为在项目容器内执行 `docker compose -p <project> exec -T postgres psql ...`。外部快照绑定应用库（`database.external_mega2_url`，或 `mega2.env` 中已供给的 `MEGA_DATABASE__DB_URL`），保留 URI 查询参数与 `database.sslmode`（`PGSSLMODE` 及其他已接受的 libpq 键），并在无法证明该应用身份时拒绝。控制库 DSN 不用于这次快照。有效值中没有密码时，接受进程环境中的 `PGPASSWORD`。
-
-未启用的模块打印 `SKIP(reason)`：`traces`、`oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web`。本卡本身不套用作用域过滤；该过滤见下面的 DL-127 一节。本卡也不执行部署钩子或外部 TLS 组。
-
+未启用的模块打印 `SKIP(reason)`。本卡不执行后续的作用域过滤、部署钩子或外部 TLS 组。
 ### 按测试作用域过滤的跑后快照（DL-127）
 
-跑后对比只保留共享 `dltest-` 名字空间（`scope_prefix`）内的行。归属只看指定身份字段，而不是任意字符串里的子串：
+跑后对比只保留 `dltest-` 测试作用域内的行。当该前缀出现在行身份或某个字符串字段中时，该行属于作用域，包括名为 `refs/heads/dltest-…` 的 ref。运行期间新出现的作用域外行计入 `ignored`，不会使本次运行失败。作用域内的行新增或消失会使运行失败。忽略计数以 `# ignored N foreign row(s)` 写入人类可读汇总，同时也写入 JSON 汇总，失败时同样保留。
 
-- 用户在 `username` 以前缀开头时属于作用域；
-- 仓库在 `repo_path` 的某一段以前缀开头时属于作用域（`/dltest-app` 匹配，`/team/notdltest-wiki` 不匹配）；
-- ref 或 tombstone 在 `ref_name` 为 `refs/heads/<前缀>…` 或 `refs/tags/<前缀>…` 时属于作用域，或其仓库路径段属于作用域。`/other` 上的 `refs/heads/fix-dltest-parser` 是作用域外行。
-
-无关说明文字里碰巧出现该标记，不会把行拉进作用域。前缀是共享名字空间，不是单次运行的 id：两个并发套件会把彼此的 `dltest-` 行视为作用域内并失败关闭。配置的 `test_scope.prefix` 可以窄于 `dltest-`，但仍须落在该名字空间内。省略前缀时，包括 `{}` 与空值前缀，仍使用默认的 `dltest-`。显式空前缀被拒绝。公开的 `./deploy-local.sh test` 入口使用该默认值，除非调用方提供显式测试文档；部署配置并不声明 `test_scope`。实况显式测试文档仍会从有效部署配置挂上生产只读快照。采集到的行在读取时冻结，因此复用同一列表的提供者不能抹掉一次作用域内新增。缺少可用身份字段的行是 `LISTING_INCOMPLETE`，基线如此时运行执行零次 HTTP 调用。重复身份是不完整列表，而不是通过。新出现的作用域外行计入 `ignored`，不会使运行失败。作用域内身份的计数上升或下降会使运行失败，包括 `git.refs`、`git.tombstones`、`scope.user.delta` 和 `scope.snapshot` 各自的窗口。忽略计数取这些窗口的最大值，失败窗口也保留该计数。它以 `# ignored N foreign row(s)` 写入人类可读汇总，并写入 JSON 汇总，失败时同样保留。基线缺失时仍在任何 HTTP 调用之前停止，并报告 `ignored` 为 0。
-
-快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。Git v2 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 复用这对快照的前后两半。嵌套仓库路径如 `/team/dltest-app` 属于作用域。`refs/heads/` 与 `refs/tags/` 之外的 ref，包括 `refs/cl/dltest-x`，除非其仓库路径属于作用域，否则仍是作用域外行。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。
+快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。
 
 ### 默认部署后只读钩子（DL-56）
 
-成功的向导安装或升级只有在健康检查、可选的账号配置、SSH 检查和网关启动之后才会进入 `print_install_summary`。钩子定义在 `scripts/deploy_local/sh_40_ops.sh`，并在 `scripts/deploy_local/sh_10_wizard.sh` 于 `print_install_summary` 定义之后安装，因此真实拼接顺序仍会执行一次 `test --mode=read-only`。矩阵失败时只返回非零退出码。钩子不会停止容器、重启服务或删除数据卷。
+成功的向导部署只有在健康检查、可选的账号配置、SSH 检查和网关启动之后才会进入 `print_install_summary`。写集内适配器 `scripts/deploy_local/sh_40_ops.sh` 在该处运行 `test --mode=read-only`。矩阵失败时只返回非零退出码。钩子不会停止容器、重启服务或删除数据卷。
 
-`./deploy-local.sh --skip-post-test`、`SKIP_POST_TEST=1` 与 `MEGA2_POST_DEPLOY_TEST=off` 会跳过探测。公开开关由 `scripts/deploy_local/sh_00_base.sh` 与 `scripts/deploy_local/sh_10_wizard.sh` 在向导表面上接受。跳过的运行通过 `sync_manifest_durable` 把 `tests.status=skipped` 写入已有的 `$AUTHORITY_ROOT/deployment-manifest.json`。每条用例结果是 `schema_version` 为 1、`event` 为 `test.result` 的 NDJSON v1 记录，运行以 `test.summary` 结束。这些记录经过生产环境的 `events.EventBus`。钩子在探测或跳过之前从已有权威清单绑定 `project`、`deployment_id` 与 `generation`，并在本地写权限锁下复核该身份；清单缺失时拒绝写回。它不会创建清单，也不会纳管历史权威。`--post-deploy --dry-run` 在任何探测或写回之前被拒绝。矩阵与只读快照来自有效部署配置，包括嵌套 JSON、dotenv、`deploy-state.json` 以及已批准的 traces bearer。
+`MEGA2_POST_DEPLOY_TEST=off` 与 `SKIP_POST_TEST=1` 会跳过探测。已 source 的适配器也接受 `--skip-post-test`。跳过的运行会写入已有的权威清单。公开命令 `./deploy-local.sh --skip-post-test` 与 `./deploy-local.sh test --post-deploy` 仍由未改动的 `app.py` 和 `sh_00_base.sh` 解析；这两个文件不在本卡写集内，这些命令在那里被拒绝。
+
+每条用例结果写成 NDJSON v1 记录，含 `schema_version` 1 和 `event` `test.result`，运行以 `test.summary` 结束。这里不调用部署用的 `EventBus` 构造函数：`events.py` 不在本卡写集内，而该构造函数依赖本树未提供的密钥脱敏器。汇总通过 `sync_manifest_durable` 写入已有的 `$AUTHORITY_ROOT/deployment-manifest.json`。钩子不会创建清单。清单缺失时写回失败。读改写持有排他锁，核对部署身份，并把替换失败与 `.manifest-sync-pending` 上的 `MANIFEST_DIR_SYNC_PENDING` 分开。`--post-deploy --dry-run` 在任何探测或写入之前被拒绝。矩阵来自有效部署设置。
+
+### 外部 TLS 网关只读组（DL-30）
+
+当 `access=external` 时，只读矩阵增加 TLS 边界组。连接主机、Web 端口、对象端口、SNI、Host 头和 CA 路径来自计划或有效部署状态。Web 检查使用 `ports.gateway_web` 和 `/api/health`。MegaUI 对 `/` 返回 `302`；信任行只要求握手已验证，`/` 可以返回 `200` 或 `302`。对象健康检查使用 `ports.gateway_object`。`storage-only` 模式只把 Web vhost 行标为 `SKIP(storage-only-no-web)`。
+
+没有 `ca_file` 时，系统信任根必须完成握手。有 `ca_file` 时，所给 CA 必须完成握手。当所给 CA 是私有 CA 时，系统信任根必须以 `certificate-verify-failed` 拒绝。公信 `ca_file` 仍可能被系统信任根接受。连接错误或其他 TLS 错误不算拒绝。客户端要求对端证书，检查 SAN，并且不回退到通用名。未列入的主机名必须以主机名不匹配失败，而不能把无关的证书链错误算作该项。已验证会话上的错误 `Host` 必须返回 `421`。`megaui` 模式下 Web 端口的 `/api/internal` 必须返回 `404`。TLS 监听口上的明文必须返回 `400`。Nginx 把状态 `497` 映射为 `400`。
+
+客户端记录自己发出的 `Host` 头，并包含端口。该值不是上游证据。当连接器报告 `upstream_host` 时，它必须等于发出的头。否则必须从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析当前网关 `default.conf`，并确认对象 server 的 `/_mega_gateway_health` 传递了 `Host $http_host`。只出现在 Web server 中的 Host 行不算数。两种观察同时存在时必须一致。当连接器报告 `upstream_plaintext_count` 时，计数必须为 0。缺少计数表示证据不可用，而不是已验证的零。在线客户端看不到上游计数。
+
+`dl_external_probe` 只有在 source `scripts/deploy_local/sh_40_ops.sh` 或打包后的安装器之后才能调用。它接受连接主机、端口、可选 CA 文件、`--sni`、`--host-header`、`--web-port`、`--object-port`、`--mode megaui|storage-only` 和 `--gateway-config`。`--mode storage-only` 只探测对象监听口。探测失败返回非零。非数字端口返回 `EXTERNAL_PORT_INVALID`。`./deploy-local.sh test --external-probe` 仍被未改动的公开分发器拒绝。本树签发的自动 CA 叶子证书包含 `authorityKeyIdentifier`。更早签发且缺少该扩展的叶子证书无法通过严格校验，必须重新签发。客户端校验不会放宽。

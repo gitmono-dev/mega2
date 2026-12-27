@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import json
 import os
 import re
 import socket
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS")
 GIT_PROTOCOL_HEADER = "Git-Protocol"
@@ -31,6 +34,8 @@ OPENAPI_PATH = "/api/openapi.json"
 TRACES_PATH = "/api/v1/traces/capabilities"
 PAGE_LIMIT = 200
 MAX_PAGES = 10000
+EXTERNAL_SKIP_REASON = "access-local"
+EXTERNAL_WEB_SKIP_REASON = "storage-only-no-web"
 
 _REF_LINE = re.compile(rb"^[0-9a-f]{40,64} [^\s]+")
 _SERVICE_LINE = re.compile(rb"^# service=")
@@ -675,8 +680,373 @@ def cases(plan):
             _case_health,
             name + "-disabled",
         ))
+    entries.extend(external_cases(plan))
     return entries
 
+
+def _tls_module():
+    """Load tls_gateway in package mode and in script mode."""
+    if __package__:
+        return importlib.import_module(__package__ + ".tls_gateway")
+    scripts = str(Path(__file__).resolve().parents[2])
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    return importlib.import_module("deploy_local.py.tls_gateway")
+
+
+def _http_transport(transport):
+    if transport is None:
+        return False
+    if callable(getattr(transport, "snapshot", None)):
+        return True
+    fn = transport if getattr(transport, "__code__", None) is not None else getattr(transport, "__call__", None)
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    argc = code.co_argcount
+    if getattr(transport, "__code__", None) is None:
+        argc -= 1
+    return argc >= 4
+
+
+def _tls_connector(plan, transport):
+    if plan.get("tls_connector") is not None:
+        return plan["tls_connector"]
+    if transport is None:
+        return None
+    nested = getattr(transport, "tls_connector", None)
+    if nested is not None:
+        return nested
+    if _http_transport(transport):
+        return None
+    return transport
+
+
+def _effective_gateway_values():
+    """Return effective values and whether a saved deploy-state.json was read."""
+    scripts = str(Path(__file__).resolve().parents[2])
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import config_loader
+    saved = None
+    candidate = config_loader.resolve_saved_state_path()
+    if config_loader.saved_state_exists(candidate):
+        saved = candidate
+    state = config_loader.load_state(saved_path=saved, require_external_secrets=False)
+    return dict(state.get("values") or {}), saved is not None
+
+
+def _authority_root(values):
+    explicit = os.environ.get("AUTHORITY_ROOT")
+    if explicit:
+        return Path(explicit)
+    deploy = values.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR")
+    project = values.get("deployment.project_name") or "mega2"
+    if deploy:
+        return Path(deploy) / "secrets" / str(project)
+    return None
+
+
+def _discover_ca(values):
+    mode = str(values.get("tls.mode") or "auto-ca")
+    if mode == "custom":
+        ca_file = values.get("tls.ca_file")
+        return str(ca_file) if ca_file else None
+    root = _authority_root(values)
+    if root is None:
+        return None
+    candidate = root / "ca" / "ca.crt"
+    return str(candidate) if candidate.is_file() else None
+
+
+def _volume_source_for_default_conf(volumes):
+    if not isinstance(volumes, list):
+        return None
+    for vol in volumes:
+        source = None
+        target = None
+        if isinstance(vol, dict):
+            source = vol.get("source") or vol.get("src")
+            target = vol.get("target") or vol.get("dst") or vol.get("destination")
+        elif isinstance(vol, str) and ":/etc/nginx/conf.d/default.conf" in vol:
+            source = vol.split(":/etc/nginx/conf.d/default.conf", 1)[0]
+            target = "/etc/nginx/conf.d/default.conf"
+        if target == "/etc/nginx/conf.d/default.conf" and source:
+            path = Path(str(source))
+            if path.is_file():
+                return path
+    return None
+
+
+def _compose_default_conf(root):
+    root = Path(root)
+    for name in ("deploy-local.compose.yml", "gateway.json"):
+        path = root / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            services = doc.get("services") if isinstance(doc.get("services"), dict) else doc
+            nginx = services.get("nginx") if isinstance(services, dict) else None
+            if isinstance(nginx, dict):
+                found = _volume_source_for_default_conf(nginx.get("volumes"))
+                if found is not None:
+                    return found
+        for line in text.splitlines():
+            stripped = line.strip().strip("-").strip().strip("'\"")
+            if "/etc/nginx/conf.d/default.conf" not in stripped:
+                continue
+            if ":" in stripped:
+                source = stripped.split(":/etc/nginx/conf.d/default.conf", 1)[0].strip().strip("'\"")
+                candidate = Path(source)
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _discover_gateway_config(values):
+    """Resolve the active gateway default.conf from the live Compose mount."""
+    root = _authority_root(values)
+    if root is None or not root.is_dir():
+        return None
+    mounted = _compose_default_conf(root)
+    if mounted is not None:
+        return mounted
+    meta = root / "gateway-meta.json"
+    if meta.is_file() and not meta.is_symlink():
+        try:
+            payload = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            release = payload.get("gateway_release_dir") or payload.get("release_dir")
+            if release:
+                candidate = Path(str(release)) / "default.conf"
+                if candidate.is_file():
+                    return candidate
+    direct = root / "default.conf"
+    if direct.is_file():
+        return direct
+    return None
+
+
+def resolve_gateway(plan):
+    """Resolve connect host, SNI, ports, CA and the active gateway config."""
+    targets = plan.get("targets") or {}
+    host = plan.get("gateway_host") or targets.get("gateway_host")
+    ca_file = plan.get("ca_file") or targets.get("ca_file")
+    sni = targets.get("gateway_sni")
+    host_header = targets.get("gateway_host_header")
+    web_port = targets.get("gateway_web") or targets.get("gateway_https")
+    object_port = targets.get("gateway_object")
+    values = {}
+    saved = False
+    try:
+        values, saved = _effective_gateway_values()
+    except Exception:
+        values, saved = {}, False
+    if not host and saved:
+        scope = values.get("access.scope")
+        domain = values.get("access.domain")
+        bind = values.get("access.bind_ip") or "127.0.0.1"
+        connect = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+        if scope == "external" and domain:
+            host = connect
+            sni = sni or domain
+            host_header = host_header or domain
+    if not web_port:
+        web_port = values.get("ports.gateway_web") or 8443
+    if not object_port:
+        object_port = values.get("ports.gateway_object") or 10443
+    if ca_file is None and saved:
+        ca_file = _discover_ca(values)
+    if not host:
+        raise ProbeError("GATEWAY_HOST_REQUIRED", "external probes need an explicit gateway host")
+    sni = sni or host
+    host_header = host_header or sni
+    config = targets.get("gateway_config") or plan.get("gateway_config")
+    if not config:
+        found = _discover_gateway_config(values)
+        config = str(found) if found else None
+    return {
+        "host": str(host),
+        "sni": str(sni),
+        "host_header": str(host_header),
+        "web_port": int(web_port),
+        "object_port": int(object_port),
+        "ca_file": ca_file,
+        "mode": plan.get("mode") or "megaui",
+        "gateway_config": config,
+    }
+
+
+def gateway_target(plan):
+    target = resolve_gateway(plan)
+    return target["host"], target["web_port"]
+
+
+def _exchange(plan, transport, *, port, path, host_header, server_hostname, ca_file, tls=True):
+    target = resolve_gateway(plan)
+    send = _tls_connector(plan, transport) or _tls_module().default_connector
+    return send(target["host"], port, {
+        "path": path,
+        "host_header": host_header,
+        "server_hostname": server_hostname,
+        "ca_file": ca_file,
+        "tls": tls,
+    })
+
+
+def _require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def _tls_port(target):
+    return target["object_port"] if target["mode"] == "storage-only" else target["web_port"]
+
+
+def _host_with_port(target, port):
+    header = target["host_header"]
+    return header if ":" in header else header + ":" + str(port)
+
+
+def _web_path(target):
+    tls = _tls_module()
+    return tls.GATEWAY_HEALTH_PATH if target["mode"] == "storage-only" else tls.GATEWAY_WEB_PATH
+
+
+def _config_text(target):
+    config = target.get("gateway_config")
+    if config and Path(config).is_file():
+        return Path(config).read_text(encoding="utf-8")
+    return None
+
+
+def _case_external_trust(plan, transport):
+    tls = _tls_module()
+    target = resolve_gateway(plan)
+    port = _tls_port(target)
+    path = _web_path(target)
+    header = _host_with_port(target, port)
+    if target["ca_file"]:
+        accepted = _exchange(plan, transport, port=port, path=path, host_header=header,
+                             server_hostname=target["sni"], ca_file=target["ca_file"])
+        _require(tls._handshake_ok(accepted), "private ca.crt handshake did not succeed")
+        system = _exchange(plan, transport, port=port, path=path, host_header=header,
+                           server_hostname=target["sni"], ca_file=None)
+        refused = system.get("verified") is False and system.get("error") == tls.CERT_VERIFY_FAILED
+        accepted_public = tls._handshake_ok(system)
+        _require(refused or accepted_public,
+                 "system roots neither refused a private CA nor accepted a public CA")
+    else:
+        accepted = _exchange(plan, transport, port=port, path=path, host_header=header,
+                             server_hostname=target["sni"], ca_file=None)
+        _require(tls._handshake_ok(accepted),
+                 "system trust roots did not accept the gateway certificate")
+    if target["mode"] != "storage-only":
+        root = _exchange(plan, transport, port=port, path=tls.GATEWAY_WEB_ROOT, host_header=header,
+                         server_hostname=target["sni"], ca_file=target["ca_file"])
+        _require(tls._handshake_ok(root) and root.get("status") in (200, 302),
+                 "verified Web root handshake did not succeed")
+
+
+def _case_external_san(plan, transport):
+    target = resolve_gateway(plan)
+    port = _tls_port(target)
+    tls = _tls_module()
+    path = _web_path(target)
+    refused = _exchange(plan, transport, port=port, path=path, host_header="unlisted.invalid",
+                        server_hostname="unlisted.invalid", ca_file=target["ca_file"])
+    _require(tls._san_refused(refused),
+             "strict SAN check did not refuse an unlisted hostname")
+
+
+def _case_external_wrong_host(plan, transport):
+    target = resolve_gateway(plan)
+    port = _tls_port(target)
+    tls = _tls_module()
+    path = _web_path(target)
+    result = _exchange(plan, transport, port=port, path=path, host_header="wrong-host.invalid",
+                       server_hostname=target["sni"], ca_file=target["ca_file"])
+    _require(result.get("verified") is True and result.get("status") == 421,
+             "wrong Host header was not answered with 421")
+
+
+def _host_evidence(plan, result, expected):
+    tls = _tls_module()
+    target = resolve_gateway(plan)
+    ok, reason = tls.host_evidence_verdict(result, expected, _config_text(target))
+    _require(ok, reason)
+
+
+def _case_external_objects(plan, transport):
+    tls = _tls_module()
+    target = resolve_gateway(plan)
+    header = _host_with_port(target, target["object_port"])
+    result = _exchange(plan, transport, port=target["object_port"], path=tls.GATEWAY_HEALTH_PATH,
+                       host_header=header, server_hostname=target["sni"], ca_file=target["ca_file"])
+    _require(result.get("verified") is True and result.get("status") == 200, "object gateway health is not 200")
+    _host_evidence(plan, result, header)
+
+
+def _case_external_plaintext(plan, transport):
+    tls = _tls_module()
+    target = resolve_gateway(plan)
+    port = _tls_port(target)
+    path = _web_path(target)
+    result = _exchange(plan, transport, port=port, path=path, host_header=_host_with_port(target, port),
+                       server_hostname=target["sni"], ca_file=None, tls=False)
+    _require(result.get("status") == 400, "plaintext on the TLS listener was not answered with 400")
+    ok, reason = tls.plaintext_upstream_verdict(result)
+    if ok is False:
+        raise AssertionError("plaintext reached the upstream")
+    if ok is None and plan.get("require_upstream_count"):
+        raise AssertionError("upstream plaintext count was not observed")
+    return reason
+
+
+def _case_external_internal(plan, transport):
+    tls = _tls_module()
+    target = resolve_gateway(plan)
+    result = _exchange(plan, transport, port=target["web_port"], path=tls.GATEWAY_INTERNAL_PATH,
+                       host_header=_host_with_port(target, target["web_port"]),
+                       server_hostname=target["sni"], ca_file=target["ca_file"])
+    _require(result.get("verified") is True and result.get("status") == 404,
+             "/api/internal did not answer 404 in megaui mode")
+
+
+EXTERNAL_SPECS = (
+    ("external.tls.trust", "external.tls", "configured trust path accepts the gateway certificate", _case_external_trust),
+    ("external.tls.san", "external.tls", "strict SAN rejects a host outside the certificate", _case_external_san),
+    ("external.tls.wrong_host", "external.tls", "wrong Host header is answered with 421", _case_external_wrong_host),
+    ("external.object_gateway", "external.objects", "object gateway health is 200 past the proxy", _case_external_objects),
+    ("external.plaintext", "external.tls", "plaintext on the TLS port is answered with 400", _case_external_plaintext),
+    ("external.internal_boundary", "external.boundary", "/api/internal answers 404 in megaui mode", _case_external_internal),
+)
+
+
+def external_cases(plan):
+    """External TLS group. storage-only skips only the Web vhost row."""
+    entries = []
+    for case, group, title, run in EXTERNAL_SPECS:
+        reason = ""
+        if plan.get("access") != "external":
+            reason = EXTERNAL_SKIP_REASON
+        elif plan.get("mode") == "storage-only" and case == "external.internal_boundary":
+            reason = EXTERNAL_WEB_SKIP_REASON
+        entries.append(ReadOnlyCase(case, group, "external", title, run, reason))
+    return entries
 
 
 def default_core_target(platform, port):

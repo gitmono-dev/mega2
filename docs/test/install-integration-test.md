@@ -1130,46 +1130,68 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 | **Installer skips updating test account due to password mismatch** | Retained database volume already has `tester@mega2.local` with a different password | Use the existing password from `~/.mega2/secrets/<project>/test-account.json` or wipe volumes |
 | **Repository `cargo test` LFS tests fail with version mismatch** | Repo-level `integration_git_lfs` tests pin exact host and `git-cli` versions (currently `git-lfs/3.8.1`) | Ordinary smoke tests only need any working `git-lfs`; for repo `cargo test`, align versions per [`../development.en.md`](../development.en.md) |
 | **Inspecting detailed install and service logs** | Need to diagnose startup or runtime failures | Install logs: `~/.mega2/logs/deploy-local-*.log`; container logs: `docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
-
 ### Read-only whitelist checks (DL-16)
 
+Run the in-set adapter from the source tree:
+
 ```bash
-./deploy-local.sh test --mode=read-only --dry-run --json
-./deploy-local.sh test --dry-run --json
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
 ```
 
-The command defaults to `read-only` when `--mode` is omitted. The preview prints the whitelist JSON and sends no request. `test --mode=reversible-write` still exits 78 with `REVERSIBLE_WRITE_NOT_YET_ENABLED`. Install the host `psql` client before a live snapshot. When the bundled PostgreSQL port is not published, as on the macOS OrbStack templates, the snapshot uses `docker compose -p <project> exec -T postgres psql ...`.
+The preview sends no request. `./deploy-local.sh test --mode=read-only --dry-run --json` is still rejected by the unchanged `app.py` / `sh_00_base.sh` dispatcher.
 
 | Check | Expectation |
 |---|---|
 | `GET /api/v1/status` | HTTP 200 and body `http ready` |
 | `GET /api/openapi.json` | HTTP 200 and a `paths` object |
-| Git v2 | exactly one `GET /info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, at least one capability line, no ref lines, and exactly one final flush |
-| `mega_refs` / `mega_ref_tombstones` | in-scope identities unchanged across that single advertisement; foreign rows are counted in `ignored` |
-| user identities | in-scope `username` values unchanged across `access_token` and `ssh_keys` |
-| Snapshot | `BEGIN READ ONLY` against `git_repo`, `mega_refs`, `mega_ref_tombstones`, `access_token`, and `ssh_keys`; a missing baseline performs zero HTTP calls. External snapshots use the application database and keep `sslmode` |
-| Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` when `secrets.push_token` or `MEGA2_TRACES_BEARER` is set, and no request when it is not |
-| Disabled modules | `SKIP(reason)` for disabled `oci`, `artifacts`, `ssh`, `webhook`, `gpg`, `tokens`, and `web` |
+| Git v2 | exactly one capability advertisement, no ref lines, final flush present |
+| `mega_refs` / `mega_ref_tombstones` | row count and digest unchanged, including a write on the first Git request |
+| user identities | unchanged across `access_token` and `ssh_keys` |
+| Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` |
 | Methods | no `DELETE`, `POST`, `PUT`, or `PATCH` |
 
-`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered. The scope filter itself is the DL-127 section below.
-
+`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered.
 ### Scope-filtered snapshot checks (DL-127)
 
-A shared instance may gain rows outside the designated identity fields. A user matches `username`, a repository matches a path segment, and a ref matches `refs/heads/<prefix>…` or `refs/tags/<prefix>…`. An owned repository path such as `/dltest-app` or `/team/dltest-app` keeps `refs/heads/main` in scope even when the ref leaf itself is unowned. `refs/heads/fix-dltest-parser`, `/team/notdltest-wiki`, and `refs/cl/dltest-x` on an unowned path stay foreign. Those rows increase `ignored` and the read-only run still passes, including inside each probe window. A new or missing in-scope identity, a repeated identity, or a row without a usable identity fails the run. The prefix is the shared `dltest-` namespace, or a narrower `test_scope.prefix` inside it. An omitted prefix keeps `dltest-`. An explicit empty prefix is refused. A live explicit test document attaches the production snapshot. The Git advertisement is bracketed by one snapshot pair that `git.refs` and `git.tombstones` both reuse. Both the human summary and the JSON summary report `ignored`, and a failed run keeps the count. A missing baseline performs zero HTTP calls and reports `ignored` 0.
+A shared instance may gain rows that do not contain `dltest-`. Those rows increase `ignored` and the read-only run still passes. A new or missing `dltest-` row fails the run. Both the human summary and the JSON summary report `ignored`, and a failed run keeps the count.
 
 The check reads every snapshot page. Losing the `items` field is an inconclusive failure, not an empty listing.
 
 ### Default post-deploy hook checks (DL-56)
 
-After a healthy wizard deploy, the success summary starts with the translation pair `本机访问` / `On this device`. Source the built `deploy-local.sh` without predefining `print_install_summary`. The bundled definition is already wrapped, and that call runs the post-deploy hook once. Confirm the matrix ran, a failure returned non-zero, and containers and volumes were left in place.
+After a healthy wizard deploy, the success summary starts with the translation pair `本机访问` / `On this device`. That call runs the post-deploy hook once. Confirm the matrix ran, a failure returned non-zero, and containers and volumes were left in place.
 
 | Switch | Expectation |
 |---|---|
 | default | one read-only run after the success summary begins |
 | `MEGA2_POST_DEPLOY_TEST=off` | zero probes, skip recorded on the existing manifest |
 | `SKIP_POST_TEST=1` | zero probes, skip recorded on the existing manifest |
-| `./deploy-local.sh --skip-post-test` | accepted on the wizard surface; zero probes and a durable skipped result after a healthy deploy |
-| `./deploy-local.sh --skip-post-test --help` | prints wizard usage and exits 0 |
+| sourced `dl_run_post_deploy_after_health --skip-post-test` | zero probes, skip recorded |
+| `./deploy-local.sh --skip-post-test` | rejected by the unchanged public dispatcher |
 
-Events are NDJSON v1 records with `schema_version` 1 and `event` `test.result` or `test.summary`, emitted through `events.EventBus`. Writeback uses `sync_manifest_durable` and `load_manifest` against an existing authority manifest. An empty directory does not become a manifest. The run binds `project`, `deployment_id`, and `generation` before probing or skipping. Parent-directory sync failure leaves `.manifest-sync-pending` and `MANIFEST_DIR_SYNC_PENDING`. A failed `os.replace` stays an `OSError` and does not leave that marker.
+Events are NDJSON v1 records with `schema_version` 1, `event` `test.result` or `test.summary`. Writeback uses `sync_manifest_durable` and `load_manifest`. An empty directory does not become a manifest. Parent-directory sync failure leaves `.manifest-sync-pending` and `MANIFEST_DIR_SYNC_PENDING`. A failed `os.replace` stays an `OSError` and does not leave that marker.
+
+### External TLS gateway checks (DL-30)
+
+Supply an explicit external target. The read-only runner fills the gateway host, Web port, object port, CA path, and SNI from the effective deployment state when the plan omits them. The active `default.conf` is discovered independently from the Compose mount of `/etc/nginx/conf.d/default.conf`, or from `targets.gateway_config`.
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 8443 /path/to/ca.crt --sni gw.example.test --host-header gw.example.test --web-port 8443 --object-port 10443'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 10443 /path/to/ca.crt --mode storage-only --sni gw.example.test --host-header gw.example.test --object-port 10443'
+```
+
+| Check | Expectation |
+|---|---|
+| no `ca_file` | system trust handshake succeeds |
+| `ca_file` | supplied CA handshake succeeds |
+| private CA negative control | system roots refuse a private CA with `certificate-verify-failed`; a public `ca_file` may still be accepted |
+| SAN | unlisted hostname is refused with a hostname mismatch |
+| wrong Host | verified session returns `421` |
+| Web `/api/health` | verified handshake; `/` may return `302` |
+| Web `/api/internal` | `404` in `megaui`; `SKIP(storage-only-no-web)` in `storage-only` |
+| object `/_mega_gateway_health` | `200` on the object port |
+| Host passthrough | reported `upstream_host` matches the sent header, or the object location in the active config sets `proxy_set_header Host $http_host;` |
+| plaintext | client status `400`; reported upstream count is `0`; a missing count is unavailable, not a verified zero |
+| `access=local` | every external row is `SKIP(access-local)` |
+
+The command above must be sourced. A child `./deploy-local.sh` process cannot install the function in its parent. Nginx maps `497` to `400`.
