@@ -2542,3 +2542,31 @@ of `/var/lib/mega2`, and deletion of a partial `.tar.gz` after a refused tail
 check are delivered by DL-130. The `backup` CLI stays closed here
 (`BACKUP_NOT_YET_ENABLED`) and opens in DL-131. `backup verify` stays
 `BACKUP_VERIFY_NOT_YET_ENABLED`.
+
+#### Bundle kind, runtime payload and abort cleanup (DL-130)
+
+A formal export writes `bundle_kind="backup"` into the archive index member
+`manifest.json`. `assert_bundle_kind` re-reads that mark and refuses any other
+value, including `"drill"`, with `BUNDLE_KIND_MISMATCH`. The `0600` `.tar.gz`
+includes every regular file under `/var/lib/mega2` as a
+`runtime/var-lib-mega2/` member. Nested paths are kept, and a source file
+stored as `0644` or `0640` is written as a `0600` member. The archive file
+itself is `0600`. A symlink under the runtime directory is refused with
+`ARCHIVE_SYMLINK` and is not skipped. Empty directories are not stored as
+separate members; the archive records files.
+
+`write_archive` builds an exclusive `0600` staging file and replaces the
+destination only after the archive is complete. `export_formal_backup` captures
+`t0`, writes that formal archive, captures `t1`, and runs the tail check.
+`finalize_export` runs the same tail check against supplied before and after
+snapshots. A refused tail check raises `BACKUP_CONSISTENCY_VIOLATED`, deletes
+the half-written `.tar.gz` this operation published, fsyncs the parent
+directory, and restores the external PostgreSQL preimage in reverse
+`apply_order` before the error propagates. If deletion or the parent fsync
+fails, restoration still runs, and the cleanup error is raised only after that
+attempt. A symlinked archive path is refused and is not followed. A missing
+archive is not an error for deletion. An empty `external_pg_lock_state` is
+refused with `EXTERNAL_PG_LOCK_STATE_MISSING` and issues no SQL.
+
+The `backup` CLI stays closed in this card (`BACKUP_NOT_YET_ENABLED`) and
+opens in DL-131. `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.

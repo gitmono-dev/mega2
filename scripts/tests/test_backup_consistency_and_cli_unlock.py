@@ -1,12 +1,17 @@
-"""DL-88: tail verification of containers, bind trees, write bits, Redis and external PG."""
+"""DL-88 and DL-130: tail verification, formal backup archives and partial cleanup."""
+import contextlib
+import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import app
 from deploy_local.py import backup_restore as br
 
 
@@ -377,3 +382,200 @@ class TailVerificationTests(unittest.TestCase):
         self.assertEqual(caught.exception.cleanup["restore"], "EXTERNAL_PG_RESTORE_PARTIAL")
         self.assertIn("grant failed", caught.exception.cleanup["restore_error"])
         self.assertIn("restore failed", caught.exception.message)
+
+
+def restored_databases(order):
+    unique = []
+    for name in order:
+        if name not in unique:
+            unique.append(name)
+    return unique
+
+
+class FormalBackupCleanupTests(unittest.TestCase):
+    setUp = TailVerificationTests.setUp
+    tearDown = TailVerificationTests.tearDown
+    baseline = TailVerificationTests.baseline
+
+    def formal(self, archive, members=None, pg=None):
+        return br.export_formal_backup(
+            self.docker,
+            self.fence,
+            bind_root=self.bind_root,
+            mega2_root=self.mega2_root,
+            pg=self.pg if pg is None else pg,
+            managed_dbs=["mega2", "project"],
+            archive_path=archive,
+            members=members,
+        )
+
+    def grant_sql(self):
+        return [sql for sql in self.pg.executed if sql.startswith("GRANT CONNECT") or sql.startswith("REVOKE CONNECT")]
+
+    def test_dl130_formal_archive_is_backup_and_includes_nested_runtime_files(self):
+        nested = self.mega2_root / "sub" / "k.pem"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("secret\n", encoding="utf-8")
+        os.chmod(nested, 0o644)
+        wider = self.mega2_root / "config.toml"
+        os.chmod(wider, 0o640)
+        members = br.runtime_members(self.mega2_root)
+        self.assertEqual(
+            [item["name"] for item in members],
+            ["runtime/var-lib-mega2/config.toml", "runtime/var-lib-mega2/sub/k.pem"],
+        )
+        self.assertTrue(all(item["mode"] == 0o600 for item in members))
+        destination = Path(self.tmp.name) / "formal.tar.gz"
+        result = self.formal(destination)
+        self.assertEqual(br.assert_bundle_kind(result["export"]), "backup")
+        self.assertEqual(result["export"]["index"]["bundle_kind"], "backup")
+        self.assertTrue(result["tail"]["ok"])
+        self.assertEqual(br.mode_of(destination), 0o600)
+        with tarfile.open(destination, "r:gz") as archive:
+            stored = {item.name: item.mode for item in archive.getmembers() if item.name != "manifest.json"}
+            index = json.loads(archive.extractfile("manifest.json").read())
+        self.assertEqual(sorted(stored), ["runtime/var-lib-mega2/config.toml", "runtime/var-lib-mega2/sub/k.pem"])
+        self.assertEqual(stored["runtime/var-lib-mega2/sub/k.pem"], 0o600)
+        self.assertEqual(stored["runtime/var-lib-mega2/config.toml"], 0o600)
+        self.assertEqual(index["bundle_kind"], "backup")
+        with self.assertRaises(br.BackupError) as drill:
+            br.assert_bundle_kind({"index": {"bundle_kind": "drill"}})
+        self.assertEqual(drill.exception.code, "BUNDLE_KIND_MISMATCH")
+        self.assertTrue(destination.exists())
+
+    def test_dl130_runtime_symlink_is_refused(self):
+        link = self.mega2_root / "lnk"
+        link.symlink_to(self.mega2_root / "config.toml")
+        with self.assertRaises(br.BackupError) as caught:
+            br.runtime_members(self.mega2_root)
+        self.assertEqual(caught.exception.code, "ARCHIVE_SYMLINK")
+        destination = Path(self.tmp.name) / "refused.tar.gz"
+        with self.assertRaises(br.BackupError) as exported:
+            self.formal(destination)
+        self.assertEqual(exported.exception.code, "ARCHIVE_SYMLINK")
+        self.assertFalse(destination.exists())
+        self.assertEqual(restored_databases(exported.exception.cleanup["restored"]["order"]), ["project", "mega2"])
+
+    def test_dl130_tail_failure_deletes_the_partial_archive_and_restores_pg(self):
+        destination = Path(self.tmp.name) / "partial.tar.gz"
+
+        class DriftPg(FakePg):
+            def __init__(self):
+                super().__init__()
+                self.samples = 0
+
+            def query(self, sql, params=()):
+                rows = super().query(sql, params)
+                if "FROM pg_stat_database" in sql:
+                    self.samples += 1
+                    if self.samples > 2 and rows:
+                        rows[0]["tup_inserted"] = 1
+                        self.stats[params[0]]["tup_inserted"] = 1
+                return rows
+
+        drifting = DriftPg()
+        with self.assertRaises(br.BackupError) as caught:
+            self.formal(destination, pg=drifting)
+        self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+        self.assertFalse(destination.exists())
+        grants = [sql for sql in drifting.executed if sql.startswith("GRANT CONNECT") or sql.startswith("REVOKE CONNECT")]
+        self.assertLess(
+            next(i for i, sql in enumerate(grants) if '"project"' in sql),
+            next(i for i, sql in enumerate(grants) if '"mega2"' in sql),
+        )
+        self.assertEqual(restored_databases(caught.exception.cleanup["restored"]["order"]), ["project", "mega2"])
+
+    def test_dl130_finalize_export_deletes_archive_after_real_bind_drift(self):
+        destination = Path(self.tmp.name) / "drift.tar.gz"
+        before = self.baseline()
+        br.write_archive(destination, br.runtime_members(self.mega2_root))
+        self.assertTrue(destination.exists())
+        (self.bind_root / "data" / "a.txt").write_text("changed", encoding="utf-8")
+        with self.assertRaises(br.BackupError) as caught:
+            br.finalize_export(before, self.baseline(), destination, self.pg, self.fence)
+        self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+        self.assertFalse(destination.exists())
+        grants = self.grant_sql()
+        self.assertLess(
+            next(i for i, sql in enumerate(grants) if '"project"' in sql),
+            next(i for i, sql in enumerate(grants) if '"mega2"' in sql),
+        )
+
+    def test_dl130_fsync_failure_still_restores_preimages(self):
+        destination = Path(self.tmp.name) / "fsync.tar.gz"
+        br.write_archive(destination, br.runtime_members(self.mega2_root))
+        with mock.patch.object(br.os, "fsync", side_effect=OSError("I/O error")):
+            with self.assertRaises(OSError):
+                br.abort_export(destination, self.pg, self.fence)
+        self.assertFalse(destination.exists())
+        grants = self.grant_sql()
+        self.assertEqual(len(grants) >= 2, True)
+        self.assertLess(
+            next(i for i, sql in enumerate(grants) if '"project"' in sql),
+            next(i for i, sql in enumerate(grants) if '"mega2"' in sql),
+        )
+
+    def test_dl130_unlink_failure_still_restores_preimages(self):
+        destination = Path(self.tmp.name) / "locked" / "partial.tar.gz"
+        destination.parent.mkdir()
+        os.chmod(destination.parent, 0o700)
+        br.write_archive(destination, br.runtime_members(self.mega2_root))
+        os.chmod(destination.parent, 0o500)
+        try:
+            with self.assertRaises(OSError):
+                br.abort_export(destination, self.pg, self.fence)
+        finally:
+            os.chmod(destination.parent, 0o700)
+        self.assertTrue(destination.exists())
+        grants = self.grant_sql()
+        self.assertLess(
+            next(i for i, sql in enumerate(grants) if '"project"' in sql),
+            next(i for i, sql in enumerate(grants) if '"mega2"' in sql),
+        )
+
+    def test_dl130_symlink_archive_is_refused_and_pg_is_restored(self):
+        target = Path(self.tmp.name) / "target.tar.gz"
+        target.write_bytes(b"keep")
+        destination = Path(self.tmp.name) / "symlink.tar.gz"
+        destination.symlink_to(target)
+        self.assertFalse(br.delete_partial_archive(Path(self.tmp.name) / "missing.tar.gz"))
+        with self.assertRaises(br.BackupError) as caught:
+            br.abort_export(destination, self.pg, self.fence)
+        self.assertEqual(caught.exception.code, "ARCHIVE_SYMLINK")
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_bytes(), b"keep")
+        grants = self.grant_sql()
+        self.assertLess(
+            next(i for i, sql in enumerate(grants) if '"project"' in sql),
+            next(i for i, sql in enumerate(grants) if '"mega2"' in sql),
+        )
+
+    def test_dl130_abort_requires_lock_state(self):
+        fence = dict(self.fence)
+        fence["external_pg_lock_state"] = {}
+        with self.assertRaises(br.BackupError) as caught:
+            br.abort_export(Path(self.tmp.name) / "none.tar.gz", self.pg, fence)
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_LOCK_STATE_MISSING")
+        self.assertEqual(self.pg.executed, [])
+
+    def test_dl130_backup_cli_stays_closed_on_the_real_gate(self):
+        self.assertIs(br.BACKUP_CLI_OPEN, False)
+        self.assertEqual(br.gate_state(), {"backup": False, "backup verify": False})
+        self.assertEqual(br.gate_refusal_code("backup"), "BACKUP_NOT_YET_ENABLED")
+        self.assertEqual(app.evaluate_gate(["backup"]), "BACKUP_NOT_YET_ENABLED")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = br.main(["/nonexistent"])
+        self.assertEqual(code, 78)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
+        archive = Path(self.tmp.name) / "cli-must-not-write.tar.gz"
+        app_err = io.StringIO()
+        app_out = io.StringIO()
+        rc = app.cli_main(["backup", str(archive.resolve())], stdout=app_out, stderr=app_err)
+        self.assertEqual(rc, 78)
+        self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
+        self.assertFalse(archive.exists())
+        closed_err = io.StringIO()
+        closed_rc = app.cli_main(["backup"], stdout=io.StringIO(), stderr=closed_err)
+        self.assertEqual(closed_rc, 78)
+        self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")

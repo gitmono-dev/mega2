@@ -2060,3 +2060,25 @@ bind 权限或内容变化、写位翻转、元组计数变动、统计行缺失
 正式归档标记、纳入 `/var/lib/mega2`，以及尾检拒收后删除半成品 `.tar.gz`，由
 DL-130 交付。本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131
 开放。`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+
+#### bundle 类型、runtime 载荷与中止清理（DL-130）
+
+正式导出把 `bundle_kind="backup"` 写入归档索引成员 `manifest.json`。
+`assert_bundle_kind` 重新读取该标记，其他值（包括 `"drill"`）以
+`BUNDLE_KIND_MISMATCH` 拒收。`0600` 的 `.tar.gz` 把 `/var/lib/mega2` 下每个普通
+文件纳入 `runtime/var-lib-mega2/` 成员。嵌套路径予以保留；源文件即使是 `0644`
+或 `0640`，归档成员也写成 `0600`。归档文件本身为 `0600`。运行目录中的符号链接以
+`ARCHIVE_SYMLINK` 拒收，而不是跳过。空目录不作为单独成员入包；归档记录的是文件。
+
+`write_archive` 先写独占的 `0600` 暂存文件，归档完成后再替换目标路径。
+`export_formal_backup` 采集 `t0`，写入该正式归档，再采集 `t1` 并执行尾检。
+`finalize_export` 对给定的前后快照执行同一尾检。尾检拒收时以
+`BACKUP_CONSISTENCY_VIOLATED` 报错，删除本次操作发布的半成品 `.tar.gz`，fsync
+父目录，并在错误抛出之前按 `apply_order` 逆序归还外置 PostgreSQL 前像。若删除或
+父目录 fsync 失败，归还仍然执行，清理错误只在这次尝试之后才抛出。归档路径若是
+符号链接则拒收且不跟随。缺失的归档对删除而言不是错误。空的
+`external_pg_lock_state` 以 `EXTERNAL_PG_LOCK_STATE_MISSING` 拒绝，且不执行任何
+SQL。
+
+本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131 开放。
+`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。

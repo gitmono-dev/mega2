@@ -4023,5 +4023,176 @@ def run_consistent_export(docker, fence_state, *, bind_root, mega2_root, pg, man
             raise
         raise
 
+
+
+def runtime_members(mega2_root, *, prefix="runtime/var-lib-mega2"):
+    """Regular files under `/var/lib/mega2`, stored as `0600` archive members.
+
+    Nested paths are kept. A symlink is refused with `ARCHIVE_SYMLINK` rather
+    than skipped. Empty directories are not separate archive members.
+    """
+    return directory_members(mega2_root, prefix, mode=ARCHIVE_MODE)
+
+
+def bundle_kind_of(archive_record):
+    return (archive_record.get("index") or {}).get("bundle_kind")
+
+
+def assert_bundle_kind(archive_record, expected=BUNDLE_KIND_BACKUP):
+    """A formal export is `bundle_kind="backup"`; a drill bundle is refused."""
+    kind = bundle_kind_of(archive_record)
+    if kind != expected:
+        raise BackupError("BUNDLE_KIND_MISMATCH", "expected bundle_kind=%r, found %r" % (expected, kind))
+    return kind
+
+
+def delete_partial_archive(path):
+    """Remove a half-written `.tar.gz`. A symlink is refused and never followed.
+
+    A missing path returns `False`. After a successful unlink the parent
+    directory is fsynced.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        raise BackupError("ARCHIVE_SYMLINK", "refusing to remove a symlinked archive path: %s" % path)
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise BackupError("UNSAFE_PATH", "archive path is not a regular file: %s" % path)
+    path.unlink()
+    _fsync_dir(path.parent)
+    return True
+
+
+def _raise_after_cleanup(primary, cleanup_exc):
+    evidence = {
+        "primary": getattr(primary, "code", type(primary).__name__),
+        "cleanup": getattr(cleanup_exc, "code", type(cleanup_exc).__name__),
+        "cleanup_error": str(cleanup_exc),
+    }
+    if isinstance(cleanup_exc, BackupError) and cleanup_exc.cleanup is not None:
+        evidence["cleanup_detail"] = cleanup_exc.cleanup
+    raise BackupError(
+        getattr(primary, "code", "BACKUP_CONSISTENCY_VIOLATED"),
+        "%s; export cleanup failed: %s" % (primary, cleanup_exc),
+        cleanup=evidence,
+    ) from primary
+
+
+def abort_export(archive_path, pg, fence_state):
+    """Delete a partial archive and restore the external PG preimage.
+
+    An empty lock state is refused with `EXTERNAL_PG_LOCK_STATE_MISSING` and
+    issues no SQL. Otherwise deletion, including the parent fsync, is attempted
+    first. Restoration then runs even when deletion or the directory sync
+    fails. A cleanup error is re-raised only after restoration has been
+    attempted.
+    """
+    state = fence_state.get("external_pg_lock_state") if isinstance(fence_state, dict) else None
+    if not isinstance(state, dict) or not state:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no external_pg_lock_state")
+    removed = False
+    cleanup_error = None
+    try:
+        removed = delete_partial_archive(archive_path)
+    except (BackupError, OSError) as exc:
+        cleanup_error = exc
+    restore_error = None
+    restored = None
+    try:
+        restored = restore_external_pg_after_tail_failure(pg, fence_state)
+    except Exception as exc:
+        restore_error = exc
+    if cleanup_error is not None and restore_error is not None:
+        raise BackupError(
+            getattr(cleanup_error, "code", type(cleanup_error).__name__),
+            "%s; external PG restore failed: %s" % (cleanup_error, restore_error),
+            cleanup={
+                "restore": getattr(restore_error, "code", type(restore_error).__name__),
+                "restore_error": str(restore_error),
+            },
+        ) from cleanup_error
+    if cleanup_error is not None:
+        raise cleanup_error
+    if restore_error is not None:
+        raise restore_error
+    return {
+        "archive_removed": removed,
+        "restored": restored["restored"],
+        "order": restored["order"],
+        "maintenance_untouched": restored.get("maintenance_untouched"),
+    }
+
+
+def finalize_export(before, after, archive_path, pg, fence_state):
+    """Run the tail check and, on refusal, delete the archive and restore PG."""
+    try:
+        return tail_verification(before, after)
+    except Exception as primary:
+        try:
+            aborted = abort_export(archive_path, pg, fence_state)
+        except Exception as cleanup_exc:
+            _raise_after_cleanup(primary, cleanup_exc)
+        if isinstance(primary, BackupError):
+            primary.cleanup = {"restored": aborted}
+        raise
+
+
+def export_formal_backup(
+    docker,
+    fence_state,
+    *,
+    bind_root,
+    mega2_root,
+    pg,
+    managed_dbs,
+    archive_path,
+    members=None,
+    extra=None,
+):
+    """Publish a formal `bundle_kind="backup"` archive only after the tail check.
+
+    The archive includes every regular file under `mega2_root`. `write_archive`
+    stages an exclusive `0600` file and replaces the destination only after the
+    archive is complete. A failure after that publication deletes the archive
+    this operation wrote and restores the external PG preimage. Deletion or
+    fsync failure does not skip restoration. The `backup` CLI stays closed.
+    """
+    archive_path = Path(archive_path)
+    existed_before = _destination_is_occupied(archive_path)
+    published = False
+    try:
+        before = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=managed_dbs
+        )
+        payload = list(members or [])
+        payload.extend(runtime_members(mega2_root))
+        try:
+            record = write_archive(
+                archive_path, payload, bundle_kind=BUNDLE_KIND_BACKUP, extra=extra
+            )
+        except Exception:
+            if not existed_before and _destination_is_occupied(archive_path):
+                published = True
+            raise
+        published = True
+        assert_bundle_kind(record)
+        after = capture_tail_baseline(
+            docker, fence_state, bind_root=bind_root, mega2_root=mega2_root, pg=pg, managed_dbs=managed_dbs
+        )
+        tail = tail_verification(before, after)
+        return {"export": record, "tail": tail, "baseline": before}
+    except Exception as primary:
+        try:
+            if published:
+                restored = abort_export(archive_path, pg, fence_state)
+            else:
+                restored = restore_external_pg_after_tail_failure(pg, fence_state)
+        except Exception as cleanup_exc:
+            _raise_after_cleanup(primary, cleanup_exc)
+        if isinstance(primary, BackupError):
+            primary.cleanup = {"restored": restored}
+        raise
+
 if __name__ == "__main__":
     sys.exit(main())
