@@ -9112,6 +9112,324 @@ def ensure_auto_ca(
         return _ensure_auto_ca_unlocked(root_path, bind_str, domain_str, report=report, stderr=stderr)
 
 
+# ---------------------------------------------------------------------------
+# DL-53: the target `external` private CA continuation and a recoverable
+# 397-day leaf generation. Additive on the DL-86 CA lifecycle: the published
+# gateway state machine, the DL-30 probe and the CA publish-recovery paths are
+# untouched.
+# ---------------------------------------------------------------------------
+
+TARGET_LEAF_DAYS = LEAF_DAYS
+_TARGET_DNS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def target_ca_paths(ca_dir):
+    ca = Path(ca_dir)
+    return ca / CA_CERT_NAME, ca / CA_KEY_NAME
+
+
+def verify_target_external_ca(ca_dir):
+    """Require a private 0700 CA directory whose 0600 key pairs with `ca.crt`.
+
+    `_validate_existing_ca_crypto` carries the `>= CA_MIN_DAYS` (398-day)
+    prerequisite and refuses a mismatched pair with `TLS_CA_KEY_MISMATCH` before
+    any leaf byte is written.
+    """
+    if not str(ca_dir or "").strip():
+        raise sm.Refusal("TLS_CA_INVALID")
+    ca = Path(ca_dir)
+    schema._assert_no_symlink_path(ca)
+    if not os.path.lexists(ca):
+        raise sm.Refusal("TLS_CA_INVALID")
+    info = os.lstat(ca)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise sm.Refusal("TLS_CA_INVALID")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise sm.Refusal("TLS_CA_DIR_PERMISSIONS")
+    cert, key = target_ca_paths(ca)
+    for path in (cert, key):
+        schema._assert_no_symlink_path(path)
+        if not os.path.lexists(path):
+            raise sm.Refusal("TLS_CA_INCOMPLETE")
+        item = os.lstat(path)
+        if stat.S_ISLNK(item.st_mode) or not stat.S_ISREG(item.st_mode):
+            raise sm.Refusal("TLS_CA_INCOMPLETE")
+    if os.path.lexists(ca / CA_CONFLICT_NAME):
+        raise sm.Refusal("TLS_CA_KEY_CONFLICT")
+    extras = sorted(
+        entry.name for entry in _ca_dir_entries(ca)
+        if entry.name not in (CA_CERT_NAME, CA_KEY_NAME) and entry.name.endswith(".key")
+    )
+    if extras:
+        raise sm.Refusal("TLS_CA_KEY_CONFLICT",
+                         "target CA directory carries extra private keys: " + ", ".join(extras))
+    _assert_ca_key_mode(key)
+    remaining = _validate_existing_ca_crypto(cert, key)
+    if "-check_ss_sig" in _openssl_verify_help():
+        _openssl("TLS_CA_INVALID", "verify", "-check_ss_sig", "-CAfile", str(cert), str(cert))
+    public = _openssl("TLS_CA_INVALID", "pkey", "-in", str(key), "-passin", "pass:", "-pubout")
+    return {"ca_dir": str(ca), "cert": str(cert), "key": str(key),
+            "public_key": public.decode("ascii"), "remaining_days": remaining}
+
+
+def certificate_remaining_days(cert_path, *, now=None):
+    """Whole-and-fractional days until a certificate expires."""
+    expiry = ssl._ssl._test_decode_cert(str(cert_path))["notAfter"]
+    seconds = ssl.cert_time_to_seconds(expiry) - (int(time.time()) if now is None else int(now))
+    return seconds / 86400.0
+
+
+def _validate_target_dns(value):
+    if value is None or value == "":
+        return None
+    text = str(value)
+    if not _TARGET_DNS_RE.fullmatch(text) or ".." in text or any(
+            len(label) > 63 or label.startswith("-") or label.endswith("-")
+            for label in text.split(".")):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID", "dns must be one hostname, not a SAN list")
+    return text
+
+
+def _target_leaf_paths(out):
+    """Deterministic sibling paths for one leaf output directory."""
+    out = Path(out)
+    parent = out.parent
+    digest = hashlib.sha256(os.fsencode(str(out.resolve()))).hexdigest()[:16]
+    return {
+        "parent": parent,
+        "journal": parent / (".target-leaf-swap-%s.json" % digest),
+        "backup": parent / (".target-leaf-previous-%s" % digest),
+        "discard": parent / (".target-leaf-discard-%s" % digest),
+        "lock": parent / (".target-leaf-%s.lock" % digest),
+    }
+
+
+@contextmanager
+def _target_leaf_lock(out):
+    paths = _target_leaf_paths(out)
+    paths["parent"].mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(str(paths["lock"]), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _validate_target_leaf_destination(out_dir, ca_dir):
+    """Refuse an output that aliases the signing key or carries unowned files."""
+    out = Path(out_dir)
+    ca = Path(ca_dir)
+    if out.resolve() == ca.resolve():
+        raise sm.Refusal("TLS_ARGUMENT_INVALID", "leaf output must not alias the CA directory")
+    ca_inputs = target_ca_paths(ca)
+    input_inodes = set()
+    for source in ca_inputs:
+        try:
+            info = os.stat(source)
+            input_inodes.add((info.st_dev, info.st_ino))
+        except OSError:
+            pass
+    for published in (out / LEAF_KEY_NAME, out / LEAF_CERT_NAME):
+        for source in ca_inputs:
+            if os.path.realpath(published) == os.path.realpath(source):
+                raise sm.Refusal("TLS_ARGUMENT_INVALID", "leaf output aliases a CA input")
+        try:
+            info = os.stat(published)
+            if (info.st_dev, info.st_ino) in input_inodes:
+                raise sm.Refusal("TLS_ARGUMENT_INVALID", "leaf output aliases a CA input inode")
+        except FileNotFoundError:
+            pass
+    if os.path.lexists(out):
+        info = os.lstat(out)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "leaf output must be a real directory")
+        names = {path.name for path in out.iterdir()}
+        if names - {LEAF_KEY_NAME, LEAF_CERT_NAME}:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "leaf output contains unowned files")
+        if names == {LEAF_KEY_NAME, LEAF_CERT_NAME}:
+            _verify_cert_key_pair(out / LEAF_CERT_NAME, out / LEAF_KEY_NAME)
+        elif names:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "leaf output contains an incomplete pair")
+
+
+def _write_target_swap_journal(paths, out, stage):
+    """Record the pending generation swap before any directory is renamed."""
+    document = {"version": 1, "kind": "target-leaf-swap", "out": str(out),
+                "stage": str(stage), "backup": str(paths["backup"])}
+    handle, staged = tempfile.mkstemp(dir=str(paths["parent"]), prefix=".target-leaf-journal.",
+                                      suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(document, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, 0o600)
+        os.replace(staged, str(paths["journal"]))
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+    return paths["journal"]
+
+
+def _retire_target_leaf_journal(paths):
+    if os.path.lexists(paths["journal"]):
+        try:
+            paths["journal"].unlink()
+        except OSError:
+            pass
+
+
+def _reconcile_target_leaf_swap(out):
+    """Settle an interrupted generation swap before issuing the next leaf.
+
+    A crash between the two directory renames leaves the previous pair under the
+    backup name: the next run puts it back before touching anything else, so the
+    live directory is never empty across a restart.
+    """
+    paths = _target_leaf_paths(out)
+    journal, backup, discard = paths["journal"], paths["backup"], paths["discard"]
+    if not any(os.path.lexists(item) for item in (journal, backup, discard)):
+        return False
+    if os.path.lexists(discard):
+        shutil.rmtree(discard, ignore_errors=True)
+    if os.path.lexists(backup):
+        if os.path.lexists(out):
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.replace(str(backup), str(out))
+    if os.path.lexists(journal):
+        try:
+            document = json.loads(Path(journal).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            document = {}
+        stage = str(document.get("stage") or "")
+        parent = str(paths["parent"].resolve())
+        if stage and os.path.lexists(stage) and str(Path(stage).parent.resolve()) == parent:
+            shutil.rmtree(stage, ignore_errors=True)
+        _retire_target_leaf_journal(paths)
+    _fsync_path(paths["parent"])
+    return True
+
+
+def _rollback_target_leaf_publication(out, paths, backup):
+    """Undo a publication whose parent `fsync` failed: the previous pair wins."""
+    discard = paths["discard"]
+    if os.path.lexists(discard):
+        shutil.rmtree(discard, ignore_errors=True)
+    if backup is not None and os.path.lexists(backup):
+        if os.path.lexists(out):
+            os.replace(str(out), str(discard))
+        os.replace(str(backup), str(out))
+        shutil.rmtree(discard, ignore_errors=True)
+    elif os.path.lexists(out):
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def issue_target_leaf_cert(ca_dir, *, out_dir, bind, dns=None, days=None):
+    """Issue and publish one verified leaf generation without losing its predecessor."""
+    if not str(out_dir or "").strip():
+        raise sm.Refusal("TLS_ARGUMENT_INVALID", "issue-target-leaf needs --out-dir")
+    if not str(bind or "").strip():
+        raise sm.Refusal("TLS_ARGUMENT_INVALID", "issue-target-leaf needs --bind")
+    state = verify_target_external_ca(ca_dir)
+    leaf_days = int(TARGET_LEAF_DAYS if days is None else days)
+    if leaf_days <= 0 or leaf_days > int(TARGET_LEAF_DAYS):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID",
+                         "a target leaf lifetime must be 1..%d days" % int(TARGET_LEAF_DAYS))
+    hostname = _validate_target_dns(dns)
+    san = "IP:" + str(ip_address(str(bind)))
+    if hostname:
+        san += ",DNS:" + hostname
+    out = Path(out_dir)
+    paths = _target_leaf_paths(out)
+    parent = paths["parent"]
+    stage = None
+    backup = None
+    remaining = None
+    with _target_leaf_lock(out):
+        _reconcile_target_leaf_swap(out)
+        _validate_target_leaf_destination(out, ca_dir)
+        try:
+            stage = Path(tempfile.mkdtemp(prefix=".target-leaf-stage-", dir=str(parent)))
+            os.chmod(stage, 0o700)
+            cfg = stage / "leaf.cnf"
+            _write_private_text(
+                cfg,
+                "[leaf]\nbasicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\nsubjectAltName=" + san + "\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
+            )
+            key, cert = stage / LEAF_KEY_NAME, stage / LEAF_CERT_NAME
+            csr = stage / "server.csr"
+            _openssl("TLS_LEAF_CREATE_FAILED", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                     "-subj", "/CN=Mega gateway", "-keyout", str(key), "-out", str(csr))
+            _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-req", "-in", str(csr),
+                     "-CA", state["cert"], "-CAkey", state["key"],
+                     "-set_serial", "0x" + secrets.token_hex(16), "-days", str(leaf_days),
+                     "-sha256", "-extfile", str(cfg), "-extensions", "leaf", "-out", str(cert))
+            _openssl("TLS_LEAF_CREATE_FAILED", "verify", "-purpose", "sslserver",
+                     "-CAfile", state["cert"], str(cert))
+            if "-x509_strict" in _openssl_verify_help():
+                _openssl("TLS_LEAF_CREATE_FAILED", "verify", "-x509_strict", "-purpose", "sslserver",
+                         "-CAfile", state["cert"], str(cert))
+            _verify_cert_key_pair(cert, key)
+            os.chmod(key, 0o600)
+            os.chmod(cert, 0o644)
+            cfg.unlink()
+            csr.unlink()
+            _fsync_path(key)
+            _fsync_path(cert)
+            _fsync_path(stage)
+            remaining = certificate_remaining_days(cert)
+            if os.path.lexists(paths["backup"]):
+                raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "a previous leaf generation is still staged")
+            _write_target_swap_journal(paths, out, stage)
+            if os.path.lexists(out):
+                os.replace(str(out), str(paths["backup"]))
+                backup = paths["backup"]
+            try:
+                os.replace(str(stage), str(out))
+                stage = None
+            except BaseException:
+                if backup is not None and os.path.lexists(backup) and not os.path.lexists(out):
+                    os.replace(str(backup), str(out))
+                    backup = None
+                raise
+            try:
+                _fsync_path(parent)
+            except OSError:
+                _rollback_target_leaf_publication(out, paths, backup)
+                backup = None
+                raise
+            if backup is not None and os.path.lexists(backup):
+                shutil.rmtree(backup, ignore_errors=True)
+                backup = None
+            _retire_target_leaf_journal(paths)
+        finally:
+            if stage is not None and os.path.lexists(stage):
+                shutil.rmtree(stage, ignore_errors=True)
+            if backup is not None and os.path.lexists(backup):
+                if not os.path.lexists(out):
+                    os.replace(str(backup), str(out))
+                else:
+                    shutil.rmtree(backup, ignore_errors=True)
+            if os.path.lexists(paths["journal"]) and os.path.lexists(out):
+                _retire_target_leaf_journal(paths)
+    return {
+        "cert": str(out / LEAF_CERT_NAME),
+        "key": str(out / LEAF_KEY_NAME),
+        "days": leaf_days,
+        "remaining_days": remaining,
+        "san": san,
+    }
+
+
 def _emit(payload):
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
 
@@ -9119,6 +9437,7 @@ def _emit(payload):
 _COMMAND_SPECS = {
     "init-install-lock": {"value_flags": {"gateway-dir", "install-lock"}, "bool_flags": set()},
     "resolve-tls": {"value_flags": {"config"}, "bool_flags": set()},
+    "issue-target-leaf": {"value_flags": {"ca-dir", "out-dir", "bind", "dns", "days"}, "bool_flags": set()},
     "custom-preflight": {"value_flags": {"cert", "key", "bind", "domain", "ca", "gateway-dir", "stage-parent"}, "bool_flags": set()},
     "check-auto-ca-conflict": {"value_flags": {"root"}, "bool_flags": set()},
     "auto-ca": {
@@ -9222,6 +9541,13 @@ def main(argv=None):
         if command == "resolve-tls":
             resolved = resolve_tls_from_state(config_path=options.get("config") or None)
             _emit(resolved)
+            return 0
+        if command == "issue-target-leaf":
+            days = int(options["days"]) if "days" in options else None
+            _emit(issue_target_leaf_cert(
+                options.get("ca-dir", ""), out_dir=options.get("out-dir", ""),
+                bind=options.get("bind", ""), dns=options.get("dns") or None, days=days,
+            ))
             return 0
         if command == "custom-preflight":
             stage_parent = options.get("gateway-dir") or options.get("stage-parent") or None

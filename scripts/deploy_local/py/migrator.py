@@ -14760,5 +14760,853 @@ def run_drill_import_with_ledger(options, *, drivers=None):
     result["ledger"] = finish_drill_run(runs_root, run_id=run_id, lock=started["lock"], policy=policy)
     return result
 
+
+
+PLATFORM_LINUX_DOCKER = "linux-docker"
+
+
+PLATFORM_MACOS_ORBSTACK = "macos-orbstack"
+
+
+DEPLOY_PLATFORMS = (PLATFORM_LINUX_DOCKER, PLATFORM_MACOS_ORBSTACK)
+
+
+RUSTFS_TOPOLOGY_KEY = "x-rustfs-topology"
+
+
+BRIDGE_RUSTFS_ENDPOINT = "http://rustfs:9000"
+
+
+HOST_RUSTFS_ENDPOINT = "http://127.0.0.1:29000"
+
+
+RUSTFS_EXTERNAL_ENDPOINTS = {
+    PLATFORM_LINUX_DOCKER: HOST_RUSTFS_ENDPOINT,
+    PLATFORM_MACOS_ORBSTACK: "http://{project}-rustfs.orb.local:9000",
+}
+
+
+RUSTFS_ENDPOINT_KEYS = (
+    "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
+    "S3_ENDPOINT",
+)
+
+
+RUSTFS_PUBLIC_ENDPOINT_KEYS = (
+    "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL",
+    "S3_PUBLIC_URL",
+)
+
+
+HOST_NETWORK_SERVICES = {
+    PLATFORM_LINUX_DOCKER: ("mega2", "megaui-next", "megaui-collab"),
+    PLATFORM_MACOS_ORBSTACK: (),
+}
+
+
+SHIPPED_HOST_PORTS = {"postgres": (15433, 5432), "redis": (16380, 6379)}
+
+
+INTERNAL_WIRING_KEYS = (
+    "MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL", "DATABASE_URL", "DATABASE_ADMIN_URL",
+    "MEGA_OAUTH__WEBSITE_API_BASE_URL", "MEGA2_PUBLIC_BASE_URL", "MEGA_COLLAB_INTERNAL_URL",
+)
+
+
+ARCH_ALIASES = {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64", "arm64v8": "arm64"}
+
+
+PLATFORM_ARCHITECTURES = ("amd64", "arm64")
+
+
+INTERNAL_SUBNET_KEY = "internal"
+
+
+MAP_IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+MAP_IMAGE_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$")
+
+
+MAP_IMAGE_COMPONENT = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
+
+
+DRILL_EXPORT_METADATA_KEYS = (
+    "index_document", "index_digest", "recorded_index_digest", "target_arch",
+    "compose", "image", "source_platform", "target_platform", "project", "intranet",
+)
+
+
+def normalize_arch(arch):
+    """Fold the Docker architecture aliases this card accepts."""
+    text = str(arch or "").strip().lower()
+    return ARCH_ALIASES.get(text, text)
+
+
+def local_platform():
+    """The platform this host deploys: macOS OrbStack or Linux Docker."""
+    if sys.platform == "darwin":
+        return PLATFORM_MACOS_ORBSTACK
+    if sys.platform.startswith("linux"):
+        return PLATFORM_LINUX_DOCKER
+    raise MigrateError("PLATFORM_UNSUPPORTED", "unsupported host platform %r" % sys.platform)
+
+
+def local_arch():
+    """The architecture this host can run without a remap."""
+    return normalize_arch(os.uname().machine)
+
+
+def rustfs_endpoint_for(platform_name, project):
+    """The operator-facing RustFS origin published on the target platform."""
+    if platform_name not in DEPLOY_PLATFORMS:
+        raise MigrateError("PLATFORM_UNSUPPORTED", "unknown deploy platform %r" % platform_name)
+    return RUSTFS_EXTERNAL_ENDPOINTS[platform_name].format(project=project)
+
+
+def _service_environment(service, *, create=False):
+    environment = service.get("environment")
+    if environment is None:
+        if not create:
+            return {}
+        environment = {}
+        service["environment"] = environment
+    if not isinstance(environment, dict):
+        raise MigrateError("RUSTFS_INTERNAL_ENDPOINT", "service environment must be a mapping")
+    return environment
+
+
+def _with_bucket_path(endpoint, old_value):
+    """Keep the UI bucket path (normally `/mega2`) when changing only the origin."""
+    old = str(old_value or "")
+    path = ""
+    if "://" in old:
+        tail = old.split("://", 1)[1]
+        if "/" in tail:
+            path = "/" + tail.split("/", 1)[1]
+    return endpoint.rstrip("/") + path
+
+
+def _is_host_network(service):
+    return str(service.get("network_mode") or "") == "host"
+
+
+def _service_ports(service):
+    """Every `host:container` publication, as `(host_ip, host_port, container_port, text)`."""
+    entries = service.get("ports")
+    if not isinstance(entries, list):
+        return []
+    parsed = []
+    for entry in entries:
+        text = str(entry)
+        parts = text.split(":")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            parsed.append((parts[0], int(parts[1]), int(parts[2]), text))
+        elif len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parsed.append(("127.0.0.1", int(parts[0]), int(parts[1]), text))
+    return parsed
+
+
+def _listen_port(service, name):
+    """The `(port, bind)` a shipped application service listens on, or `(None, None)`."""
+    environment = service.get("environment")
+    environment = environment if isinstance(environment, dict) else {}
+    if name == "mega2":
+        command = [str(item) for item in (service.get("command") or ())]
+        port, bind = None, None
+        if "-p" in command:
+            index = command.index("-p")
+            if index + 1 < len(command) and command[index + 1].isdigit():
+                port = int(command[index + 1])
+        if "--host" in command:
+            index = command.index("--host")
+            if index + 1 < len(command):
+                bind = command[index + 1]
+        return port, bind
+    if name == "megaui-next":
+        port = str(environment.get("PORT") or "")
+        return (int(port) if port.isdigit() else None), environment.get("HOSTNAME")
+    if name == "megaui-collab":
+        port = str(environment.get("MEGA_COLLAB_PORT") or "")
+        return (int(port) if port.isdigit() else None), environment.get("MEGA_COLLAB_BIND")
+    return None, None
+
+
+def _set_listen_port(service, name, *, port, bind):
+    """Point one shipped application service at the port and bind its topology needs."""
+    if name == "mega2":
+        command = [str(item) for item in (service.get("command") or ())]
+        if not command:
+            return False
+        for flag, value in (("-p", str(port)), ("--host", str(bind))):
+            if flag in command:
+                index = command.index(flag)
+                if index + 1 < len(command):
+                    command[index + 1] = value
+            else:
+                command.extend([flag, value])
+        service["command"] = command
+        return True
+    environment = _service_environment(service, create=True)
+    if name == "megaui-next":
+        environment["HOSTNAME"] = str(bind)
+        if port is not None:
+            environment["PORT"] = str(environment.get("PORT") or port)
+        return True
+    if name == "megaui-collab":
+        environment["MEGA_COLLAB_BIND"] = str(bind)
+        return True
+    return False
+
+
+def _publish_to_bridge(service, name):
+    """Move one host-network service onto the Compose bridge and publish its port."""
+    if not _is_host_network(service):
+        return False
+    listen_port, _bind = _listen_port(service, name)
+    service.pop("network_mode", None)
+    if listen_port is None:
+        return True
+    _set_listen_port(service, name, port=listen_port, bind="0.0.0.0")
+    service["ports"] = ["127.0.0.1:%d:%d" % (listen_port, listen_port)]
+    return True
+
+
+def _publish_to_host(service, name):
+    """Move one bridged service onto host networking, keeping its API reachable."""
+    if _is_host_network(service):
+        return False
+    published = _service_ports(service)
+    listen_port, _bind = _listen_port(service, name)
+    host_port = published[0][1] if published else listen_port
+    if host_port is None:
+        return False
+    service.pop("ports", None)
+    service["network_mode"] = "host"
+    _set_listen_port(service, name, port=host_port, bind="127.0.0.1")
+    return True
+
+
+def _internal_endpoint_values(document):
+    values = []
+    services = (document or {}).get("services") or {}
+    if not isinstance(services, dict):
+        return values
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        environment = service.get("environment") or {}
+        if not isinstance(environment, dict):
+            continue
+        for key in RUSTFS_ENDPOINT_KEYS:
+            if key in environment:
+                values.append((name, key, str(environment[key])))
+    return values
+
+
+def _required_internal_endpoint(service):
+    """The only internal RustFS endpoint a service on this network mode can use."""
+    return HOST_RUSTFS_ENDPOINT if _is_host_network(service) else BRIDGE_RUSTFS_ENDPOINT
+
+
+def _endpoint_table(services):
+    """Per-service `(bridge, container_port, host_port)` for reference rewrites."""
+    table = {}
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        published = _service_ports(service)
+        listen_port, _bind = _listen_port(service, name)
+        if _is_host_network(service):
+            port = listen_port if listen_port is not None else (published[0][1] if published else None)
+            table[name] = {"bridge": False, "container": port, "host": port}
+        else:
+            table[name] = {
+                "bridge": True,
+                "container": published[0][2] if published else listen_port,
+                "host": published[0][1] if published else None,
+            }
+    return table
+
+
+def _references_peer(service, peer):
+    environment = service.get("environment")
+    if not isinstance(environment, dict):
+        return False
+    pattern = re.compile(r"(?://|@)" + re.escape(peer) + r":[0-9]")
+    for key in INTERNAL_WIRING_KEYS:
+        value = environment.get(key)
+        if value is not None and pattern.search(str(value)):
+            return True
+    return False
+
+
+def _ensure_host_publication(name, service, services, host_names, target_platform):
+    """Publish a bridge peer on the Linux host loopback for its host-network consumers."""
+    if target_platform != PLATFORM_LINUX_DOCKER or name in host_names:
+        return False
+    if _service_ports(service):
+        return False
+    consumers = [services[item] for item in sorted(host_names) if item in services]
+    if not any(_references_peer(consumer, name) for consumer in consumers):
+        return False
+    shipped = SHIPPED_HOST_PORTS.get(name)
+    if shipped is None:
+        raise MigrateError(
+            "NETWORK_MODE_UNSUPPORTED",
+            "a host-network consumer needs %s published on the Linux host loopback" % name,
+        )
+    host_port, container_port = shipped
+    listen_port, _bind = _listen_port(service, name)
+    if listen_port is not None and listen_port != container_port:
+        container_port = listen_port
+    service["ports"] = ["127.0.0.1:%d:%d" % (host_port, container_port)]
+    return True
+
+
+def _replace_token(value, token, replacement):
+    out = str(value)
+    for prefix in ("://", "@"):
+        out = re.sub(re.escape(prefix + token) + r"(?![0-9])", prefix + replacement, out)
+    return out
+
+
+def _token_present(value, token):
+    return any(re.search(re.escape(prefix + token) + r"(?![0-9])", value) for prefix in ("://", "@"))
+
+
+def _rewrite_reference_value(value, consumer, table, before_table, consumer_on_host):
+    """Rewrite every peer `host:port` this consumer can actually reach."""
+    out = str(value)
+    ordered = sorted(table.items(), key=lambda item: -len(item[0]))
+    for peer, info in ordered:
+        if peer == consumer:
+            continue
+        tokens = []
+        for source in (before_table.get(peer) or {}, info):
+            for port in (source.get("container"), source.get("host")):
+                if port and ("%s:%d" % (peer, port)) not in tokens:
+                    tokens.append("%s:%d" % (peer, port))
+            if source.get("host"):
+                loopback = "127.0.0.1:%d" % source["host"]
+                if loopback not in tokens:
+                    tokens.append(loopback)
+        present = [token for token in tokens if _token_present(out, token)]
+        if not present:
+            continue
+        if consumer_on_host:
+            if not info.get("host"):
+                raise MigrateError(
+                    "NETWORK_MODE_UNSUPPORTED",
+                    "host-network service %s cannot reach %s by Compose service name"
+                    % (consumer, peer),
+                )
+            target = "127.0.0.1:%d" % info["host"]
+        else:
+            if not info.get("container"):
+                continue
+            target = "%s:%d" % (peer, info["container"])
+        for token in present:
+            out = _replace_token(out, token, target)
+    return out
+
+
+def _rewrite_healthcheck_port(service, old_port, new_port):
+    """Keep an in-container health probe pointed at the service's own listen port."""
+    healthcheck = service.get("healthcheck")
+    if not isinstance(healthcheck, dict):
+        return False
+    test = healthcheck.get("test")
+    old_token, new_token = "127.0.0.1:%d" % old_port, "127.0.0.1:%d" % new_port
+    if isinstance(test, list):
+        healthcheck["test"] = [str(item).replace(old_token, new_token) for item in test]
+        return True
+    if isinstance(test, str):
+        healthcheck["test"] = test.replace(old_token, new_token)
+        return True
+    return False
+
+
+def rewrite_compose_topology(compose, *, source_platform, target_platform, project):
+    """Rewrite the shipped RustFS topology for Linux Docker <-> OrbStack.
+
+    A consumer on the Compose bridge keeps `http://rustfs:9000`; a consumer that
+    runs on the Linux host network reaches the published `127.0.0.1:29000`
+    instead, and every service-name reference it used to resolve by DNS is
+    rewritten to the peer's host loopback publication (and back again). The
+    RustFS publication follows the target platform (`127.0.0.1:29000:9000` on
+    Linux, `container_name` plus the `.orb.local` name on OrbStack).
+    """
+    if source_platform not in DEPLOY_PLATFORMS or target_platform not in DEPLOY_PLATFORMS:
+        raise MigrateError("PLATFORM_UNSUPPORTED", "unknown platform pair %r -> %r"
+                           % (source_platform, target_platform))
+    if not isinstance(compose, dict) or not isinstance(compose.get("services"), dict):
+        raise MigrateError("RUSTFS_INTERNAL_ENDPOINT", "compose services must be a mapping")
+    document = json.loads(json.dumps(compose))
+    recorded = (document.get(RUSTFS_TOPOLOGY_KEY) or {}).get("platform")
+    if recorded and str(recorded) != str(source_platform):
+        raise MigrateError("PLATFORM_MISMATCH", "compose records platform %r, not %r"
+                           % (recorded, source_platform))
+    services = document["services"]
+    target_host_services = set(HOST_NETWORK_SERVICES[target_platform])
+    before_table = _endpoint_table(services)
+    listen_before = {}
+    for name, service in sorted(services.items()):
+        if isinstance(service, dict):
+            _service_environment(service)
+            listen_before[name] = _listen_port(service, name)[0]
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        if name in target_host_services:
+            _publish_to_host(service, name)
+        else:
+            _publish_to_bridge(service, name)
+    host_names = set(name for name, service in services.items()
+                     if isinstance(service, dict) and _is_host_network(service))
+    for name, service in sorted(services.items()):
+        if isinstance(service, dict):
+            _ensure_host_publication(name, service, services, host_names, target_platform)
+    table = _endpoint_table(services)
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        on_host = _is_host_network(service)
+        environment = _service_environment(service, create=True)
+        for key in INTERNAL_WIRING_KEYS:
+            if key in environment:
+                environment[key] = _rewrite_reference_value(
+                    str(environment[key]), name, table, before_table, on_host)
+        before_port = listen_before.get(name)
+        after_port = _listen_port(service, name)[0]
+        if before_port and after_port and before_port != after_port:
+            _rewrite_healthcheck_port(service, before_port, after_port)
+    internal = None
+    external = rustfs_endpoint_for(target_platform, project)
+    rewritten = 0
+    for name, service in sorted(services.items()):
+        if not isinstance(service, dict):
+            continue
+        environment = _service_environment(service, create=True)
+        required = _required_internal_endpoint(service)
+        touched = False
+        for key in RUSTFS_ENDPOINT_KEYS:
+            if key in environment:
+                environment[key] = required
+                touched = True
+        for key in RUSTFS_PUBLIC_ENDPOINT_KEYS:
+            if key in environment:
+                environment[key] = _with_bucket_path(external, environment[key])
+                touched = True
+        if name == "mega2" and target_platform == PLATFORM_MACOS_ORBSTACK \
+                and "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL" in environment \
+                and "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL" not in environment:
+            environment["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"] = _with_bucket_path(external, None)
+            touched = True
+        if touched:
+            rewritten += 1
+            internal = required
+    if rewritten == 0:
+        raise MigrateError("RUSTFS_INTERNAL_ENDPOINT",
+                           "compose has no service carrying the shipped RustFS S3 endpoint fields")
+    rustfs = services.get("rustfs")
+    if isinstance(rustfs, dict):
+        if target_platform == PLATFORM_MACOS_ORBSTACK:
+            rustfs["container_name"] = str(project) + "-rustfs"
+            rustfs.pop("network_mode", None)
+            rustfs.pop("ports", None)
+        else:
+            rustfs.pop("container_name", None)
+            rustfs["ports"] = ["127.0.0.1:29000:9000"]
+    document[RUSTFS_TOPOLOGY_KEY] = {
+        "platform": target_platform,
+        "project": str(project),
+        "internal_endpoint": BRIDGE_RUSTFS_ENDPOINT,
+        "host_endpoint": HOST_RUSTFS_ENDPOINT,
+        "public_endpoint": external,
+    }
+    if not internal_endpoint_preserved(compose, document):
+        raise MigrateError("RUSTFS_INTERNAL_ENDPOINT",
+                           "topology rewrite did not preserve a valid internal RustFS endpoint")
+    return document
+
+
+def internal_endpoint_preserved(before, after):
+    """Every internal endpoint is valid for the network mode of its own service.
+
+    The required value is recomputed from each service's `network_mode` in
+    `after` (never from the constant the rewrite just wrote), no host-network
+    service may claim a Compose service name, and no internal endpoint that was
+    valid in `before` may be dropped.
+    """
+    if not isinstance(after, dict):
+        return False
+    topology = after.get(RUSTFS_TOPOLOGY_KEY)
+    if not isinstance(topology, dict):
+        return False
+    platform_name = topology.get("platform")
+    if platform_name not in DEPLOY_PLATFORMS:
+        return False
+    project = str(topology.get("project") or "")
+    if not project:
+        return False
+    if str(topology.get("public_endpoint") or "") != rustfs_endpoint_for(platform_name, project):
+        return False
+    emitted = _internal_endpoint_values(after)
+    if not emitted:
+        return False
+    for name, _key, value in emitted:
+        service = (after.get("services") or {}).get(name)
+        if not isinstance(service, dict):
+            return False
+        if value != _required_internal_endpoint(service):
+            return False
+    for name, key, _value in _internal_endpoint_values(before or {}):
+        service = (after.get("services") or {}).get(name)
+        if not isinstance(service, dict):
+            return False
+        environment = service.get("environment")
+        if not isinstance(environment, dict) or key not in environment:
+            return False
+    return True
+
+
+def validate_map_image(map_image):
+    """An explicit `--map-image` must be one pinned digest, never a floating tag."""
+    text = str(map_image or "")
+    if text != text.strip() or "\n" in text or "\r" in text or text.count("@") != 1:
+        raise MigrateError("MAP_IMAGE_INVALID",
+                           "--map-image needs [registry[:port]/]<repo>@sha256:<64 hex>")
+    reference, digest = text.split("@", 1)
+    if not MAP_IMAGE_DIGEST.fullmatch(digest):
+        raise MigrateError("MAP_IMAGE_INVALID",
+                           "--map-image needs [registry[:port]/]<repo>@sha256:<64 hex>")
+    segments = reference.split("/")
+    if ":" in segments[-1]:
+        raise MigrateError("MAP_IMAGE_INVALID",
+                           "--map-image needs a digest, not a tag: %r" % text)
+    registry = None
+    if len(segments) > 1 and ("." in segments[0] or ":" in segments[0] or segments[0] == "localhost"):
+        registry, segments = segments[0], segments[1:]
+    if registry is not None and not MAP_IMAGE_HOST.fullmatch(registry):
+        raise MigrateError("MAP_IMAGE_INVALID", "--map-image registry %r is invalid" % registry)
+    if not segments or any(not MAP_IMAGE_COMPONENT.fullmatch(part) for part in segments):
+        raise MigrateError("MAP_IMAGE_INVALID",
+                           "--map-image repository %r is not a valid image path" % "/".join(segments))
+    return {"image": text, "repository": "/".join(segments), "registry": registry,
+            "digest": digest, "platform": {"source": "map-image"}}
+
+
+def canonical_index_bytes(index_document):
+    """Return the exact bytes authenticated by the recorded index digest."""
+    if isinstance(index_document, (bytes, bytearray)):
+        return bytes(index_document)
+    if isinstance(index_document, dict):
+        return json.dumps(index_document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if isinstance(index_document, os.PathLike):
+        return Path(index_document).read_bytes()
+    if isinstance(index_document, str):
+        candidate = Path(index_document)
+        if candidate.is_file():
+            return candidate.read_bytes()
+        return index_document.encode("utf-8")
+    raise MigrateError("MANIFEST_INDEX_MISMATCH", "index document must be raw bytes or a JSON object")
+
+
+def _valid_sha256_digest(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", value))
+
+
+def resolve_index_platform(index_document, *, index_digest, recorded_index_digest, target_arch,
+                           map_image=None):
+    """Authenticate raw index bytes before selecting a Linux target descriptor.
+
+    The recorded immutable digest is the only authority: a supplied digest that
+    disagrees is refused, and a missing recorded digest is never filled from the
+    supplied one. An explicit, fully validated `--map-image` is applied as
+    recorded evidence (`platform.source == "map-image"`) and is never discarded.
+    """
+    if not _valid_sha256_digest(recorded_index_digest):
+        raise MigrateError("MANIFEST_INDEX_MISMATCH", "a valid recorded sha256 index digest is required")
+    if index_digest is not None and index_digest != recorded_index_digest:
+        raise MigrateError("MANIFEST_INDEX_MISMATCH",
+                           "supplied index digest %s is not the recorded immutable index digest %s"
+                           % (index_digest, recorded_index_digest))
+    raw = canonical_index_bytes(index_document)
+    actual = "sha256:" + hashlib.sha256(raw).hexdigest()
+    if actual != recorded_index_digest:
+        raise MigrateError("MANIFEST_INDEX_MISMATCH",
+                           "index bytes hash to %s, not recorded %s" % (actual, recorded_index_digest))
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("MANIFEST_INDEX_MISMATCH", "index bytes are not valid JSON") from exc
+    if not isinstance(document, dict) or document.get("schemaVersion") != 2 \
+            or not isinstance(document.get("manifests"), list):
+        raise MigrateError("MANIFEST_INDEX_MISMATCH", "index must be an OCI schemaVersion 2 manifest list")
+    wanted = normalize_arch(target_arch)
+    if wanted not in PLATFORM_ARCHITECTURES:
+        raise MigrateError("PLATFORM_UNSUPPORTED", "unknown target architecture %r" % target_arch)
+    child = None
+    for entry in document["manifests"]:
+        if not isinstance(entry, dict) or not _valid_sha256_digest(entry.get("digest")):
+            raise MigrateError("MANIFEST_INDEX_MISMATCH", "index sub-manifest digest is not immutable")
+        descriptor = entry.get("platform")
+        if not isinstance(descriptor, dict):
+            raise MigrateError("MANIFEST_INDEX_MISMATCH", "index sub-manifest has no platform descriptor")
+        if descriptor.get("os") != "linux" or descriptor.get("architecture") is None:
+            continue
+        if normalize_arch(descriptor.get("architecture")) != wanted:
+            continue
+        if child is None:
+            child = entry["digest"]
+    if map_image is not None:
+        mapped = validate_map_image(map_image)
+        mapped["index_digest"] = recorded_index_digest
+        mapped["index_child_digest"] = child
+        mapped["platform"] = {"architecture": wanted, "os": "linux", "source": "map-image"}
+        return mapped
+    if child is None:
+        raise MigrateError("MANIFEST_PLATFORM_MISSING",
+                           "index %s carries no Linux/%s sub-manifest; pass an explicit --map-image"
+                           % (recorded_index_digest, wanted))
+    return {
+        "digest": child,
+        "platform": {"architecture": wanted, "os": "linux", "source": "index"},
+        "index_digest": recorded_index_digest,
+    }
+
+
+def drill_export_header_metadata(header_fields=None, *, project="mega2", metadata=None):
+    """Default drill-export header metadata so an importer never has to guess.
+
+    The exporting host's platform and architecture are recorded unconditionally;
+    the OCI index bytes and the compose are copied only from the caller, because
+    only the caller holds them.
+    """
+    fields = {}
+    for source in (metadata or {}, header_fields or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in DRILL_EXPORT_METADATA_KEYS:
+            if key in source and source[key] is not None:
+                fields[key] = source[key]
+    document = fields.get("index_document")
+    if isinstance(document, (bytes, bytearray)):
+        try:
+            fields["index_document"] = json.loads(bytes(document).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MigrateError("MANIFEST_INDEX_MISMATCH",
+                               "a drill header can only carry a JSON OCI index document") from exc
+    try:
+        fields.setdefault("source_platform", local_platform())
+    except MigrateError:
+        pass
+    fields.setdefault("target_arch", local_arch())
+    fields.setdefault("project", str(fields.get("project") or project))
+    return {key: fields[key] for key in DRILL_EXPORT_METADATA_KEYS if key in fields}
+
+
+def drill_drivers_from_archive(envelope, drivers):
+    """Supply production remap metadata from the authenticated archive header.
+
+    The header's recorded `target_arch` never overrides this host's own
+    architecture: it is evidence about the exporting host and is kept under
+    `archive_target_arch` so a conflicting pair is detected as a cross-platform
+    move instead of silently selecting another host's child image.
+    """
+    drivers = dict(drivers or {})
+    header = dict((envelope or {}).get("header") or {})
+    for key in ("compose", "source_platform", "target_platform", "project", "image",
+                "recorded_index_digest"):
+        if key not in drivers and key in header:
+            drivers[key] = header[key]
+    if "index_document" not in drivers:
+        document = header.get("index_document", header.get("index"))
+        if document is not None:
+            drivers["index_document"] = document
+    if header.get("target_arch") and "archive_target_arch" not in drivers:
+        drivers["archive_target_arch"] = header["target_arch"]
+    if header.get("intranet") is True:
+        drivers["intranet"] = True
+    return drivers
+
+
+def prepare_drill_migration(options, drivers):
+    """Resolve every DL-53 input before opening, restoring or cloning anything."""
+    options = options or {}
+    drivers = dict(drivers or {})
+    if drivers.get("_dl53_prepared") is not None:
+        return drivers
+    map_image = options.get("map_image") or drivers.get("map_image")
+    if map_image is not None:
+        validate_map_image(map_image)
+    project = str(drivers.get("project") or "mega2")
+    selected_image = str(drivers.get("image") or "mega2:verify-clone")
+    target_arch = normalize_arch(drivers.get("target_arch") or local_arch())
+    source_platform = drivers.get("source_platform") or local_platform()
+    target_platform = drivers.get("target_platform") or source_platform
+    archive_arch = normalize_arch(drivers.get("archive_target_arch") or "")
+    cross_platform = (
+        target_platform != source_platform
+        or target_arch != local_arch()
+        or bool(archive_arch and archive_arch != target_arch)
+    )
+    recorded_digest = drivers.get("recorded_index_digest")
+    supplied_digest = drivers.get("index_digest")
+    index_document = drivers.get("index_document", drivers.get("index_bytes"))
+    platform_result = None
+    if index_document is not None:
+        platform_result = resolve_index_platform(
+            index_document,
+            index_digest=supplied_digest,
+            recorded_index_digest=recorded_digest,
+            target_arch=target_arch,
+            map_image=map_image,
+        )
+    elif map_image is not None:
+        platform_result = validate_map_image(map_image)
+        platform_result["platform"] = {
+            "architecture": target_arch, "os": "linux", "source": "map-image",
+        }
+        if recorded_digest is not None:
+            platform_result["index_digest"] = recorded_digest
+    elif recorded_digest is not None or supplied_digest is not None:
+        raise MigrateError(
+            "MANIFEST_INDEX_MISMATCH",
+            "archive records an OCI index digest but ships no index document; pass --map-image",
+        )
+    elif cross_platform:
+        raise MigrateError(
+            "MANIFEST_INDEX_MISMATCH",
+            "a cross-platform drill move needs the recorded OCI index or an explicit --map-image",
+        )
+    if platform_result is not None:
+        if platform_result.get("image"):
+            selected_image = str(platform_result["image"])
+        else:
+            selected_image = selected_image.split("@", 1)[0] + "@" + platform_result["digest"]
+    compose = drivers.get("compose")
+    if compose is not None:
+        compose = rewrite_compose_topology(
+            compose, source_platform=source_platform, target_platform=target_platform, project=project,
+        )
+    environment = {}
+    if isinstance(compose, dict):
+        mega2 = (compose.get("services") or {}).get("mega2") or {}
+        environment = dict((mega2.get("environment") or {}))
+    drivers.update({
+        "project": project,
+        "image": selected_image,
+        "_dl53_prepared": {
+            "image": selected_image,
+            "compose": compose,
+            "platform": platform_result,
+            "environment": environment,
+            "target_arch": target_arch,
+            "source_platform": source_platform,
+            "target_platform": target_platform,
+        },
+    })
+    return drivers
+
+
+def intranet_drill_compose(project, *, image, environment=None):
+    """AC6: the drill clone runs on the internal-only subnet with outbound delivery disabled."""
+    compose = verify_clone_compose(project, image=image, environment=environment)
+    for service in compose["services"].values():
+        service["environment"]["MEGA2_OFFLINE"] = "1"
+    compose["networks"][VERIFY_CLONE_NETWORK][INTERNAL_SUBNET_KEY] = True
+    if not verify_clone_is_isolated(compose):
+        raise MigrateError("VERIFY_CLONE_ISOLATION", "the intranet drill clone is not network isolated")
+    return compose
+
+
+def _docker_probe_runner(argv):
+    """Run one real `docker` probe command for the intranet isolation check."""
+    try:
+        result = subprocess.run(["docker", *argv], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise MigrateError("DRILL_NETWORK_PROBE_REQUIRED",
+                           "no docker runtime is available for the intranet probe: %s" % exc) from exc
+    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+
+def intranet_probe(compose, *, runner=None, project="mega2"):
+    """AC6: the runtime probe that observes the prepared clone on its internal network.
+
+    It runs the exact prepared image on the clone's own `internal: true` network:
+    one probe must reach the in-subnet RustFS peer, one must fail to reach the
+    public internet. Any runner error is refused instead of assumed safe.
+    """
+    if not verify_clone_is_isolated(compose):
+        raise MigrateError("VERIFY_CLONE_ISOLATION", "the intranet probe needs an isolated clone")
+    if runner is None:
+        if shutil.which("docker") is None:
+            raise MigrateError("DRILL_NETWORK_PROBE_REQUIRED",
+                               "no docker runtime is available for the intranet probe")
+        runner = _docker_probe_runner
+    name = "%s-%s" % (project, VERIFY_CLONE_SERVICE)
+    services = compose.get("services") or {}
+    if name not in services:
+        raise MigrateError("VERIFY_CLONE_ISOLATION", "the intranet probe has no %s service" % name)
+    image = str(services[name].get("image") or "")
+    network = "%s_%s" % (project, VERIFY_CLONE_NETWORK)
+
+    def observe(target):
+        result = runner([
+            "run", "--rm", "--network", network, "--pull", "never", image,
+            "sh", "-c", "curl -fsS -m 5 -o /dev/null " + target,
+        ])
+        try:
+            return int(result["returncode"]) == 0
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MigrateError("DRILL_NETWORK_PROBE_REQUIRED",
+                               "the intranet probe runner gave no verdict") from exc
+
+    return {
+        "public": observe("https://example.com/"),
+        "internal": observe("http://rustfs:9000/health"),
+        "image": image,
+        "network": network,
+    }
+
+
+def assert_offline_network(probe):
+    if not isinstance(probe, dict) or probe.get("public") is not False or probe.get("internal") is not True:
+        raise MigrateError("DRILL_NETWORK_NOT_ISOLATED",
+                           "an intranet drill needs explicit public=False and internal=True observations")
+    return True
+
+
+def run_intranet_drill(options, *, drivers=None):
+    """AC6: seal-and-open the encrypted drill archive loop with zero public connectivity."""
+    drivers = dict(drivers or {})
+    drivers["intranet"] = True
+    drivers = prepare_drill_migration(options, drivers)
+    prepared = drivers["_dl53_prepared"]
+    project = str(drivers.get("project") or "mega2")
+    compose = intranet_drill_compose(project, image=prepared["image"],
+                                     environment=prepared["environment"])
+    compose_probe = drivers.get("intranet_probe")
+    probe_fn = drivers.get("network_probe")
+    if compose_probe is not None:
+        probe = compose_probe(compose)
+    elif probe_fn is not None:
+        probe = probe_fn()
+    else:
+        probe = intranet_probe(compose, runner=drivers.get("probe_runner"), project=project)
+    assert_offline_network(probe)
+    if drivers.get("runs_root") is None and drivers.get("work_root"):
+        drivers["runs_root"] = str(Path(drivers["work_root"]) / "drill-runs")
+    result = run_drill_import_with_ledger(options, drivers=drivers)
+    if result["verify_clone"] != compose:
+        raise MigrateError("VERIFY_CLONE_ISOLATION",
+                           "drill used a different compose than the network probe approved")
+    result["intranet"] = {"compose": result["verify_clone"], "public": False, "internal": True,
+                          "probe": probe}
+    return result
+
 if __name__ == "__main__":
     sys.exit(main())

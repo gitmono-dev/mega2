@@ -1017,6 +1017,16 @@ dl_drill_payload_root() {
   printf '%s/var/lib/mega2\n' "${1%/}"
 }
 
+# Remap and target-CA adapters (DL-53). The `external` private CA continuation
+# reaches the gateway module through this wrapper; no gateway CLI gate opens and
+# `issue-target-leaf` stays a module subcommand, not a deploy-local subcommand.
+dl_target_leaf_cert() { dl_ops_module tls_gateway "$@"; }
+
+# dl_orb_rustfs_endpoint <project>: the OrbStack published rustfs host.
+dl_orb_rustfs_endpoint() {
+  printf '%s-rustfs.orb.local\n' "${1:-mega2}"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
