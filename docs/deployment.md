@@ -55,6 +55,9 @@ A manual cutover outside the installer does not update its receipt. Immediately 
 
 ### 2.1 Evaluation stacks (local trial, recommended entry)
 
+For local CL builds on Linux, see [Orion2, ScorpioFS and Buck2](orion-compose.md).
+The optional overlay enables Cedar enforcement. Requiring CI for merges is a separate choice.
+
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
 
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Containers reach RustFS at `http://rustfs:9000` through Compose DNS. Presigned download URLs use `http://mega2-rustfs.orb.local:9000`. Verify that this name resolves on the host.

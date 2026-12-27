@@ -1,0 +1,302 @@
+# Opt in on a local Linux Docker engine. Always pass linux-megaui-compose.yml
+# first so the project, base URLs, data volumes and migration order are preserved.
+# See docs/orion-compose.md. Trusted build inputs only.
+x-orion-identity: &identity
+  ORION_JWT_ISSUER: "https://orion2.internal/issuer"
+  ORION_JWT_AUDIENCE: orion.v1.server
+  ORION_JWT_CURRENT_KEY_ID: orion2-current
+
+x-workspaces: &workspaces
+  type: bind
+  source: ${SCORPIO_WORKSPACE_DIR:?run scripts/orion-compose.py init}
+  target: /var/lib/scorpiofs/store/workspaces-v3
+  bind: { propagation: rslave, create_host_path: false }
+
+services:
+  mega2-data-migrate:
+    image: ${ORION_MEGA2_IMAGE:-mega2-orion-local:dev}
+    pull_policy: never
+
+  # Existing upgrade profile. Never invoked by a normal up.
+  mega2-snowflake-cutover:
+    image: ${ORION_MEGA2_IMAGE:-mega2-orion-local:dev}
+    pull_policy: never
+
+  mega2:
+    image: ${ORION_MEGA2_IMAGE:-mega2-orion-local:dev}
+    pull_policy: never
+    build: { context: . }
+    environment:
+      MEGA_CEDAR__ENFORCEMENT: enforce
+      MEGA_MST2__ENABLED: "true"
+      MEGA_MST2__FIXED_BUILD_VIEWS: "true"
+      MEGA_MST2__LOCAL_BUILD_RECEIPTS: "true"
+      MEGA_MST2__PUBLICATION_ENABLED: "false"
+      MEGA_MST2__INSTANCE_UUID: ${MEGA2_MST2_INSTANCE_UUID:?run scripts/orion-compose.py init}
+    secrets: [mst2_token]
+    # Keep credentials out of both the image and the rendered Compose model.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        MEGA_MST2__AUTH_TOKEN="$$(cat /run/secrets/mst2_token)"
+        test -n "$$MEGA_MST2__AUTH_TOKEN"
+        export MEGA_MST2__AUTH_TOKEN
+        exec /usr/local/bin/mega2 "$$@"
+      - mega2
+
+  website-db-init:
+    image: ${ORION_DB_INIT_IMAGE:-megaui-db-init-orion-local:dev}
+    pull_policy: never
+    build: { context: ../megaui, dockerfile: apps/web/Dockerfile, target: db-init }
+
+  megaui-collab:
+    image: ${ORION_COLLAB_IMAGE:-megaui-collab-orion-local:dev}
+    pull_policy: never
+    build: { context: ../megaui, dockerfile: apps/collab-server/Dockerfile }
+
+  megaui-next:
+    image: ${ORION_UI_IMAGE:-megaui-orion-local:dev}
+    pull_policy: never
+    build: { context: ../megaui, dockerfile: apps/web/Dockerfile, target: runner }
+    # Orion is deliberately not a startup dependency for browsing or code review.
+    environment:
+      ORION2_BASE_URL: http://127.0.0.1:18080
+      ORION2_ENVIRONMENT_ID: ${ORION_ENVIRONMENT_ID:-local-scorpio}
+      ORION2_DEFAULT_TARGETS: "${ORION_DEFAULT_TARGETS:-//:}"
+      ORION2_JWT_HMAC_SECRET_FILE: /run/secrets/orion_signing
+      ORION2_JWT_KEY_ID: orion2-current
+      ORION2_JWT_ISSUER: "https://orion2.internal/issuer"
+      ORION2_JWT_AUDIENCE: orion.v1.server
+      ORION2_SCORPIO_WORKER_ID: ${ORION_WORKER_ID:-local-scorpio-1}
+    secrets: [orion_signing]
+
+  orion-postgres:
+    image: postgres:18.7-alpine3.24
+    environment:
+      POSTGRES_USER: orion
+      POSTGRES_DB: orion
+      POSTGRES_PASSWORD_FILE: /run/secrets/orion_password
+    secrets: [orion_password]
+    networks: [orion-storage]
+    ports: ["127.0.0.1:15434:5432"]
+    volumes: [orion-postgres:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orion", "-d", "orion"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  orion-rustfs:
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    networks: [orion-storage]
+    ports: ["127.0.0.1:29010:9000"]
+    volumes: [orion-rustfs:/data]
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_ACCESS_KEY_FILE: /run/secrets/orion_admin_key
+      RUSTFS_SECRET_KEY_FILE: /run/secrets/orion_admin_secret
+      RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+    secrets: [orion_admin_key, orion_admin_secret]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  orion-rustfs-init:
+    image: rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a
+    networks: [orion-storage]
+    depends_on:
+      orion-rustfs: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "/opt/orion/bootstrap-storage.sh"]
+    volumes:
+      - ../orion2/scripts/deploy/bootstrap-storage.sh:/opt/orion/bootstrap-storage.sh:ro
+    environment:
+      ORION_STORAGE_ADMIN_ACCESS_KEY_FILE: /run/secrets/orion_admin_key
+      ORION_STORAGE_ADMIN_SECRET_KEY_FILE: /run/secrets/orion_admin_secret
+      ORION_STORAGE_SERVER_ACCESS_KEY_FILE: /run/secrets/orion_key
+      ORION_STORAGE_SERVER_SECRET_KEY_FILE: /run/secrets/orion_secret
+      ORION_STORAGE_BUCKET: orion2
+      ORION_STORAGE_ENDPOINT: http://orion-rustfs:9000
+    secrets: [orion_admin_key, orion_admin_secret, orion_key, orion_secret]
+
+  orion-server:
+    image: ${ORION_SERVER_IMAGE:-orion-server-local:dev}
+    pull_policy: never
+    build: { context: ../orion2, dockerfile: deploy/Dockerfile.server }
+    network_mode: host
+    depends_on:
+      orion-postgres: { condition: service_healthy }
+      orion-rustfs-init: { condition: service_completed_successfully }
+    environment:
+      <<: *identity
+      ORION_LISTEN: 127.0.0.1:18080
+      ORION_S3_ENDPOINT: http://127.0.0.1:29010
+      ORION_S3_BUCKET: orion2
+      ORION_DATABASE_URL_FILE: /run/secrets/orion_database
+      ORION_JWT_HMAC_SECRET_FILE: /run/secrets/orion_signing
+      ORION_S3_ACCESS_KEY_ID_FILE: /run/secrets/orion_key
+      ORION_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/orion_secret
+      ORION_MEGA2_DEFAULT_ENV_ID: ${ORION_ENVIRONMENT_ID:-local-scorpio}
+      ORION_MEGA2_DEFAULT_TARGETS: "${ORION_DEFAULT_TARGETS:-//:}"
+    secrets: [orion_database, orion_signing, orion_key, orion_secret]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/orion-server", "health-check", "--ready"]
+      interval: 4s
+      timeout: 5s
+      retries: 30
+
+  scorpiofs:
+    image: ${ORION_SCORPIO_IMAGE:-scorpiofs-orion-local:dev}
+    pull_policy: never
+    build: { context: ../scorpiofs }
+    network_mode: host
+    depends_on:
+      mega2: { condition: service_healthy }
+    environment:
+      SCORPIO_MST2_BASE_URL: http://127.0.0.1:9000
+      SCORPIO_STORE_PATH: /var/lib/scorpiofs/store
+      SCORPIO_MST2_REQUIRE_AUTH: "true"
+    secrets: [mst2_token]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        SCORPIO_MST2_AUTH_TOKEN="$$(cat /run/secrets/mst2_token)"
+        test -n "$$SCORPIO_MST2_AUTH_TOKEN"
+        export SCORPIO_MST2_AUTH_TOKEN
+        exec /usr/local/bin/docker-entrypoint.sh serve --http-addr 127.0.0.1:2725
+    devices: [/dev/fuse]
+    cap_add: [SYS_ADMIN]
+    security_opt: [apparmor:unconfined]
+    volumes:
+      - <<: *workspaces
+        bind: { propagation: rshared, create_host_path: false }
+      - scorpio-cache:/var/lib/scorpiofs/store/mst2-cache
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2725/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  buck2:
+    image: ${ORION_BUCK2_IMAGE:-orion-buck2-local:dev}
+    pull_policy: never
+    build: { context: ../orion2, dockerfile: deploy/Dockerfile.buck2 }
+    # Match the FUSE owner, without the mount device, authority secrets or host network.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    networks: [orion-exec]
+    ports: ["127.0.0.1:2730:2730"]
+    depends_on:
+      scorpiofs: { condition: service_healthy }
+    # The agent deliberately clears its child environment. Select the
+    # trusted launcher explicitly instead of taking options from the CL.
+    command:
+      - buck2-agent
+      - --listen
+      - 0.0.0.0:2730
+      - --state-root
+      - /var/lib/orion-buck2-state
+      - --buck2-bin
+      - /usr/local/bin/buck2-scorpio
+    volumes:
+      - *workspaces
+      - type: bind
+        source: ./docker/buck2-scorpio.sh
+        target: /usr/local/bin/buck2-scorpio
+        read_only: true
+        bind: { create_host_path: false }
+      - orion-buck2-state:/var/lib/orion-buck2-state
+      - orion-attempts:/var/lib/orion-worker/attempts
+    stop_grace_period: 25s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2730/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  orion-worker:
+    image: ${ORION_WORKER_IMAGE:-orion-worker-scorpio-local:dev}
+    pull_policy: never
+    # The public Orion2 worker supports the ScorpioFS backend in its runtime
+    # stage. Newer source trees may also offer the smaller scorpio-runtime.
+    build:
+      context: ../orion2
+      dockerfile: deploy/Dockerfile.worker
+      target: ${ORION_WORKER_TARGET:-runtime}
+    user: "0:0"
+    network_mode: host
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      orion-server: { condition: service_healthy }
+      scorpiofs: { condition: service_healthy }
+      buck2: { condition: service_healthy }
+    environment:
+      <<: *identity
+      ORION_WORKER_SERVER_WS_URL: ws://127.0.0.1:18080/v1/workers
+      ORION_WORKER_ID: ${ORION_WORKER_ID:-local-scorpio-1}
+      ORION_WORKER_ENVIRONMENT_ID: ${ORION_ENVIRONMENT_ID:-local-scorpio}
+      ORION_WORKER_HOSTNAME: orion-worker
+      ORION_WORKER_WORK_ROOT: /var/lib/orion-worker
+      ORION_WORKER_CACHE_ROOT: /var/cache/orion-worker
+      ORION_WORKER_SCORPIO_STORE_ROOT: /var/lib/scorpiofs/store
+      ORION_WORKER_WORKSPACE_BACKEND: scorpiofs
+      ORION_WORKER_EXECUTOR: buck2
+      ORION_WORKER_SCORPIO_ENDPOINT: http://127.0.0.1:2725
+      ORION_WORKER_BUCK2_AGENT_URL: http://127.0.0.1:2730
+      ORION_WORKER_MEGA2_BASE_URL: http://127.0.0.1:9000
+      ORION_WORKER_UPLOAD_ARTIFACTS: "false"
+      ORION_WORKER_LOCAL_SIGNING: "1"
+      ORION_WORKER_JWT_HMAC_SECRET_FILE: /run/secrets/orion_signing
+      ORION_WORKER_JWT_TTL_SECS: "${ORION_WORKER_JWT_TTL_SECS:-300}"
+    secrets: [orion_signing]
+    volumes:
+      - *workspaces
+      - orion-attempts:/var/lib/orion-worker/attempts
+      - orion-auth:/var/lib/orion-worker/auth
+      - orion-cache:/var/cache/orion-worker
+    stop_grace_period: 30s
+
+networks:
+  orion-storage:
+    ipam:
+      config:
+        - subnet: ${ORION_STORAGE_SUBNET:?use scripts/orion-compose.py}
+  orion-exec:
+    ipam:
+      config:
+        - subnet: ${ORION_EXEC_SUBNET:?use scripts/orion-compose.py}
+
+volumes:
+  orion-postgres:
+  orion-rustfs:
+  scorpio-cache:
+  orion-attempts:
+  orion-auth:
+  orion-cache:
+  orion-buck2-state:
+
+secrets:
+  mst2_token:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/mst2_token
+  orion_password:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_password
+  orion_database:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_database
+  orion_admin_key:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_admin_key
+  orion_admin_secret:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_admin_secret
+  orion_key:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_key
+  orion_secret:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_secret
+  orion_signing:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/orion_signing

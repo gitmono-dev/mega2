@@ -55,6 +55,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 ### 2.1 评估栈（本机试用，推荐入口）
 
+Linux 评估栈可以按需接入 [Orion2、ScorpioFS 和 Buck2](orion-compose.md)，从 MegaUI 变更单的「检查」页触发构建。扩展会启用 Cedar 强制鉴权。是否要求 CI 通过才能合并，需另外选择。
+
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
 
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。容器通过 Compose 服务名 `http://rustfs:9000` 访问 RustFS。宿主机下载使用的预签名 URL 保留 `http://mega2-rustfs.orb.local:9000`，请确认宿主机能解析该名称。

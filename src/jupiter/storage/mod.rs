@@ -19,6 +19,7 @@ pub mod issue_storage;
 pub mod lfs_db_storage;
 pub mod media_paging_storage;
 pub mod mono_storage;
+pub(crate) mod mst2_build_views;
 pub mod mst2_git_retention;
 pub(crate) mod mst2_publication_storage;
 pub mod mst2_retention;
@@ -180,6 +181,8 @@ pub struct Storage {
     /// Clones share it; independent databases/backends never share entries.
     pub(crate) frame_cache: Arc<crate::ceres::snapshot::frame_cache::FrameCache>,
     pub(crate) native_projection_cache: Arc<crate::ceres::snapshot::pages::NativeProjectionCache>,
+    /// Only chunk-map receipts use this backend. Never use it for Git bytes.
+    pub(crate) local_build_receipts: Option<MegaObjectStorageWrapper>,
     pub(crate) native_chunk_maps:
         Arc<tokio::sync::OnceCell<native_chunk_map::PostgresChunkMapRepository>>,
     /// Maintenance bound for the repository `chunk_maps()` builds on first
@@ -409,6 +412,7 @@ impl Storage {
             crate::jupiter::service::storage_event_emitter::StorageEventEmitter::from_config_disabled(&config);
 
         let storage = Storage {
+            local_build_receipts: native_chunk_map::local_build_receipts(&config).await?,
             app_service: app_service.into(),
             frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
                 &config.mst2,
@@ -822,6 +826,7 @@ impl Storage {
         let view_runtime = Arc::new(ViewRuntime::new());
 
         Storage {
+            local_build_receipts: None,
             app_service,
             frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
                 &config.mst2,

@@ -83,6 +83,8 @@ For local development and tests, see the [Contributing Guide](docs/contributing.
 
 For a full mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) workspace (Mega2 in `review` mode with Change Lists, plus MegaUI Web at `http://127.0.0.1:7001/en/signin`, Issues, collaborative docs, chat, and Hocuspocus collab at `http://127.0.0.1:7002`), run `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait` on macOS with OrbStack, or `docker compose -f linux-megaui-compose.yml up -d --wait` on Linux. Both stacks pull their release images from Docker Hub (`genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, `genedna/megaui-collab`), so no sibling `megaui` checkout is needed.
 
+To run change-list builds with Orion2 and ScorpioFS on Linux, use the [source-based Compose entry](linux-megaui-orion-compose.yml) and [setup guide](docs/orion-compose.md). [Build Mega2 with Buck2](docs/buck2.md) covers the optional Rust SDK.
+
 ### Stop
 
 Run this from the directory that holds the compose file. The `-v` flag deletes data stored in the Docker volumes.

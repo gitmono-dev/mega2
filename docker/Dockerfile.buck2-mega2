@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1
+# Build the ordinary orion2 Buck2 agent first. This opt-in image adds only
+# Mega2's Rust toolchain and the locked source inputs for the native target.
+ARG ORION_AGENT_IMAGE=orion-buck2-local:dev
+ARG RUST_IMAGE=rust:1.97-bookworm
+ARG CARGO_SEED=scratch
+FROM ${ORION_AGENT_IMAGE} AS agent
+FROM ${CARGO_SEED} AS seed
+FROM ${RUST_IMAGE} AS toolchain
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        cmake \
+        git \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM toolchain AS dependencies
+WORKDIR /inputs
+COPY Cargo.toml Cargo.lock ./
+COPY docker/Dockerfile.buck2-mega2 ./docker/
+# A seed is optional. It must contain only this package's public locked
+# registry data and Git database. Never copy user Cargo config or credentials.
+RUN --mount=type=bind,from=seed,target=/seed \
+    set -eu; \
+    export CARGO_HOME=/opt/mega2-sdk/cargo; \
+    mkdir -p "$CARGO_HOME/registry" "$CARGO_HOME/git"; \
+    if [ -d /seed/registry ]; then \
+        cp -R /seed/registry/cache /seed/registry/index "$CARGO_HOME/registry/"; \
+        cp -R /seed/git/db "$CARGO_HOME/git/"; \
+        export CARGO_NET_OFFLINE=true; \
+    fi; \
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"; \
+    sha256sum Cargo.toml Cargo.lock docker/Dockerfile.buck2-mega2 > /opt/mega2-sdk/inputs.sha256; \
+    rm -rf "$CARGO_HOME/registry/src"; \
+    chmod -R a+rX /opt/mega2-sdk
+
+FROM toolchain AS runtime
+COPY --from=agent /usr/local/bin/orion-worker /usr/local/bin/buck2 /usr/local/bin/
+COPY --from=dependencies /opt/mega2-sdk /opt/mega2-sdk
+RUN set -eu; \
+    ln -s "$(rustc --print sysroot)/bin" /opt/mega2-sdk/bin; \
+    /opt/mega2-sdk/bin/cargo --version; \
+    buck2 --version; \
+    groupadd --gid 10001 orion; \
+    useradd --uid 10001 --gid orion --no-create-home --home-dir /var/lib/orion-worker --shell /usr/sbin/nologin orion; \
+    install -d -o orion -g orion /var/lib/orion-buck2-state /var/lib/orion-worker /var/lib/orion-worker/attempts
+USER 10001:10001
+WORKDIR /var/lib/orion-worker
+EXPOSE 2730
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:2730/health"]
+ENTRYPOINT ["/usr/local/bin/orion-worker"]
+CMD ["buck2-agent", "--listen", "0.0.0.0:2730", "--state-root", "/var/lib/orion-buck2-state"]

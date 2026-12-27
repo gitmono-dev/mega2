@@ -1473,6 +1473,12 @@ impl Default for LFSSshConfig {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Mst2Config {
+    /// Allow the deployment reader to resolve exact, published build commits.
+    /// This opt-in provisional profile excludes ordinary session readers.
+    pub fixed_build_views: bool,
+    /// Single-host S3-compatible builds can keep bounded, sealed receipts
+    /// on the persistent local data volume. Source ranges stay remote.
+    pub local_build_receipts: bool,
     /// Startup-only budget for disposable encoded frames. Zero disables caching.
     pub frame_cache_bytes: usize,
     /// Use an existing local directory for anonymous sealed files instead of RAM.
@@ -1551,6 +1557,8 @@ impl Default for Mst2Config {
     fn default() -> Self {
         Self {
             authorization_epoch: "1".into(),
+            fixed_build_views: false,
+            local_build_receipts: false,
             frame_cache_bytes: 0,
             frame_cache_dir: None,
             writer_epoch: default_mst2_writer_epoch(),
