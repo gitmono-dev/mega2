@@ -5072,6 +5072,12 @@ from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
 import threading
+import gzip
+import io
+import posixpath
+import shutil
+import tarfile
+import time
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -5808,9 +5814,9 @@ def gate_refusal_code(entry):
     if entry == "backup":
         return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
     if entry == "backup verify":
-        return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
 DL3578e78d203db773
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL03e5c40050a15cfb'
+        return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
     raise BackupError("UNKNOWN_BACKUP_ENTRY", "unknown backup entry %r" % entry)
 
 
@@ -6539,10 +6545,10 @@ def _image_tag_state(docker, tag, image_id):
             payload = json.loads(out)
         except (TypeError, ValueError) as exc:
             raise BackupError(
-                "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
-            ) from exc
 DL03e5c40050a15cfb
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLef82d5ebd3b8863f'
+                "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
+            ) from exc
         raw = payload[0] if isinstance(payload, list) and payload else payload
         if not isinstance(raw, dict):
             raise BackupError("ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned no object" % tag)
@@ -7265,10 +7271,10 @@ def _require_restore_state(state):
     if not isinstance(objects, dict) or any(db not in objects for db in order):
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_schema_table_acl does not cover apply_order")
     if not isinstance(limits, dict) or not limits:
-        raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_role_connlimits is empty")
-    if not isinstance(roles, (list, tuple)) or not roles:
 DLef82d5ebd3b8863f
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLabb5f8c382a12f10'
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "orig_role_connlimits is empty")
+    if not isinstance(roles, (list, tuple)) or not roles:
         raise BackupError("EXTERNAL_PG_LOCK_STATE_INCOMPLETE", "roles must be a non-empty list")
     for db in order:
         _require_datacl(acl[db])
@@ -7691,10 +7697,1082 @@ def rebuild_from_rollback_compose(
         rebuilt.append(name)
     return {"rebuilt": rebuilt, "compose": str(path), "services": sorted(pinned)}
 
+
+
+def _resolved_path(path):
+    """Canonical path that still works when the leaf does not exist yet."""
+    path = Path(path)
+    if path.exists() or path.is_symlink():
+        return path.resolve()
+    return path.parent.resolve() / path.name
+
+
+def _paths_overlap(left, right):
+    left = Path(left)
+    right = Path(right)
+    if left == right:
+        return True
+    try:
+        left.relative_to(right)
+        return True
+    except ValueError:
+        pass
+    try:
+        right.relative_to(left)
+        return True
+    except ValueError:
+        return False
+
+
+def _raise_walk_error(error):
+    """Propagate traversal failures instead of omitting the unreadable entry."""
+    raise error
+
+
+def _iter_tree(root):
+    """Yield `(path, kind)` under `root`. `kind` is `dir`, `file` or `symlink`.
+
+    `os.walk` is given an `onerror` handler that re-raises, so a `scandir`
+    `PermissionError` aborts inspection and copying instead of skipping the
+    directory.
+    """
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        base = Path(dirpath)
+        for name in list(dirnames):
+            candidate = base / name
+            if candidate.is_symlink():
+                dirnames.remove(name)
+                yield candidate, "symlink"
+            else:
+                yield candidate, "dir"
+        for name in filenames:
+            candidate = base / name
+            if candidate.is_symlink():
+                yield candidate, "symlink"
+            else:
+                yield candidate, "file"
+
+
+def _refuse_tree_symlinks(source, code, label):
+    source = Path(source)
+    if source.is_symlink():
+        raise BackupError(code, "%s must not be a symlink: %s" % (label, source))
+    for path, kind in _iter_tree(source):
+        if kind == "symlink":
+            rel = path.relative_to(source).as_posix()
+            raise BackupError(code, "refusing symlink inside %s: %s" % (label, rel))
+
+
+def _refuse_pgdata_symlinks(source):
+    """Fail closed on any symlink under PGDATA, including base/ and pg_control."""
+    _refuse_tree_symlinks(source, "PGDATA_SYMLINK", "PGDATA")
+
+
+def allocate_exclusive_dir(parent):
+    """Create a fresh exclusive `0700` attempt directory under `parent`."""
+    parent = Path(parent)
+    if parent.is_symlink():
+        raise BackupError("UNSAFE_PATH", "output parent must not be a symlink: %s" % parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(parent, PRIVATE_DIR_MODE)
+    for _ in range(32):
+        candidate = parent / ("attempt-%s" % secrets.token_hex(8))
+        try:
+            candidate.mkdir(mode=PRIVATE_DIR_MODE)
+        except FileExistsError:
+            continue
+        os.chmod(candidate, PRIVATE_DIR_MODE)
+        return candidate
+    raise BackupError("OUTPUT_ALLOC_FAILED", "could not allocate an exclusive output directory under %s" % parent)
+
+
+def _prepare_clone_dest(source, dest, *, overlap_code, nonempty_code, label):
+    source = Path(source)
+    dest = Path(dest)
+    if source.is_symlink():
+        raise BackupError("%s_SYMLINK" % label, "%s must not be a symlink: %s" % (label, source))
+    if not source.is_dir():
+        raise BackupError("%s_MISSING" % label, "no %s at %s" % (label, source))
+    source_real = _resolved_path(source)
+    dest_real = _resolved_path(dest)
+    if _paths_overlap(source_real, dest_real):
+        raise BackupError(
+            overlap_code,
+            "frozen clone destination must be disjoint from %s: %s vs %s" % (label, source_real, dest_real),
+        )
+    if dest.is_symlink():
+        raise BackupError("UNSAFE_PATH", "clone destination must not be a symlink: %s" % dest)
+    if dest.exists():
+        if not dest.is_dir():
+            raise BackupError(nonempty_code, "clone destination is not an empty directory: %s" % dest)
+        if any(dest.iterdir()):
+            raise BackupError(nonempty_code, "clone destination is not empty: %s" % dest)
+    return source, dest
+
+
+def _copy_frozen_tree(source, dest):
+    """Copy every directory and file. Traversal errors abort the copy."""
+    files = []
+    directories = []
+    for path, kind in sorted(_iter_tree(source), key=lambda item: item[0].as_posix()):
+        rel = path.relative_to(source).as_posix()
+        target = dest / rel
+        if kind == "symlink":
+            raise BackupError("PGDATA_SYMLINK", "refusing symlink inside frozen source: %s" % rel)
+        if kind == "dir":
+            ensure_private_dir(target)
+            directories.append(rel)
+            continue
+        ensure_private_dir(target.parent)
+        shutil.copyfile(path, target, follow_symlinks=False)
+        os.chmod(target, ARCHIVE_MODE)
+        digest, _ = file_sha256(target)
+        files.append({"path": rel, "size": os.path.getsize(target), "sha256": digest, "mode": mode_of(target)})
+    return files, directories
+
+
+def frozen_pgdata_copy(pgdata, dest):
+    """Copy PGDATA into a new disjoint `0700` tree; the live directory is only read.
+
+    Overlap, a non-empty destination, any symlink and a live `postmaster.pid`
+    are refused before the source mode or contents can change. An unreadable
+    directory aborts the copy.
+    """
+    source, dest = _prepare_clone_dest(
+        pgdata,
+        dest,
+        overlap_code="PGDATA_COPY_OVERLAP",
+        nonempty_code="PGDATA_DEST_NOT_EMPTY",
+        label="PGDATA",
+    )
+    _refuse_pgdata_symlinks(source)
+    if (source / "postmaster.pid").exists() or (source / "postmaster.pid").is_symlink():
+        raise BackupError("PGDATA_NOT_FROZEN", "PGDATA still contains postmaster.pid")
+    if dest.exists():
+        os.chmod(dest, PRIVATE_DIR_MODE)
+    else:
+        dest.mkdir(parents=True, mode=PRIVATE_DIR_MODE)
+        os.chmod(dest, PRIVATE_DIR_MODE)
+    files, directories = _copy_frozen_tree(source, dest)
+    return {
+        "dest": str(dest),
+        "root_mode": mode_of(dest),
+        "files": files,
+        "directories": directories,
+        "source_mode": mode_of(source),
+    }
+
+
+RUSTFS_RUNTIME_UID = 10001
+
+
+RUSTFS_RUNTIME_GID = 10001
+
+
+def _apply_rustfs_ownership(dest):
+    """Native Linux RustFS runs as `10001:10001`.
+
+    Root can chown the clone to that identity. A non-root installer cannot, so
+    the clone keeps the installer uid/gid and the record says so.
+    """
+    dest = Path(dest)
+    if os.geteuid() == 0:
+        os.chown(dest, RUSTFS_RUNTIME_UID, RUSTFS_RUNTIME_GID, follow_symlinks=False)
+        for path, kind in _iter_tree(dest):
+            if kind == "symlink":
+                raise BackupError("RUSTFS_SYMLINK", "refusing symlink inside RustFS clone: %s" % path)
+            os.chown(path, RUSTFS_RUNTIME_UID, RUSTFS_RUNTIME_GID, follow_symlinks=False)
+        return {"uid": RUSTFS_RUNTIME_UID, "gid": RUSTFS_RUNTIME_GID, "owner": "10001:10001"}
+    info = os.stat(dest)
+    return {"uid": info.st_uid, "gid": info.st_gid, "owner": "installer"}
+
+
+def frozen_rustfs_copy(data_dir, dest):
+    """Copy RustFS data into a disjoint `0700` clone with no symlinks.
+
+    The live data directory is only read. Ownership is `10001:10001` when the
+    installer is root; otherwise the clone keeps the installer identity.
+    """
+    source, dest = _prepare_clone_dest(
+        data_dir,
+        dest,
+        overlap_code="RUSTFS_COPY_OVERLAP",
+        nonempty_code="RUSTFS_DEST_NOT_EMPTY",
+        label="RUSTFS",
+    )
+    _refuse_tree_symlinks(source, "RUSTFS_SYMLINK", "RustFS data")
+    if dest.exists():
+        os.chmod(dest, PRIVATE_DIR_MODE)
+    else:
+        dest.mkdir(parents=True, mode=PRIVATE_DIR_MODE)
+        os.chmod(dest, PRIVATE_DIR_MODE)
+    files = []
+    directories = []
+    for path, kind in sorted(_iter_tree(source), key=lambda item: item[0].as_posix()):
+        rel = path.relative_to(source).as_posix()
+        target = dest / rel
+        if kind == "symlink":
+            raise BackupError("RUSTFS_SYMLINK", "refusing symlink inside RustFS data: %s" % rel)
+        if kind == "dir":
+            ensure_private_dir(target)
+            directories.append(rel)
+            continue
+        ensure_private_dir(target.parent)
+        shutil.copyfile(path, target, follow_symlinks=False)
+        os.chmod(target, ARCHIVE_MODE)
+        digest, _ = file_sha256(target)
+        files.append({"path": rel, "size": os.path.getsize(target), "sha256": digest, "mode": mode_of(target)})
+    ownership = _apply_rustfs_ownership(dest)
+    return {
+        "dest": str(dest),
+        "root_mode": mode_of(dest),
+        "files": files,
+        "directories": directories,
+        "source_mode": mode_of(source),
+        "ownership": ownership,
+    }
+
+
+def require_frozen_clone(copy_dir, *, live_dir=None, symlink_code="CLONE_SYMLINK"):
+    """Refuse a directory that is not an existing `0700` frozen clone."""
+    path = Path(copy_dir)
+    if path.is_symlink() or not path.is_dir():
+        raise BackupError("CLONE_NOT_FROZEN", "isolated export requires an existing frozen clone: %s" % path)
+    if mode_of(path) != PRIVATE_DIR_MODE:
+        raise BackupError("CLONE_NOT_FROZEN", "frozen clone must be mode 0700: %s" % path)
+    _refuse_tree_symlinks(path, symlink_code, "frozen clone")
+    if live_dir is not None and _paths_overlap(_resolved_path(path), _resolved_path(live_dir)):
+        raise BackupError(
+            "CLONE_LIVE_OVERLAP",
+            "frozen clone must be disjoint from the live data directory: %s vs %s" % (path, live_dir),
+        )
+    return path
+
+
+def _network_mode(argv):
+    if "--network" not in argv:
+        raise BackupError("EXPORT_NOT_ISOLATED", "export command carries no --network mode")
+    mode = argv[argv.index("--network") + 1]
+    if mode == "none":
+        return "none"
+    if mode.startswith("container:"):
+        return mode
+    raise BackupError("EXPORT_NOT_ISOLATED", "network mode %r leaks host ports" % mode)
+
+
+PG_DATA_MOUNT = "/var/lib/postgresql/data"
+
+
+PG_SOCKET_MOUNT = "/var/run/postgresql"
+
+
+PG_EXPORT_MOUNT = "/export"
+
+
+PG18_IMAGE = "postgres:18.7-alpine3.24"
+
+
+READY_ATTEMPTS = 140
+
+
+READY_SLEEP_SECONDS = 0.5
+
+
+def pg_server_argv(image, copy_dir, socket_dir, out_dir, name):
+    """Start PostgreSQL on the writable private clone with no TCP listener.
+
+    The official `postgres:18.7-alpine3.24` entrypoint defaults `PGDATA` to
+    `/var/lib/postgresql/18/docker`. The clone bind, `PGDATA` and `postgres -D`
+    are therefore aligned on `/var/lib/postgresql/data`.
+    """
+    return [
+        "run", "-d", "--name", name, "--network", "none",
+        "-e", "PGDATA=%s" % PG_DATA_MOUNT,
+        "-v", "%s:%s:rw" % (copy_dir, PG_DATA_MOUNT),
+        "-v", "%s:%s:rw" % (socket_dir, PG_SOCKET_MOUNT),
+        "-v", "%s:%s:rw" % (out_dir, PG_EXPORT_MOUNT),
+        image,
+        "postgres", "-D", PG_DATA_MOUNT,
+        "-c", "listen_addresses=",
+        "-c", "unix_socket_directories=%s" % PG_SOCKET_MOUNT,
+    ]
+
+
+def pg_ready_argv(container_id, user="postgres"):
+    return ["exec", container_id, "pg_isready", "-h", PG_SOCKET_MOUNT, "-U", user]
+
+
+def pg_export_argv(container_id, database, user="postgres"):
+    """Dump one database as custom-format output over the private unix socket."""
+    if not container_id:
+        raise BackupError("PG_SERVER_FAILED", "pg_dump requires the isolated container")
+    return [
+        "exec", container_id,
+        "pg_dump", "-Fc", "-h", PG_SOCKET_MOUNT, "-U", user, "-d", database,
+        "-f", "%s/%s.dump" % (PG_EXPORT_MOUNT, database),
+    ]
+
+
+def pg_stop_argv(container_id):
+    return ["rm", "-f", container_id]
+
+
+def _wait_for_pg_socket(docker, container_id, socket_dir, user="postgres", attempts=READY_ATTEMPTS):
+    socket_path = Path(socket_dir) / ".s.PGSQL.5432"
+    last_err = ""
+    for _ in range(attempts):
+        rc, out, err = _docker_argv(docker, *pg_ready_argv(container_id, user=user))
+        if rc == 0 and socket_path.exists():
+            return {"ready": True, "socket": str(socket_path)}
+        last_err = (err or out or "").strip()
+        time.sleep(READY_SLEEP_SECONDS)
+    raise BackupError("PG_SOCKET_NOT_READY", "isolated PostgreSQL socket was not ready: %s" % last_err)
+
+
+def isolated_container_name(role):
+    """Collision-resistant container name; the pid alone is not unique enough."""
+    return "mega2-backup-%s-%s" % (role, secrets.token_hex(8))
+
+
+def _no_such_container(text):
+    lowered = (text or "").lower()
+    return "no such container" in lowered or "no such object" in lowered
+
+
+def _teardown_container(docker, name):
+    """`docker rm -f` the known name. A missing container is success."""
+    try:
+        rc, out, err = _docker_argv(docker, *pg_stop_argv(name))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "operation": "docker rm -f",
+            "container": name,
+            "error": str(exc),
+        }
+    text = (err or out or "").strip()
+    if rc == 0 or _no_such_container(text):
+        return {"ok": True, "operation": "docker rm -f", "container": name, "error": ""}
+    return {
+        "ok": False,
+        "operation": "docker rm -f",
+        "container": name,
+        "error": text or ("rc %s" % rc),
+    }
+
+
+def _attach_cleanup(primary, cleanup):
+    if cleanup.get("ok") or not isinstance(primary, BackupError):
+        return primary
+    primary.cleanup = cleanup
+    primary.message = "%s; cleanup %s %s failed: %s" % (
+        primary.message,
+        cleanup["operation"],
+        cleanup["container"],
+        cleanup["error"],
+    )
+    primary.args = (primary.message,)
+    return primary
+
+
+def isolated_pg_export(docker, image, copy_dir, socket_dir, out_dir, databases, user="postgres", live_dir=None):
+    """Start an isolated server on the writable copy, dump every database, then stop it."""
+    databases = list(databases or [])
+    if not databases:
+        raise BackupError("PG_DATABASES_EMPTY", "isolated PostgreSQL export requires at least one enabled database")
+    clone = require_frozen_clone(copy_dir, live_dir=live_dir, symlink_code="PGDATA_SYMLINK")
+DLabb5f8c382a12f10
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLf48c96cf0240e58f'
+    if (clone / "postmaster.pid").exists() or (clone / "postmaster.pid").is_symlink():
+        raise BackupError("PGDATA_NOT_FROZEN", "frozen clone still contains postmaster.pid")
+    copy_dir = str(clone)
+    socket_dir = str(ensure_private_dir(socket_dir))
+    attempt_dir = allocate_exclusive_dir(out_dir)
+    out_dir = str(attempt_dir)
+    name = isolated_container_name("pg")
+    start = pg_server_argv(image, copy_dir, socket_dir, out_dir, name)
+    if _network_mode(start) != "none":
+        raise BackupError("EXPORT_NOT_ISOLATED", "pg server must run with --network none")
+    if "listen_addresses=" not in start:
+        raise BackupError("EXPORT_NOT_ISOLATED", "pg server must disable TCP listeners")
+    if ":%s:rw" % PG_DATA_MOUNT not in " ".join(start):
+        raise BackupError("PG_COPY_READONLY", "isolated PostgreSQL requires a writable private clone")
+    if "PGDATA=%s" % PG_DATA_MOUNT not in start or "postgres" not in start or PG_DATA_MOUNT not in start:
+        raise BackupError("PGDATA_MISALIGNED", "PGDATA, clone bind and postgres -D must name the same directory")
+    container_id = None
+    dumps = []
+    primary = None
+    result = None
+    try:
+        rc, out, err = _docker_argv(docker, *start)
+        if rc != 0:
+            raise BackupError("PG_SERVER_FAILED", "isolated PostgreSQL failed to start: %s" % (err or "").strip())
+        container_id = (out or "").strip() or name
+        _wait_for_pg_socket(docker, container_id, socket_dir, user=user)
+        for database in databases:
+            argv = pg_export_argv(container_id, database, user=user)
+            rc, dump_out, dump_err = _docker_argv(docker, *argv)
+            if rc != 0:
+                raise BackupError("PG_EXPORT_FAILED", "pg_dump failed for %s: %s" % (database, (dump_err or "").strip()))
+            dump_path = Path(out_dir) / ("%s.dump" % database)
+            if dump_path.is_symlink() or not dump_path.is_file() or dump_path.stat().st_size <= 0:
+                raise BackupError("PG_EXPORT_MISSING", "pg_dump produced no output for %s" % database)
+            dumps.append({"database": database, "dump": str(dump_path), "size": dump_path.stat().st_size})
+        result = {
+            "databases": list(databases),
+            "dumps": dumps,
+            "network": "none",
+            "socket": str(socket_dir),
+            "container": container_id,
+            "name": name,
+            "copy": copy_dir,
+            "out": out_dir,
+            "writable": True,
+            "user": user,
+        }
+    except BaseException as exc:
+        primary = exc
+    cleanup = _teardown_container(docker, name)
+    if primary is not None:
+        raise _attach_cleanup(primary, cleanup)
+    if not cleanup["ok"]:
+        raise BackupError(
+            "EXPORT_TEARDOWN_FAILED",
+            "failed to remove isolated container %s: %s" % (name, cleanup["error"]),
+            cleanup=cleanup,
+        )
+    return result
+
+
+def _require_object_size(item):
+    if "size" not in item:
+        raise BackupError("RUSTFS_LISTING_INCOMPLETE", "listing for %s is missing size" % item.get("key"))
+    size = item["size"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise BackupError(
+            "RUSTFS_LISTING_INCOMPLETE",
+            "listing size for %s must be a nonnegative integer" % item.get("key"),
+        )
+    return size
+
+
+def opaque_object_index(objects):
+    """Index case-sensitive object keys by opaque ids, in order.
+
+    The sort is byte order, so `Bucket/A` and `bucket/a` stay distinct entries
+    and every run produces the same id sequence for the same key set.
+    Duplicate keys are refused: they mean the listing itself is broken.
+    Size must be present and a nonnegative integer; a missing size is not zero.
+    """
+    seen = set()
+    ordered = []
+    for item in objects:
+        key = item["key"]
+        if key in seen:
+            raise BackupError("RUSTFS_DUPLICATE_KEY", "duplicate object key %r" % key)
+        seen.add(key)
+        ordered.append(item)
+    ordered.sort(key=lambda item: item["key"])
+    index = {}
+    for position, item in enumerate(ordered, start=1):
+        index["o%06d" % position] = {
+            "key": item["key"],
+            "size": _require_object_size(item),
+            "sha256": item.get("sha256", ""),
+        }
+    return index
+
+
+DIGEST_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+
+
+RUSTFS_SERVER_IMAGE = (
+    "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
+)
+
+
+RUSTFS_CLIENT_IMAGE = (
+    "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a"
+)
+
+
+RUSTFS_DATA_MOUNT = "/data"
+
+
+RUSTFS_EXPORT_MOUNT = "/export"
+
+
+RUSTFS_BUCKET = "mega2"
+
+
+RUSTFS_ACCESS_KEY_DEFAULT = "rustfs"
+
+
+RUSTFS_SECRET_KEY_DEFAULT = "rustfs_secret"
+
+
+RUSTFS_ENDPOINT = "http://127.0.0.1:9000"
+
+
+RUSTFS_DISK_CHECK = "true"
+
+
+def require_digest_pinned_image(image, *, role):
+    """Refuse unpinned tags; backup export may only run inventory digests."""
+    text = str(image or "")
+    if not DIGEST_IMAGE_RE.match(text):
+        raise BackupError("IMAGE_NOT_PINNED", "%s image must be digest-pinned with @sha256: %s" % (role, text))
+    return text
+
+
+def rustfs_server_argv(image, copy_dir, name, access_key=RUSTFS_ACCESS_KEY_DEFAULT):
+    """Start the isolated RustFS copy. The secret is not placed in argv."""
+    image = require_digest_pinned_image(image, role="rustfs server")
+    return [
+        "run", "-d", "--name", name, "--network", "none",
+        "-e", "RUSTFS_ACCESS_KEY=%s" % access_key,
+        "-e", "RUSTFS_SECRET_KEY",
+        "-e", "RUSTFS_VOLUMES=%s" % RUSTFS_DATA_MOUNT,
+        "-e", "RUSTFS_ADDRESS=0.0.0.0:9000",
+        "-e", "RUSTFS_UNSAFE_BYPASS_DISK_CHECK=%s" % RUSTFS_DISK_CHECK,
+        "-v", "%s:%s:rw" % (copy_dir, RUSTFS_DATA_MOUNT),
+        image,
+    ]
+
+
+def rustfs_ready_argv(container_id):
+    return ["exec", container_id, "curl", "-f", "http://127.0.0.1:9000/health"]
+
+
+def rustfs_get_argv(
+    container_id,
+    key,
+    oid,
+    out_dir,
+    client_image=RUSTFS_CLIENT_IMAGE,
+    access_key=RUSTFS_ACCESS_KEY_DEFAULT,
+    bucket=RUSTFS_BUCKET,
+):
+    """Stream one exact S3 key. The key travels only in `RUSTFS_OBJECT_KEY`."""
+    client_image = require_digest_pinned_image(client_image, role="rustfs client")
+    return [
+        "run", "--rm", "-i", "--network", "container:%s" % container_id,
+        "--user", "%d:%d" % (os.getuid(), os.getgid()),
+        "-e", "RUSTFS_ACCESS_KEY=%s" % access_key,
+        "-e", "RUSTFS_ENDPOINT=%s" % RUSTFS_ENDPOINT,
+        "-e", "RUSTFS_OBJECT_KEY=%s" % key,
+        "-v", "%s:%s:rw" % (out_dir, RUSTFS_EXPORT_MOUNT),
+        "--entrypoint", "/bin/sh",
+        client_image,
+        "-c",
+        'set -eu; IFS= read -r RUSTFS_SECRET_KEY; export RUSTFS_SECRET_KEY; '
+        '/usr/bin/rc alias set isolated "$RUSTFS_ENDPOINT" "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY"; '
+        '/usr/bin/rc cp -- "isolated/%s/$RUSTFS_OBJECT_KEY" "/export/objects/$1"' % bucket,
+        "rc-get",
+        oid,
+    ]
+
+
+def _wait_for_rustfs(docker, container_id, attempts=READY_ATTEMPTS):
+    last_err = ""
+    for _ in range(attempts):
+        rc, out, err = _docker_argv(docker, *rustfs_ready_argv(container_id))
+        if rc == 0:
+            return {"ready": True}
+        last_err = (err or out or "").strip()
+        time.sleep(READY_SLEEP_SECONDS)
+    raise BackupError("RUSTFS_NOT_READY", "isolated RustFS was not ready: %s" % last_err)
+
+
+def isolated_rustfs_export(
+    docker,
+    container_id,
+    copy_dir,
+    out_dir,
+    objects,
+    image=RUSTFS_SERVER_IMAGE,
+    client_image=RUSTFS_CLIENT_IMAGE,
+    access_key=RUSTFS_ACCESS_KEY_DEFAULT,
+    secret_key=RUSTFS_SECRET_KEY_DEFAULT,
+    bucket=RUSTFS_BUCKET,
+    live_dir=None,
+):
+    """Serve the isolated copy and package every object under `objects/<oid>`."""
+    image = require_digest_pinned_image(image, role="rustfs server")
+    client_image = require_digest_pinned_image(client_image, role="rustfs client")
+    clone = require_frozen_clone(copy_dir, live_dir=live_dir, symlink_code="RUSTFS_SYMLINK")
+    copy_dir = str(clone)
+    out_root = allocate_exclusive_dir(out_dir)
+    objects_dir = ensure_private_dir(out_root / "objects")
+    index = opaque_object_index(objects)
+    name = isolated_container_name("rustfs")
+    start = rustfs_server_argv(image, copy_dir, name, access_key=access_key)
+    if _network_mode(start) != "none":
+        raise BackupError("EXPORT_NOT_ISOLATED", "isolated RustFS copy must run with --network none")
+    if ":%s:rw" % RUSTFS_DATA_MOUNT not in " ".join(start):
+        raise BackupError("RUSTFS_COPY_READONLY", "isolated RustFS requires a writable private clone")
+    isolated_id = None
+    packaged = {}
+    primary = None
+    result = None
+    secret_env = {"RUSTFS_SECRET_KEY": secret_key}
+    try:
+        rc, out, err = _docker_run(docker, start, env=secret_env)
+        if rc != 0:
+            raise BackupError("RUSTFS_EXPORT_FAILED", "isolated RustFS copy failed to start: %s" % (err or "").strip())
+        isolated_id = (out or "").strip() or name
+        _wait_for_rustfs(docker, isolated_id)
+        for oid in sorted(index):
+            key = index[oid]["key"]
+            listed = index[oid]
+            if listed.get("sha256") in (None, ""):
+                raise BackupError("RUSTFS_LISTING_INCOMPLETE", "listing for %s is missing sha256" % key)
+            argv = rustfs_get_argv(
+                isolated_id,
+                key,
+                oid,
+                str(out_root),
+                client_image=client_image,
+                access_key=access_key,
+                bucket=bucket,
+            )
+            if _network_mode(argv) != "container:%s" % isolated_id:
+                raise BackupError("EXPORT_NOT_ISOLATED", "rustfs export must share the isolated copy namespace")
+            rc, get_out, get_err = _docker_run(docker, argv, stdin=secret_key + "\n")
+            if rc != 0:
+                raise BackupError("RUSTFS_EXPORT_FAILED", "rustfs get failed for %s: %s" % (key, (get_err or "").strip()))
+            dest = objects_dir / oid
+            if dest.is_symlink() or not dest.is_file():
+                raise BackupError("RUSTFS_EXPORT_MISSING", "opaque object %s was not written for key %s" % (oid, key))
+            digest, _ = file_sha256(dest)
+            size = dest.stat().st_size
+            if listed["size"] != size or str(listed["sha256"]) != digest:
+                raise BackupError(
+                    "RUSTFS_EXPORT_MISMATCH",
+                    "written object %s does not match listing size/sha256 for key %s" % (oid, key),
+                )
+            packaged[oid] = {"key": key, "size": size, "sha256": digest}
+        index_path = out_root / "rustfs-index.json"
+        write_private_file(index_path, json.dumps(packaged, indent=2, sort_keys=True) + "\n")
+        result = {
+            "index": packaged,
+            "count": len(packaged),
+            "network": "container:%s" % isolated_id,
+            "out": str(out_root),
+            "source_container": container_id,
+            "isolated_container": isolated_id,
+            "name": name,
+            "index_path": str(index_path),
+            "members": rustfs_export_members(out_root, packaged),
+        }
+    except BaseException as exc:
+        primary = exc
+    cleanup = _teardown_container(docker, name)
+    if primary is not None:
+        raise _attach_cleanup(primary, cleanup)
+    if not cleanup["ok"]:
+        raise BackupError(
+            "EXPORT_TEARDOWN_FAILED",
+            "failed to remove isolated container %s: %s" % (name, cleanup["error"]),
+            cleanup=cleanup,
+        )
+    return result
+
+
+def rustfs_export_members(out_dir, index=None):
+    """Archive members derived strictly from the current index, never surplus files."""
+    root = Path(out_dir)
+    members = []
+    index_path = root / "rustfs-index.json"
+    if index is None:
+        if not index_path.is_file():
+            raise BackupError("RUSTFS_EXPORT_MISSING", "missing rustfs index at %s" % index_path)
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(index, dict):
+        raise BackupError("RUSTFS_EXPORT_MISSING", "rustfs index must be an object")
+    objects = root / "objects"
+    for oid in sorted(index):
+        path = objects / oid
+        if path.is_symlink() or not path.is_file():
+            raise BackupError("RUSTFS_EXPORT_MISSING", "opaque object %s is missing from the current index" % oid)
+        members.append({
+            "name": "objects/%s" % oid,
+            "path": str(path),
+            "mode": ARCHIVE_MODE,
+            "classification": "payload",
+        })
+    if not index_path.is_file():
+        raise BackupError("RUSTFS_EXPORT_MISSING", "missing rustfs index at %s" % index_path)
+    members.append({
+        "name": "rustfs-index.json",
+        "path": str(index_path),
+        "mode": ARCHIVE_MODE,
+        "classification": "payload",
+    })
+    return members
+
+
+EXTERNAL_S3_POLICY = {
+    "unversioned_unlocked": (True, None),
+    "versioned_nondestructive": (True, None),
+    "versioned_destructive": (False, "EXTERNAL_S3_DESTRUCTIVE_REPLAY"),
+    "object_lock": (False, "EXTERNAL_S3_OBJECT_LOCK"),
+}
+
+
+def _require_capability_bool(info, key):
+    if not isinstance(info, dict) or key not in info or not isinstance(info.get(key), bool):
+        raise BackupError(
+            "EXTERNAL_S3_UNKNOWN_SHAPE",
+            "external S3 capability %s must be an explicit boolean" % key,
+        )
+    return info[key]
+
+
+def classify_bucket(info):
+    """Map bucket capabilities onto the shapes the backup must tell apart."""
+    versioned = _require_capability_bool(info, "versioned")
+    object_lock = _require_capability_bool(info, "object_lock")
+    if object_lock:
+        return "object_lock"
+    if versioned:
+        destructive = _require_capability_bool(info, "destructive_replay")
+        if destructive:
+            return "versioned_destructive"
+        return "versioned_nondestructive"
+    return "unversioned_unlocked"
+
+
+def external_s3_required_allowed(info):
+    """Independent oracle: unlocked unversioned is allowed; lock and destructive replay are not."""
+    versioned = _require_capability_bool(info, "versioned")
+    object_lock = _require_capability_bool(info, "object_lock")
+    if object_lock:
+        return False
+    if versioned and _require_capability_bool(info, "destructive_replay"):
+        return False
+    return True
+
+
+def external_s3_decision(shape):
+    if shape not in EXTERNAL_S3_POLICY:
+        raise BackupError("EXTERNAL_S3_UNKNOWN_SHAPE", "unknown bucket shape %r" % shape)
+    allowed, code = EXTERNAL_S3_POLICY[shape]
+    return {"shape": shape, "allowed": allowed, "code": code}
+
+
+def require_external_s3_export(info, output_dir=None):
+    """Refuse unknown or replay-breaking buckets before any export output is created.
+
+    `output_dir` is never created or written by this check. A refused bucket
+    leaves a missing output directory missing.
+    """
+    if output_dir is not None:
+        target = Path(output_dir)
+        if target.is_symlink():
+            raise BackupError("UNSAFE_PATH", "external S3 output directory must not be a symlink: %s" % target)
+    shape = classify_bucket(info)
+    decision = external_s3_decision(shape)
+    if not decision["allowed"]:
+        raise BackupError(
+            decision["code"] or "EXTERNAL_S3_REFUSED",
+            "external S3 bucket shape %s cannot be exported" % shape,
+        )
+    return decision
+
+
+def external_s3_matrix(buckets):
+    """Verdicts for a list of bucket capability dicts, counting deviations.
+
+    The required verdict is computed from the bucket capabilities themselves,
+    not from a second lookup of `EXTERNAL_S3_POLICY`.  An unlocked unversioned
+    bucket is allowed; object lock and versioning that breaks lossless replay
+    are refused.
+    """
+    rows = []
+    deviations = 0
+    for info in buckets:
+        shape = classify_bucket(info)
+        decision = external_s3_decision(shape)
+        required = external_s3_required_allowed(info)
+        deviation = int(bool(decision["allowed"]) != bool(required))
+        deviations += deviation
+        rows.append({
+            "shape": shape,
+            "allowed": decision["allowed"],
+            "code": decision["code"],
+            "required": required,
+            "deviation": deviation,
+        })
+    return {"rows": rows, "deviations": deviations}
+
+
+CANONICAL_PROVENANCE_NAME = "%s/%s" % (PROVENANCE_DIR, AUTHORITY_ARTIFACT)
+
+
+def provenance_member(authority_file):
+    """Stage `.mega2-authority.json` into the read-only `provenance/` area."""
+    source = Path(authority_file)
+    if not source.is_file():
+        raise BackupError("AUTHORITY_ARTIFACT_MISSING", "no authority artifact at %s" % source)
+    return {
+        "name": CANONICAL_PROVENANCE_NAME,
+        "path": str(source),
+        "mode": READ_ONLY_MEMBER_MODE,
+        "classification": PROVENANCE_ONLY,
+    }
+
+
+def normalize_member_name(name):
+    """Return a strict POSIX archive member name or refuse an unsafe one."""
+    if not isinstance(name, str) or name == "" or "\0" in name:
+        raise BackupError("ARCHIVE_MEMBER_NAME", "archive member name is empty or contains NUL")
+    if name.startswith("/") or name.startswith("\\"):
+        raise BackupError("ARCHIVE_MEMBER_NAME", "archive member name must be relative: %s" % name)
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise BackupError("ARCHIVE_MEMBER_NAME", "archive member name is not a normalized POSIX path: %s" % name)
+    normalized = posixpath.normpath(name)
+    if normalized != name or normalized.startswith("../") or normalized == ".." or posixpath.isabs(normalized):
+        raise BackupError("ARCHIVE_MEMBER_NAME", "archive member name failed POSIX normalization: %s" % name)
+    return normalized
+
+
+def directory_members(root, prefix, *, mode=None, classification=None):
+    """Member specs for every file under `root`, in case-sensitive path order.
+
+    Symlinks are refused. The source authority artifact is kept in the listing
+    so archive assembly can strip it after binding it to the single read-only
+    `provenance/.mega2-authority.json` member.
+    """
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise BackupError("ARCHIVE_SOURCE_MISSING", "no directory at %s" % root)
+    prefix = normalize_member_name(prefix) if prefix else prefix
+    members = []
+    for path, kind in _iter_tree(root):
+        if kind == "symlink":
+            rel = path.relative_to(root).as_posix()
+            raise BackupError("ARCHIVE_SYMLINK", "refusing symlink in archive source: %s" % rel)
+        if kind == "dir":
+            continue
+        rel = path.relative_to(root).as_posix()
+        name = "%s/%s" % (prefix, rel) if prefix else rel
+        members.append({
+            "name": normalize_member_name(name),
+            "path": str(path),
+            "mode": mode if mode is not None else mode_of(path),
+            "classification": classification or "payload",
+        })
+    members.sort(key=lambda item: item["name"])
+    return members
+
+
+def _member_bytes(spec):
+    if spec.get("path"):
+        source = Path(spec["path"])
+        if not source.is_file():
+            raise BackupError("ARCHIVE_SOURCE_MISSING", "no member source at %s" % source)
+        return source.read_bytes()
+    data = spec.get("data")
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    return data or b""
+
+
+def _member_record(spec):
+    data = spec.get("data")
+    if spec.get("path"):
+        source = Path(spec["path"])
+        if not source.is_file():
+            raise BackupError("ARCHIVE_SOURCE_MISSING", "no member source at %s" % source)
+        digest, _ = file_sha256(source)
+        size = os.path.getsize(source)
+    else:
+        payload = data.encode("utf-8") if isinstance(data, str) else (data or b"")
+        digest = hashlib.sha256(payload).hexdigest()
+        size = len(payload)
+    return {
+        "name": spec["name"],
+        "size": size,
+        "sha256": digest,
+        "mode": int(spec.get("mode", ARCHIVE_MODE)),
+        "classification": spec.get("classification") or "payload",
+    }
+
+
+def _is_source_authority(name):
+    return name == AUTHORITY_ARTIFACT or (
+        name.endswith("/" + AUTHORITY_ARTIFACT) and name != CANONICAL_PROVENANCE_NAME
+    )
+
+
+def _isolate_archive_members(members):
+    """Materialize specs once, bind authority content, and validate names.
+
+    `provenance-only` is reserved for `provenance/.mega2-authority.json`.
+    A source `.mega2-authority.json` is stripped only after its bytes match
+    the canonical provenance member. Conflicting content is refused.
+    """
+    specs = list(members)
+    payload = []
+    provenance = []
+    sources = []
+    for spec in specs:
+        item = dict(spec)
+        item["name"] = normalize_member_name(item.get("name"))
+        classification = item.get("classification") or "payload"
+        if classification == PROVENANCE_ONLY and item["name"] != CANONICAL_PROVENANCE_NAME:
+            raise BackupError(
+                "AUTHORITY_OUTSIDE_PROVENANCE",
+                "provenance-only is reserved for %s" % CANONICAL_PROVENANCE_NAME,
+            )
+        if item["name"] == CANONICAL_PROVENANCE_NAME:
+            item["mode"] = READ_ONLY_MEMBER_MODE
+            item["classification"] = PROVENANCE_ONLY
+            provenance.append(item)
+            continue
+        if _is_source_authority(item["name"]):
+            sources.append(item)
+            continue
+        payload.append(item)
+    if len(provenance) > 1:
+        raise BackupError("AUTHORITY_OUTSIDE_PROVENANCE", "archive must carry a single provenance authority member")
+    if sources and not provenance:
+        raise BackupError(
+            "AUTHORITY_OUTSIDE_PROVENANCE",
+            "authority artifact outside provenance/ requires a single provenance/.mega2-authority.json member",
+        )
+    if provenance:
+        canonical = _member_bytes(provenance[0])
+        for source in sources:
+            if _member_bytes(source) != canonical:
+                raise BackupError(
+                    "AUTHORITY_CONTENT_MISMATCH",
+                    "source authority content does not match %s" % CANONICAL_PROVENANCE_NAME,
+                )
+    assembled = payload + provenance
+    seen = set()
+    for item in assembled:
+        name = item["name"]
+        if name == "manifest.json":
+            raise BackupError("ARCHIVE_MEMBER_NAME", "archive member name manifest.json is reserved")
+        if name in seen:
+            raise BackupError("ARCHIVE_MEMBER_NAME", "duplicate archive member name %s" % name)
+        seen.add(name)
+    return assembled
+
+
+def _archive_lock(path):
+    lock_path = path.parent / (".%s.wlock" % path.name)
+    if lock_path.is_symlink():
+        raise BackupError("ARCHIVE_SYMLINK", "archive lock must not be a symlink: %s" % lock_path)
+    handle = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def write_archive(path, members, *, bundle_kind=BUNDLE_KIND_BACKUP, extra=None, require_provenance=False):
+    """Write a `0600` `.tar.gz` whose first member is the archive index.
+
+    The member list is materialized once.  Publication writes a same-directory
+    exclusive `0600` staging file and replaces the destination only after the
+    archive is complete, so a failed retry never truncates a prior backup and a
+    symlink destination is refused.  Digest and size are taken from that
+    staging file before `os.replace`, and writers of the same destination are
+    serialized with a lock.  Component-only archives may omit provenance; a
+    complete backup sets `require_provenance=True` and must include the
+    canonical `0400` provenance member.
+    """
+    members = _isolate_archive_members(members)
+    if require_provenance:
+        canonical = [
+            item for item in members
+            if item.get("name") == CANONICAL_PROVENANCE_NAME
+            and item.get("classification") == PROVENANCE_ONLY
+            and int(item.get("mode", 0)) == READ_ONLY_MEMBER_MODE
+        ]
+        if len(canonical) != 1:
+            raise BackupError(
+                "AUTHORITY_OUTSIDE_PROVENANCE",
+                "complete backup requires exactly one provenance/.mega2-authority.json member",
+            )
+    records = [_member_record(spec) for spec in members]
+    index = {
+        "schema": ARCHIVE_SCHEMA,
+        "bundle_kind": bundle_kind,
+        "created_at": utc_now(),
+        "members": records,
+        "extra": dict(extra or {}),
+    }
+    payload = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path = Path(path)
+    ensure_private_dir(path.parent)
+    lock_handle = _archive_lock(path)
+    staged = None
+    try:
+        if path.is_symlink():
+            raise BackupError("ARCHIVE_SYMLINK", "archive destination must not be a symlink: %s" % path)
+        staged = path.parent / (".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
+        flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+        handle = os.open(str(staged), flags, 0o600)
+        try:
+            with os.fdopen(handle, "wb") as raw:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+                    with tarfile.open(fileobj=gz, mode="w") as archive:
+                        header = tarfile.TarInfo("manifest.json")
+                        header.size = len(payload)
+                        header.mode = ARCHIVE_MODE
+                        header.mtime = 0
+                        archive.addfile(header, io.BytesIO(payload))
+                        for spec, record in zip(members, records):
+                            info = tarfile.TarInfo(record["name"])
+                            info.size = record["size"]
+                            info.mode = record["mode"]
+                            info.mtime = 0
+                            if spec.get("path"):
+                                with open(spec["path"], "rb") as source:
+                                    archive.addfile(info, source)
+                            else:
+                                body = spec.get("data")
+                                blob = body.encode("utf-8") if isinstance(body, str) else (body or b"")
+                                archive.addfile(info, io.BytesIO(blob))
+                raw.flush()
+                os.fsync(raw.fileno())
+            os.chmod(staged, ARCHIVE_MODE)
+            digest, _ = file_sha256(staged)
+            size = os.path.getsize(staged)
+            mode = mode_of(staged)
+            os.replace(staged, path)
+            staged = None
+            parent = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        except Exception:
+            if staged is not None and staged.exists() and not staged.is_symlink():
+                staged.unlink()
+            raise
+    finally:
+        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+        os.close(lock_handle)
+    return {
+        "path": str(path),
+        "sha256": digest,
+        "size": size,
+        "mode": mode,
+        "members": records,
+        "index": index,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())
-DLabb5f8c382a12f10
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "ec66845af371dc4610ec5eacff10000db6df1b0e95952cc664b44e1d6a36bded"
+DLf48c96cf0240e58f
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "a5d560e8e2a6debc2f047856f6f7a982cb460ec5ab57369bca6aa462be238efe"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'

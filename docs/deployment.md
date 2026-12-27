@@ -2385,3 +2385,119 @@ or the refusal is `BACKUP_IMAGE_DRIFT`.
 
 The `backup` CLI entry stays closed in this card (`BACKUP_NOT_YET_ENABLED`,
 exit code 78). `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
+
+#### Isolated export and provenance strip (DL-67)
+
+The built-in PostgreSQL export never reads the live data directory through a
+running server. `PGDATA` is frozen into a newly allocated, disjoint `0700`
+copy (`0600` files), including empty directories such as `pg_wal`. The clone
+destination must not equal the source, sit inside it, or contain it, and an
+existing non-empty destination is refused without changing the source mode or
+contents. An existing empty destination is forced to `0700`. Any symlink
+anywhere inside `PGDATA`, including `base/` and `global/pg_control`, is
+refused (`PGDATA_SYMLINK`) instead of being dropped or followed. A directory
+that cannot be listed aborts the copy; the unreadable entry is not omitted.
+A source that still contains `postmaster.pid` is refused
+(`PGDATA_NOT_FROZEN`). `isolated_pg_export` then requires that existing
+`0700` clone, refuses a symlink or a directory that overlaps the live data
+directory, and starts PostgreSQL on the writable private clone with
+`--network none`, `-e PGDATA=/var/lib/postgresql/data` matching the clone bind
+and `postgres -D`, `-c listen_addresses=` and a private unix socket directory.
+The staged `postgres:18.7-alpine3.24` entrypoint otherwise defaults `PGDATA` to
+`/var/lib/postgresql/18/docker`. Readiness waits up to 140 attempts at 0.5
+seconds, about 70 seconds. After `pg_isready -U` succeeds and
+`.s.PGSQL.5432` exists, every enabled database is dumped with
+`pg_dump -Fc -d <database> -U <user>` over that socket. The deployment
+superuser is `mega2`. An empty database list is refused
+(`PG_DATABASES_EMPTY`). Each attempt writes into a fresh exclusive output
+directory, so a stale `.dump` from a prior run cannot satisfy a later
+attempt. The dump files are checked. The container name is
+`mega2-backup-pg-` plus a random token, not the pid alone. Once start has
+been attempted, `docker rm -f` of that name runs even when `docker run -d`
+returns a failure such as rc 125 or raises, and a missing container is
+tolerated. A cleanup failure on an otherwise successful export is
+`EXPORT_TEARDOWN_FAILED`. When export already failed, the primary code is
+kept and the cleanup operation, container name and cleanup error are
+attached: no published port, no host network, no outbound connection.
+
+RustFS data is frozen the same way into a disjoint `0700` clone with no
+symlinks. On native Linux the RustFS image runs as `10001:10001`. When the
+installer is root, the clone is changed to that ownership; a non-root
+installer leaves the clone owned by the installer and records that identity.
+`isolated_rustfs_export` refuses a directory that is not such a clone,
+including a `0755` live data directory, and refuses overlap with the live
+directory. The isolated copy starts the digest-pinned
+`rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
+server on that writable private clone at `/data`, with `--network none`,
+`RUSTFS_ACCESS_KEY`, `RUSTFS_VOLUMES=/data`,
+`RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true`, and a readiness wait of the same
+140 by 0.5 second budget, matching the Compose RustFS allowance of a 10
+second start period plus 30 retries at 2 seconds. The server secret is
+passed as `-e RUSTFS_SECRET_KEY` without the value in argv; the docker
+driver supplies the value in the process environment. Unpinned tags such as
+`:latest` or `mega2-rustfs` are refused (`IMAGE_NOT_PINNED`). The
+digest-pinned client
+`rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a`
+shares that container network (`--network container:<id>`), runs as the
+installer uid so it can write the `0700` export directory, sets an explicit
+alias, credentials and `http://127.0.0.1:9000` endpoint, and streams each
+exact S3 key into `objects/<oid>`. The key travels only in
+`RUSTFS_OBJECT_KEY`; the client runs
+`rc cp -- "isolated/<bucket>/$RUSTFS_OBJECT_KEY" "/export/objects/$1"`, so a
+key that starts with `-` is not parsed as a flag. The client secret is read
+from stdin and is not placed in argv. Objects are packaged through an index
+built from case-sensitive keys in byte order and keyed by opaque ids
+(`o000001`, ...), so `Bucket/A` and `bucket/a` stay distinct entries and the
+id sequence is reproducible. Duplicate keys are refused
+(`RUSTFS_DUPLICATE_KEY`). Listing `size` must be present and a nonnegative
+integer; a missing size is not treated as zero, while a real zero-byte
+object is accepted. A missing size or sha256 is
+`RUSTFS_LISTING_INCOMPLETE`. Written object size and sha256 must match the
+listing metadata (`RUSTFS_EXPORT_MISMATCH`). Each attempt uses a fresh
+exclusive output directory, and archive members are derived strictly from
+the current index. The archive carries the opaque object files plus a
+`{oid: {key, size, sha256}}` index member. A missing opaque output fails
+(`RUSTFS_EXPORT_MISSING`). The client uses `--rm`. Only removal of the
+isolated RustFS server is verified with `docker rm -f`, including after a
+failed or exceptional start, under the container name
+`mega2-backup-rustfs-` plus a random token.
+
+External S3 buckets are classified into the shapes the backup must tell apart.
+`versioned` and `object_lock` must be explicit booleans, and a versioned
+unlocked bucket must also supply a boolean `destructive_replay`; a missing or
+non-boolean capability is refused (`EXTERNAL_S3_UNKNOWN_SHAPE`). An unlocked
+unversioned bucket is allowed. A versioned bucket whose replay is
+non-destructive stays allowed. Versioning that breaks lossless replay is
+refused before any output is written (`EXTERNAL_S3_DESTRUCTIVE_REPLAY`), and an
+object-locked bucket is refused the same way (`EXTERNAL_S3_OBJECT_LOCK`),
+including the real versioned-plus-lock shapes. `require_external_s3_export`
+does not create or write `output_dir`; a refused bucket leaves a missing
+output directory missing. The matrix counts a deviation whenever an allowed
+verdict and the independently required verdict disagree, and the required
+deviation count is zero.
+
+The source `.mega2-authority.json` is not archived at the root: payload
+enumeration keeps the file and refuses symlinks, and assembly strips the
+source only after its bytes match the canonical member. A complete backup
+carries a single read-only `provenance/.mega2-authority.json` (`0400`) marked
+`provenance-only`. That classification is reserved for this exact name.
+Conflicting authority content is refused (`AUTHORITY_CONTENT_MISMATCH`).
+`require_provenance=True` succeeds only when that canonical `0400` member is
+present. A hand-built provenance member is forced to `0400`. More than one
+provenance member, a `provenance-only` classification on any other name, or a
+stripped authority with no provenance member, is refused
+(`AUTHORITY_OUTSIDE_PROVENANCE`). Component-only archives may omit
+provenance. Absolute, `..`, empty and NUL member names are refused, as are the
+reserved name `manifest.json` and duplicate normalized member names. Archives
+themselves are `0600` from creation: they are written to a same-directory
+exclusive staging file, the digest and size are taken from that staging file,
+and only then is the destination published with an atomic replace under a
+per-destination lock, so a failed retry never truncates a prior backup and a
+symlink destination is refused. The returned digest describes the bytes this
+call staged. The archive always carries the index as its first member.
+
+Both CLI entries stay closed in this card: `backup` refuses with
+`BACKUP_NOT_YET_ENABLED` and `backup verify` with
+`BACKUP_VERIFY_NOT_YET_ENABLED`. `./deploy-local.sh backup` is refused by the
+`cli_main` gate table in `py/app.py`; a direct `backup_restore.main` entry
+returns the same codes while the matching flags stay false.

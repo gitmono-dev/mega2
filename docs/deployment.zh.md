@@ -1953,3 +1953,80 @@ ACL 属于有效前像。归还按 `apply_order` 的逆序进行，交还 `PUBLI
 
 本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`，退出码 78）。
 `backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+
+#### 隔离导出与溯源剥离（DL-67）
+
+内置 PostgreSQL 导出绝不通过运行中的服务读取现役数据目录。`PGDATA` 被冻结为新分配且
+与源目录不相交的 `0700` 副本（文件 `0600`），并保留 `pg_wal` 这类空目录。克隆目标不得
+等于源目录、位于源目录之内或包含源目录；已存在的非空目标会被拒绝，且不改变源目录的
+模式或内容。已存在的空目标会被强制为 `0700`。`PGDATA` 内任何符号链接（包括 `base/`
+与 `global/pg_control`）都以 `PGDATA_SYMLINK` 拒绝，而不是丢弃或跟随。无法列出的目录
+会使复制中止，不会省略该不可读条目。仍含 `postmaster.pid` 的源目录以
+`PGDATA_NOT_FROZEN` 拒绝。`isolated_pg_export` 随后要求该已存在的 `0700` 克隆，拒绝
+符号链接以及与现役数据目录重叠的目录，并在该可写私有副本上启动隔离 PostgreSQL
+服务：`--network none`、与克隆绑定及 `postgres -D` 一致的
+`-e PGDATA=/var/lib/postgresql/data`、`-c listen_addresses=` 与私有 unix socket 目录。
+已暂存的 `postgres:18.7-alpine3.24` 入口否则会把 `PGDATA` 默认到
+`/var/lib/postgresql/18/docker`。就绪等待最多 140 次、每次 0.5 秒，约 70 秒。
+`pg_isready -U` 成功且 `.s.PGSQL.5432` 存在后，经该 socket 用
+`pg_dump -Fc -d <database> -U <user>` 导出全部启用库。部署超级用户是 `mega2`。
+空数据库列表以 `PG_DATABASES_EMPTY` 拒绝。每次尝试写入新的独占输出目录，因此先前
+运行留下的陈旧 `.dump` 不能满足后续尝试。核验转储文件。容器名是
+`mega2-backup-pg-` 加随机令牌，而不是只用 pid。一旦尝试启动，即使 `docker run -d`
+以 rc 125 这类失败返回或抛出异常，也会对该名称执行 `docker rm -f`，并容忍容器不存在。
+导出本身成功但清理失败时为 `EXPORT_TEARDOWN_FAILED`。导出已经失败时保留主错误码，
+并附上清操作、容器名与清理错误：不发布端口、不使用宿主网络、不发起对外连接。
+
+RustFS 数据以同样方式冻结为不相交、无符号链接的 `0700` 克隆。原生 Linux 上 RustFS
+镜像以 `10001:10001` 运行。安装者为 root 时，克隆会改成该属主；非 root 安装者则保留
+安装者身份并记录该属主。`isolated_rustfs_export` 拒绝不是这种克隆的目录，包括
+`0755` 的现役数据目录，并拒绝与现役目录重叠。隔离副本以摘要钉定的
+`rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
+服务启动，可写私有克隆挂到 `/data`，并使用 `--network none`、`RUSTFS_ACCESS_KEY`、
+`RUSTFS_VOLUMES=/data`、`RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true`，以及同样的
+140 次、每次 0.5 秒就绪预算，对应 Compose 中 RustFS 的 10 秒启动期加 30 次、每次
+2 秒的重试。服务密钥以不带值的 `-e RUSTFS_SECRET_KEY` 传入，值由 docker 驱动放在
+进程环境中，不进入 argv。`:latest` 或 `mega2-rustfs` 这类未钉定标签以
+`IMAGE_NOT_PINNED` 拒绝。摘要钉定的客户端
+`rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a`
+共享该容器网络（`--network container:<id>`），以安装者 uid 运行以便写入 `0700`
+导出目录，设置明确的别名、凭据与 `http://127.0.0.1:9000` 端点，并把每个精确 S3 键
+流式写入 `objects/<oid>`。键只通过 `RUSTFS_OBJECT_KEY` 传递；客户端执行
+`rc cp -- "isolated/<bucket>/$RUSTFS_OBJECT_KEY" "/export/objects/$1"`，因此以 `-`
+开头的键不会被解析成开关。客户端密钥从 stdin 读取，不进入 argv。对象按大小写敏感的
+键以字节序排序，并以不透明 ID（`o000001`……）索引封装，因此 `Bucket/A` 与
+`bucket/a` 是两个不同条目，且 ID 序列可复现。重复键以 `RUSTFS_DUPLICATE_KEY` 拒绝。
+清单 `size` 必须存在且为非负整数；缺失的 size 不会被当成零，真实的零字节对象可以
+接受。缺失 size 或 sha256 为 `RUSTFS_LISTING_INCOMPLETE`。写出对象的大小与 sha256
+必须与清单一致（`RUSTFS_EXPORT_MISMATCH`）。每次尝试使用新的独占输出目录，归档成员
+严格由当前索引导出。归档携带不透明对象文件以及 `{oid: {key, size, sha256}}` 索引
+成员。缺失的不透明输出以 `RUSTFS_EXPORT_MISSING` 失败。客户端使用 `--rm`。只有隔离
+RustFS 服务的拆除会用 `docker rm -f` 核验，包括启动失败或启动异常之后，容器名为
+`mega2-backup-rustfs-` 加随机令牌。
+
+外部 S3 桶按备份必须区分的形态分类。`versioned` 与 `object_lock` 必须是明确的布尔值；
+已版本化且未锁定的桶还必须提供布尔值 `destructive_replay`。缺失或非布尔能力以
+`EXTERNAL_S3_UNKNOWN_SHAPE` 拒绝。无锁且未版本化的桶允许导出；开启版本化且重放不
+破坏无损的桶仍放行；破坏无损重放的版本化在写盘前以
+`EXTERNAL_S3_DESTRUCTIVE_REPLAY` 阻断；对象锁定桶同样在写盘前以
+`EXTERNAL_S3_OBJECT_LOCK` 阻断，包括真实的“已版本化且锁定”形态。
+`require_external_s3_export` 不会创建或写入 `output_dir`；被拒绝的桶会让尚不存在的
+输出目录保持不存在。判据矩阵在“放行判定与独立要求判定不一致”时计一次偏差，要求的
+偏差数为零。
+
+源端 `.mega2-authority.json` 不会留在归档根目录：载荷枚举保留该文件并拒绝符号链接，
+组装时仅在其字节与规范成员一致后才剥离。完整备份只保留一份只读的
+`provenance/.mega2-authority.json`（`0400`），并标记为 `provenance-only`。该分类只
+保留给这个确切名称。权威内容冲突以 `AUTHORITY_CONTENT_MISMATCH` 拒绝。
+`require_provenance=True` 仅在该规范 `0400` 成员确实存在时成功。手工构造的溯源成员
+会被强制为 `0400`。多于一份溯源成员、把 `provenance-only` 标在其他名称上，或已剥离
+权威文件却没有溯源成员，都以 `AUTHORITY_OUTSIDE_PROVENANCE` 拒绝。仅组件归档可以省略
+溯源。绝对路径、`..`、空名与 NUL 成员名一律拒绝，保留名 `manifest.json` 与重复的规范
+成员名也拒绝。归档本身从创建起即为 `0600`：先写入同目录独占暂存文件，摘要与大小取自
+该暂存文件，然后才在按目标加锁的情况下原子替换发布，因此失败重试不会截断既有备份，
+符号链接目标也会被拒绝。返回的摘要描述的是本次调用暂存的字节。归档始终以索引成员开头。
+
+本卡两个 CLI 入口均保持关闭：`backup` 以 `BACKUP_NOT_YET_ENABLED`、`backup verify`
+以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。`./deploy-local.sh backup` 由 `py/app.py` 的
+`cli_main` 门控表拒绝；直接进入 `backup_restore.main` 时，在对应开关仍为 false 的情况
+下返回相同错误码。
