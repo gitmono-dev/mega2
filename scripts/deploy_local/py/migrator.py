@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import time
 import errno
+import hmac
 
 try:
     from . import backup_restore as br
@@ -7344,6 +7345,749 @@ def restore_salted_header(probe, raw_ciphertext, salt):
     if probe.get("has_salted_header"):
         return SALTED_MAGIC + salt_bytes + raw
     return raw
+
+
+
+KDF_ITERS = 600000
+
+
+MASTER_SALT_BYTES = 16
+
+
+ENC_SALT_BYTES = 8
+
+
+KEY_BYTES = 32
+
+
+MASTER_KEY_BYTES = 64
+
+
+PAYLOAD_MAC_DOMAIN = b"mega2-payload-v1\x00"
+
+
+BUNDLE_VERSION = 1
+
+
+HEADER_EXCLUDED_KEYS = ("final_snapshot_sha256", "mac_hex")
+
+
+GRANT_KEY_NAME = "cutover-grant-signing.key"
+
+
+GRANT_KEY_MODE = 0o600
+
+
+GRANT_KEY_SEED_BYTES = 32
+
+
+AUTHORITY_DIR_MODE = 0o700
+
+
+def derive_master_keys(passphrase, master_salt, *, iters=KDF_ITERS):
+    """AC3: the pinned 600,000-iteration PBKDF2-HMAC-SHA256 split.
+
+    `K_enc` (32 bytes) and `K_mac` (32 bytes) come from one 64-byte derivation
+    over the 16-byte `master_salt`; a different iteration count is refused.
+    """
+    if len(bytes(master_salt)) != MASTER_SALT_BYTES:
+        raise MigrateError("MASTER_SALT_LENGTH", "master_salt must be 16 bytes")
+    if int(iters) != KDF_ITERS:
+        raise MigrateError("KDF_ITERS_PINNED", "the master KDF is pinned at %d iterations" % KDF_ITERS)
+    material = hashlib.pbkdf2_hmac(
+        "sha256", bytes(passphrase), bytes(master_salt), int(iters), MASTER_KEY_BYTES,
+    )
+    return material[:KEY_BYTES], material[KEY_BYTES:]
+
+
+def passphrase_line(k_enc):
+    """AC4: the only bytes written to the openssl `-pass fd:` pipe.
+
+    Exactly the 64 lowercase hex ASCII characters of `K_enc` plus one trailing
+    newline; `K_mac` never reaches that pipe.
+    """
+    if len(bytes(k_enc)) != KEY_BYTES:
+        raise MigrateError("K_ENC_LENGTH", "K_enc must be 32 bytes")
+    line = bytes(k_enc).hex().encode("ascii") + b"\n"
+    if len(line) != 2 * KEY_BYTES + 1 or line.count(b"\n") != 1 or not line.endswith(b"\n"):
+        raise MigrateError("K_ENC_LINE", "the passphrase line must be 64 hex characters plus one newline")
+    return line
+
+
+def openssl_cipher_argv(mode, enc_salt, pass_fd):
+    """The openssl argv: `-pass fd:<r_fd>` only, never a passphrase or key."""
+    if mode not in ("encrypt", "decrypt"):
+        raise MigrateError("OPENSSL_MODE", "unknown cipher mode %r" % mode)
+    if len(bytes(enc_salt)) != ENC_SALT_BYTES:
+        raise MigrateError("ENC_SALT_LENGTH", "enc_salt must be 8 bytes")
+    argv = ["openssl", "enc"]
+    if mode == "decrypt":
+        argv.append("-d")
+    argv.extend([
+        "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256",
+        "-S", bytes(enc_salt).hex(),
+        "-pass", "fd:%d" % int(pass_fd),
+    ])
+    return argv
+
+
+def openssl_cipher_stream(mode, data, k_enc, enc_salt, *, run=None):
+    """AC4: encrypt/decrypt through `os.pipe()` `pass_fds`, never through argv."""
+    line = passphrase_line(k_enc)
+    if run is not None:
+        return bytes(run(openssl_cipher_argv(mode, enc_salt, 3), bytes(data), line))
+    read_fd, write_fd = os.pipe()
+    write_handle = write_fd
+    try:
+        os.write(write_handle, line)
+        os.close(write_handle)
+        write_handle = None
+        argv = openssl_cipher_argv(mode, enc_salt, read_fd)
+        proc = subprocess.run(
+            argv, input=bytes(data), capture_output=True, pass_fds=(read_fd,),
+        )
+    finally:
+        if write_handle is not None:
+            os.close(write_handle)
+        os.close(read_fd)
+    if proc.returncode != 0:
+        raise MigrateError(
+            "OPENSSL_CIPHER_FAILED",
+            "openssl enc failed: %s" % (proc.stderr or b"").decode("utf-8", "replace").strip(),
+        )
+    return proc.stdout
+
+
+def u32be(value):
+    """The 4-byte big-endian length prefix of the snapshot digest framing."""
+    length = int(value)
+    if length < 0 or length > 0xFFFFFFFF:
+        raise MigrateError("FRAMING_LENGTH", "u32be cannot encode %d" % length)
+    return length.to_bytes(4, "big")
+
+
+def canonical_header_bytes(header):
+    """AC5: the canonical JSON header, excluding `final_snapshot_sha256`/`mac_hex`."""
+    trimmed = {
+        str(key): value
+        for key, value in dict(header or {}).items()
+        if key not in HEADER_EXCLUDED_KEYS
+    }
+    return json.dumps(
+        trimmed, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _sha256_parts_hex(parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def _hmac_parts_hex(key, parts):
+    mac = hmac.new(bytes(key), digestmod=hashlib.sha256)
+    for part in parts:
+        mac.update(part)
+    return mac.hexdigest()
+
+
+def final_snapshot_sha256(canonical_header, master_salt, enc_salt, raw_ciphertext):
+    """AC5: `SHA-256(u32be(len(hdr)) || hdr || master_salt || enc_salt || raw_ciphertext)`."""
+    header = bytes(canonical_header)
+    return _sha256_parts_hex((
+        u32be(len(header)),
+        header,
+        bytes(master_salt),
+        bytes(enc_salt),
+        bytes(raw_ciphertext),
+    ))
+
+
+def payload_mac(k_mac, plaintext):
+    """AC6: `HMAC-SHA256(K_mac, b"mega2-payload-v1\\x00" || plaintext_tar_stream)`."""
+    return _hmac_parts_hex(k_mac, (PAYLOAD_MAC_DOMAIN, bytes(plaintext)))
+
+
+def outer_mac_hex(k_mac, canonical_header, master_salt, enc_salt, raw_ciphertext, snapshot_sha):
+    """AC6: the outer `HMAC-SHA256` over the framed header and ciphertext."""
+    header = bytes(canonical_header)
+    return _hmac_parts_hex(k_mac, (
+        u32be(len(header)),
+        header,
+        bytes(master_salt),
+        bytes(enc_salt),
+        bytes(raw_ciphertext),
+        bytes.fromhex(str(snapshot_sha)),
+    ))
+
+
+def _hex_digest(value, label):
+    text = str(value or "")
+    if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
+        raise MigrateError("BUNDLE_MAC_MISMATCH", "%s is truncated or not lowercase hex" % label)
+    return text
+
+
+def verify_outer_mac(k_mac, canonical_header, master_salt, enc_salt, raw_ciphertext, snapshot_sha, mac_hex):
+    """AC6/AC7: a wrong passphrase fails here before any decryption starts."""
+    expected = outer_mac_hex(k_mac, canonical_header, master_salt, enc_salt, raw_ciphertext, snapshot_sha)
+    try:
+        matched = hmac.compare_digest(expected, _hex_digest(mac_hex, "mac_hex"))
+    except MigrateError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("BUNDLE_MAC_MISMATCH", "the outer HMAC-SHA256 tag is truncated") from exc
+    if not matched:
+        raise MigrateError(
+            "BUNDLE_MAC_MISMATCH",
+            "the outer HMAC-SHA256 does not match; wrong passphrase or tampered bundle",
+        )
+    return True
+
+
+def seal_bundle(*, plaintext, passphrase, master_salt, enc_salt, header_fields, probe=None, run=None):
+    """Encrypt-then-MAC seal: `raw_ciphertext` on disk, framed header bound by HMAC.
+
+    The bytes-in/bytes-out signature is kept for callers, but the pipeline itself
+    streams through files: only the returned ciphertext is buffered.
+    """
+    if run is None:
+        with tempfile.TemporaryDirectory(prefix="mega2-seal-bytes-") as workdir:
+            plaintext_path = Path(workdir) / "payload.bin"
+            ciphertext_path = Path(workdir) / "ciphertext.bin"
+            with open(plaintext_path, "wb") as handle:
+                for chunk in _iter_handle_chunks(io.BytesIO(bytes(plaintext))):
+                    handle.write(chunk)
+            sealed = seal_bundle_to_file(
+                plaintext_path=plaintext_path,
+                ciphertext_path=ciphertext_path,
+                passphrase=passphrase,
+                master_salt=master_salt,
+                enc_salt=enc_salt,
+                header_fields=header_fields,
+                probe=probe,
+            )
+            raw_ciphertext = Path(ciphertext_path).read_bytes()
+        return {
+            "header": sealed["header"],
+            "canonical_header_bytes": sealed["canonical_header_bytes"],
+            "raw_ciphertext": raw_ciphertext,
+            "final_snapshot_sha256": sealed["final_snapshot_sha256"],
+            "mac_hex": sealed["mac_hex"],
+            "salted_probe": sealed["salted_probe"],
+        }
+    if len(bytes(master_salt)) != MASTER_SALT_BYTES:
+        raise MigrateError("MASTER_SALT_LENGTH", "master_salt must be 16 bytes")
+    if len(bytes(enc_salt)) != ENC_SALT_BYTES:
+        raise MigrateError("ENC_SALT_LENGTH", "enc_salt must be 8 bytes")
+    k_enc, k_mac = derive_master_keys(passphrase, master_salt)
+    probe = probe or salted_header_probe(salt=enc_salt)
+    ciphertext = openssl_cipher_stream("encrypt", bytes(plaintext), k_enc, enc_salt, run=run)
+    raw_ciphertext = strip_salted_header(probe, ciphertext, salt=enc_salt)
+    header = dict(header_fields or {})
+    header.update({
+        "version": BUNDLE_VERSION,
+        "kdf_iters": KDF_ITERS,
+        "master_salt_hex": bytes(master_salt).hex(),
+        "enc_salt_hex": bytes(enc_salt).hex(),
+        "payload_mac": payload_mac(k_mac, bytes(plaintext)),
+    })
+    canonical = canonical_header_bytes(header)
+    snapshot = final_snapshot_sha256(canonical, master_salt, enc_salt, raw_ciphertext)
+    mac_hex = outer_mac_hex(k_mac, canonical, master_salt, enc_salt, raw_ciphertext, snapshot)
+    header["final_snapshot_sha256"] = snapshot
+    header["mac_hex"] = mac_hex
+    return {
+        "header": header,
+        "canonical_header_bytes": canonical,
+        "raw_ciphertext": raw_ciphertext,
+        "final_snapshot_sha256": snapshot,
+        "mac_hex": mac_hex,
+        "salted_probe": probe,
+    }
+
+
+_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+def _iter_handle_chunks(handle, chunk_size=_STREAM_CHUNK_BYTES):
+    while True:
+        chunk = handle.read(chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _iter_file_chunks(path, chunk_size=_STREAM_CHUNK_BYTES):
+    with open(str(path), "rb") as handle:
+        for chunk in _iter_handle_chunks(handle, chunk_size):
+            yield chunk
+
+
+def _open_private_file(path, mode=GRANT_KEY_MODE):
+    fd = os.open(
+        str(path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        mode,
+    )
+    os.chmod(str(path), mode)
+    return os.fdopen(fd, "wb")
+
+
+def final_snapshot_sha256_file(canonical_header, master_salt, enc_salt, ciphertext_path):
+    """Streaming AC5 digest over a ciphertext file (no full-body copy)."""
+    header = bytes(canonical_header)
+    digest = hashlib.sha256()
+    for part in (u32be(len(header)), header, bytes(master_salt), bytes(enc_salt)):
+        digest.update(part)
+    for chunk in _iter_file_chunks(ciphertext_path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def outer_mac_hex_file(k_mac, canonical_header, master_salt, enc_salt, ciphertext_path, snapshot_sha):
+    """Streaming AC6 outer HMAC over a ciphertext file."""
+    header = bytes(canonical_header)
+    mac = hmac.new(bytes(k_mac), digestmod=hashlib.sha256)
+    for part in (u32be(len(header)), header, bytes(master_salt), bytes(enc_salt)):
+        mac.update(part)
+    for chunk in _iter_file_chunks(ciphertext_path):
+        mac.update(chunk)
+    mac.update(bytes.fromhex(str(snapshot_sha)))
+    return mac.hexdigest()
+
+
+def payload_mac_file(k_mac, plaintext_path):
+    """Streaming AC6 payload HMAC over a decrypted staging file."""
+    mac = hmac.new(bytes(k_mac), digestmod=hashlib.sha256)
+    mac.update(PAYLOAD_MAC_DOMAIN)
+    for chunk in _iter_file_chunks(plaintext_path):
+        mac.update(chunk)
+    return mac.hexdigest()
+
+
+def openssl_cipher_stream_to_file(mode, source, destination, k_enc, enc_salt):
+    """AC4 streaming: pipe the payload between two files through `openssl enc`.
+
+    stdin and stdout are real file descriptors, so Python never buffers the
+    payload. The passphrase still travels only on the `-pass fd:` pipe.
+    """
+    line = passphrase_line(k_enc)
+    argv = openssl_cipher_argv(mode, enc_salt, 0)
+    read_fd, write_fd = os.pipe()
+    write_handle = write_fd
+    proc = None
+    err = b""
+    try:
+        os.write(write_handle, line)
+        os.close(write_handle)
+        write_handle = None
+        argv[argv.index("-pass") + 1] = "fd:%d" % read_fd
+        with open(str(source), "rb") as stdin_handle:
+            with _open_private_file(destination) as stdout_handle:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=stdin_handle,
+                    stdout=stdout_handle,
+                    stderr=subprocess.PIPE,
+                    pass_fds=(read_fd,),
+                )
+                _stdout, err = proc.communicate()
+    finally:
+        if write_handle is not None:
+            os.close(write_handle)
+        os.close(read_fd)
+    if proc is None or proc.returncode != 0:
+        raise MigrateError(
+            "OPENSSL_CIPHER_FAILED",
+            "openssl enc failed: %s" % (err or b"").decode("utf-8", "replace").strip(),
+        )
+    return str(destination)
+
+
+def _strip_header_file(probe, source, destination, salt):
+    """Streaming `strip_salted_header` over files."""
+    if probe.get("has_salted_header"):
+        expected = _require_exact_salt(salt, "the payload salt")
+        with open(str(source), "rb") as src:
+            prefix = src.read(SALTED_HEADER_BYTES)
+            if len(prefix) <= SALTED_HEADER_BYTES or prefix[:8] != SALTED_MAGIC:
+                raise MigrateError("SALTED_HEADER_MISSING", "the expected Salted__ header is missing")
+            if prefix[8:16] != expected:
+                raise MigrateError(
+                    "SALTED_PROBE_HEADER_MISMATCH",
+                    "the Salted__ header salt does not match the payload salt",
+                )
+            with _open_private_file(destination) as dst:
+                dst.write(prefix[SALTED_HEADER_BYTES:])
+                for chunk in _iter_handle_chunks(src):
+                    dst.write(chunk)
+        return str(destination)
+    with open(str(source), "rb") as src, _open_private_file(destination) as dst:
+        for chunk in _iter_handle_chunks(src):
+            dst.write(chunk)
+    return str(destination)
+
+
+def _restore_header_file(probe, source, destination, salt):
+    """Streaming `restore_salted_header` over files."""
+    salt_bytes = _require_exact_salt(salt, "the payload salt")
+    with open(str(source), "rb") as src, _open_private_file(destination) as dst:
+        if probe.get("has_salted_header"):
+            dst.write(SALTED_MAGIC + salt_bytes)
+        for chunk in _iter_handle_chunks(src):
+            dst.write(chunk)
+    return str(destination)
+
+
+def seal_bundle_to_file(*, plaintext_path, ciphertext_path, passphrase, master_salt, enc_salt,
+                        header_fields, probe=None):
+    """Constant-memory AC5/AC6 seal: the payload is streamed, never buffered whole."""
+    if len(bytes(master_salt)) != MASTER_SALT_BYTES:
+        raise MigrateError("MASTER_SALT_LENGTH", "master_salt must be 16 bytes")
+    if len(bytes(enc_salt)) != ENC_SALT_BYTES:
+        raise MigrateError("ENC_SALT_LENGTH", "enc_salt must be 8 bytes")
+    k_enc, k_mac = derive_master_keys(passphrase, master_salt)
+    probe = probe or salted_header_probe(salt=enc_salt)
+    workdir = tempfile.mkdtemp(prefix="mega2-seal-")
+    try:
+        encrypted = Path(workdir) / "encrypted.bin"
+        openssl_cipher_stream_to_file("encrypt", plaintext_path, encrypted, k_enc, enc_salt)
+        _strip_header_file(probe, encrypted, ciphertext_path, enc_salt)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    header = dict(header_fields or {})
+    header.update({
+        "version": BUNDLE_VERSION,
+        "kdf_iters": KDF_ITERS,
+        "master_salt_hex": bytes(master_salt).hex(),
+        "enc_salt_hex": bytes(enc_salt).hex(),
+        "payload_mac": payload_mac_file(k_mac, plaintext_path),
+    })
+    canonical = canonical_header_bytes(header)
+    snapshot = final_snapshot_sha256_file(canonical, master_salt, enc_salt, ciphertext_path)
+    mac_hex = outer_mac_hex_file(k_mac, canonical, master_salt, enc_salt, ciphertext_path, snapshot)
+    header["final_snapshot_sha256"] = snapshot
+    header["mac_hex"] = mac_hex
+    return {
+        "header": header,
+        "canonical_header_bytes": canonical,
+        "ciphertext_path": str(ciphertext_path),
+        "final_snapshot_sha256": snapshot,
+        "mac_hex": mac_hex,
+        "salted_probe": probe,
+    }
+
+
+def open_bundle_to_file(*, envelope, plaintext_path, passphrase, probe=None):
+    """Constant-memory AC7 open: verify the outer MAC first, then decrypt to a 0600 file."""
+    header = dict(envelope["header"])
+    ciphertext_path = str(envelope["ciphertext_path"])
+    try:
+        version = int(header.get("version"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle version is not 1") from exc
+    if version != BUNDLE_VERSION:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle version is not 1")
+    try:
+        kdf_iters = int(header.get("kdf_iters"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "kdf_iters is not an integer") from exc
+    if kdf_iters != KDF_ITERS:
+        raise MigrateError("KDF_ITERS_PINNED", "the bundle KDF is not pinned at %d" % KDF_ITERS)
+    canonical = canonical_header_bytes(header)
+    try:
+        master_salt = bytes.fromhex(str(header["master_salt_hex"]))
+        enc_salt = bytes.fromhex(str(header["enc_salt_hex"]))
+    except (KeyError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle salts are missing or not hex") from exc
+    if len(master_salt) != MASTER_SALT_BYTES or len(enc_salt) != ENC_SALT_BYTES:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle salt lengths are invalid")
+    snapshot = final_snapshot_sha256_file(canonical, master_salt, enc_salt, ciphertext_path)
+    claimed = str(header.get("final_snapshot_sha256") or "")
+    if len(claimed) != 64 or any(char not in "0123456789abcdef" for char in claimed):
+        raise MigrateError(
+            "BUNDLE_SNAPSHOT_MISMATCH",
+            "final_snapshot_sha256 does not match the framed header and ciphertext",
+        )
+    if not hmac.compare_digest(snapshot, claimed):
+        raise MigrateError(
+            "BUNDLE_SNAPSHOT_MISMATCH",
+            "final_snapshot_sha256 does not match the framed header and ciphertext",
+        )
+    k_enc, k_mac = derive_master_keys(passphrase, master_salt)
+    expected_mac = outer_mac_hex_file(k_mac, canonical, master_salt, enc_salt, ciphertext_path, snapshot)
+    if not hmac.compare_digest(expected_mac, _hex_digest(header.get("mac_hex"), "mac_hex")):
+        raise MigrateError(
+            "BUNDLE_MAC_MISMATCH",
+            "the outer HMAC-SHA256 does not match; wrong passphrase or tampered bundle",
+        )
+    probe = probe or salted_header_probe(salt=enc_salt)
+    workdir = tempfile.mkdtemp(prefix="mega2-open-")
+    try:
+        restored = Path(workdir) / "restored.bin"
+        _restore_header_file(probe, ciphertext_path, restored, enc_salt)
+        openssl_cipher_stream_to_file("decrypt", restored, plaintext_path, k_enc, enc_salt)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    expected_payload = str(header.get("payload_mac") or "")
+    actual_payload = payload_mac_file(k_mac, plaintext_path)
+    if len(expected_payload) != 64 or not hmac.compare_digest(actual_payload, expected_payload):
+        raise MigrateError(
+            "BUNDLE_PAYLOAD_MAC_MISMATCH", "payload_mac does not match the decrypted tar stream",
+        )
+    return str(plaintext_path)
+
+
+def open_bundle(*, envelope, passphrase, probe=None, run=None):
+    """Verify the outer snapshot digest and HMAC first, then decrypt and check `payload_mac`."""
+    header = dict(envelope["header"])
+    raw_ciphertext = bytes(envelope["raw_ciphertext"])
+    if run is None:
+        with tempfile.TemporaryDirectory(prefix="mega2-open-bytes-") as workdir:
+            ciphertext_path = Path(workdir) / "ciphertext.bin"
+            plaintext_path = Path(workdir) / "payload.bin"
+            with open(ciphertext_path, "wb") as handle:
+                for chunk in _iter_handle_chunks(io.BytesIO(raw_ciphertext)):
+                    handle.write(chunk)
+            open_bundle_to_file(
+                envelope={"header": header, "ciphertext_path": str(ciphertext_path)},
+                plaintext_path=plaintext_path,
+                passphrase=passphrase,
+                probe=probe,
+            )
+            return Path(plaintext_path).read_bytes()
+    try:
+        version = int(header.get("version"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle version is not 1") from exc
+    if version != BUNDLE_VERSION:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle version is not 1")
+    try:
+        kdf_iters = int(header.get("kdf_iters"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "kdf_iters is not an integer") from exc
+    if kdf_iters != KDF_ITERS:
+        raise MigrateError("KDF_ITERS_PINNED", "the bundle KDF is not pinned at %d" % KDF_ITERS)
+    canonical = canonical_header_bytes(header)
+    try:
+        master_salt = bytes.fromhex(str(header["master_salt_hex"]))
+        enc_salt = bytes.fromhex(str(header["enc_salt_hex"]))
+    except (KeyError, ValueError) as exc:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle salts are missing or not hex") from exc
+    if len(master_salt) != MASTER_SALT_BYTES or len(enc_salt) != ENC_SALT_BYTES:
+        raise MigrateError("BUNDLE_HEADER_INVALID", "bundle salt lengths are invalid")
+    snapshot = final_snapshot_sha256(canonical, master_salt, enc_salt, raw_ciphertext)
+    claimed = str(header.get("final_snapshot_sha256") or "")
+    if len(claimed) != 64 or any(char not in "0123456789abcdef" for char in claimed):
+        raise MigrateError(
+            "BUNDLE_SNAPSHOT_MISMATCH",
+            "final_snapshot_sha256 does not match the framed header and ciphertext",
+        )
+    if not hmac.compare_digest(snapshot, claimed):
+        raise MigrateError(
+            "BUNDLE_SNAPSHOT_MISMATCH",
+            "final_snapshot_sha256 does not match the framed header and ciphertext",
+        )
+    k_enc, k_mac = derive_master_keys(passphrase, master_salt)
+    verify_outer_mac(
+        k_mac, canonical, master_salt, enc_salt, raw_ciphertext, snapshot, header.get("mac_hex"),
+    )
+    probe = probe or salted_header_probe(salt=enc_salt)
+    ciphertext = restore_salted_header(probe, raw_ciphertext, enc_salt)
+    plaintext = openssl_cipher_stream("decrypt", ciphertext, k_enc, enc_salt, run=run)
+    expected_payload = str(header.get("payload_mac") or "")
+    actual_payload = payload_mac(k_mac, plaintext)
+    if len(expected_payload) != 64 or not hmac.compare_digest(actual_payload, expected_payload):
+        raise MigrateError(
+            "BUNDLE_PAYLOAD_MAC_MISMATCH", "payload_mac does not match the decrypted tar stream",
+        )
+    return plaintext
+
+
+def grant_key_path(authority_root):
+    """`$AUTHORITY_ROOT/cutover-grant-signing.key` (`0600` inside `0700`)."""
+    return Path(str(authority_root)) / GRANT_KEY_NAME
+
+
+def encode_grant_private_key(seed):
+    """The private key file body: 64 lowercase hex characters plus one newline."""
+    if len(bytes(seed)) != GRANT_KEY_SEED_BYTES:
+        raise MigrateError("GRANT_KEY_SEED_LENGTH", "the Ed25519 seed must be 32 bytes")
+    return bytes(seed).hex().encode("ascii") + b"\n"
+
+
+def decode_grant_private_key(body):
+    """Recover the 32-byte seed from the private key file body."""
+    try:
+        text = bytes(body).decode("ascii")
+    except (UnicodeDecodeError, TypeError, ValueError) as exc:
+        raise MigrateError("GRANT_KEY_FORMAT", "the private key file is not ASCII hex") from exc
+    text = text.strip()
+    if len(text) != 64:
+        raise MigrateError("GRANT_KEY_FORMAT", "the private key file must be 64 hex characters")
+    if any(char not in "0123456789abcdef" for char in text):
+        raise MigrateError("GRANT_KEY_FORMAT", "the private key file must be lowercase hex")
+    return bytes.fromhex(text)
+
+
+def grant_key_document(seed):
+    """The public view of one Ed25519 grant key, with its out-of-band fingerprint."""
+    seed_bytes = bytes(seed)
+    public_key = ed25519.public_key_from_seed(seed_bytes)
+    return {
+        "seed": seed_bytes,
+        "public_key": public_key,
+        "public_key_pem": ed25519.encode_public_key_pem(public_key),
+        "source_grant_key_sha256": ed25519.public_key_fingerprint(public_key),
+    }
+
+
+def _require_authority_dir(authority_root, *, create=False, chmod_fn=os.chmod):
+    """The authority directory must be a real `0700` directory."""
+    root = Path(str(authority_root))
+    if not root.exists():
+        if not create:
+            raise MigrateError("GRANT_KEY_MISSING", "no authority directory at %s" % root)
+        root.mkdir(parents=True, exist_ok=True, mode=AUTHORITY_DIR_MODE)
+        chmod_fn(str(root), AUTHORITY_DIR_MODE)
+    try:
+        listed = os.lstat(str(root))
+    except OSError as exc:
+        raise MigrateError("AUTHORITY_DIR_MODE", "the authority directory could not be inspected") from exc
+    if stat.S_ISLNK(listed.st_mode) or not stat.S_ISDIR(listed.st_mode):
+        raise MigrateError("AUTHORITY_DIR_MODE", "the authority root must be a real directory")
+    mode = stat.S_IMODE(listed.st_mode)
+    if mode != AUTHORITY_DIR_MODE:
+        raise MigrateError(
+            "AUTHORITY_DIR_MODE",
+            "the authority directory mode is %o, expected 0700" % mode,
+        )
+    return root
+
+
+def _fsync_dir(path):
+    dir_fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def write_grant_key_file(path, seed, *, open_fn=os.open, write_fn=os.write, fsync_fn=os.fsync,
+                         close_fn=os.close, chmod_fn=os.chmod):
+    """AC2: persist the Ed25519 private key with mode `0600`.
+
+    The temporary name is created exclusively and only removed when this call
+    created it; the directory is synced after the removal, so no second `0600`
+    name survives a crash. No-replace publication is kept via `os.link`.
+    """
+    body = encode_grant_private_key(seed)
+    parent = _require_authority_dir(Path(str(path)).parent, create=True, chmod_fn=chmod_fn)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    temporary = parent / (".cutover-grant-signing.key.%s" % os.urandom(8).hex())
+    fd = None
+    created = False
+    published = False
+    try:
+        fd = open_fn(str(temporary), flags, GRANT_KEY_MODE)
+        created = True
+        chmod_fn(str(temporary), GRANT_KEY_MODE)
+        pending = body
+        written = 0
+        while pending:
+            count = write_fn(fd, pending)
+            if not count:
+                raise MigrateError("GRANT_KEY_WRITE_SHORT", "the grant key write made no progress")
+            written += int(count)
+            pending = body[written:]
+        if written != len(body):
+            raise MigrateError("GRANT_KEY_WRITE_SHORT", "the grant key write was short")
+        fsync_fn(fd)
+        close_fn(fd)
+        fd = None
+        os.link(str(temporary), str(path))
+        published = True
+        result = {
+            "path": str(path),
+            "mode": stat.S_IMODE(os.lstat(str(path)).st_mode),
+            "bytes": len(body),
+            "source_grant_key_pem": grant_key_document(seed)["public_key_pem"],
+            "source_grant_key_sha256": grant_key_document(seed)["source_grant_key_sha256"],
+        }
+    finally:
+        if fd is not None:
+            try:
+                close_fn(fd)
+            except OSError:
+                pass
+        if created:
+            # Only the name this call created may be unlinked, and the removal
+            # is made durable after the link: link, unlink, then parent fsync.
+            cleanup_error = None
+            try:
+                os.unlink(str(temporary))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_error = exc
+            _fsync_dir(parent)
+            if cleanup_error is not None:
+                raise MigrateError(
+                    "GRANT_KEY_CLEANUP_FAILED",
+                    "temporary grant key %s could not be removed (published=%s): %s"
+                    % (temporary.name, published, cleanup_error),
+                ) from cleanup_error
+    return result
+
+
+def load_grant_key(authority_root, *, read_bytes=None):
+    """Load the grant key from `$AUTHORITY_ROOT/cutover-grant-signing.key`."""
+    root = _require_authority_dir(authority_root, create=False)
+    path = grant_key_path(root)
+    # `O_NONBLOCK` keeps a FIFO from blocking the type check that follows.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise MigrateError("GRANT_KEY_MISSING", "no cutover grant signing key at %s" % path.name) from exc
+    except OSError as exc:
+        raise MigrateError(
+            "GRANT_KEY_MODE",
+            "the grant signing key could not be opened without following links",
+        ) from exc
+    try:
+        pinned = os.fstat(fd)
+        if not stat.S_ISREG(pinned.st_mode):
+            raise MigrateError("GRANT_KEY_MODE", "the grant signing key is not a regular file")
+        mode = stat.S_IMODE(pinned.st_mode)
+        if mode != GRANT_KEY_MODE:
+            raise MigrateError("GRANT_KEY_MODE", "the grant signing key mode is %o, expected 0600" % mode)
+        if read_bytes is not None:
+            body = read_bytes()
+        else:
+            chunks = []
+            while True:
+                piece = os.read(fd, 4096)
+                if not piece:
+                    break
+                chunks.append(piece)
+            body = b"".join(chunks)
+    finally:
+        os.close(fd)
+    seed = decode_grant_private_key(body)
+    return grant_key_document(seed)
+
+
+def grant_public_view(authority_root):
+    """`migrate show-grant-pubkey` output: PEM and the out-of-band SHA-256 fingerprint."""
+    document = load_grant_key(authority_root)
+    return {
+        "source_grant_pubkey_pem": document["public_key_pem"],
+        "source_grant_key_sha256": document["source_grant_key_sha256"],
+        "key_path": GRANT_KEY_NAME,
+    }
 
 if __name__ == "__main__":
     sys.exit(main())

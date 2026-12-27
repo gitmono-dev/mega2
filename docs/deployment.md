@@ -4849,3 +4849,70 @@ probe saw a bare stream, both directions use the bytes unchanged.
 calibration salt, and refuses a missing magic or a missing payload salt.
 `restore_salted_header` refuses a salt that is not an 8-byte buffer on both
 the bare and the prefixed path, and never treats an integer as a byte count.
+
+## Bundle framing, payload MAC and the grant key file (DL-110)
+
+Public `migrate export` stays closed on this card:
+`MIGRATE_EXPORT_NOT_YET_ENABLED`. The helpers below are library-only.
+
+`ed25519_stdlib.py` is a pure Python RFC 8032 Ed25519 implementation. It
+derives the public key from a 32-byte seed, signs and verifies without an
+`openssl ed25519` subcommand, and rejects `S >= L`, small-order points and
+non-canonical encodings. `source_grant_key_sha256` is SHA-256 over the raw
+32-byte public key, not over the PEM text.
+
+The master key split is fixed at `600,000` rounds of `PBKDF2-HMAC-SHA256`
+over the 16-byte `master_salt`, producing 32-byte `K_enc` and 32-byte
+`K_mac`. A bundle whose `kdf_iters` is not `600000` is `KDF_ITERS_PINNED`.
+
+`openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -S <enc_salt>` receives
+the passphrase only on `-pass fd:`. The pipe carries exactly
+`K_enc.hex().encode("ascii")`: 64 lowercase ASCII hex characters plus one
+LF. Neither `K_enc` nor `K_mac` appears on argv, and `K_mac` is never
+written to that pipe. Changing only the last hex character of that line
+changes the ciphertext.
+
+The canonical header JSON excludes `final_snapshot_sha256` and `mac_hex`.
+The non-self-referential digest is
+`final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr || master_salt || enc_salt || raw_ciphertext)`.
+A mismatch is `BUNDLE_SNAPSHOT_MISMATCH` and is checked before decrypt.
+
+`payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext_tar_stream)`.
+The outer tag is
+`mac_hex = HMAC-SHA256(K_mac, u32be(len(hdr)) || hdr || master_salt || enc_salt || raw_ciphertext || bytes.fromhex(final_snapshot_sha256))`.
+A wrong passphrase fails that outer HMAC before decrypt. A one-byte tamper
+fails the same check. OpenSSL `-S` can still exit 0 with garbage plaintext
+for a wrong key, so `payload_mac` is mandatory after decrypt and before any
+plaintext is returned.
+
+`seal_bundle` decides whether openssl emits `Salted__` by probing with the
+bundle's own `enc_salt`, using the DL-119 first-16-byte behaviour probe and
+never a version string. `strip_salted_header` then checks that same salt.
+Decryption restores the header only when that probe saw one.
+
+The pipeline is streaming and keeps constant memory. `seal_bundle_to_file`
+and `open_bundle_to_file` take file paths: openssl reads and writes real file
+descriptors, `final_snapshot_sha256`, `mac_hex` and `payload_mac` are updated
+incrementally in 1 MiB chunks, and the decrypted plaintext is written to a
+`0600` staging file whose `payload_mac` is checked before the file is handed
+back. Peak RSS stays flat as the payload grows from 2 MiB to 64 MiB. The
+bytes-in/bytes-out `seal_bundle`/`open_bundle` signatures are kept and run the
+same streaming pipeline, so only the returned ciphertext or plaintext is
+buffered.
+
+The grant private key is written under a `0700` authority directory. The
+writer creates a same-directory `O_EXCL` temporary file, writes the full
+body, `fsync`s it, then publishes with `os.link` and never replaces an
+existing key. Successive short writes that still make progress are
+completed; a write that returns zero bytes is `GRANT_KEY_WRITE_SHORT`. Only a
+temporary name this call created is ever unlinked: a pre-existing final key or
+a pre-existing temporary name is left untouched when the exclusive open
+fails. The removal happens after the link and the directory is `fsync`ed
+afterwards, so link, unlink, then parent fsync is the durable order and no
+second `0600` name for the key survives. A cleanup failure is
+`GRANT_KEY_CLEANUP_FAILED` and carries the publication status. `load_grant_key`
+opens the final name once with `O_NOFOLLOW|O_NONBLOCK`, so a FIFO cannot block
+the type check, checks via `fstat` that it is a regular `0600` file, and reads
+that descriptor. A symlink, a FIFO, a non-regular file, or a directory whose
+mode is not `0700` is refused. `decode_grant_private_key` reports
+`GRANT_KEY_FORMAT` for non-ASCII bytes, non-hex characters and uppercase hex.

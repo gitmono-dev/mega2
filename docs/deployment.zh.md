@@ -3904,3 +3904,58 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 核对调用方给出的载荷盐，而不是校准盐，并拒绝缺失魔数或缺失载荷盐。
 `restore_salted_header` 在裸流与带头两条路径上都拒绝不是 8 字节缓冲区的盐，
 绝不把整数当作字节数。
+
+## 包分帧、payload MAC 与授权私钥文件（DL-110）
+
+本卡公共 `migrate export` 仍关闭，返回
+`MIGRATE_EXPORT_NOT_YET_ENABLED`。下列辅助函数只作为库使用。
+
+`ed25519_stdlib.py` 是纯 Python 的 RFC 8032 Ed25519 实现。它从 32 字节
+种子导出公钥，在没有 `openssl ed25519` 子命令时也能签名和验签，并拒绝
+`S >= L`、小阶点和不规范编码。`source_grant_key_sha256` 是对原始 32 字节
+公钥做 SHA-256，而不是对 PEM 文本做哈希。
+
+主密钥拆分固定为对 16 字节 `master_salt` 做 `600,000` 轮
+`PBKDF2-HMAC-SHA256`，得到 32 字节 `K_enc` 和 32 字节 `K_mac`。
+`kdf_iters` 不是 `600000` 的包是 `KDF_ITERS_PINNED`。
+
+`openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -S <enc_salt>` 只通过
+`-pass fd:` 接收口令。管道里恰好是 `K_enc.hex().encode("ascii")`：64 个
+小写 ASCII 十六进制字符加一个 LF。`K_enc` 与 `K_mac` 都不出现在 argv
+上，`K_mac` 也从不写入该管道。只改这一行的最后一个十六进制字符，密文就会
+改变。
+
+规范头 JSON 排除 `final_snapshot_sha256` 与 `mac_hex`。非自指引摘要是
+`final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr || master_salt || enc_salt || raw_ciphertext)`。
+不匹配是 `BUNDLE_SNAPSHOT_MISMATCH`，并在解密前检查。
+
+`payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext_tar_stream)`。
+外层标签是
+`mac_hex = HMAC-SHA256(K_mac, u32be(len(hdr)) || hdr || master_salt || enc_salt || raw_ciphertext || bytes.fromhex(final_snapshot_sha256))`。
+错误口令在解密前就被该外层 HMAC 拒绝。单字节篡改也会失败。错误密钥时
+OpenSSL `-S` 仍可能以退出码 0 返回垃圾明文，因此解密后、返回明文前必须
+核验 `payload_mac`。
+
+`seal_bundle` 用本包自己的 `enc_salt` 做 DL-119 的前 16 字节行为探针，判断
+openssl 是否写出 `Salted__`，从不解析版本字符串。随后
+`strip_salted_header` 核对同一盐。只有探针看到头时，解密侧才补回头。
+
+流水线是流式的，内存占用保持常量。`seal_bundle_to_file` 与
+`open_bundle_to_file` 接收文件路径：openssl 读写真实文件描述符，
+`final_snapshot_sha256`、`mac_hex` 与 `payload_mac` 按 1 MiB 分块增量更新，
+解密后的明文写入 `0600` 暂存文件，并在交付前核验其 `payload_mac`。载荷从
+2 MiB 增长到 64 MiB 时峰值 RSS 保持平稳。字节进字节出的 `seal_bundle` /
+`open_bundle` 签名保留，内部走同一条流式流水线，因此只有返回的密文或明文
+本身被缓冲。
+
+授权私钥写在 `0700` 的权威目录下。写入方创建同目录 `O_EXCL` 临时文件，
+写完全部内容并 `fsync`，再用 `os.link` 发布，且绝不替换已有密钥。仍有进度
+的连续短写会写完；返回零字节的写入是 `GRANT_KEY_WRITE_SHORT`。只有本次调用
+自己创建的临时名字才会被删除：独占打开失败时，已存在的最终密钥或已存在的
+临时名字都保持不动。删除发生在链接之后，且之后会对目录 `fsync`，因此持久
+顺序是链接、删除、再同步父目录，不会残留第二个 `0600` 密钥名字。清理失败是
+`GRANT_KEY_CLEANUP_FAILED`，并携带发布状态。`load_grant_key` 以
+`O_NOFOLLOW|O_NONBLOCK` 打开最终名字一次，因此 FIFO 不会阻塞类型检查，
+用 `fstat` 确认它是普通 `0600` 文件，并读取该描述符。符号链接、FIFO、非普通文件，
+或模式不是 `0700` 的目录，都会被拒绝。`decode_grant_private_key` 对非 ASCII 字节、
+非十六进制字符和大写十六进制都报 `GRANT_KEY_FORMAT`。
