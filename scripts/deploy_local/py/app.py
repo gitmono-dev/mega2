@@ -2777,8 +2777,10 @@ def main(argv):
             return cli_main(argv[1:])
         finally:
             _INSTALLER_ENTRY.reset(token)
-    if command in ("image-check", "status", "authority"):
+    if command == "image-check":
         return _unknown_deferred_command(command)
+    if command in ("status", "authority"):
+        return _manifest_cli(argv)
     if command == "manifest":
         return _manifest_cli(argv[1:])
     if command == "platform-preflight":
@@ -3773,7 +3775,9 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         return main(args)
     if args and args[0] == "manifest":
         return _manifest_cli(args[1:])
-    if args and args[0] in ("status", "authority", "image-check"):
+    if args and args[0] in ("status", "authority"):
+        return _manifest_cli(args)
+    if args and args[0] == "image-check":
         return _unknown_deferred_command(args[0], err)
     try:
         if legacy_wizard_arguments(args):

@@ -1,4 +1,4 @@
-# Internal adapters for the durable write-authority manifest (DL-15).
+# Internal adapters for the durable write-authority manifest (DL-15/DL-58).
 # Sourceable stand-alone; bundled into deploy-local.sh by build.py.
 # sh_40 is sourced before sh_10_wizard.sh. The wizard later redefines
 # docker_compose, apply_stack and tui_run, so the write guard is installed
@@ -14,24 +14,59 @@ dl_manifest() {
   python3 -I -B "$script" "$@"
 }
 
+dl_default_project() {
+  if [[ -n "${MEGA2_PROJECT:-}" ]]; then
+    printf '%s\n' "$MEGA2_PROJECT"
+    return 0
+  fi
+  if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then
+    printf '%s\n' "$COMPOSE_PROJECT_NAME"
+    return 0
+  fi
+  local deploy_dir="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+  local state="${deploy_dir%/}/deploy-state.json"
+  local saved=""
+  if [[ -f "$state" ]]; then
+    saved=$(python3 -I -B -c 'import json,sys
+from pathlib import Path
+path = Path(sys.argv[1])
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, ValueError):
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    raise SystemExit(0)
+values = data.get("values") if isinstance(data.get("values"), dict) else data
+name = values.get("deployment.project_name")
+if isinstance(name, str) and name.strip():
+    print(name.strip())
+' "$state")
+  fi
+  if [[ -n "$saved" ]]; then
+    printf '%s\n' "$saved"
+    return 0
+  fi
+  printf '%s\n' mega2
+}
+
 dl_authority_root() {
   local deploy_dir="${DEPLOY_DIR:-${MEGA2_DEPLOY_DIR:-$HOME/.mega2}}"
-  local project="${1:-${PROJECT:-mega2}}"
+  local project="${1:-$(dl_default_project)}"
   printf '%s/secrets/%s\n' "${deploy_dir%/}" "$project"
 }
 
 dl_manifest_path() {
   local root
-  root=$(dl_authority_root "${1:-${PROJECT:-mega2}}")
+  root=$(dl_authority_root "${1:-$(dl_default_project)}")
   printf '%s/deployment-manifest.json\n' "$root"
 }
 
 dl_lock_container_name() {
-  printf 'mega2-lock-%s\n' "${1:-${PROJECT:-mega2}}"
+  printf 'mega2-lock-%s\n' "${1:-$(dl_default_project)}"
 }
 
 dl_auth_container_name() {
-  printf 'mega2-auth-%s\n' "${1:-${PROJECT:-mega2}}"
+  printf 'mega2-auth-%s\n' "${1:-$(dl_default_project)}"
 }
 
 dl_manifest_lock_token() {
@@ -39,7 +74,7 @@ dl_manifest_lock_token() {
 }
 
 dl_manifest_inspect() {
-  local op="${1:-status}" project="${2:-${PROJECT:-mega2}}" root
+  local op="${1:-status}" project="${2:-$(dl_default_project)}" root
   root=$(dl_authority_root "$project")
   dl_manifest inspect --authority-root "$root" --project "$project" --op "$op"
 }
@@ -258,11 +293,85 @@ fi
 # its own dispatch; executing this file directly keeps the manifest helper
 # reachable. Interactive wipe and up are guarded after the wizard defines
 # apply_stack and tui_run.
+
+dl_has_flag() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "$item" == "$needle" || "$item" == "$needle"=* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dl_status() {
+  local project root
+  project=$(dl_default_project)
+  root=$(dl_authority_root "$project")
+  if dl_has_flag --project "$@"; then
+    dl_manifest status "$@"
+    return $?
+  fi
+  if dl_has_flag --authority-root "$@"; then
+    dl_manifest status --project "$project" "$@"
+    return $?
+  fi
+  dl_manifest status --authority-root "$root" --project "$project" "$@"
+}
+
+dl_authority() {
+  local action="${1:-}"
+  local project root
+  if [[ -n "$action" ]]; then
+    shift
+  fi
+  project=$(dl_default_project)
+  root=$(dl_authority_root "$project")
+  case "$action" in
+    repair|unlock)
+      # An explicit --project must not inherit the default project's authority
+      # root. Python resolves $MEGA2_DEPLOY_DIR/secrets/<project> itself.
+      if dl_has_flag --project "$@"; then
+        dl_manifest authority "$action" "$@"
+        return $?
+      fi
+      if dl_has_flag --authority-root "$@"; then
+        dl_manifest authority "$action" --project "$project" "$@"
+        return $?
+      fi
+      dl_manifest authority "$action" --authority-root "$root" --project "$project" "$@"
+      ;;
+    *)
+      printf 'usage: deploy-local.sh authority repair|unlock [options]\n' >&2
+      return 2
+      ;;
+  esac
+}
+
+# Standalone entry point. The bundled installer reaches these adapters through
+# its own dispatch; executing this file directly keeps every wave4a subcommand
+# wired into the manifest helper instead of leaving the adapters orphaned.
+# Interactive sh_10_wizard.sh apply_stack is outside the DL-15/DL-58 write set.
+# A pending .manifest-sync-pending marker is reconciled here after the daemon
+# lock, project flock, ownership check and residual fence guard:
+#   dl_manifest reconcile --project <name>
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
     manifest)
       shift
       dl_manifest "$@"
+      exit $?
+      ;;
+    status)
+      shift
+      dl_status "$@"
+      exit $?
+      ;;
+    authority)
+      shift
+      dl_authority "$@"
       exit $?
       ;;
   esac
