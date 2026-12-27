@@ -4399,3 +4399,64 @@ tag. The steady pin file is kept. Rollback does not increment generation.
 **The owner marker survives the Phase 1 rename.** The canonical marker is `compose_gen.owner_marker_path(<bind>, <role>)`, the sibling `.mega2-owner-<role>-<digest>.json` in the mount root, never inside the bind. Class A accepts that exact sibling for a bind of this freeze manifest on the mount being listed, and still accepts the legacy sibling `.mega2-owner-<project>`. The acceptance is not a basename match: the digest comes from the producer helper over the canonical physical bind path, the marker must physically sit in this mount root, it must be a regular file opened with `O_NOFOLLOW`, and its recorded `project`, `role` and `realpath` must agree with this freeze manifest and that bind. A bind that declares no `role` accepts any of the four roles `postgres`, `redis`, `rustfs` and `mega2`; a bind that declares a role accepts only that role. `run_phase1_freeze()` moves only the bind tree, so the sibling marker stays at its original path with the same bytes and is never copied into the frozen directory. A foreign marker — wrong digest, wrong mount, wrong project, wrong declared role, unknown role, or a name that is not a regular file — refuses with `STORAGE_FENCE_UNPROVABLE` before any anchor, tag, revoke, stop or rename.
 
 **Rollback tags, ordering and rename atomicity.** Rollback tags are `mega2-rollback/<project>/<tx>:<service>` with an explicit tag component, so no reference resolves to `latest`. The stop order stays `REVOKE CONNECT`, the per-database read-back, then the three-field barrier on the captured container id, then the rename. Renames are preflighted as a whole set and the durable record stores `planned_renames`. Each path is then renamed with the atomic no-replace primitive, so a destination that appears after the preflight is refused with `FREEZE_RENAME_COLLISION` rather than replaced, a host without the primitive refuses with `FREEZE_RENAME_ATOMIC_UNSUPPORTED`, and a missing source is `FREEZE_RENAME_SOURCE_MISSING`; the parent directories are `fsync`ed after each rename. `chmod -R a-w` stays deferred until `DL-74` finishes the PostgreSQL export.
+
+#### Class A preflight: exclusive mount groups and the systemd `D(unit)` scan (DL-91)
+
+**Exclusive mount groups.** Before any freeze state is written, every bind of the `freeze_manifest` must live under its own `mount_groups[mp]` and `src_path == mp` is refused. `check_mount_groups_exclusive()` lists each mount point and accepts only the project's own bind basenames, the `.mega2-owner-*` / `.mega2-frozen-*` markers, `lost+found` and the macOS metadata entries (`.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.DocumentRevisions-V100`, `.TemporaryItems`, `.DS_Store`, `.VolumeIcon.icns`, `.apdisk`); any other entry means the disk is shared and the preflight refuses with `STORAGE_FENCE_UNPROVABLE`.
+
+**The six persistent layers and `D(unit)`.** `dropin_dir_names()` expands one mount unit into the full drop-in family `D(unit) = {<unit>.d} ∪ {<prefix>-.mount.d} ∪ {mount.d}` (for example `srv-data.mount` covers `srv-data.mount.d`, `srv-.mount.d` and `mount.d`). `scan_dropin_conflicts()` walks all six persistent layers — `/etc/systemd/system.control`, `/etc/systemd/system`, `/etc/systemd/system.attached`, `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` — plus the `/run/systemd/*` roots, and reports every drop-in that defines `[Mount]` `What`/`Where`/`Type`/`Options` or that is a symlink. `/etc/fstab` itself is checked through `lstat`: a symlink or a non-regular file refuses with the same code.
+
+**Branch semantics.** On the `fstab` branch any `[Mount]` drop-in blocks. On the native `.mount` branch only a drop-in at or above `99-mega2-freeze.conf` (the idempotent own drop-in is exempt) or a symlink blocks, because that is the layer that would outrank the persistent freeze file.
+
+**Darwin stays Linux-CLI free.** The Darwin Class A preflight calls `diskutil info -plist` for every mount point and `/sbin/mount` for the mount table, and `run_darwin_tool()` refuses `findmnt` and `systemctl` outright: the macOS path never depends on Linux tooling. Every Class A refusal — foreign entry, `src_path == mp`, symlinked fstab, conflicting drop-in, unsupported host — carries the single code `STORAGE_FENCE_UNPROVABLE` and leaves the site untouched: no `pre_freeze_state.json`, no container stop, no `rename`. The public installer CLI stays closed in this card: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+
+#### Darwin `fstab` precheck without `O_CREAT` and the `pg_prepared_xacts` guard (DL-109)
+
+**Independent `/private/etc` volume.** `darwin_etc_volume_precheck()` confirms that `/private/etc` is a real directory and reads `diskutil info -plist` for it and for `/`: the volume must carry a `VolumeUUID`, must not be the root volume (`MountPoint` `/` or `/System/Volumes/Data`) and must not share the root volume's UUID. Every failure is `STORAGE_FENCE_UNPROVABLE`.
+
+**`vifs` busy lock.** `darwin_vifs_precheck()` checks `ps -axo comm=` (basename `vifs`) and `pgrep -x vifs`. A running `/usr/sbin/vifs` refuses the migrate precheck with `FSTAB_LOCK_BUSY` before the fstab file is examined, so the precheck can never race the supported writer.
+
+**`O_CREAT`-free existence and lock.** `probe_fstab_existence()` uses `lstat` only — `os.open` is never called on a missing file, so no empty `/private/etc/fstab` can ever be created by the precheck; a symlink or any non-regular file type refuses with `STORAGE_FENCE_UNPROVABLE`. When the file exists, `acquire_darwin_fstab_lock()` opens it with `O_RDWR | O_NOFOLLOW` (no `O_CREAT`), takes a non-blocking `flock(LOCK_EX | LOCK_NB)` (a competing holder refuses with `FSTAB_LOCK_BUSY`), compares `fstat(fd)` with `lstat(path)` and records the content SHA-256. `verify_darwin_fstab_lock()` re-checks `(st_dev, st_ino)` and the content hash across the Phase 1→2 window, so an out-of-band `vi :w` or `sed -i` replacement refuses with `STORAGE_FENCE_UNPROVABLE`.
+
+**External PostgreSQL 2PC guard.** `assert_no_managed_prepared_xacts()` reads `pg_prepared_xacts WHERE database = ANY($managed_dbs)`: a pending prepared transaction on a managed database refuses the migrate precheck with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. Because the scope is the managed database list, a prepared transaction on the unrelated database `B` of the same instance passes the precheck untouched. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+
+#### Canonical (3)-(5): prepared state, rollback compose, stop barrier and the group `rename` (DL-68)
+
+**The `prepared` record.** Once every Class A preflight passed, `run_phase1_freeze()` writes the freeze intent anchor (`challenge_state: "cutover-frozen"`, `freeze_seq`, `freeze_intent.tx_id`) through `sync_manifest_durable`, re-signs `.mega2-authority.json` for the same generation, and persists the `0600` `pre_freeze_state.json`. Its `services` map carries the standard 11-field tuple `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)` for every controlled service — a service that never existed keeps an `existed: false` tuple — together with the full `external_pg_lock_state` preimage (`orig_managed_db_acl`, `orig_managed_db_settings`, …), the mount groups, binds and ports. A tuple with a missing field refuses with `FREEZE_SERVICE_INCOMPLETE`.
+
+**Tags and the fixed rollback compose before the stop.** Every container with `existed == True` is tagged `mega2-rollback-migrate:<tx_id>-<service>` from its recorded `image_id`; the shared floating `:latest` tag is never written or re-pointed (a rollback tag that would be `:latest` refuses with `SHARED_LATEST_MUTATION`). Then `rollback-compose-<tx_id>.yml` (`0600`) is written with `image: <rollback_tag>` and `pull_policy: never` for every existing service — again never `:latest`. Both happen strictly before the first `docker stop`.
+
+**Three-field barrier and the single `REVOKE CONNECT`.** In the fixed order the freeze runs one `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>` per managed database and re-reads `has_database_privilege(..., 'CONNECT')` to prove every managed role is closed; then the reused three-field barrier (`docker update --restart=no` → `docker stop` → `docker inspect`) confirms `running == false`, `restart_policy == "no"` and `status == "exited"` for every existing service.
+
+**Group-internal Phase 1 `rename`.** Per mount group, `freeze_phase1_renames()` renames each bind source to its frozen sibling `.mega2-frozen-<tx_id>-<name>` inside the same mount point. The rename is atomic inside the group, refuses a target that already exists (`FREEZE_RENAME_COLLISION`) and leaves the canonical `.mega2-owner-<role>-<digest>.json` marker untouched in the mount root — it is a sibling of the bind, never inside it — so the ownership marker is still present after the rename (DL-143). Phase 1 leaves the renamed trees writable: the `chmod -R a-w` seal deliberately waits until `DL-74` has completed the PostgreSQL export. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+
+#### Phase 1 PG drain, isolated dump and the deferred seal (DL-74)
+
+`phase1_disable_and_dump()` first proves the scope: `apply_order` must equal
+`managed_dbs`, the maintenance database and the unrelated database `B` are
+excluded, and any container still running without a completed stop barrier
+refuses with `STOP_BARRIER_OPEN` before the first statement. It then runs one
+`REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>` per managed
+database, and only afterwards the single scoped drain
+`pg_terminate_backend(pid)` with `datname = ANY(managed_dbs)`,
+`usename = ANY(managed_roles)` and `pid <> pg_backend_pid()`. A `false` or
+`null` signal, or a session still visible in `pg_stat_activity` afterwards, is
+`EXTERNAL_PG_DRAIN_FAILED`. `pg_prepared_xacts` must then return exactly one
+count row; a positive count is `EXTERNAL_PG_PREPARED_XACTS_PRESENT`, and a
+missing row is not treated as zero.
+
+The unrelated database `B` is never named by those statements and stays
+reachable through the liveness probe. Every enabled database, including
+`views`, is dumped with `pg_dump -Fc` as the dedicated `export_role` in an
+isolated `--network none` container. The embedded `PGDATA` is read-only copied
+to a disjoint `0700` workspace; `pg_controldata` must report exactly one
+`Database cluster state: shut down` (a standby's `shut down in recovery` is
+`PGDATA_NOT_CLEAN`), and the source tree digest is compared before and after so
+`PGDATA_MUTATED` fails closed.
+
+The seal and the `qualified_metadata_family` binding are the next card: `DL-144`
+writes `pg-physical-identity.json` and then runs `chmod -R a-w`. Until that
+card completes, the frozen trees stay writable. Both CLI gates stay closed:
+`migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
+`--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
+is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.

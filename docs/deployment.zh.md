@@ -3539,3 +3539,58 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 **归属标记在 Phase 1 改名后仍在。** 规范标记是 `compose_gen.owner_marker_path(<bind>, <role>)`，即挂载根下的兄弟文件 `.mega2-owner-<role>-<digest>.json`，绝不在 bind 目录内。Class A 接受当前被列举挂点上本冻结清单 bind 的这一精确兄弟文件，并继续接受旧的兄弟文件 `.mega2-owner-<project>`。该接受不是基名匹配：摘要来自生产者助手按规范物理 bind 路径推导的值，标记必须物理上位于该挂点根目录，必须是以 `O_NOFOLLOW` 打开的普通文件，且其记录的 `project`、`role` 与 `realpath` 必须与本冻结清单及该 bind 一致。未声明 `role` 的 bind 接受 `postgres`、`redis`、`rustfs`、`mega2` 四种角色中的任意一种；声明了 `role` 的 bind 只接受该角色。`run_phase1_freeze()` 只移动 bind 树，因此该标记留在原路径且字节不变，绝不会被复制进冻结目录。外来标记——错误摘要、错误挂点、错误项目、与声明角色不符、未知角色，或不是普通文件的同名条目——在任何锚点、打标、封连、停服或改名之前以 `STORAGE_FENCE_UNPROVABLE` 拒签。
 
 **回滚标签、顺序与改名原子性。** 回滚标签是 `mega2-rollback/<project>/<tx>:<service>`，带显式 tag 分量，因此任何引用都不会解析为 `latest`。停服顺序仍是 `REVOKE CONNECT`、按库读回、基于捕获容器 id 的三字段屏障，然后改名。改名先整体预检，持久记录保存 `planned_renames`；随后逐路径以原子 no-replace 原语改名，因此预检之后才出现的目标路径以 `FREEZE_RENAME_COLLISION` 拒签而不被替换，缺少该原语的主机以 `FREEZE_RENAME_ATOMIC_UNSUPPORTED` 拒签，源缺失为 `FREEZE_RENAME_SOURCE_MISSING`；每次改名后都对父目录 `fsync`。`chmod -R a-w` 仍推迟到 `DL-74` 完成 PostgreSQL 导出之后。
+
+#### Class A 预检：独享挂载组与 systemd `D(unit)` 扫描（DL-91）
+
+**独享挂载组。** 写入任何冻结状态之前，`freeze_manifest` 的每个 bind 都必须位于各自的 `mount_groups[mp]` 之下，且 `src_path == mp` 一律拒绝。`check_mount_groups_exclusive()` 逐个列举挂载点，只接受本项目自有 bind 基名、`.mega2-owner-*` / `.mega2-frozen-*` 标记、`lost+found` 与 macOS 元文件（`.Trashes`、`.Spotlight-V100`、`.fseventsd`、`.DocumentRevisions-V100`、`.TemporaryItems`、`.DS_Store`、`.VolumeIcon.icns`、`.apdisk`）；出现其它条目即说明该盘被他人共用，预检以 `STORAGE_FENCE_UNPROVABLE` 拒行。
+
+**六层持久目录与 `D(unit)`。** `dropin_dir_names()` 把单个挂载单元展开为完整 drop-in 家族 `D(unit) = {<unit>.d} ∪ {<prefix>-.mount.d} ∪ {mount.d}`（例如 `srv-data.mount` 覆盖 `srv-data.mount.d`、`srv-.mount.d` 与 `mount.d`）。`scan_dropin_conflicts()` 遍历全部六个持久层——`/etc/systemd/system.control`、`/etc/systemd/system`、`/etc/systemd/system.attached`、`/usr/local/lib/systemd/system`、`/usr/lib/systemd/system`、`/lib/systemd/system`——以及 `/run/systemd/*` 各根，报告每个定义 `[Mount]` `What`/`Where`/`Type`/`Options` 的 drop-in 或符号链接。`/etc/fstab` 本身经 `lstat` 核查：符号链接或非普通文件同样拒签。
+
+**分支语义。** `fstab` 分支下任何 `[Mount]` drop-in 都阻断；原生 `.mount` 分支下仅高优（`>= 99-mega2-freeze.conf`，幂等自身文件除外）drop-in 或符号链接阻断，因为只有那一层才会盖过持久冻结配置。
+
+**Darwin 零 Linux CLI。** Darwin 的 Class A 预检只调用 `diskutil info -plist` 与 `/sbin/mount`，且 `run_darwin_tool()` 直接拒行 `findmnt` 与 `systemctl`：macOS 路径不依赖任何 Linux 工具。所有 Class A 拒签——外部条目、`src_path == mp`、符号链接 `fstab`、冲突 drop-in、不受支持的宿主——统一使用 `STORAGE_FENCE_UNPROVABLE` 并在现场零改动：不写 `pre_freeze_state.json`、不停容器、不 `rename`。本卡内公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### 免 `O_CREAT` 的 Darwin `fstab` 预检与 `pg_prepared_xacts` 守卫（DL-109）
+
+**独立 `/private/etc` 卷。** `darwin_etc_volume_precheck()` 确认 `/private/etc` 为真实目录，并读取它与 `/` 的 `diskutil info -plist`：该卷必须携带 `VolumeUUID`，不得是根卷（`MountPoint` 为 `/` 或 `/System/Volumes/Data`），也不得与根卷的 UUID 相同。任何失败均为 `STORAGE_FENCE_UNPROVABLE`。
+
+**`vifs` 忙锁。** `darwin_vifs_precheck()` 检查 `ps -axo comm=`（基名 `vifs`）与 `pgrep -x vifs`。只要 `/usr/sbin/vifs` 正在运行，迁移预检即在查看 fstab 之前以 `FSTAB_LOCK_BUSY` 拒行，因此预检永不与受支持的写者竞争。
+
+**免 `O_CREAT` 的存在性核查与锁。** `probe_fstab_existence()` 只用 `lstat`——文件不存在时绝不调用 `os.open`，因此预检永不创建空的 `/private/etc/fstab`；符号链接或任何非普通文件类型以 `STORAGE_FENCE_UNPROVABLE` 拒行。文件存在时，`acquire_darwin_fstab_lock()` 以 `O_RDWR | O_NOFOLLOW`（无 `O_CREAT`）打开，取得非阻塞 `flock(LOCK_EX | LOCK_NB)`（竞争持有者以 `FSTAB_LOCK_BUSY` 拒行），比较 `fstat(fd)` 与 `lstat(path)` 并记录内容 SHA-256。`verify_darwin_fstab_lock()` 跨 Phase 1→2 窗口复核 `(st_dev, st_ino)` 与内容摘要，因此带外 `vi :w` 或 `sed -i` 替换会以 `STORAGE_FENCE_UNPROVABLE` 拒行。
+
+**外置 PostgreSQL 2PC 守卫。** `assert_no_managed_prepared_xacts()` 读取 `pg_prepared_xacts WHERE database = ANY($managed_dbs)`：受管库存在挂起的两阶段事务即让迁移预检以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。由于作用域限定在受管库列表，同实例无关库 `B` 上的挂起事务正常放行且不受触碰。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### Canonical `(3)-(5)`：`prepared` 状态、回滚 compose、停服屏障与组内 `rename`（DL-68）
+
+**`prepared` 记录。** Class A 预检全部通过后，`run_phase1_freeze()` 经 `sync_manifest_durable` 写入冻结意图锚（`challenge_state: "cutover-frozen"`、`freeze_seq`、`freeze_intent.tx_id`），为同一代重签 `.mega2-authority.json`，并落盘 `0600` 的 `pre_freeze_state.json`。其 `services` 映射为每个受控服务携带标准 11 字段元组 `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`——从未存在的服务保留 `existed: false` 元组——并附完整 `external_pg_lock_state` 前像（`orig_managed_db_acl`、`orig_managed_db_settings` 等）、挂载组、bind 与端口。缺字段的元组以 `FREEZE_SERVICE_INCOMPLETE` 拒行。
+
+**停服前打标与固定回滚 compose。** 每个 `existed == True` 的容器都用其记录的 `image_id` 打上 `mega2-rollback-migrate:<tx_id>-<service>` 标签；共享浮动 `:latest` 标签绝不写入或改指（若回滚标签本身是 `:latest` 即以 `SHARED_LATEST_MUTATION` 拒行）。随后写出 `0600` 的 `rollback-compose-<tx_id>.yml`，对每个已存在服务固定 `image: <rollback_tag>` 与 `pull_policy: never`——同样绝不 `:latest`。两者都严格发生在第一次 `docker stop` 之前。
+
+**三字段屏障与单机制 `REVOKE CONNECT`。** 冻结按固定顺序对每个受管库执行一条 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，并重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭；随后复用三字段屏障（`docker update --restart=no` → `docker stop` → `docker inspect`）确认每个已存在服务 `running == false`、`restart_policy == "no"` 且 `status == "exited"`。
+
+**组内 Phase 1 `rename`。** 按挂载组，`freeze_phase1_renames()` 把每个 bind 源重命名到同挂载点内的冻结兄弟路径 `.mega2-frozen-<tx_id>-<name>`。该重命名在组内原子完成，目标已存在即以 `FREEZE_RENAME_COLLISION` 拒行，挂载根里的 `.mega2-owner-<role>-<digest>.json` 归属标记是 bind 的兄弟文件，不在 bind 内部，重命名不触碰它，因此归属标记仍在（DL-143）。Phase 1 之后冻结目录保持可写：`chmod -R a-w` 封写刻意等待 `DL-74` 完成 PostgreSQL 导出之后再执行。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### Phase 1 外置 PG 排空、隔离导库与延后的封写（DL-74）
+
+`phase1_disable_and_dump()` 先证明作用域：`apply_order` 必须等于 `managed_dbs`，
+维护库与无关库 `B` 被排除，任何仍在运行且没有完成停服屏障的容器在第一条语句之前以
+`STOP_BARRIER_OPEN` 拒行。随后对每个受管库各执行一次
+`REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，之后才执行唯一作用域排空
+`pg_terminate_backend(pid)`，条件是 `datname = ANY(managed_dbs)`、
+`usename = ANY(managed_roles)` 且 `pid <> pg_backend_pid()`。信号返回 `false` 或
+`null`，或之后 `pg_stat_activity` 里仍有会话，均为 `EXTERNAL_PG_DRAIN_FAILED`。
+`pg_prepared_xacts` 必须恰好返回一行计数；正数是
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT`，缺行不当作零。
+
+无关库 `B` 不被这些语句命名，并始终保持存活探针可达。每个启用库（含 `views`）都以专用
+`export_role` 在 `--network none` 的隔离容器里执行 `pg_dump -Fc`。内置 `PGDATA` 只读复制到
+不相交的 `0700` 工作区；`pg_controldata` 必须恰好给出一个
+`Database cluster state: shut down`（备机的 `shut down in recovery` 以
+`PGDATA_NOT_CLEAN` 拒行），源树摘要在前后各取一次，变化即 `PGDATA_MUTATED`。
+
+封写与 `qualified_metadata_family` 绑定属于下一张卡：`DL-144` 写
+`pg-physical-identity.json`，然后执行 `chmod -R a-w`。在该卡完成之前冻结目录保持可写。
+两个 CLI 门控保持关闭：`migrate export --intent=cutover` 为
+`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
+`MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
+`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。

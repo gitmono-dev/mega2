@@ -43981,6 +43981,7 @@ import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+import shutil
 
 try:
     from . import backup_restore as br
@@ -46347,10 +46348,259 @@ def _canonical_owner_marker_allowed(name, freeze_manifest, mount):
         return True
     return False
 
+
+
+UNRELATED_LIVE_SQL = "SELECT 1 AS live"
+
+
+CONTROL_DATA_SHUTDOWN = "shut down"
+
+
+def tree_digest(root):
+    """A stable digest of a directory tree (relative names, modes, sizes, bytes)."""
+    digest = hashlib.sha256()
+    root = Path(str(root))
+    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
+        rel = path.relative_to(root).as_posix()
+        info = os.lstat(path)
+        digest.update(rel.encode("utf-8") + b"\0")
+        digest.update(oct(stat.S_IMODE(info.st_mode)).encode("ascii") + b"\0")
+        digest.update(str(info.st_size).encode("ascii") + b"\0")
+        if stat.S_ISREG(info.st_mode):
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def external_pg_dump_argv(image, out_dir, database, export_role, *, socket_dir="/run/postgresql"):
+    """The least-privilege `pg_dump -Fc` argv for one managed database."""
+    return [
+        "run", "--rm", "--network", "none",
+        "-v", "%s:%s:ro" % (socket_dir, "/run/postgresql"),
+        "-v", "%s:/export:rw" % out_dir,
+        "--entrypoint", "pg_dump", image,
+        "-Fc", "-h", "/run/postgresql", "-U", export_role,
+        "-d", database, "-f", "/export/%s.dump" % database,
+    ]
+
+
+def dump_external_managed_pg(docker, image, out_dir, databases, export_role, *,
+                             socket_dir="/run/postgresql"):
+    """AC5: isolated `pg_dump -Fc` as `export_role` over every enabled database."""
+    if not databases:
+        raise MigrateError("PG_EXPORT_FAILED", "no enabled database was selected for the export")
+    if export_role in ("", "postgres"):
+        raise MigrateError("PG_EXPORT_FAILED", "export_role must be a dedicated least-privilege role")
+    br.ensure_private_dir(out_dir)
+    dumps = []
+    for database in databases:
+        argv = external_pg_dump_argv(image, out_dir, database, export_role, socket_dir=socket_dir)
+        if br._network_mode(argv) != "none":
+            raise MigrateError("EXPORT_NOT_ISOLATED", "the external pg_dump must run with --network none")
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise MigrateError("PG_EXPORT_FAILED", "pg_dump failed for %s: %s" % (database, err.strip()))
+        dumps.append({
+            "database": database,
+            "dump": str(Path(str(out_dir)) / ("%s.dump" % database)),
+            "role": export_role,
+        })
+    return {"databases": list(databases), "dumps": dumps, "format": "custom", "role": export_role,
+            "network": "none"}
+
+
+def frozen_pgdata_export_argv(image, copy_dir, socket_dir, out_dir, database, user="postgres"):
+    """`pg_dump -Fc` against the isolated `0700` copy of the frozen `PGDATA`."""
+    return [
+        "run", "--rm", "--network", "none",
+        "-v", "%s:/var/lib/postgresql/data:ro" % copy_dir,
+        "-v", "%s:/run/postgresql:rw" % socket_dir,
+        "-v", "%s:/export:rw" % out_dir,
+        "--entrypoint", "pg_dump", image,
+        "-Fc", "-h", "/run/postgresql", "-U", user,
+        "-d", database, "-f", "/export/%s.dump" % database,
+    ]
+
+
+def control_data_state(docker, image, copy_dir):
+    """AC7: exactly one `Database cluster state:` field equal to `shut down`."""
+    argv = [
+        "run", "--rm", "--network", "none",
+        "-v", "%s:/var/lib/postgresql/data:ro" % copy_dir,
+        "--entrypoint", "pg_controldata", image, "/var/lib/postgresql/data",
+    ]
+    rc, out, err = docker.run(argv)
+    if rc != 0:
+        raise MigrateError("PGDATA_NOT_CLEAN", "pg_controldata failed: %s" % str(err).strip())
+    states = []
+    for line in str(out or "").splitlines():
+        if line.startswith("Database cluster state:"):
+            states.append(line.split(":", 1)[1].strip())
+    if len(states) != 1 or states[0] != CONTROL_DATA_SHUTDOWN:
+        raise MigrateError(
+            "PGDATA_NOT_CLEAN",
+            "pg_controldata does not report exactly one clean shutdown: %s" % (states or out),
+        )
+    return {"state": CONTROL_DATA_SHUTDOWN, "argv": argv}
+
+
+def _disjoint_paths(source, work_root):
+    """AC8: source and workspace must be distinct, unaliased, non-nested paths."""
+    src = Path(str(source)).resolve()
+    work = Path(str(work_root)).resolve()
+    if src == work or src in work.parents or work in src.parents:
+        raise MigrateError(
+            "PGDATA_WORKSPACE_CONFLICT",
+            "PGDATA source %s and workspace %s overlap" % (source, work_root),
+        )
+    return src, work
+
+
+def frozen_pgdata_dump(docker, image, pgdata, work_root, databases, *, user="postgres"):
+    """AC6-AC8: dump the embedded `PGDATA` from its `0700` frozen copy."""
+    src, work = _disjoint_paths(pgdata, work_root)
+    copy_dir = work / "pgdata-copy"
+    socket_dir = work / "socket"
+    out_dir = work / "export"
+    before = tree_digest(src)
+    copy = br.frozen_pgdata_copy(src, copy_dir)
+    br.ensure_private_dir(socket_dir)
+    br.ensure_private_dir(out_dir)
+    control = control_data_state(docker, image, copy_dir)
+    dumps = []
+    for database in databases:
+        argv = frozen_pgdata_export_argv(image, copy_dir, socket_dir, out_dir, database, user=user)
+        if br._network_mode(argv) != "none":
+            raise MigrateError("EXPORT_NOT_ISOLATED", "the embedded pg_dump must run with --network none")
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise MigrateError("PG_EXPORT_FAILED", "pg_dump failed for %s: %s" % (database, err.strip()))
+        dumps.append({"database": database, "dump": str(out_dir / ("%s.dump" % database))})
+    after = tree_digest(src)
+    if before != after:
+        raise MigrateError("PGDATA_MUTATED", "the source PGDATA changed during the frozen export")
+    shutil.rmtree(str(copy_dir), ignore_errors=True)
+    shutil.rmtree(str(socket_dir), ignore_errors=True)
+    return {
+        "copy": copy,
+        "dumps": dumps,
+        "control": control,
+        "network": "none",
+        "source_digest": before,
+        "source_unchanged": True,
+    }
+
+
+def assert_unrelated_database_untouched(pg, unrelated_db, statements):
+    """AC4: the unrelated database `B` stays reachable and is never named."""
+    for statement in statements:
+        if br.statements_touch_database([statement], unrelated_db):
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_TOUCHED",
+                "a migrate statement names unrelated database %s" % unrelated_db,
+            )
+    rows = pg.query(UNRELATED_LIVE_SQL, ())
+    if not rows or not rows[0].get("live"):
+        raise MigrateError("EXTERNAL_PG_UNRELATED_UNREACHABLE", "unrelated database %s is not reachable" % unrelated_db)
+    return {"unrelated_db": unrelated_db, "live": True, "statements": len(statements)}
+
+
+def _validate_freeze_scope(managed_dbs, managed_roles, lock_state, *, unrelated_db=None, maintenance_db=None):
+    """Refuse any scope drift before the first REVOKE."""
+    dbs = [str(db) for db in managed_dbs]
+    if not dbs:
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "no managed database was recorded for the freeze")
+    if not managed_roles:
+        raise MigrateError("FREEZE_STATE_PG_LOCK", "no managed role was recorded for the freeze")
+    order = [str(db) for db in (lock_state.get("apply_order") or [])]
+    if set(order) != set(dbs):
+        raise MigrateError(
+            "FREEZE_SCOPE_MISMATCH",
+            "apply_order %s does not match managed_dbs %s" % (order, dbs),
+        )
+    if unrelated_db and unrelated_db in dbs:
+        raise MigrateError("EXTERNAL_PG_UNRELATED_TOUCHED", "unrelated database %s entered the freeze scope" % unrelated_db)
+    if maintenance_db and maintenance_db in dbs:
+        raise MigrateError("EXTERNAL_PG_MAINTENANCE_SCOPE", "maintenance database %s entered the freeze scope" % maintenance_db)
+
+
+def _require_stop_barrier(docker, lock_state):
+    """AC2: any still-running container needs a completed stop barrier first."""
+    containers = getattr(docker, "containers", None) or {}
+    running = []
+    for name, doc in containers.items():
+        state = doc.get("State") or {}
+        if state.get("Running"):
+            running.append(name)
+    if not running:
+        return None
+    proof = (lock_state or {}).get("barrier") or {}
+    fields = proof.get("fields") if isinstance(proof, dict) else None
+    if not fields:
+        raise MigrateError(
+            "STOP_BARRIER_OPEN",
+            "containers %s are still running; the stop barrier must close before the drain" % ",".join(sorted(running)),
+        )
+    for name in running:
+        entry = fields.get(name) or {}
+        if entry.get("running") is not False or entry.get("restart_policy") != "no" or entry.get("status") != "exited":
+            raise MigrateError("STOP_BARRIER_OPEN", "stop barrier for %s is not proven" % name)
+    return proof
+
+
+def _verify_terminated(pg, drained, managed_dbs, managed_roles):
+    """AC2-3: a failed signal or a surviving session is not a completed drain."""
+    for value in drained.get("terminated") or []:
+        if value is False or value is None or value == 0:
+            raise MigrateError(
+                "EXTERNAL_PG_DRAIN_FAILED",
+                "pg_terminate_backend did not evict a managed session",
+            )
+    rows = pg.query(
+        "SELECT pid FROM pg_stat_activity WHERE datname = ANY(%s) AND usename = ANY(%s)",
+        (list(managed_dbs), list(managed_roles)),
+    )
+    if rows:
+        raise MigrateError(
+            "EXTERNAL_PG_DRAIN_FAILED",
+            "%d managed session(s) survived the scoped drain" % len(rows),
+        )
+    return drained
+
+
+def phase1_disable_and_dump(*, pg, lock_state, managed_dbs, managed_roles, docker=None, image=None,
+                            out_dir=None, databases=(), export_role="mega2_export", unrelated_db=None,
+                            maintenance_db=None, pgdata=None, work_root=None, embedded_databases=()):
+    """DL-74: scope proof, one REVOKE per database, scoped drain, 2PC recheck, dumps."""
+    _validate_freeze_scope(managed_dbs, managed_roles, lock_state, unrelated_db=unrelated_db, maintenance_db=maintenance_db)
+    _require_stop_barrier(docker, lock_state)
+    lock_state = lock_managed_pg_for_freeze(pg, lock_state, managed_roles)
+    statements = list(lock_state.get("statements") or ())
+    drained = br.drain_external_pg_sessions(pg, managed_dbs, managed_roles, maintenance_db=maintenance_db)
+    statements.append(br.DRAIN_SQL)
+    _verify_terminated(pg, drained, managed_dbs, managed_roles)
+    prepared = assert_no_managed_prepared_xacts(pg, managed_dbs, phase="migrate-phase1")
+    external = None
+    if databases and docker is not None:
+        external = dump_external_managed_pg(docker, image, out_dir, databases, export_role)
+    embedded = None
+    if pgdata and docker is not None:
+        embedded = frozen_pgdata_dump(docker, image, pgdata, work_root, embedded_databases)
+    unrelated = None
+    if unrelated_db:
+        unrelated = assert_unrelated_database_untouched(pg, unrelated_db, statements)
+    return {
+        "lock_state": lock_state,
+        "drain": drained,
+        "prepared_xacts": prepared,
+        "external": external,
+        "embedded": embedded,
+        "unrelated": unrelated,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())
 DL27d305cb41e4bee9
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "15a68c9425ae21f37510f161f649691b418d906b71147407cc27da844e94ea6d"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "23b49598df75c9c1beb37b4998482a2bc7102d3ec03b29dd94f499354372dc5b"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
