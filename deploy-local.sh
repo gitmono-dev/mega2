@@ -5137,6 +5137,7 @@ import shlex
 import base64
 import subprocess
 import tempfile
+import unicodedata
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -5870,9 +5871,9 @@ def gate_state():
 
 def gate_refusal_code(entry):
     """Refusal code for a CLI entry that is still closed, else ``None``."""
-    if entry == "backup":
 DL3578e78d203db773
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DL03e5c40050a15cfb'
+    if entry == "backup":
         return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
     if entry == "backup verify":
         return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
@@ -6602,9 +6603,9 @@ def _image_tag_state(docker, tag, image_id):
     if rc == 0:
         try:
             payload = json.loads(out)
-        except (TypeError, ValueError) as exc:
 DL03e5c40050a15cfb
   cat >> "$root/deploy_local/py/backup_restore.py" <<'DLef82d5ebd3b8863f'
+        except (TypeError, ValueError) as exc:
             raise BackupError(
                 "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
             ) from exc
@@ -17692,10 +17693,227 @@ def restore_cli(argv, *, out=None, err=None, drivers=None):
         return 2
     return restore_entry(options, out=out, err=err, drivers=drivers)
 
+
+
+TAR_BLOCK = 512
+
+
+TAR_HEADER_BODY_MAX_BYTES = 1024 * 1024
+
+
+def restore_member_collision_key(name):
+    """NFC + casefold key shared by backup write, verify and restore admission."""
+    return unicodedata.normalize("NFC", str(name)).casefold()
+
+
+def assert_restore_member_names_unique(names, *, code, detail):
+    """Refuse two names that restore would treat as the same path."""
+    seen = {}
+    for name in names:
+        key = restore_member_collision_key(name)
+        if key in seen:
+            raise BackupError(code, detail % (name, seen[key]))
+        seen[key] = name
+    return seen
+
+
+def _tar_number(raw):
+    """ustar octal, or a positive GNU base-256 size."""
+    if raw and raw[0] & 0x80:
+        value = 0
+        for byte in raw[1:]:
+            value = (value << 8) + byte
+        return value
+    return _tar_octal(raw)
+
+
+def _parse_pax_records(body):
+    records = {}
+    index = 0
+    while index < len(body):
+        space = body.find(b" ", index)
+        if space < 0 or space == index:
+            break
+        try:
+            length = int(body[index:space])
+        except ValueError:
+            _archive_unsafe("corrupt archive", "pax", "pax record length is not decimal")
+        if length <= 0 or index + length > len(body):
+            _archive_unsafe("corrupt archive", "pax", "pax record is truncated")
+        record = body[index + (space - index) + 1:index + length]
+        if record.endswith(b"\n"):
+            record = record[:-1]
+        if b"=" in record:
+            key, value = record.split(b"=", 1)
+            records[key.decode("utf-8", "surrogateescape")] = value
+        index += length
+    return records
+
+
+def _pax_size(records):
+    raw = records.get("size")
+    if raw is None:
+        return None
+    try:
+        return int(raw.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        _archive_unsafe("corrupt archive", "pax", "pax size is not an integer")
+
+
+def _refuse_unbounded_tar_headers(fd, free_bytes):
+    """Walk gzip tar headers on a duplicate of the already-checked descriptor."""
+    header_types = {b"L", b"K", b"x", b"g", b"X"}
+    total = 0
+    global_pax = {}
+    dup = os.dup(fd)
+    os.lseek(dup, 0, os.SEEK_SET)
+    raw_file = os.fdopen(dup, "rb")
+    try:
+        try:
+            with gzip.GzipFile(fileobj=raw_file) as raw:
+                while True:
+                    header = raw.read(TAR_BLOCK)
+                    if not header:
+                        break
+                    if len(header) < TAR_BLOCK:
+                        _archive_unsafe("corrupt archive", "header", "truncated tar header")
+                    if header == b"\x00" * TAR_BLOCK:
+                        continue
+                    ustar_size = _tar_number(header[124:136])
+                    typeflag = header[156:157] or b"0"
+                    name = header[0:100].split(b"\x00", 1)[0].decode("utf-8", "replace") or "header"
+                    if ustar_size < 0:
+                        _archive_unsafe("compression bomb", name, "declared size %s" % ustar_size)
+                    local_pax = {}
+                    if typeflag in {b"x", b"X", b"g"}:
+                        if ustar_size > TAR_HEADER_BODY_MAX_BYTES:
+                            _archive_unsafe(
+                                "compression bomb", name,
+                                "tar header body %s exceeds %d bytes" % (ustar_size, TAR_HEADER_BODY_MAX_BYTES),
+                            )
+                        body = _read_exact(raw, _padded(ustar_size), name)[:ustar_size]
+                        total += _padded(ustar_size)
+                        parsed = _parse_pax_records(body)
+                        if typeflag == b"g":
+                            global_pax.update(parsed)
+                        else:
+                            local_pax = parsed
+                        header = raw.read(TAR_BLOCK)
+                        if len(header) < TAR_BLOCK:
+                            _archive_unsafe("corrupt archive", name, "truncated tar header")
+                        if header == b"\x00" * TAR_BLOCK:
+                            continue
+                        ustar_size = _tar_number(header[124:136])
+                        typeflag = header[156:157] or b"0"
+                        name = header[0:100].split(b"\x00", 1)[0].decode("utf-8", "replace") or "header"
+                        path_override = local_pax.get("path") or global_pax.get("path")
+                        if path_override is not None:
+                            name = path_override.decode("utf-8", "surrogateescape")
+                    elif typeflag in {b"L", b"K"} and ustar_size > TAR_HEADER_BODY_MAX_BYTES:
+                        _archive_unsafe(
+                            "compression bomb", name,
+                            "tar header body %s exceeds %d bytes" % (ustar_size, TAR_HEADER_BODY_MAX_BYTES),
+                        )
+                    if "\x00" in name:
+                        _archive_unsafe("unsafe path", name, "NUL byte in member name")
+                    merged = dict(global_pax)
+                    merged.update(local_pax)
+                    override = _pax_size(merged)
+                    size = ustar_size if override is None else override
+                    if size < 0 or size > free_bytes:
+                        _archive_unsafe("compression bomb", name, "declared size %s exceeds available space" % size)
+                    if typeflag in header_types and size > TAR_HEADER_BODY_MAX_BYTES:
+                        _archive_unsafe(
+                            "compression bomb", name,
+                            "tar header body %s exceeds %d bytes" % (size, TAR_HEADER_BODY_MAX_BYTES),
+                        )
+                    padded = _padded(size)
+                    _read_exact(raw, padded, name)
+                    total += padded
+                    if total > free_bytes:
+                        _archive_unsafe("compression bomb", name, "streamed size exceeds available space")
+        except BackupError:
+            raise
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+            _archive_unsafe("corrupt archive", "archive", str(exc))
+    finally:
+        try:
+            raw_file.close()
+        except Exception:
+            pass
+        os.lseek(fd, 0, os.SEEK_SET)
+
+
+def _padded(size):
+    return ((size + TAR_BLOCK - 1) // TAR_BLOCK) * TAR_BLOCK
+
+
+def _read_exact(raw, size, name):
+    remaining = size
+    chunks = []
+    while remaining:
+        block = raw.read(min(remaining, STREAM_CHUNK))
+        if not block:
+            _archive_unsafe("corrupt archive", name, "truncated tar body")
+        chunks.append(block)
+        remaining -= len(block)
+    return b"".join(chunks)
+
+
+def _unsafe_counts_for_records(records):
+    counts = {name: 0 for name in UNSAFE_MEMBER_CLASSES}
+    seen = set()
+    for record in records:
+        name = record.get("name") or ""
+        kind = record.get("kind") or "file"
+        if name.startswith("/") or name.startswith("\\") or _drive_prefix(name) or ".." in name.replace("\\", "/").split("/"):
+            counts["absolute"] += 1
+        if kind in ("symlink", "hardlink"):
+            counts["link"] += 1
+        key = restore_member_collision_key(name)
+        if key in seen:
+            counts["duplicate"] += 1
+        seen.add(key)
+        if int(record.get("size") or 0) < 0:
+            counts["bomb"] += 1
+        if record.get("tamper"):
+            counts["tamper"] += 1
+    return counts
+
+
+def archive_safety(archive_path):
+    try:
+        report = archive_preflight(archive_path)
+    except BackupError as exc:
+        if exc.code != RESTORE_ARCHIVE_UNSAFE:
+            raise
+        return {
+            "path": str(archive_path),
+            "ok": False,
+            "refused": exc.code,
+            "detail": exc.message,
+            "accepted_unsafe": {name: 0 for name in UNSAFE_MEMBER_CLASSES},
+        }
+    outcome = dict(report)
+    outcome["refused"] = None
+    outcome["detail"] = ""
+    outcome["accepted_unsafe"] = dict(report.get("accepted_unsafe") or _unsafe_counts_for_records(report.get("members") or []))
+    return outcome
+
+
+def unsafe_acceptance(cases):
+    accepted = 0
+    for probe in cases:
+        outcome = archive_safety(probe)
+        if outcome["ok"]:
+            accepted += 1
+        accepted += sum(outcome["accepted_unsafe"].values())
+    return accepted
+
 if __name__ == "__main__":
     sys.exit(main())
 DL637c99237a72892b
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "92a4460398e90334331a14a34efb1179ffb34837905abacebbc848921f69c7da"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "e36bc6f9f3a73f1891bbcbc1c3b28800d861c44613380fb95ff4abd1c8c6566d"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'

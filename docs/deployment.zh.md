@@ -2602,3 +2602,7 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 **`provenance-only` 溯源读取。** 归档内嵌清单只作为溯源读取：`classification="provenance-only"` 且 `adopted=False`。其中的任何内容都不会被复活——不含开关、钩子、路径或权威锚点——因此归档永不可能复活已退役配置或覆盖现役部署清单。内嵌 `deployment_id` 或 `generation` 与现役清单冲突时只报告冲突，仍不采纳。溯源成员位于归档内 `provenance/` 下并保持只读。`peak_buffer` 同时计入读块以及保留的权威文档或索引字节。
 
 **外置 PostgreSQL 预检。** 在碰盘之前，还原在外部实例上核验四项能力。管理角色须具备 `CREATEROLE`（`EXTERNAL_PG_NO_CREATEROLE`）与 `pg_signal_backend`（`EXTERNAL_PG_NO_SIGNAL_BACKEND`），且能力列必须是布尔值 `True`。指向维护库的控制直连必须成功（`EXTERNAL_PG_CONTROL_UNREACHABLE`），即使普通查询会话仍能应答。受管角色被项目外共享时以 `EXTERNAL_PG_SHARED_ROLE` 拒行。受管角色在受管库之外持有会话时以 `EXTERNAL_PG_ROLE_SESSION_OUTSIDE` 拒行。无关库 `B` 为必填：它必须位于受管集合与维护库之外，出现在目录中，并能建立真实的只读连接，且布尔探测（`SELECT TRUE AS ok`）确认所连数据库与只读状态（`EXTERNAL_PG_UNRELATED_DB_ISOLATION`）。缺少 `query`、探测行不是布尔值，或连接被路由到其它库时，均以同一错误码拒行。受管库列表包含维护库时以 `EXTERNAL_PG_MAINTENANCE_SCOPE` 拒行。
+
+#### 原始 tar 头遍历（DL-133）
+
+恢复只打开一个 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 描述符。头遍历对它的 `os.dup` 使用 `gzip.GzipFile`，并在 `tarfile` 读取前把偏移拨回 0；不会对路径调用 `gzip.open`。PAX `size` 与 GNU base-256 才是有效大小，因此超过 8 GiB 的合法成员在空间足够时被接受，伪造的 `size=0` 也不能藏起超过 1 MiB 的头体。`zlib.error` 记为 `RESTORE_ARCHIVE_UNSAFE`。PAX 路径中的 NUL 被拒绝。写入与校验拒绝 casefold/NFC 名称冲突。反斜杠路径这类非冲突的非规范名由恢复预检拒绝；这并不表示每一次恢复拒绝都会在写入时拒绝。

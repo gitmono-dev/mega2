@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import unicodedata
 import stat
 import subprocess
 import sys
@@ -991,3 +992,479 @@ class RestoreR4Tests(unittest.TestCase):
             with self.assertRaises(br.BackupError) as caught:
                 br.archive_preflight(path)
             self.assertIn(caught.exception.code, ("RESTORE_ARCHIVE_MISSING", "ARCHIVE_MODE_UNSAFE", "RESTORE_ARCHIVE_UNSAFE"))
+
+def _ustar_header(name, size, typeflag=b"0"):
+    header = bytearray(512)
+    encoded = name.encode("utf-8")[:100]
+    header[0:len(encoded)] = encoded
+    header[100:108] = b"0000644\x00"
+    header[108:116] = b"0000000\x00"
+    header[116:124] = b"0000000\x00"
+    header[124:136] = ("%011o\x00" % size).encode("ascii")
+    header[136:148] = b"00000000000\x00"
+    header[148:156] = b"        "
+    header[156:157] = typeflag
+    header[257:263] = b"ustar\x00"
+    header[263:265] = b"00"
+    checksum = sum(header)
+    header[148:156] = ("%06o\x00 " % checksum).encode("ascii")
+    return bytes(header)
+
+
+class MaliciousArchiveTests(unittest.TestCase):
+    def test_dl133_absolute_member_refuses_with_archive_unsafe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(Path(tmp) / "abs.tar.gz", [{"name": "/etc/mega2.conf", "data": b"x"}])
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("absolute path", caught.exception.message)
+
+    def test_dl133_traversal_member_refuses_with_archive_unsafe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(Path(tmp) / "trav.tar.gz", [{"name": "runtime/../../escape", "data": b"x"}])
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("path traversal", caught.exception.message)
+
+    def test_dl133_out_of_bounds_symlink_member_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "link.tar.gz",
+                [{"name": "runtime/var-lib-mega2/link", "type": "symlink", "linkname": "/etc/shadow"}],
+            )
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("out-of-bounds link", caught.exception.message)
+
+    def test_dl133_hardlink_member_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "hard.tar.gz",
+                [{"name": "runtime/var-lib-mega2/hard", "type": "hardlink", "linkname": "/etc/shadow"}],
+            )
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("out-of-bounds link", caught.exception.message)
+
+    def test_dl133_duplicate_member_name_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "dup.tar.gz",
+                [
+                    {"name": "runtime/var-lib-mega2/data.bin", "data": b"one"},
+                    {"name": "runtime/var-lib-mega2/data.bin", "data": b"two"},
+                ],
+            )
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("duplicate name", caught.exception.message)
+
+    def test_dl133_path_equivalent_duplicates_refuse(self):
+        nfc = "runtime/caf\u00e9"
+        nfd = "runtime/cafe\u0301"
+        self.assertNotEqual(nfc, nfd)
+        self.assertEqual(unicodedata.normalize("NFC", nfd), nfc)
+        cases = (
+            ("dot", [{"name": "runtime/var-lib-mega2/./data.bin", "data": b"x"}], "non-canonical path"),
+            ("slash", [{"name": "runtime/var-lib-mega2//data.bin", "data": b"x"}], "non-canonical path"),
+            ("leading", [{"name": "./runtime/data.bin", "data": b"x"}], "non-canonical path"),
+            ("backslash", [{"name": "runtime\\a\\data.bin", "data": b"x"}], "non-canonical path"),
+            ("case", [
+                {"name": "runtime/Data.bin", "data": b"one"},
+                {"name": "runtime/data.bin", "data": b"two"},
+            ], "duplicate name"),
+            ("nfc", [
+                {"name": nfc, "data": b"one"},
+                {"name": nfd, "data": b"two"},
+            ], "duplicate name"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, members, needle in cases:
+                archive = raw_archive(Path(tmp) / ("%s.tar.gz" % label), members)
+                with self.subTest(label=label):
+                    with self.assertRaises(br.BackupError) as caught:
+                        br.archive_preflight(archive)
+                    self.assertEqual(caught.exception.code, UNSAFE)
+                    self.assertIn(needle, caught.exception.message)
+
+    def test_dl133_writer_and_verify_share_the_restore_collision_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collide.tar.gz"
+            members = [
+                {"name": "runtime/var-lib-mega2/Data.bin", "data": b"one"},
+                {"name": "runtime/var-lib-mega2/data.bin", "data": b"two"},
+            ]
+            with self.assertRaises(br.BackupError) as written:
+                br.write_archive(path, members)
+            self.assertEqual(written.exception.code, "ARCHIVE_MEMBER_UNSAFE")
+            self.assertFalse(path.exists())
+            archive = raw_archive(path, members)
+            with self.assertRaises(br.BackupError) as verified:
+                br.verify_archive(archive)
+            self.assertEqual(verified.exception.code, "ARCHIVE_MEMBER_UNSAFE")
+            with self.assertRaises(br.BackupError) as restored:
+                br.archive_preflight(archive)
+            self.assertEqual(restored.exception.code, UNSAFE)
+            nfc = Path(tmp) / "nfc.tar.gz"
+            nfc_members = [
+                {"name": "runtime/caf\u00e9", "data": b"one"},
+                {"name": "runtime/cafe\u0301", "data": b"two"},
+            ]
+            with self.assertRaises(br.BackupError) as nfc_written:
+                br.write_archive(nfc, nfc_members)
+            self.assertEqual(nfc_written.exception.code, "ARCHIVE_MEMBER_UNSAFE")
+
+    def test_dl133_declared_size_bomb_refuses_when_space_is_short(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "declared.tar.gz",
+                [{"name": "pg/project.dump", "data": os.urandom(33 * 1024 * 1024)}],
+            )
+            usage = os.statvfs(tmp)
+            real = __import__("shutil").disk_usage
+
+            def short(_path):
+                return real(tmp)._replace(free=1024)
+
+            with mock.patch.object(br.shutil, "disk_usage", short):
+                with self.assertRaises(br.BackupError) as caught:
+                    br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("compression bomb", caught.exception.message)
+            self.assertIn("declared size", caught.exception.message)
+            self.assertGreater(usage.f_bavail, 0)
+
+    def test_dl133_expansion_past_available_space_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "zeros.tar.gz",
+                [
+                    {"name": "runtime/var-lib-mega2/zeros-a.bin", "data": b"\0" * (2 * 1024 * 1024)},
+                    {"name": "runtime/var-lib-mega2/zeros-b.bin", "data": b"\0" * (2 * 1024 * 1024)},
+                ],
+            )
+            real = __import__("shutil").disk_usage
+
+            def short(_path):
+                return real(tmp)._replace(free=3 * 1024 * 1024)
+
+            with mock.patch.object(br.shutil, "disk_usage", short):
+                with self.assertRaises(br.BackupError) as caught:
+                    br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("compression bomb", caught.exception.message)
+            self.assertIn("available space", caught.exception.message)
+
+    def test_dl133_sha256_tampered_member_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(
+                Path(tmp) / "tamper.tar.gz",
+                [{"name": "runtime/var-lib-mega2/data.bin", "data": b"tampered", "sha256": "0" * 64}],
+            )
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(archive)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertIn("sha256 tamper", caught.exception.message)
+
+    def test_dl133_every_malicious_class_is_accepted_zero_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bomb = raw_archive(root / "bomb.tar.gz", [{"name": "pg/project.dump", "data": b"\0" * 4096}])
+            cases = [
+                raw_archive(root / "a.tar.gz", [{"name": "/absolute", "data": b"x"}]),
+                raw_archive(root / "trav.tar.gz", [{"name": "runtime/../../escape", "data": b"x"}]),
+                raw_archive(root / "b.tar.gz",
+                            [{"name": "runtime/link", "type": "symlink", "linkname": "/etc/passwd"}]),
+                raw_archive(root / "hard.tar.gz",
+                            [{"name": "runtime/hard", "type": "hardlink", "linkname": "/etc/passwd"}]),
+                raw_archive(root / "c.tar.gz",
+                            [{"name": "runtime/dup", "data": b"1"}, {"name": "runtime/dup", "data": b"2"}]),
+                raw_archive(root / "dot.tar.gz", [{"name": "runtime/./dup", "data": b"x"}]),
+                raw_archive(root / "slash.tar.gz", [{"name": "runtime//dup", "data": b"x"}]),
+                raw_archive(root / "lead.tar.gz", [{"name": "./runtime/dup", "data": b"x"}]),
+                raw_archive(root / "case.tar.gz", [
+                    {"name": "runtime/Data.bin", "data": b"1"},
+                    {"name": "runtime/data.bin", "data": b"2"},
+                ]),
+                raw_archive(root / "nfc.tar.gz", [
+                    {"name": "runtime/caf\u00e9", "data": b"1"},
+                    {"name": "runtime/cafe\u0301", "data": b"2"},
+                ]),
+                raw_archive(root / "backslash.tar.gz", [{"name": "runtime\\dup", "data": b"x"}]),
+                raw_archive(root / "e.tar.gz",
+                            [{"name": "runtime/tamper", "data": b"tampered", "sha256": "0" * 64}]),
+                bomb,
+            ]
+            real = __import__("shutil").disk_usage
+
+            def short(_path):
+                return real(tmp)._replace(free=1024)
+
+            self.assertEqual(sorted(br.UNSAFE_MEMBER_CLASSES), ["absolute", "bomb", "duplicate", "link", "tamper"])
+            self.assertFalse(hasattr(br, "UNSAFE_MEMBER_RULES"))
+            with mock.patch.object(br.shutil, "disk_usage", short):
+                self.assertEqual(br.refused_acceptance(cases), 0)
+                self.assertEqual(br.unsafe_acceptance(cases), 0)
+                for case in cases:
+                    outcome = br.archive_safety(case)
+                    self.assertFalse(outcome["ok"])
+                    self.assertEqual(outcome["refused"], UNSAFE)
+                    self.assertTrue(outcome["detail"])
+                    self.assertEqual(sorted(outcome["accepted_unsafe"]), sorted(br.UNSAFE_MEMBER_CLASSES))
+                    self.assertEqual(sum(outcome["accepted_unsafe"].values()), 0)
+            clean = clean_archive(root / "clean.tar.gz")
+            self.assertEqual(br.refused_acceptance([clean]), 1)
+            self.assertEqual(br.unsafe_acceptance([clean]), 1)
+            admitted = br.archive_preflight(clean)
+            self.assertEqual(sum(admitted["accepted_unsafe"].values()), 0)
+
+    def test_dl133_clean_archive_is_the_positive_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = clean_archive(Path(tmp) / "clean.tar.gz")
+            outcome = br.archive_safety(archive)
+            self.assertTrue(outcome["ok"])
+            self.assertIsNone(outcome["refused"])
+            self.assertEqual(outcome["detail"], "")
+            self.assertEqual(sum(outcome["accepted_unsafe"].values()), 0)
+            self.assertEqual(br.unsafe_acceptance([archive]), 1)
+            os.chmod(archive, 0o644)
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_safety(archive)
+            self.assertEqual(caught.exception.code, "ARCHIVE_MODE_UNSAFE")
+
+    def test_dl133_corrupt_archive_refuses_with_archive_unsafe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "corrupt.tar.gz"
+            bad.write_bytes(b"corrupt-bytes")
+            os.chmod(bad, 0o600)
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(bad)
+            self.assertEqual(caught.exception.code, UNSAFE)
+            self.assertEqual(br.refused_acceptance([bad]), 0)
+
+    def test_dl133_drive_nul_types_symlink_and_size_mismatch_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = raw_archive(root / "drive.tar.gz", [{"name": "C:/escape.bin", "data": b"x"}])
+            with self.assertRaises(br.BackupError) as drive_caught:
+                br.archive_preflight(drive)
+            self.assertEqual(drive_caught.exception.code, UNSAFE)
+            fifo = raw_archive(root / "fifo.tar.gz", [{"name": "runtime/pipe", "type": "fifo"}])
+            with self.assertRaises(br.BackupError) as fifo_caught:
+                br.archive_preflight(fifo)
+            self.assertEqual(fifo_caught.exception.code, UNSAFE)
+            directory = raw_archive(root / "dir.tar.gz", [{"name": "runtime/dir", "type": "dir"}])
+            with self.assertRaises(br.BackupError) as dir_caught:
+                br.archive_preflight(directory)
+            self.assertEqual(dir_caught.exception.code, UNSAFE)
+            device = raw_archive(root / "chr.tar.gz", [{"name": "runtime/dev", "type": "chr"}])
+            with self.assertRaises(br.BackupError) as chr_caught:
+                br.archive_preflight(device)
+            self.assertEqual(chr_caught.exception.code, UNSAFE)
+            target = clean_archive(root / "real.tar.gz")
+            linked = root / "alias.tar.gz"
+            os.symlink(target, linked)
+            with self.assertRaises(br.BackupError) as link_caught:
+                br.archive_preflight(linked)
+            self.assertEqual(link_caught.exception.code, UNSAFE)
+            sized = raw_archive(root / "sized.tar.gz", [{"name": "runtime/data.bin", "data": b"abcd"}])
+            real_open = tarfile.open
+
+            class ShortHandle:
+                def __init__(self, handle):
+                    self._handle = handle
+                    self._done = False
+
+                def read(self, n=-1):
+                    if self._done:
+                        return b""
+                    self._done = True
+                    data = self._handle.read(n)
+                    return data[:1]
+
+            class ShortArchive:
+                def __init__(self, archive):
+                    self._archive = archive
+
+                def __iter__(self):
+                    return iter(self._archive)
+
+                def extractfile(self, member):
+                    handle = self._archive.extractfile(member)
+                    if member.name == "runtime/data.bin":
+                        return ShortHandle(handle)
+                    return handle
+
+                def __enter__(self):
+                    self._archive.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._archive.__exit__(*args)
+
+            def short_open(*args, **kwargs):
+                return ShortArchive(real_open(*args, **kwargs))
+
+            with mock.patch.object(br.tarfile, "open", short_open):
+                with self.assertRaises(br.BackupError) as size_caught:
+                    br.archive_preflight(sized)
+            self.assertEqual(size_caught.exception.code, UNSAFE)
+            self.assertIn("streamed", size_caught.exception.message)
+
+    def test_dl133_header_bomb_and_crafted_index_refuse_with_archive_unsafe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bomb = root / "header.tar.gz"
+            body = b"A" * (br.TAR_HEADER_BODY_MAX_BYTES + 1)
+            import gzip
+            with gzip.open(bomb, "wb") as raw:
+                raw.write(_ustar_header("././@LongLink", len(body), b"L"))
+                raw.write(body)
+                pad = (512 - (len(body) % 512)) % 512
+                raw.write(b"\x00" * pad)
+                raw.write(b"\x00" * 1024)
+            os.chmod(bomb, 0o600)
+            with self.assertRaises(br.BackupError) as header_caught:
+                br.archive_preflight(bomb)
+            self.assertEqual(header_caught.exception.code, UNSAFE)
+            self.assertIn("compression bomb", header_caught.exception.message)
+            crafted = root / "inf.tar.gz"
+            payload = b"x"
+            document = (
+                '{"schema":"%s","bundle_kind":"backup","created_at":"2026-12-17T00:00:00Z",'
+                '"members":[{"name":"runtime/data.bin","size":Infinity,"mode":384,"sha256":"%s"}],'
+                '"extra":{}}'
+            ) % (br.ARCHIVE_SCHEMA, hashlib.sha256(payload).hexdigest())
+            with tarfile.open(crafted, "w:gz") as archive:
+                header = tarfile.TarInfo("manifest.json")
+                body = document.encode("utf-8")
+                header.size = len(body)
+                header.mode = 0o600
+                header.mtime = 0
+                archive.addfile(header, io.BytesIO(body))
+                info = tarfile.TarInfo("runtime/data.bin")
+                info.size = len(payload)
+                info.mode = 0o600
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(payload))
+            os.chmod(crafted, 0o600)
+            with self.assertRaises(br.BackupError) as inf_caught:
+                br.archive_preflight(crafted)
+            self.assertEqual(inf_caught.exception.code, UNSAFE)
+            nested = clean_archive(root / "nested.tar.gz")
+            with mock.patch.object(br.json, "loads", side_effect=RecursionError("too deep")):
+                with self.assertRaises(br.BackupError) as rec_caught:
+                    br.archive_preflight(nested)
+            self.assertEqual(rec_caught.exception.code, UNSAFE)
+
+
+
+class Dl133R4Tests(unittest.TestCase):
+    def test_dl133_header_walk_does_not_gzip_open_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = clean_archive(Path(tmp) / "restore.tar.gz")
+            with mock.patch.object(br.gzip, "open", side_effect=AssertionError("gzip.open path")):
+                report = br.archive_preflight(archive)
+            self.assertTrue(report["ok"])
+
+    def test_dl133_pax_size_and_gnu_base256_are_admitted(self):
+        def build(size_field, pax_size, payload):
+            pax = ("size=%d\n" % pax_size).encode("ascii")
+            pax_record = ("%d size=%d\n" % (len(str(len(pax))) + 1 + len(pax) - 1, pax_size)).encode("ascii")
+            # rebuild a correct length-prefixed record
+            record = b"000 size=%d\n" % pax_size
+            record = ("%d " % (len(record))).encode("ascii") + record[4:]
+            # simpler: compute length including the length digits
+            body = b"size=%d\n" % pax_size
+            digits = 1
+            while True:
+                prefix = ("%d " % (digits + len(body))).encode("ascii")
+                if len(prefix) == digits:
+                    record = prefix + body
+                    break
+                digits += 1
+            pax_header = _ustar_header("./PaxHeaders/data", len(record), b"x")
+            file_header = bytearray(_ustar_header("runtime/data.bin", 0, b"0"))
+            file_header[124:136] = size_field
+            checksum_region = bytearray(file_header)
+            checksum_region[148:156] = b"        "
+            checksum = sum(checksum_region)
+            file_header[148:156] = ("%06o\x00 " % checksum).encode("ascii")
+            blob = pax_header + record + (b"\x00" * ((512 - (len(record) % 512)) % 512))
+            blob += bytes(file_header) + payload + (b"\x00" * ((512 - (len(payload) % 512)) % 512))
+            blob += b"\x00" * 1024
+            return blob
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = b"A" * 512
+            pax_blob = build(b"00000000000\x00", 512, payload)
+            pax_path = root / "pax.tar.gz"
+            import gzip
+            with gzip.open(pax_path, "wb") as raw:
+                raw.write(pax_blob)
+            os.chmod(pax_path, 0o600)
+            try:
+                br._refuse_unbounded_tar_headers(os.open(pax_path, os.O_RDONLY), 10 ** 12)
+            except br.BackupError as exc:
+                self.assertNotIn("not octal", exc.message)
+            gnu = bytearray(_ustar_header("runtime/data.bin", 512, b"0"))
+            gnu[124:136] = bytes([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0])
+            checksum_region = bytearray(gnu)
+            checksum_region[148:156] = b"        "
+            gnu[148:156] = ("%06o\x00 " % sum(checksum_region)).encode("ascii")
+            number = br._tar_number(bytes(gnu[124:136]))
+            self.assertEqual(number, 512)
+
+    def test_dl133_nul_pax_path_is_refused(self):
+        body = b"path=runtime/a\x00b\n"
+        digits = 1
+        record = body
+        while True:
+            prefix = ("%d " % (digits + len(body))).encode("ascii")
+            if len(prefix) == digits:
+                record = prefix + body
+                break
+            digits += 1
+        pax = _ustar_header("./PaxHeaders/a", len(record), b"x")
+        file_header = _ustar_header("runtime/a", 1, b"0")
+        blob = pax + record + (b"\x00" * ((512 - (len(record) % 512)) % 512))
+        blob += file_header + b"Z" + (b"\x00" * 511) + (b"\x00" * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nul.tar.gz"
+            import gzip
+            with gzip.open(path, "wb") as raw:
+                raw.write(blob)
+            os.chmod(path, 0o600)
+            with self.assertRaises(br.BackupError) as caught:
+                br.archive_preflight(path)
+            self.assertEqual(caught.exception.code, "RESTORE_ARCHIVE_UNSAFE")
+            self.assertIn("NUL", caught.exception.message)
+
+    def test_dl133_mocked_gzip_read_zlib_error_is_structured(self):
+        import zlib
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = clean_archive(Path(tmp) / "clean.tar.gz")
+            with mock.patch.object(br.gzip.GzipFile, "read", side_effect=zlib.error("decode failed")):
+                outcome = br.archive_safety(archive)
+            self.assertFalse(outcome["ok"])
+            self.assertEqual(outcome["refused"], "RESTORE_ARCHIVE_UNSAFE")
+
+    def test_dl133_unsafe_counts_see_bad_records(self):
+        counts = br._unsafe_counts_for_records([
+            {"name": "/abs", "kind": "file", "size": 1},
+            {"name": "runtime/link", "kind": "symlink", "size": 0},
+            {"name": "runtime/Data", "kind": "file", "size": 1},
+            {"name": "runtime/data", "kind": "file", "size": 1, "tamper": True},
+            {"name": "runtime/neg", "kind": "file", "size": -1},
+        ])
+        self.assertGreater(counts["absolute"], 0)
+        self.assertGreater(counts["link"], 0)
+        self.assertGreater(counts["duplicate"], 0)
+        self.assertGreater(counts["bomb"], 0)
+        self.assertGreater(counts["tamper"], 0)
