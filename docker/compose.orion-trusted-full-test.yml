@@ -1,6 +1,9 @@
 # Only for a dedicated, operator-approved pool. Do not add this to generic CL workers.
 services:
   buck2:
+    environment:
+      # Leave time for runner teardown before the executor and worker deadlines.
+      ORION_BUCK2_TEST_TIMEOUT: "//:mega2-all-tests=14100"
     volumes:
       - type: bind
         source: ./tools/buck2/trusted_full_test.py

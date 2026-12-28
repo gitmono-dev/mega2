@@ -152,6 +152,13 @@ including build scripts and tests that have host Docker access. Review that
 commit in full. Do not approve an untrusted CL or share the trusted Cargo
 target with other projects.
 
+Rebuild the Orion2 agent and SDK with support for
+`ORION_BUCK2_TEST_TIMEOUT`. The pinned executor defaults to 600 seconds.
+The trusted Compose override selects only the exact single target
+`//:mega2-all-tests`. The runner, executor and worker time limits are
+13,800, 14,100 and 14,400 seconds respectively. Other requests keep
+the executor default. The client cannot supply executor arguments.
+
 Install stable Rust with Clippy, nightly rustfmt, cargo-nextest 0.9.143, Python
 3.11+, protoc, pkg-config and the OpenSSL development headers. Use a local
 Linux Docker daemon and the [review stack](orion-compose.md) with its SDK.
