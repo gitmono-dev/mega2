@@ -1196,8 +1196,10 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
                     mock.patch.object(br, "_restore_payload_backup", return_value=False), \
                     mock.patch.object(br, "cutover_failure_recovery", return_value={}), \
                     mock.patch.object(br, "_restore_must_roll_forward", return_value=False):
-                with self.assertRaises(br.BackupError):
+                with self.assertRaises(br.BackupError) as caught:
                     br.run_restore(**arguments)
+            self.assertEqual(caught.exception.code, "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+            self.assertEqual(caught.exception.__cause__.code, "RESTORE_FAILED")
             root = Path(tmp)
             self.assertTrue((root / ".restore-previous-var-lib-mega2-tx-full").exists())
             self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
@@ -1562,6 +1564,44 @@ class ShippedRestoreDriverTests(unittest.TestCase):
         self.assertFalse((self.root / br.DATABASE_SWAP_NAME).exists())
         self.assertFalse(br.restore_fence_state_path(self.root).exists())
         self.assertEqual(sorted(host.docker.tags), [br.active_current_tag("mega2", name) for name in ("mega2", "rustfs")])
+
+    def test_dl136_failed_payload_rename_keeps_access_closed_and_recovery_files(self):
+        host = ShippedDriverHost(self.root)
+        archive = self.archive(IDENTITY_WITHOUT_BINDING)
+        live = self.root / "var-lib-mega2"
+        replace = os.replace
+        failed = []
+
+        def fail_backup_rename(src, dst, **kwargs):
+            if Path(dst) == live and Path(src).name.startswith(".restore-previous-var-lib-mega2-"):
+                failed.append(Path(src))
+                raise OSError("cannot rename backup to live")
+            return replace(src, dst, **kwargs)
+
+        forbidden = (
+            "restore_external_pg_lock_state", "cutover_failure_recovery", "rollback_restore_runtime",
+            "rebuild_restore_containers", "_restore_recorded_runtime",
+        )
+        with mock.patch.object(br, "commit_restore_cutover", side_effect=OSError("before commit")), \
+                mock.patch.object(br.os, "replace", side_effect=fail_backup_rename), \
+                mock.patch.multiple(br, **{name: mock.DEFAULT for name in forbidden}) as recovery:
+            code, result = self.restore(host, archive)
+        self.assertEqual((code, result["error"]["code"]), (2, "RESTORE_PAYLOAD_ROLLBACK_FAILED"))
+        for operation in recovery.values():
+            operation.assert_not_called()
+        self.assertFalse(any(call[0] == "start" for call in host.docker.calls))
+        self.assertFalse(any(doc["State"]["Running"] for doc in host.docker.containers.values()))
+        self.assertFalse(any(sql.startswith("GRANT CONNECT") for sql in host.pg.executed))
+        tx_id = br.read_restore_fence_state(self.root)["tx_id"]
+        backup = br._payload_backup_path(self.root, tx_id)
+        self.assertEqual(failed, [backup])
+        self.assertFalse(live.exists())
+        self.assertEqual((backup / "db" / "data.bin").read_bytes(), b"old")
+        self.assertTrue((self.root / br.DATABASE_SWAP_NAME).is_file())
+        for path, phase in ((br._run_progress_path(self.root), "verified"),
+                            (br._payload_progress_path(self.root), "promoted")):
+            journal = json.loads(path.read_text())
+            self.assertEqual((journal["tx_id"], journal["phase"]), (tx_id, phase))
 
     def test_dl136_failed_dump_load_puts_the_original_database_back(self):
         host = ShippedDriverHost(self.root)

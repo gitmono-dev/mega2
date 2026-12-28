@@ -18544,12 +18544,21 @@ def _run_restore_locked(
                 and payload_progress.get("phase") in ("promoting", "promoting_backup", "promoted")
             )
         )
+        payload_rollback_proven = not payload_moved
+        payload_exc = None
         if payload_moved:
             try:
                 if _disk_generation(manifest_path) == int(source_generation):
-                    _restore_payload_backup(authority_root, mega2_root, tx_id)
-            except Exception as payload_exc:
+                    payload_rollback_proven = bool(_restore_payload_backup(authority_root, mega2_root, tx_id))
+            except Exception as rollback_exc:
+                payload_exc = rollback_exc
                 recovery_error = payload_exc
+        if payload_moved and not payload_rollback_proven:
+            # Reverting the database swap consumes its journal. Keep it for retry.
+            raise BackupError(
+                "RESTORE_PAYLOAD_ROLLBACK_FAILED",
+                "old containers stay stopped and access stays closed because payload rollback is unproven",
+            ) from (payload_exc or exc)
         originals_kept = False
         if database_loader is not None:
             try:

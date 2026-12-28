@@ -24227,12 +24227,21 @@ DLc604d8b38ea240ad
                 and payload_progress.get("phase") in ("promoting", "promoting_backup", "promoted")
             )
         )
+        payload_rollback_proven = not payload_moved
+        payload_exc = None
         if payload_moved:
             try:
                 if _disk_generation(manifest_path) == int(source_generation):
-                    _restore_payload_backup(authority_root, mega2_root, tx_id)
-            except Exception as payload_exc:
+                    payload_rollback_proven = bool(_restore_payload_backup(authority_root, mega2_root, tx_id))
+            except Exception as rollback_exc:
+                payload_exc = rollback_exc
                 recovery_error = payload_exc
+        if payload_moved and not payload_rollback_proven:
+            # Reverting the database swap consumes its journal. Keep it for retry.
+            raise BackupError(
+                "RESTORE_PAYLOAD_ROLLBACK_FAILED",
+                "old containers stay stopped and access stays closed because payload rollback is unproven",
+            ) from (payload_exc or exc)
         originals_kept = False
         if database_loader is not None:
             try:
@@ -24679,6 +24688,8 @@ def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, proje
     if ":latest" in text:
         raise BackupError("SHARED_LATEST_MUTATION", "rollback compose must not reference the shared :latest tag")
     entries = _rollback_entries(text)
+DL0b449b1c88ec9fda
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
     if any(entry.get("pull_policy") != "never" for entry in entries.values()):
         raise BackupError("ROLLBACK_COMPOSE_DRIFT", "recovery must never pull images")
     pinned = {name: entry.get("image") for name, entry in entries.items()}
@@ -24686,8 +24697,6 @@ def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, proje
     if sorted(name for name, ref in pinned.items() if ref) != sorted(present):
         raise BackupError(
             "ROLLBACK_COMPOSE_DRIFT",
-DL0b449b1c88ec9fda
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
             "rollback compose service set %s does not match the fence %s" % (sorted(pinned), present),
         )
     tags = fence_state.get("rollback_tags") or {}
@@ -25085,7 +25094,7 @@ def stage_promotable(
 if __name__ == "__main__":
     sys.exit(main())
 DLe8bfca04507d0f01
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "c8dc08518325638e015c43ca34d0ee31066abee438773d7ffb47813b307352b2"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "02975e31433007c36c4710caa144cc7248713a98600e5fbba6c10522ffc7d9a4"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
