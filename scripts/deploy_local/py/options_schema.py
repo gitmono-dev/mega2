@@ -2376,10 +2376,13 @@ def load_root_images(root=None):
             if previous is not None and previous != image:
                 raise RuntimeError(f"image drift for {service} in {name}")
             merged[service] = image
+    for upgrade_svc in ("mega2-data-migrate", "mega2-snowflake-cutover"):
+        if upgrade_svc in merged and merged[upgrade_svc] != merged.get("mega2"):
+            raise RuntimeError(f"image drift for {upgrade_svc}")
     missing = [service for service, _key in SERVICE_IMAGE_KEYS if service not in merged]
     if missing:
         raise RuntimeError("missing root images: " + ", ".join(missing))
-    return merged
+    return {service: merged[service] for service, _key in SERVICE_IMAGE_KEYS}
 
 
 def resolve_restart_policy(state, schema=None):

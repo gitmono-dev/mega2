@@ -73,8 +73,35 @@ pub fn http_request_span(request: &Request<Body>) -> tracing::Span {
     tracing::info_span!(
         "http.request",
         method = %request.method(),
-        uri = %request.uri(),
+        uri = %log_uri(request.uri()),
         version = ?request.version(),
         trace_id = %trace_id,
     )
+}
+
+/// Traces queries include opaque cursors, identity filters and search text.
+/// The span is inherited by error logs even when request logging is off.
+fn log_uri(uri: &axum::http::Uri) -> std::borrow::Cow<'_, str> {
+    let path = uri.path();
+    if ["/api/v1/traces", "/v1/traces", "/traces"]
+        .iter()
+        .any(|root| {
+            path.strip_prefix(*root)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        })
+    {
+        path.into()
+    } else {
+        uri.to_string().into()
+    }
+}
+
+#[test]
+fn traces_request_log_excludes_queries() {
+    for prefix in ["/api/v1/traces", "/v1/traces", "/traces"] {
+        let path = format!("{prefix}/streams/s/search");
+        let uri = format!("{path}?cursor=private&q=private").parse().unwrap();
+        assert_eq!(log_uri(&uri), path);
+    }
+    assert_eq!(log_uri(&"/other?a=b".parse().unwrap()), "/other?a=b");
 }

@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use tokio_util::sync::CancellationToken;
 use tracing::log;
 use url::Url;
 
 use crate::{
     common::errors::MegaError,
-    config::{DbConfig, redaction::redact_db_url, validate::validate_database_config},
-    jupiter::migration::{apply_migrations, ensure_queue_control_seed},
+    config::{DbConfig, validate::validate_database_config},
+    jupiter::migration::{Migrator, apply_migrations, ensure_queue_control_seed},
 };
 
 #[cfg(test)]
@@ -27,29 +28,100 @@ pub(crate) fn generic_history_bootstrap_active() -> bool {
 
 /// Create a PostgreSQL database connection.
 ///
-/// After a successful connection, applies any pending database migrations and
+/// With auto_migrate disabled, verifies the schema without changing it.
+/// Otherwise, applies any pending database migrations and
 /// re-asserts the singleton rows that migrations seed but nothing else
 /// recreates — `queue_control`, whose absence would silently disable the
 /// admission serialization of the write queue (trunk-push.md 1.4).
 pub async fn database_connection(db_config: &DbConfig) -> Result<DatabaseConnection, MegaError> {
-    // Snowflake worker selection happens in Redis `init_connection` (env →
-    // lease → hash) before `ensure_initialized`. Connecting here must not pin
-    // worker_id(1) first. Callers that generate ids without Redis still go
-    // through `id_generator::ensure_initialized` (hash/env fallback).
+    database_connection_with_shutdown(db_config, &CancellationToken::new()).await
+}
 
-    let conn = postgres_connection(db_config).await?;
-    #[cfg(test)]
-    if generic_history_bootstrap_active() {
-        // The database was cloned from the migration-only template.
+pub(crate) async fn database_connection_with_shutdown(
+    db_config: &DbConfig,
+    shutdown: &CancellationToken,
+) -> Result<DatabaseConnection, MegaError> {
+    database_connection_with_history(db_config, shutdown)
+        .await
+        .map(|(db, _)| db)
+}
+
+pub(crate) async fn database_connection_with_history(
+    db_config: &DbConfig,
+    shutdown: &CancellationToken,
+) -> Result<(DatabaseConnection, bool), MegaError> {
+    // Schema setup precedes database-specific Redis admission. Opening a
+    // database never selects a worker or authorizes ID generation.
+
+    let conn = crate::context::startup_stage(shutdown, postgres_connection(db_config)).await?;
+    if !db_config.auto_migrate {
+        crate::context::startup_stage(shutdown, verify_runtime_schema(&conn)).await?;
+        return Ok((conn, false));
+    }
+    let mut fresh = false;
+    Migrator::with_startup_lock(db_config, shutdown, async {
+        // Only the lock winner can observe an empty schema. Even a partially
+        // initialized migration table is evidence of a prior startup.
+        fresh = sea_orm::sqlx::query_scalar(
+            "SELECT current_schema() IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class
+                WHERE relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = current_schema())
+                  AND relkind IN ('r', 'p', 'f', 'm', 'v', 'S')
+            )",
+        )
+        .fetch_one(conn.get_postgres_connection_pool())
+        .await
+        .map_err(|_| MegaError::Other("cannot verify pre-migration catalog".into()))?;
         apply_migrations(&conn, false).await?;
         ensure_queue_control_seed(&conn).await?;
-        return Ok(conn);
-    }
-    apply_migrations(&conn, false).await?;
-    ensure_queue_control_seed(&conn).await?;
-    super::qualified_metadata_family::provision_or_verify_rooted_qualified_family(&conn).await?;
+        #[cfg(test)]
+        if generic_history_bootstrap_active() {
+            // The database was cloned from the migration-only template.
+            return Ok(());
+        }
+        super::qualified_metadata_family::provision_or_verify_rooted_qualified_family(&conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
+    Ok((conn, fresh))
+}
 
-    Ok(conn)
+async fn verify_runtime_schema(conn: &DatabaseConnection) -> Result<(), MegaError> {
+    use sea_orm::{
+        AccessMode, ConnectionTrait, DbBackend, IsolationLevel, Statement, TransactionTrait,
+    };
+    use sea_orm_migration::MigratorTrait;
+
+    let txn = conn
+        .begin_with_config(
+            Some(IsolationLevel::ReadCommitted),
+            Some(AccessMode::ReadOnly),
+        )
+        .await?;
+    if !Migrator::get_pending_migrations_read_only(&txn)
+        .await?
+        .is_empty()
+    {
+        return Err(MegaError::Other(
+            "database migrations pending or migration history inaccessible with auto_migrate disabled".into(),
+        ));
+    }
+    if txn
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT 1 FROM queue_control WHERE id = 1",
+        ))
+        .await?
+        .is_none()
+    {
+        return Err(MegaError::Other(
+            "queue_control seed missing with auto_migrate disabled".into(),
+        ));
+    }
+    super::qualified_metadata_family::verify_rooted_qualified_family(&txn).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Connect for reading only: no migrations, and the server refuses writes.
@@ -69,10 +141,7 @@ pub async fn read_only_database_connection(
     validate_database_config(db_config)?;
 
     let db_url = read_only_db_url(&db_config.db_url)?;
-    log::info!(
-        "Connecting to database read-only: {}",
-        redact_db_url(&db_url)
-    );
+    log::info!("Connecting to PostgreSQL read-only");
 
     let mut read_only_config = db_config.clone();
     read_only_config.db_url = db_url;
@@ -130,8 +199,7 @@ pub(crate) async fn postgres_connection(
 ) -> Result<DatabaseConnection, MegaError> {
     validate_database_config(db_config)?;
 
-    let db_url = redact_db_url(&db_config.db_url);
-    log::info!("Connecting to database: {db_url}");
+    log::info!("Connecting to PostgreSQL");
 
     let opt = setup_option(db_config);
     Database::connect(opt).await.map_err(|e| e.into())
@@ -159,6 +227,235 @@ fn setup_option(db_config: &DbConfig) -> ConnectOptions {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_one_migrating_service_observes_a_fresh_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let shutdown = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            database_connection_with_history(&config, &shutdown),
+            database_connection_with_history(&config, &shutdown)
+        );
+        let (a, first) = a.unwrap();
+        let (b, second) = b.unwrap();
+        assert_ne!(first, second);
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+        for auto in [true, false] {
+            config.auto_migrate = auto;
+            let (conn, fresh) = database_connection_with_history(&config, &shutdown)
+                .await
+                .unwrap();
+            assert!(!fresh);
+            conn.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_auto_migrate_false_read_only() {
+        use std::sync::{Arc, Mutex};
+
+        use sea_orm::ConnectionTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _schema) = crate::jupiter::tests::test_db_config(dir.path()).await;
+        config.auto_migrate = false;
+        let mut db = database_connection(&config).await.unwrap();
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let capture = statements.clone();
+        db.set_metric_callback(move |info| {
+            capture
+                .lock()
+                .unwrap()
+                .push(info.statement.sql.to_ascii_uppercase());
+        });
+        verify_runtime_schema(&db).await.unwrap();
+        {
+            let sql = statements.lock().unwrap();
+            for name in [
+                "SEAQL_MIGRATIONS",
+                "QUEUE_CONTROL",
+                "MST2_METADATA_NAMESPACE",
+                "MST2_METADATA_FAMILY_IDENTITY",
+            ] {
+                assert!(
+                    sql.iter().any(|query| query.contains(name)),
+                    "missing {name} query"
+                );
+            }
+            for query in sql.iter() {
+                assert!(!query.contains("CREATE"), "{query}");
+                assert!(!query.starts_with("INSERT"), "{query}");
+            }
+        }
+        db.execute_unprepared("DELETE FROM queue_control WHERE id = 1")
+            .await
+            .unwrap();
+        assert!(
+            database_connection(&config)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("queue_control seed missing")
+        );
+        config.auto_migrate = true;
+        let repaired = database_connection(&config).await.unwrap();
+        verify_runtime_schema(&repaired).await.unwrap();
+        repaired.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_migration_lock_cancels_on_shutdown() {
+        use sea_orm::sqlx::{self, Connection, PgConnection};
+
+        use crate::context::{AppContext, bootstrap_monorepo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let mut holder = PgConnection::connect(&db.db_url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1297043025, 1229867350 # hashtext(current_schema()))")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut config = crate::config::testing::isolated_config(dir.path());
+        config.database = db.clone();
+        let token = CancellationToken::new();
+        let startup = AppContext::new_with_shutdown(config.clone(), token.clone());
+        tokio::pin!(startup);
+        const WAITERS: &str =
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+        tokio::select! {
+            _ = &mut startup => panic!("startup finished before reaching migration lock"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("service failed to reach migration lock"),
+            _ = async {
+                while sqlx::query_scalar::<_, i64>(WAITERS).fetch_one(&mut holder).await.unwrap() != 1 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), startup)
+            .await
+            .expect("cancellation wakes the waiter");
+        assert!(matches!(result, Err(e) if e.to_string().contains("startup cancelled")));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sqlx::query_scalar::<_, i64>(WAITERS)
+                .fetch_one(&mut holder)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no abandoned lock waiter");
+
+        config.database.acquire_timeout = 1;
+        let error = tokio::time::timeout(Duration::from_secs(10), bootstrap_monorepo(config))
+            .await
+            .expect("one-shot bounded wait")
+            .unwrap_err();
+        assert!(error.to_string().contains("migration lock wait timed out"));
+        let unchanged: bool = sqlx::query_scalar("SELECT to_regclass('seaql_migrations') IS NULL")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        assert!(unchanged);
+        holder.close().await.unwrap();
+        database_connection(&db)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_migration_lock_schema_isolation() {
+        use sea_orm::{
+            ConnectionTrait,
+            sqlx::{self, Connection, PgConnection},
+        };
+        use sea_orm_migration::MigratorTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let observer = postgres_connection(&config).await.unwrap();
+        // Record the caller of each applied migration without changing its SQL.
+        Migrator::install(&observer).await.unwrap();
+        observer.execute_unprepared(
+            "ALTER TABLE seaql_migrations ADD COLUMN caller text NOT NULL DEFAULT current_setting('application_name')"
+        ).await.unwrap();
+
+        let mut holder = PgConnection::connect(&config.db_url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1297043025, 1229867350 # hashtext(current_schema()))")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut impatient = config.clone();
+        impatient.acquire_timeout = 1;
+        let err = tokio::time::timeout(Duration::from_secs(10), database_connection(&impatient))
+            .await
+            .expect("server-side lock timeout")
+            .unwrap_err();
+        assert!(err.to_string().contains("migration lock wait timed out"));
+
+        let mut other = config.clone();
+        let mut url = Url::parse(&other.db_url).unwrap();
+        url.query_pairs_mut()
+            .clear()
+            .append_pair("options", "-csearch_path=public");
+        other.db_url = url.to_string();
+        other.acquire_timeout = 1;
+        Migrator::with_startup_lock(&other, &CancellationToken::new(), async { Ok(()) })
+            .await
+            .expect("distinct schema key");
+
+        let starts = ["cold_a", "cold_b"].map(|name| {
+            let mut caller = config.clone();
+            let mut url = Url::parse(&caller.db_url).unwrap();
+            url.query_pairs_mut().append_pair("application_name", name);
+            caller.db_url = url.to_string();
+            tokio::spawn(async move { database_connection(&caller).await })
+        });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(DISTINCT application_name) FROM pg_stat_activity
+                     WHERE datname = current_database() AND application_name IN ('cold_a','cold_b')
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut holder)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both starters waiting on this backend");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM seaql_migrations")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        holder.close().await.unwrap();
+        for start in starts {
+            start.await.unwrap().unwrap().close().await.unwrap();
+        }
+        let (rows, callers, known): (i64, i64, bool) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT caller), bool_and(caller IN ('cold_a','cold_b')) FROM seaql_migrations"
+        ).fetch_one(observer.get_postgres_connection_pool()).await.unwrap();
+        assert_eq!(rows as usize, Migrator::migrations().len());
+        assert_eq!(callers, 1);
+        assert!(known);
+        observer.close().await.unwrap();
+    }
 
     #[test]
     pub fn accepts_only_postgres_database_config() {

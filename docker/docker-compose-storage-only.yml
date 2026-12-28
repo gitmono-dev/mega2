@@ -1,7 +1,7 @@
 # Local / lab stack for storage-only (trunk) mode.
 # 对照 `docker/docker-compose.test.yml` 的数据面，去掉 website / mailpit / OAuth IT，
 # 以 `config/config-storage-only.toml` 跑 Git smart HTTP 推送 + 可选 SSH 只读。
-# 对象存储默认 RustFS（s3compatible）——直接 up 即可，不必加 --env-file。
+# 对象存储默认 RustFS（s3compatible）——按 docs/deploy-trunk.md 先初始化再启动，不必加 --env-file。
 # 仅当要把 mega2 改成本地文件系统后端时，才加
 # `--env-file config/compose.env.storage-only.local`（RustFS 容器仍会启动）。
 #
@@ -17,12 +17,8 @@
 # 与 IT 栈并存时务必带不同项目名，且本文件端口不与
 # `docker/docker-compose.test.yml`（15432 / 16379 / 19000 / 19180）冲突:
 #
-#   # 默认 RustFS（无需 --env-file）
-#   docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-#
-#   # 可选：mega2 改用本地文件系统对象存储（仅此情况需要 --env-file）
-#   docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-#     --env-file config/compose.env.storage-only.local up -d --wait
+#   # Start dependencies only. See docs/deploy-trunk.md for mandatory offline jobs.
+#   docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait postgres redis rustfs-init
 #
 # 首次构建（context = 本仓库根；`.dockerignore` 排除 target/）:
 #
@@ -35,6 +31,85 @@
 #        （默认本地 token: mega2-storage-only-local-dev-token-0001）
 #
 # 生产/非本机: 用 MEGA2_PUSH_TOKEN_FILE 指向真实 secret 文件，勿提交明文。
+
+x-candidate: &candidate
+  image: ${MEGA2_IMAGE:-mega2:local}
+  pull_policy: ${MEGA2_PULL_POLICY:-never}
+
+x-private: &private
+  - &config
+    type: volume
+    source: mega2-trunk-config
+    target: /etc/mega2
+    read_only: true
+    volume: {nocopy: true}
+  - &secrets
+    type: volume
+    source: mega2-trunk-secrets
+    target: /run/secrets
+    read_only: true
+    volume: {nocopy: true}
+
+# Keep the read check on both entrypoints, including --no-deps invocations.
+x-verified-entrypoint: &verified-entrypoint
+  - /bin/sh
+  - -ec
+  - |
+    for dir in /etc/mega2 /run/secrets; do
+      test "$$(stat -c %u:%g:%a "$$dir")" = 10001:10001:500
+    done
+    for file in /etc/mega2/config.toml /etc/mega2/config.base.toml /etc/mega2/config-review.toml /run/secrets/mega2-push-token; do
+      test "$$(stat -c %u:%g:%a "$$file")" = 10001:10001:400
+      test -s "$$file"
+      cat "$$file" >/dev/null
+    done
+    exec /usr/local/bin/mega2 "$$@"
+  - mega2
+
+x-environment: &environment
+  MEGA_BASE_DIR: /var/lib/mega2
+  MEGA_CONFIG: /etc/mega2/config.toml
+  MEGA_DATABASE__DB_TYPE: postgres
+  MEGA_DATABASE__DB_URL: postgres://mega2:mega2_storage_password@postgres:5432/mega2
+  MEGA_REDIS__URL: redis://redis:6379
+  # Default RustFS (s3compatible). No --env-file needed for the default.
+  # Optional local FS backend: --env-file config/compose.env.storage-only.local
+  MEGA_OBJECT_STORAGE__STORAGE_TYPE: ${MEGA_OBJECT_STORAGE__STORAGE_TYPE:-s3compatible}
+  MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR: ${MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR:-/var/lib/mega2/objects}
+  MEGA_OBJECT_STORAGE__S3__REGION: ${MEGA_OBJECT_STORAGE__S3__REGION:-us-east-1}
+  MEGA_OBJECT_STORAGE__S3__BUCKET: ${MEGA_OBJECT_STORAGE__S3__BUCKET:-mega2}
+  MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: ${MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID:-rustfs}
+  MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: ${MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY:-rustfs_secret}
+  # In-network endpoint (sample file uses host 127.0.0.1:29000 for bare-metal).
+  MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: ${MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL:-http://rustfs:9000}
+  # Presigned URLs (artifacts / LFS) are signed for the host-published RustFS
+  # port so host clients can follow them (docs/refactoring/orbit.md).
+  # In-network LFS smoke: the lfs-innetwork env-file signs for rustfs:9000.
+  MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: ${MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL:-http://127.0.0.1:29000}
+  # Artifact GC, off by default (the code defaults). GC opt-in stack:
+  #   --env-file config/compose.env.storage-only.artifacts-gc
+  MEGA_ARTIFACTS_GC__ENABLE: ${MEGA_ARTIFACTS_GC__ENABLE:-false}
+  MEGA_ARTIFACTS_GC__INTERVAL_SECS: ${MEGA_ARTIFACTS_GC__INTERVAL_SECS:-3600}
+  MEGA_ARTIFACTS_GC__GRACE_SECS: ${MEGA_ARTIFACTS_GC__GRACE_SECS:-86400}
+  MEGA_ARTIFACTS_GC__BATCH_LIMIT: ${MEGA_ARTIFACTS_GC__BATCH_LIMIT:-100}
+  MEGA_LOG__PRINT_STD: "true"
+  MEGA_LOG__LEVEL: info
+  # Host-facing LFS / capability URLs (published on 127.0.0.1:9000).
+  # In-network LFS smoke: --env-file config/compose.env.storage-only.lfs-innetwork
+  MEGA_HTTP__PUBLIC_BASE_URL: ${MEGA_HTTP__PUBLIC_BASE_URL:-http://127.0.0.1:9000}
+  MEGA_LFS__SSH__HTTP_URL: ${MEGA_LFS__SSH__HTTP_URL:-http://127.0.0.1:9000}
+  MEGA_SNOWFLAKE_DOMAIN: ${MEGA_SNOWFLAKE_DOMAIN:-}
+  MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER: "true"
+
+x-runtime: &runtime
+  <<: *candidate
+  user: "10001:10001"
+  environment: *environment
+  entrypoint: *verified-entrypoint
+  volumes:
+    - *config
+    - *secrets
+    - mega2-trunk-data:/var/lib/mega2
 
 services:
   postgres:
@@ -51,13 +126,23 @@ services:
       - mega2-trunk-pg:/var/lib/postgresql
       - ./traces_pg_trgm_init.sql:/docker-entrypoint-initdb.d/zz-traces-pg-trgm.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mega2 -d mega2"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U mega2 -d mega2"]
+      start_period: 120s
       interval: 2s
       timeout: 5s
       retries: 20
 
   redis:
     image: redis:8.10.1-alpine3.23
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if { [ -e dump.rdb ] || [ -e appendonlydir ]; } && [ ! -s appendonlydir/appendonly.aof.manifest ]; then
+          echo "Redis AOF manifest missing. Stop writers and convert the existing RDB online first (docs/deployment.md)." >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
     ports:
       - "127.0.0.1:26379:6379"
     volumes:
@@ -112,10 +197,73 @@ services:
       retries: 20
       start_period: 3s
 
-  # Standing mega2 for storage-only: trunk + push_auth=token + RustFS.
+  # All offline jobs use the candidate selected for the application.
+  mega2-data-migrate:
+    <<: *candidate
+    profiles: [upgrade]
+    network_mode: none
+    user: "0:0"
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "find /var/lib/mega2 -xdev -uid 0 -exec chown -h 10001:10001 {} +"]
+    volumes:
+      - mega2-trunk-data:/var/lib/mega2
+
+  mega2-private-init:
+    <<: *candidate
+    profiles: [upgrade]
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        for dir in /config /private; do
+          chown 10001:10001 "$$dir"
+          chmod 0500 "$$dir"
+        done
+        # Publish the selected profile last. A partial refresh cannot boot.
+        rm -f /config/config.toml
+        copy() {
+          test -f "$$1" && test -s "$$1" || exit 1
+          tmp=$$(mktemp "$${2%/*}/.private.XXXXXXXX")
+          install -o 10001 -g 10001 -m 0400 "$$1" "$$tmp"
+          mv -Tf "$$tmp" "$$2"
+        }
+        case "$$(stat -c %a /source/token)" in 400|600) ;; *) exit 1 ;; esac
+        copy /etc/mega2/config.toml /config/config.base.toml
+        copy /etc/mega2/config-review.toml /config/config-review.toml
+        copy /source/token /private/mega2-push-token
+        copy /source/profile /config/config.toml
+    volumes:
+      - type: bind
+        source: ${MEGA2_PUSH_TOKEN_FILE:-../secrets/mega2-push-token.local}
+        target: /source/token
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../config/config-storage-only.toml
+        target: /source/profile
+        read_only: true
+        bind: {create_host_path: false}
+      - mega2-trunk-config:/config
+      - mega2-trunk-secrets:/private
+
+  mega2-private-check:
+    <<: *candidate
+    profiles: [upgrade]
+    network_mode: none
+    user: "10001:10001"
+    volumes: *private
+    entrypoint: *verified-entrypoint
+    command: ["--version"]
+
+  mega2-snowflake-cutover:
+    <<: *runtime
+    profiles: [upgrade]
+    command: ["service", "migrate", "--confirm-snowflake-cutover"]
+
   mega2:
-    image: mega2:local
-    pull_policy: never
+    <<: *runtime
     build:
       context: ..
       dockerfile: Dockerfile
@@ -126,43 +274,6 @@ services:
         condition: service_healthy
       rustfs-init:
         condition: service_healthy
-    environment:
-      MEGA_BASE_DIR: /var/lib/mega2
-      MEGA_CONFIG: /etc/mega2/config.toml
-      MEGA_DATABASE__DB_TYPE: postgres
-      MEGA_DATABASE__DB_URL: postgres://mega2:mega2_storage_password@postgres:5432/mega2
-      MEGA_REDIS__URL: redis://redis:6379
-      # Default RustFS (s3compatible). No --env-file needed for the default.
-      # Optional local FS backend: --env-file config/compose.env.storage-only.local
-      MEGA_OBJECT_STORAGE__STORAGE_TYPE: ${MEGA_OBJECT_STORAGE__STORAGE_TYPE:-s3compatible}
-      MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR: ${MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR:-/var/lib/mega2/objects}
-      MEGA_OBJECT_STORAGE__S3__REGION: ${MEGA_OBJECT_STORAGE__S3__REGION:-us-east-1}
-      MEGA_OBJECT_STORAGE__S3__BUCKET: ${MEGA_OBJECT_STORAGE__S3__BUCKET:-mega2}
-      MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: ${MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID:-rustfs}
-      MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: ${MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY:-rustfs_secret}
-      # In-network endpoint (sample file uses host 127.0.0.1:29000 for bare-metal).
-      MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: ${MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL:-http://rustfs:9000}
-      # Presigned URLs (artifacts / LFS) are signed for the host-published RustFS
-      # port so host clients can follow them (docs/refactoring/orbit.md).
-      # In-network LFS smoke: the lfs-innetwork env-file signs for rustfs:9000.
-      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: ${MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL:-http://127.0.0.1:29000}
-      # Artifact GC, off by default (the code defaults). GC opt-in stack:
-      #   --env-file config/compose.env.storage-only.artifacts-gc
-      MEGA_ARTIFACTS_GC__ENABLE: ${MEGA_ARTIFACTS_GC__ENABLE:-false}
-      MEGA_ARTIFACTS_GC__INTERVAL_SECS: ${MEGA_ARTIFACTS_GC__INTERVAL_SECS:-3600}
-      MEGA_ARTIFACTS_GC__GRACE_SECS: ${MEGA_ARTIFACTS_GC__GRACE_SECS:-86400}
-      MEGA_ARTIFACTS_GC__BATCH_LIMIT: ${MEGA_ARTIFACTS_GC__BATCH_LIMIT:-100}
-      MEGA_LOG__PRINT_STD: "true"
-      MEGA_LOG__LEVEL: info
-      # Host-facing LFS / capability URLs (published on 127.0.0.1:9000).
-      # In-network LFS smoke: --env-file config/compose.env.storage-only.lfs-innetwork
-      MEGA_HTTP__PUBLIC_BASE_URL: ${MEGA_HTTP__PUBLIC_BASE_URL:-http://127.0.0.1:9000}
-      MEGA_LFS__SSH__HTTP_URL: ${MEGA_LFS__SSH__HTTP_URL:-http://127.0.0.1:9000}
-    secrets:
-      - mega2-push-token
-    volumes:
-      - ../config/config-storage-only.toml:/etc/mega2/config.toml:ro
-      - mega2-trunk-data:/var/lib/mega2
     ports:
       - "127.0.0.1:9000:8000"
       - "127.0.0.1:2222:2222"
@@ -192,7 +303,7 @@ services:
   # Optional linked Git CLI smoke against the compose-hosted mega2.
   # Bring up with: --profile smoke
   # Empty-volume bootstrap (once):
-  #   docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
+  #   Follow docs/deploy-trunk.md for private files, migration and cutover.
   #   docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
   #     mega2 --config /etc/mega2/config.toml service init --yes
   # Then (storage-only / trunk black-box; uses git client, not libra):
@@ -290,12 +401,11 @@ services:
       timeout: 10s
       retries: 30
 
-secrets:
-  mega2-push-token:
-    # Override for real deployments: MEGA2_PUSH_TOKEN_FILE=/path/to/secret
-    file: ${MEGA2_PUSH_TOKEN_FILE:-../secrets/mega2-push-token.local}
-
 volumes:
+  mega2-trunk-config:
+    name: ${COMPOSE_PROJECT_NAME}_mega2-trunk-config-${MEGA2_PRIVATE_REVISION:-initial}
+  mega2-trunk-secrets:
+    name: ${COMPOSE_PROJECT_NAME}_mega2-trunk-secrets-${MEGA2_PRIVATE_REVISION:-initial}
   mega2-trunk-pg:
   mega2-trunk-redis:
   mega2-trunk-rustfs:

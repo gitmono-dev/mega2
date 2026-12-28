@@ -75,3 +75,80 @@ pub fn build(
         ),
     })
 }
+
+/// Internal attestation, intentionally absent from the closed capabilities JSON.
+/// A canonical view without its verified binding set is not serviceable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamespaceReadiness {
+    pub bindings: bool,
+    pub immutable_release: bool,
+}
+
+pub(crate) fn build_composite(
+    cfg: &Mst2Config,
+    view: &mst2_codec::namespace::NamespaceView,
+    scope: &str,
+    metadata_root: [u8; 32],
+    readiness: NamespaceReadiness,
+) -> Result<BuiltDescriptor, SnapshotError> {
+    if !readiness.bindings
+        || !readiness.immutable_release
+        || view.overrides_root().is_some()
+        || cfg.instance_uuid.as_deref() != Some(view.instance_id())
+    {
+        return Err(SnapshotError::new(
+            SnapshotErrorCode::SnapshotNotReady,
+            "namespace attestation incomplete",
+        ));
+    }
+    let fixed = SnapshotView {
+        view_id: format!("sha256:{}", hex::encode(view.id())),
+        commit_oid: view.native().commit_oid().into(),
+        root_tree_oid: view.native().root_tree_oid().into(),
+    };
+    build(cfg, &fixed, scope, metadata_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use mst2_codec::namespace::{NamespaceView, SourceSnapshot};
+
+    use super::*;
+
+    #[test]
+    fn ns_02_only_fully_attested_composite_descriptors_are_servable() {
+        let instance = "11111111-1111-4111-8111-111111111111";
+        let cfg = Mst2Config {
+            instance_uuid: Some(instance.into()),
+            ..Default::default()
+        };
+        let source =
+            SourceSnapshot::new(instance.into(), "/".into(), "a".repeat(40), "b".repeat(40))
+                .unwrap();
+        let view = NamespaceView::new(instance.into(), source, [1; 32], None).unwrap();
+        for bindings in [true, false] {
+            for immutable_release in [true, false] {
+                let gates = NamespaceReadiness {
+                    bindings,
+                    immutable_release,
+                };
+                let result = build_composite(&cfg, &view, "/scope", [2; 32], gates);
+                if bindings && immutable_release {
+                    let descriptor = result.unwrap();
+                    assert_eq!(descriptor.descriptor.namespace_view_id, view.id());
+                    assert_ne!(
+                        descriptor.snapshot_id,
+                        build_composite(&cfg, &view, "/", [2; 32], gates)
+                            .unwrap()
+                            .snapshot_id
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().code,
+                        SnapshotErrorCode::SnapshotNotReady
+                    );
+                }
+            }
+        }
+    }
+}

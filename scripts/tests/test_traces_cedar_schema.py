@@ -39,6 +39,8 @@ def _load_compose_mega2_env(path):
     in_services = False
     in_mega2 = False
     in_env = False
+    in_anchor = ""
+    anchors = {}
     env = {}
     for raw in lines:
         stripped = raw.strip()
@@ -49,13 +51,32 @@ def _load_compose_mega2_env(path):
             in_services = stripped == "services:"
             in_mega2 = False
             in_env = False
+            if ":" in stripped and "&" in stripped.split(":", 1)[1]:
+                rhs = stripped.split(":", 1)[1].strip()
+                in_anchor = rhs[1:].strip() if rhs.startswith("&") else ""
+                if in_anchor:
+                    anchors.setdefault(in_anchor, {})
+            else:
+                in_anchor = ""
+            continue
+        if in_anchor and indent >= 2 and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            anchors[in_anchor][key.strip()] = val
             continue
         if in_services and indent == 2 and stripped.endswith(":"):
             in_mega2 = stripped == "mega2:"
             in_env = False
             continue
         if in_mega2 and indent == 4:
-            in_env = stripped == "environment:"
+            if stripped.startswith("environment:") and "*" in stripped.split(":", 1)[1]:
+                alias = stripped.split(":", 1)[1].strip()[1:].strip()
+                env.update(anchors.get(alias, {}))
+                in_env = False
+            else:
+                in_env = stripped == "environment:"
             continue
         if in_env and indent >= 6 and ":" in stripped:
             key, val = stripped.split(":", 1)

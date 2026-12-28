@@ -60,14 +60,23 @@ jobs:
 
           echo "HARBOR_IMAGE=$HARBOR_BASE:$TAG_BASE"
           echo "HARBOR_SHA=$HARBOR_BASE:$SHORT_SHA"
+          echo "HARBOR_FULL_SHA=$HARBOR_BASE:${GITHUB_SHA}"
           echo "CACHE_SCOPE=$CACHE_SCOPE"
 
           docker buildx build \
+            --metadata-file "$RUNNER_TEMP/harbor-build.json" \
             --cache-from type=gha,scope=$CACHE_SCOPE \
             --cache-to type=gha,mode=max,scope=$CACHE_SCOPE \
             --provenance=false \
             --sbom=false \
             -f ./Dockerfile \
             -t "$HARBOR_BASE:$TAG_BASE" \
+            -t "$HARBOR_BASE:${GITHUB_SHA}" \
             -t "$HARBOR_BASE:$SHORT_SHA" \
             --push .
+
+          digest=$(jq -ers '
+            select(length == 1) | .[0]["containerimage.digest"]
+            | strings | select(test("^sha256:[0-9a-f]{64}\\z"))
+          ' "$RUNNER_TEMP/harbor-build.json")
+          printf '%s@%s\n' "$HARBOR_BASE" "$digest" >> "$GITHUB_STEP_SUMMARY"

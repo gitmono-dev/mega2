@@ -138,14 +138,14 @@ pub(crate) async fn prepare_rooted_native_metadata<
     state.finish(root.page_id)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct PathBounds {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PathBounds {
     bytes: usize,
     components: usize,
 }
 
 impl PathBounds {
-    fn include(&mut self, name: &str, child: Self) -> Result<(), SnapshotError> {
+    pub(super) fn include(&mut self, name: &str, child: Self) -> Result<(), SnapshotError> {
         let bytes = name
             .len()
             .checked_add(1)
@@ -162,7 +162,7 @@ impl PathBounds {
         Ok(())
     }
 
-    fn validate_at(self, prefix: &str) -> Result<(), SnapshotError> {
+    pub(super) fn validate_at(self, prefix: &str) -> Result<(), SnapshotError> {
         validate_scope_relative_path(prefix)?;
         let (bytes, components) = if prefix == "/" {
             (0, 0)
@@ -560,6 +560,7 @@ impl ProjectionState {
         )?;
         self.work.delta_pages = plan.delta.len() as u64;
         self.work.delta_bytes = self.payload_bytes;
+        super::metrics::record_rebuild(self.payload_bytes);
         self.work.reused_roots = plan.reused.len() as u64;
         self.work.reused_closure_nodes_upper = self.reuse_upper.nodes as u64;
         self.work.reused_closure_edges_upper = self.reuse_upper.edges as u64;
@@ -785,6 +786,43 @@ async fn project_directory<T: ApiHandler + ?Sized, R: RootedReuseLookup + ?Sized
     state.active_trees.remove(&tagged);
     state.directories.insert(tagged, summary);
     Ok(summary)
+}
+
+/// Obtain the same verified source facts for a graft as for a native root.
+/// Missing facts use the bounded stream verifier and read-back check above.
+pub(super) async fn projection_facts(
+    storage: &Storage,
+    requested: BTreeSet<String>,
+) -> Result<BTreeMap<String, (u64, [u8; 32])>, SnapshotError> {
+    let mut work = RootedProjectionWork::default();
+    let mut output = BTreeMap::new();
+    for batch in requested.into_iter().collect::<Vec<_>>().chunks(64) {
+        let known = storage
+            .mono_storage()
+            .get_verified_blobs(batch.to_vec())
+            .await
+            .map_err(source_error)?;
+        let mut pending = Vec::new();
+        for oid in batch {
+            let fact = if let Some(row) = known.get(oid) {
+                verified_fact(row)?
+            } else {
+                let fact = stream_blob_fact_with_resources(
+                    || storage.git_service.get_object_stream_with_meta(oid),
+                    projection_budget(),
+                    &mut work,
+                )
+                .await?;
+                pending.push((oid.clone(), fact));
+                fact
+            };
+            output.insert(oid.clone(), (fact.size, fact.digest));
+        }
+        if !pending.is_empty() {
+            persist_facts(storage, &pending, &mut work).await?;
+        }
+    }
+    Ok(output)
 }
 
 async fn stream_blob_fact_with_resources<F, Fut>(

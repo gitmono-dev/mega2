@@ -433,7 +433,7 @@ class OptionsSchemaTests(unittest.TestCase):
         self.assertIn(f"image: {schema.OPTIONS['images.postgres']['default']}", linux_megaui_txt)
         self.assertIn(f"image: {schema.OPTIONS['images.redis']['default']}", linux_megaui_txt)
         self.assertIn(f"image: {schema.OPTIONS['images.rustfs']['default']}", linux_megaui_txt)
-        self.assertIn(f"image: {schema.OPTIONS['images.mega2']['default']}", linux_storage_txt)
+        self.assertIn(schema.OPTIONS["images.mega2"]["default"], linux_storage_txt)
         self.assertIn(schema.OPTIONS["images.megaui"]["default"], linux_megaui_txt)
         self.assertIn(schema.OPTIONS["images.megaui_db_init"]["default"], linux_megaui_txt)
         self.assertIn(schema.OPTIONS["images.megaui_collab"]["default"], linux_megaui_txt)

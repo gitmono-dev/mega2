@@ -62,6 +62,8 @@ Traces provides session history and operational trajectory archiving for AI agen
 
 ## Quick start with Compose
 
+Startup migrates PostgreSQL by default. Before using a runtime role without table creation privileges, initialize the database and set `MEGA_DATABASE__AUTO_MIGRATE` to `false`. See the [deployment guide](docs/deployment.md) for startup checks and grant order.
+
 The evaluation stack pulls the official release image from Docker Hub (`genedna/mega2:latest`) — no source build, no bootstrap, and no clone of the mega2 source repository. Download the compose file for your platform from gitmega.ai and start it from the same directory (the two files differ in how artifact presigned URLs are made reachable from the host — see the [Deployment Guide](docs/deployment.md)):
 
 ```bash
@@ -88,6 +90,16 @@ Run this from the directory that holds the compose file. The `-v` flag deletes d
 ```bash
 docker compose -f macos-orbstack-storage-only-compose.yml down -v   # or linux-storage-only-compose.yml
 ```
+
+## Migrate the database before an upgrade
+
+Run `mega2 --config /etc/mega2/config.toml service migrate` with the migration role. The command applies migrations and exits even when automatic migration is disabled. Wait for success before upgrading replicas. See the [deployment guide](docs/deployment.md) for permissions and Job setup.
+
+## HTTP health probes
+
+Use `GET /healthz` for liveness and `GET /readyz` to check PostgreSQL availability. Both allow anonymous requests. See the [deployment guide](docs/deployment.md) for timeouts and status codes.
+
+For `service http` and `service multi`, set `--shutdown-readiness-delay-secs` or `MEGA_SHUTDOWN_READINESS_DELAY_SECS` to give the cluster time to stop routing traffic. The default is `0` seconds. We recommend `5` seconds on Kubernetes. During this interval `/readyz` returns `503` and `/healthz` still returns `200`.
 
 ## Contributing
 

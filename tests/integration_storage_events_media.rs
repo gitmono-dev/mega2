@@ -22,6 +22,8 @@ mod common;
 )]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -38,7 +40,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 const RECEIPT: &str = "storage_events_shutdown_complete";
 // External route shape: `<repo>.git/info/lfs/libra/media/v1/...` (the rewrite
 // middleware restores the repo context from the URL prefix). OpenAPI
@@ -552,6 +553,7 @@ fn integration_storage_events_media_feature_matrix() {
     // exist, and the service still shuts down through the cleanup tail.
     let case = MediaCase::new(true);
     seed_target_secret(&case, &off_binary);
+    snowflake::confirm(&mut case.command(&off_binary));
     let port = reserve_free_port();
     let (out, err) = case.log_paths("feature-off");
     let mut command = case.command(&off_binary);
@@ -598,6 +600,7 @@ fn integration_storage_events_media_feature_matrix() {
     // unchanged by the hook; zero events without a real finalize.
     let case = MediaCase::new(true);
     seed_target_secret(&case, &off_binary);
+    snowflake::confirm(&mut case.command(&off_binary));
     let port = reserve_free_port();
     let (out, err) = case.log_paths("feature-on");
     let mut command = case.command(&on_binary);
@@ -638,6 +641,7 @@ fn integration_storage_events_media_feature_matrix() {
     // morphologies.
     let case = MediaCase::with_morphology(true, true);
     seed_target_secret(&case, &off_binary);
+    snowflake::confirm(&mut case.command(&off_binary));
     let port = reserve_free_port();
     let (out, err) = case.log_paths("feature-on-token");
     let mut command = case.command(&on_binary);
@@ -720,7 +724,7 @@ fn run_auth_matrix(db_url: &str, port: u16, configured_static_token: Option<&str
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {

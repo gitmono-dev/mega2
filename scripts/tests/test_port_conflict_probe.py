@@ -10781,34 +10781,17 @@ class PortConflictProbeTests(unittest.TestCase):
                     stock_path = STAGE / "linux-megaui-compose.yml"
                     if stock_path.is_file():
                         stock_compose_text = stock_path.read_text(encoding="utf-8")
-                        stock_lines = stock_compose_text.splitlines()
-                        dbi_hdr_idx = stock_lines.index("  website-db-init:")
-                        dbi_pipe_idx = stock_lines.index("      - |", dbi_hdr_idx) + 1
-                        dbi_end_idx = dbi_pipe_idx
-                        while dbi_end_idx < len(stock_lines) and (
-                            stock_lines[dbi_end_idx] == "" or stock_lines[dbi_end_idx].startswith("        ")
-                        ):
-                            dbi_end_idx += 1
-                        stock_db_init_script = "\n".join(
-                            line[8:] if len(line) >= 8 else "" for line in stock_lines[dbi_pipe_idx:dbi_end_idx]
-                        )
-                    else:
-                        # Keep an independent stock fixture for source-only shards.
-                        stock_db_init_script = "\n".join((
-                            'node -e "',
-                            "const { createRequire } = require('module');",
-                            "const requireFromDb = createRequire('/app/packages/database/package.json');",
-                            "const { Client } = requireFromDb('pg');",
-                            '(async () => {',
-                            'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
-                            'await admin.connect();',
-                            'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
-                            "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
-                            'await admin.end();',
-                            '})().catch((error) => { console.error(error); process.exit(1); });',
-                            '"',
-                            'cd /app/packages/database && pnpm exec drizzle-kit migrate',
-                        ))
+                        self.assertIn('"/app/packages/database/src/migrate-locked.ts"', stock_compose_text)
+                        krd19_dbi_svcs = json.loads(json.dumps(env_base))
+                        krd19_dbi_svcs["website-db-init"] = {
+                            "network_mode": "host",
+                            "working_dir": "/app",
+                            "command": ["node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts"],
+                        }
+                        krd19_dbi_cli = _run_probe_cli(krd19_dbi_svcs, platform="linux", mode="megaui", scope="local")
+                        self.assertEqual(krd19_dbi_cli.returncode, 0, (krd19_dbi_cli.stdout, krd19_dbi_cli.stderr))
+                    # Stock /bin/sh -ec bootstrap fixture used across DL-83 host-network tests.
+                    stock_db_init_script = "\n".join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
                     stock_dbi_svcs = json.loads(json.dumps(env_base))
                     stock_dbi_svcs["website-db-init"] = {
                         "network_mode": "host",

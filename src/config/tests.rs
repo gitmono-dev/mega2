@@ -29,6 +29,35 @@ fn valid_config() -> super::Config {
 }
 
 #[test]
+fn mst2_epoch_defaults_validates_and_reloads() {
+    let mut config = valid_config();
+    assert_eq!(config.mst2.authorization_epoch, "1");
+    let parsed: super::Mst2Config = toml::from_str("enabled = false").unwrap();
+    assert_eq!(parsed.authorization_epoch, "1");
+    let handle = ConfigHandle::new(config.clone());
+    config.mst2.authorization_epoch = "  ".into();
+    assert!(
+        handle
+            .reload(config.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("mst2.authorization_epoch")
+    );
+    config.mst2.authorization_epoch = "rollout-2".into();
+    assert!(
+        handle
+            .reload(config)
+            .unwrap()
+            .applied_fields
+            .contains(&"mst2.authorization_epoch")
+    );
+    assert_eq!(
+        handle.snapshot().unwrap().mst2.authorization_epoch,
+        "rollout-2"
+    );
+}
+
+#[test]
 fn defaults_are_trunk_250_and_omitted_push_auth() {
     assert_eq!(PushPolicy::default(), PushPolicy::Trunk);
     assert_eq!(MonoConfig::default().push_policy, PushPolicy::Trunk);

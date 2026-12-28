@@ -5,9 +5,12 @@ import string
 from pathlib import Path
 import os
 import re
+import secrets
 import shlex
+import stat
 import subprocess
 import sys
+import urllib.parse
 
 _INSTALLER_ENTRY = contextvars.ContextVar("mega2_dl15_installer_entry", default=False)
 
@@ -27,8 +30,10 @@ IMAGE_SERVICE = {
     "megaui-db-init": "website-db-init",
     "megaui-collab": "megaui-collab",
 }
+UPGRADE_SERVICES = ("mega2-data-migrate", "mega2-snowflake-cutover")
 SERVICE_ORDER = (
     "mega2",
+    *UPGRADE_SERVICES,
     "website-db-init",
     "megaui-collab",
     "megaui-next",
@@ -57,6 +62,8 @@ LOOPBACK_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
     ),
     "collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -64,14 +71,19 @@ LOOPBACK_KEYS = {
     ),
     "postgres": (
         ("mega2", "MEGA_DATABASE__DB_URL"),
+        ("mega2-snowflake-cutover", "MEGA_DATABASE__DB_URL"),
         ("megaui-next", "DATABASE_URL"),
         ("website-db-init", "DATABASE_URL"),
         ("website-db-init", "DATABASE_ADMIN_URL"),
     ),
-    "redis": (("mega2", "MEGA_REDIS__URL"),),
+    "redis": (
+        ("mega2", "MEGA_REDIS__URL"),
+        ("mega2-snowflake-cutover", "MEGA_REDIS__URL"),
+    ),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
     ),
@@ -576,11 +588,20 @@ class ServiceOverride(object):
         self.env = []
         self.command = None
         self.health_test = None
+        self.initdb_grace = False
         self.ports = None
         self.volumes = None
 
     def empty(self):
-        return not (self.image or self.env or self.command or self.health_test or self.ports or self.volumes is not None)
+        return not (
+            self.image
+            or self.env
+            or self.command
+            or self.health_test
+            or self.initdb_grace
+            or self.ports
+            or self.volumes is not None
+        )
 
     def setenv(self, key, value):
         self.env = [item for item in self.env if item[0] != key]
@@ -1120,8 +1141,12 @@ def cmd_provision_test_account():
 def cmd_parse_config(path):
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
+    services = config.get("services") or {}
+    cutover = services.get("mega2-snowflake-cutover")
+    if cutover is not None and cutover.get("profiles") != ["upgrade"]:
+        return die(ui_text("割接任务必须仅使用 upgrade 配置。", "The cutover job requires the upgrade profile exclusively."))
     print(config.get("name") or "")
-    print(",".join(sorted((config.get("services") or {}).keys())))
+    print(",".join(sorted(services)))
     return 0
 
 
@@ -1414,8 +1439,11 @@ def emit(buckets):
                 lines.append("      " + key + ": " + yq(value))
         if bucket.command is not None:
             lines.append("    command: [" + ", ".join(yq(item) for item in bucket.command) + "]")
-        if bucket.health_test is not None:
+        if bucket.health_test is not None or bucket.initdb_grace:
             lines.append("    healthcheck:")
+        if bucket.initdb_grace:
+            lines.append("      start_period: 120s")
+        if bucket.health_test is not None:
             lines.append("      test: [" + ", ".join(yq(item) for item in bucket.health_test) + "]")
         if bucket.ports is not None:
             lines.append("    ports: !override")
@@ -1531,15 +1559,7 @@ def cmd_build_override(config_path, dest):
     buckets = {}
 
     def bucket(name):
-        if name not in services and name not in (
-            "mega2",
-            "megaui-next",
-            "website-db-init",
-            "megaui-collab",
-            "postgres",
-            "redis",
-            "rustfs",
-        ):
+        if name not in services:
             return ServiceOverride()
         if name not in buckets:
             buckets[name] = ServiceOverride()
@@ -1557,9 +1577,10 @@ def cmd_build_override(config_path, dest):
             "megaui-collab": "DL_IMAGE_COLLAB",
         }[repo]
         image = spec_value(env_name).strip()
-        if image and image != services[service_name].get("image", DEFAULT_IMAGES[repo]):
-            chosen = bucket(service_name)
-            chosen.image = image
+        targets = (service_name, *UPGRADE_SERVICES) if repo == "mega2" else (service_name,)
+        for target in targets:
+            if target in services and image and image != services[target].get("image", DEFAULT_IMAGES[repo]):
+                bucket(target).image = image
 
     for feature in ("OCI", "ARTIFACTS"):
         enabled = spec_value(f"DL_{feature}_ENABLED")
@@ -1651,6 +1672,27 @@ def cmd_build_override(config_path, dest):
             updated = rewrite_auto_loopback_env(key, current, old, new)
             if updated != current:
                 bucket(service_name).setenv(key, updated)
+
+    web_port = chosen_ports.get("web")
+    if (
+        web_port
+        and web_port != originals.get("web")
+        and "megaui-collab" in services
+        and "megaui-next" in services
+    ):
+        collab = services["megaui-collab"]
+        authz = env_of(collab).get("MEGA_COLLAB_AUTHZ_URL")
+        if authz:
+            parsed = urllib.parse.urlsplit(authz)
+            if parsed.hostname not in ("localhost", "127.0.0.1", "megaui-next"):
+                endpoint = parsed.netloc
+            elif _effective_network_mode(services, "megaui-collab") == "host":
+                endpoint = "127.0.0.1:" + web_port
+            else:
+                endpoint = "megaui-next:" + env_of(services["megaui-next"]).get("PORT", "7001")
+            updated = parsed._replace(netloc=endpoint).geturl()
+            if updated != authz:
+                bucket("megaui-collab").setenv("MEGA_COLLAB_AUTHZ_URL", updated)
 
     collab_old = originals.get("collab") or "7002"
     collab_new = chosen_ports.get("collab") or ""
@@ -1776,6 +1818,16 @@ def cmd_build_override(config_path, dest):
         seen_vol_dirs[host_dir] = service_name
         chosen_vols[service_name] = (target_path, host_dir)
 
+    if "mega2" in chosen_vols:
+        for service_name in UPGRADE_SERVICES:
+            if service_name not in services:
+                continue
+            mounts = services[service_name].get("volumes") or []
+            if service_name == "mega2-data-migrate" or any(
+                isinstance(v, dict) and v.get("target") == "/var/lib/mega2" for v in mounts
+            ):
+                chosen_vols[service_name] = chosen_vols["mega2"]
+
     for service_name, (target_path, host_dir) in chosen_vols.items():
         existing = services[service_name].get("volumes") or []
         already_same = any(
@@ -1798,6 +1850,10 @@ def cmd_build_override(config_path, dest):
         if not replaced:
             updated_vols.append({"type": "bind", "source": host_dir, "target": target_path})
         bucket(service_name).volumes = updated_vols
+
+    # Keep the initdb grace in the saved override so Compose retains the same PG service hash.
+    if spec_value("DL_INITDB_GRACE") == "1":
+        bucket("postgres").initdb_grace = True
 
     body = emit(buckets)
     if body == "":
@@ -1866,6 +1922,465 @@ def issue_certificate(root, release, bind, domain):
     """The signer never enters a container. Cert/key pairs are published together."""
     from deploy_local.py import tls_gateway
     tls_gateway.ensure_auto_ca(root, bind_ip=bind, domain=domain or None, dry_run=False)
+
+
+# The gateway never mounts a host credential or the installer's state directory
+# in the application. Each deployment gets a new pair of read-only volumes.
+PRIVATE_LABEL = "ai.gitmega.deploy-local.private"
+CONFIG_DIR = "/etc/mega2"
+SECRET_DIR = "/run/secrets"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def private_source(path):
+    info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and stat.S_IMODE(info.st_mode) in (0o400, 0o600)
+        and info.st_size > 0,
+        "Expected a nonempty private file owned by the installer user (0400 or 0600)",
+    )
+
+
+def _docker_cmd(*args):
+    endpoint = os.environ.get("ENGINE_ENDPOINT", "").strip()
+    return ["docker", "--host", endpoint, *args] if endpoint else ["docker", *args]
+
+
+def engine(*args):
+    return subprocess.check_output(_docker_cmd(*args), text=True, timeout=180).strip()
+
+
+def inspect_resource(kind, ref):
+    item, = json.loads(engine(kind, "inspect", ref))
+    return item
+
+
+def private_volumes(overlay):
+    return {
+        v["name"]
+        for k, v in overlay.get("volumes", {}).items()
+        if k in ("mega2-config", "mega2-secrets") and v.get("external")
+    }
+
+
+def retire_private(project, manifest):
+    # Never enumerate or remove unrelated project volumes. A live reference
+    # (including a stopped container) prevents deletion.
+    path = Path(manifest)
+    active = private_volumes(json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else set()
+    owned = engine("volume", "ls", "-q", "--filter", "label=" + PRIVATE_LABEL + "=" + project)
+    for name in set(owned.splitlines()) - active:
+        require(re.fullmatch(r"mega2-(config|secrets)-[a-f0-9]{32}", name), "Unexpected private volume name")
+        labels = inspect_resource("volume", name).get("Labels") or {}
+        require(
+            labels.get(PRIVATE_LABEL) == project and labels.get(PRIVATE_LABEL + ".name") == name,
+            "Unrecognized private volume",
+        )
+        if not engine("ps", "-aq", "--filter", "volume=" + name):
+            engine("volume", "rm", name)
+    return 0
+
+
+def bind_arg(path, target):
+    require("," not in str(path), "A bind path cannot contain commas")
+    return "type=bind,source=" + str(path) + ",target=" + target
+
+
+def isolated(image, user, mounts, script, *args):
+    engine(
+        "run", "--rm", "--network", "none", "--pull", "never", "--user", user,
+        "--entrypoint", "/bin/sh", *mounts, image, "-ec", script, "installer", *args,
+    )
+
+
+def prepare_data(path, image):
+    path = Path(path)
+    require(
+        path.is_absolute() and not path.is_symlink() and path.resolve() == path,
+        "Use a dedicated data directory without symlinks",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        fresh = False
+    else:
+        fresh = True
+    identity = path.lstat()
+    require(path.is_dir() and not path.is_symlink(), "Invalid data directory")
+    mount = ["--mount", bind_arg(path, "/target")]
+    if fresh:
+        # The nonce proves that the daemon sees the very directory just created.
+        marker = ".install-" + secrets.token_hex(16)
+        with (path / marker).open("x"):
+            pass
+        if os.geteuid() == 0:
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                require(
+                    os.listdir(fd) == [marker] and os.path.samestat(identity, os.fstat(fd)),
+                    "New data directory was replaced or populated",
+                )
+                os.unlink(marker, dir_fd=fd)
+                os.fchown(fd, 10001, 10001)
+            finally:
+                os.close(fd)
+        else:
+            isolated(
+                image, "0:0", mount,
+                """
+                cd /target
+                test "$(ls -A)" = "$1"
+                test -f "$1"
+                test ! -L "$1"
+                rm -- "$1"
+                test -z "$(ls -A)"
+                chown -h 10001:10001 /target
+                """,
+                marker,
+            )
+    isolated(
+        image, "10001:10001", mount,
+        'file=$(mktemp /target/.access.XXXXXXXX); rm -- "$file"',
+    )
+    require(os.path.samestat(identity, path.lstat()), "Data directory changed during installation")
+
+
+def deliver_private(project, overlay, image):
+    files = overlay["x-mega2-private"]
+    config = overlay["volumes"]["mega2-config"]["name"]
+    secret = overlay["volumes"]["mega2-secrets"]["name"]
+    mounts = [
+        "--mount", "type=volume,source=" + config + ",target=/config,volume-nocopy",
+        "--mount", "type=volume,source=" + secret + ",target=/secrets,volume-nocopy",
+    ]
+    targets = []
+    for name, source in files.items():
+        private_source(Path(source))
+        require(
+            name in ("config.gateway.toml", "mega2-push-token", "admin-token", "rustfs-secret"),
+            "Unexpected private input",
+        )
+        mounts.extend(["--mount", bind_arg(source, "/input/" + name) + ",readonly"])
+        targets.append(("/config/" if name.endswith(".toml") else "/secrets/") + name)
+    for name in (config, secret):
+        require(name not in engine("volume", "ls", "-q").splitlines(), "Private volume collision")
+        engine(
+            "volume", "create",
+            "--label", PRIVATE_LABEL + "=" + project,
+            "--label", PRIVATE_LABEL + ".name=" + name,
+            name,
+        )
+        labels = inspect_resource("volume", name)["Labels"]
+        require(
+            labels.get(PRIVATE_LABEL) == project and labels.get(PRIVATE_LABEL + ".name") == name,
+            "Volume ownership mismatch",
+        )
+    isolated(
+        image, "0:0", mounts,
+        """
+        umask 077
+        publish() {
+            test -f "$1"
+            test -s "$1"
+            test ! -L "$1"
+            install -o 10001 -g 10001 -m 0400 "$1" "$2.tmp"
+            mv -T "$2.tmp" "$2"
+        }
+        test -z "$(ls -A /config)"
+        test -z "$(ls -A /secrets)"
+        publish /etc/mega2/config.toml /config/config.toml
+        publish /etc/mega2/config-review.toml /config/config-review.toml
+        for target do publish "/input/${target##*/}" "$target"; done
+        chmod 0500 /config /secrets
+        chown 10001:10001 /config /secrets
+        """,
+        *targets,
+    )
+    readonly = ["--mount", mounts[1] + ",readonly", "--mount", mounts[3] + ",readonly"]
+    isolated(
+        image, "10001:10001", readonly,
+        """
+        for dir in /config /secrets; do test "$(stat -c %u:%g:%a "$dir")" = 10001:10001:500; done
+        for f do
+            test "$(stat -c %u:%g:%a "$f")" = 10001:10001:400
+            test -s "$f"
+            cat "$f" >/dev/null
+        done
+        """,
+        "/config/config.toml", "/config/config-review.toml", *targets,
+    )
+
+
+def project_container(project, service):
+    ids = engine(
+        "ps", "-aq", "--no-trunc",
+        "--filter", "label=com.docker.compose.project=" + project,
+        "--filter", "label=com.docker.compose.service=" + service,
+        "--filter", "label=com.docker.compose.oneoff=False",
+    ).splitlines()
+    if not ids:
+        return None
+    cid, = ids
+    obj = inspect_resource("container", cid)
+    require(obj["Id"] == cid, "Container identity changed")
+    return obj
+
+
+def mounted(config, service, target):
+    mount, = (v for v in config["services"][service]["volumes"] if v["target"] == target)
+    if mount["type"] == "volume":
+        return "volume", config["volumes"][mount["source"]]["name"]
+    require(mount["type"] == "bind", "Persistent storage required")
+    return "bind", mount["source"]
+
+
+def redis_state(config):
+    project = config["name"]
+    redis = project_container(project, "redis")
+    postgres = project_container(project, "postgres")
+    result = {}
+    for service, obj, target in (("postgres", postgres, "/var/lib/postgresql"), ("redis", redis, "/data")):
+        require(
+            obj and obj["State"]["Running"] and obj["State"]["Health"]["Status"] == "healthy",
+            "Start and verify PostgreSQL and persistent Redis before manual recovery",
+        )
+        kind, source = mounted(config, service, target)
+        mount, = (m for m in obj["Mounts"] if m["Destination"] == target)
+        require(
+            mount["Type"] == kind
+            and mount["Name" if kind == "volume" else "Source"] == source
+            and mount["RW"],
+            "Persistent mount changed",
+        )
+        if kind == "volume":
+            labels = inspect_resource("volume", source)["Labels"] or {}
+            require(labels.get("com.docker.compose.project") == project, "Unexpected volume owner")
+        # Confirm that the jobs actually target this project's data plane.
+        field = "MEGA_REDIS__URL" if service == "redis" else "MEGA_DATABASE__DB_URL"
+        endpoint = env_of(config["services"]["mega2"])[field]
+        require(
+            endpoint == env_of(config["services"]["mega2-snowflake-cutover"])[field],
+            "Application and migration endpoints differ",
+        )
+        url = urllib.parse.urlsplit(endpoint)
+        port = 6379 if service == "redis" else 5432
+        require(
+            url.path in (("", "/0") if service == "redis" else ("/mega2",)),
+            "Check the selected database",
+        )
+        if config["services"]["mega2"].get("network_mode") == "host":
+            bindings = obj["NetworkSettings"]["Ports"][str(port) + "/tcp"]
+            require(
+                url.hostname == "127.0.0.1"
+                and {"HostIp": url.hostname, "HostPort": str(url.port)} in bindings,
+                "Use the running service ports for recovery",
+            )
+        else:
+            require((url.hostname, url.port) == (service, port), "Use project-local service addresses")
+        result[service] = [obj["Id"], kind, source]
+    cid = redis["Id"]
+    for field, value in (("appendonly", "yes"), ("appendfsync", "always"), ("maxmemory-policy", "noeviction")):
+        setting = engine("exec", cid, "redis-cli", "--raw", "CONFIG", "GET", field)
+        require(setting.splitlines() == [field, value], "Redis must use AOF, always and noeviction")
+    info = engine("exec", cid, "redis-cli", "--raw", "INFO", "server")
+    result["run_id"] = re.search(r"^run_id:([a-f0-9]{40})$", info, re.M)[1]
+    return result
+
+
+def matches_generation(state, db_id, generation):
+    cid = state["redis"][0]
+
+    def read(*cmd):
+        return engine("exec", cid, "redis-cli", "--raw", *cmd)
+
+    return (
+        read("GET", "mega2:snowflake:allocator_version:" + db_id) == "v2"
+        and read("GET", "mega2:snowflake:generation:" + db_id) == generation
+        and int(read("HLEN", "mega2:snowflake:hwm:v2")) >= 66
+    )
+
+
+def run_job(compose, project, service, image, *args):
+    nonce = secrets.token_hex(16)
+    label = "ai.gitmega.deploy-local.job=" + nonce
+
+    def jobs():
+        return engine("ps", "-aq", "--no-trunc", "--filter", "label=" + label).splitlines()
+
+    require(not jobs(), "One-off job label collision")
+    try:
+        cid = compose(
+            "--profile", "upgrade", "run", "-d", "--no-deps", "--pull", "never",
+            "--label", label, service, *args,
+        )
+        require(re.fullmatch("[0-9a-f]{64}", cid) and jobs() == [cid], "Unexpected one-off job")
+        obj = inspect_resource("container", cid)
+        require(obj["Image"] == image, "Job image mismatch")
+        print(service, "image", image, flush=True)
+        # A large retained volume can take much longer than a startup probe.
+        status = subprocess.check_output(_docker_cmd("wait", cid), text=True).strip()
+        if status != "0" or inspect_resource("container", cid)["State"]["OOMKilled"]:
+            # Only log known error codes. Never copy raw service output into the install log.
+            logs = subprocess.check_output(
+                _docker_cmd("logs", "--tail", "100", cid),
+                text=True, stderr=subprocess.STDOUT, timeout=30,
+            )
+            codes = re.findall(
+                r"\bsnowflake_(?:recovery_(?:bound|busy|app_clock|redis_clock)|"
+                r"history_bound_required|join_(?:generation|bound|leases|instance|rejected))\b",
+                logs,
+            )
+            reason = codes[-1] if codes else "exit " + status
+            raise ValueError(f"{service} failed ({reason}). Verify the backup, writer shutdown and recovery bound.")
+        return engine("logs", cid)
+    finally:
+        for cid in jobs():
+            obj = inspect_resource("container", cid)
+            labels = obj["Config"]["Labels"]
+            require(
+                obj["Id"] == cid
+                and labels["com.docker.compose.project"] == project
+                and labels["com.docker.compose.service"] == service,
+                "Unexpected job owner",
+            )
+            require(not obj["State"]["Running"], "Job still active. Inspect it before retrying: " + cid)
+            engine("rm", "-v", cid)
+        require(not jobs(), "Job cleanup incomplete")
+
+
+def prepare_stack(state, gateway, pull, action, *cmd):
+    os.umask(0o077)
+    root = Path(state)
+    receipt = root / "snowflake.json"
+
+    def compose(*args):
+        return subprocess.check_output([*cmd, *args], text=True, timeout=600).strip()
+
+    config = json.loads(compose("--profile", "upgrade", "config", "--format", "json"))
+    project = config["name"]
+    services = config["services"]
+    app_svc = services["mega2"]
+    migration, cutover = UPGRADE_SERVICES
+    writers = [s for s in ("megaui-next", "megaui-collab", "mega2") if s in services]
+    containers = engine("ps", "-aq", "--filter", "label=com.docker.compose.project=" + project)
+    require(
+        not engine(
+            "ps", "-q",
+            "--filter", "label=com.docker.compose.project=" + project,
+            "--filter", "label=ai.gitmega.deploy-local.job",
+        ),
+        "Wait for the active upgrade job",
+    )
+    require(all(s in services for s in UPGRADE_SERVICES), "Use an updated template with upgrade jobs")
+    image = app_svc["image"]
+    require(all(services[s]["image"] == image for s in UPGRADE_SERVICES), "Upgrade image mismatch")
+    through = os.environ.get("MEGA2_DEPLOY_RECOVER_THROUGH_MS", "")
+    join = os.environ.get("MEGA2_DEPLOY_JOIN_GENERATION", "")
+    require(not join or through, "Joining a generation requires an audited upper bound")
+    fresh = action in ("create", "wipe") and not containers and not through
+    if receipt.exists() and action != "wipe":
+        fresh = False
+    volumes = set(engine("volume", "ls", "-q").splitlines())
+    for service, target in (
+        ("postgres", "/var/lib/postgresql"),
+        ("redis", "/data"),
+        ("mega2", "/var/lib/mega2"),
+        ("rustfs", "/data"),
+    ):
+        kind, source = mounted(config, service, target)
+        if kind == "volume" and source in volumes:
+            fresh = False
+        if kind == "bind" and fresh and os.path.lexists(source):
+            try:
+                fresh = not any(Path(source).iterdir())
+            except PermissionError:
+                raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
+    if pull != "never":
+        compose("pull", "--policy", pull, "mega2")
+    iid = inspect_resource("image", image)["Id"]
+    if gateway:
+        require(
+            inspect_resource("image", iid)["Config"]["User"] in ("10001", "10001:10001"),
+            "Choose an image with non-root gateway support",
+        )
+        deliver_private(project, json.loads(Path(gateway).read_text(encoding="utf-8")), iid)
+    kind, source = mounted(config, "mega2", "/var/lib/mega2")
+    if app_svc.get("network_mode") == "host":
+        rustfs_kind, rustfs_source = mounted(config, "rustfs", "/data")
+        if rustfs_kind == "bind":
+            prepare_data(rustfs_source, iid)
+        if kind == "bind":
+            prepare_data(source, iid)
+    if not fresh:
+        # Check the live binding first. An unsafe or unverifiable generation
+        # must still be fenced, even when the preflight itself fails.
+        try:
+            before = redis_state(config)
+            if not through:
+                require(receipt.is_file(), "Recovery receipt missing")
+                record = json.loads(receipt.read_text(encoding="utf-8"))
+                require(
+                    record["identity"]["postgres"] == before["postgres"],
+                    "PostgreSQL container or data mount changed",
+                )
+                require(
+                    record["identity"] == before and matches_generation(before, record["db"], record["generation"]),
+                    "Redis identity or Snowflake generation changed",
+                )
+        finally:
+            if containers:
+                compose("stop", *writers)
+        require(redis_state(config) == before, "Backing service changed while stopping writers")
+        if not through:
+            require(
+                matches_generation(before, record["db"], record["generation"]),
+                "Snowflake generation changed while stopping writers",
+            )
+    if fresh:
+        compose("up", "-d", "--wait", "--pull", pull, "--no-deps", "postgres", "redis")
+        before = redis_state(config)
+    if kind == "volume":
+        if source in volumes:
+            labels = inspect_resource("volume", source).get("Labels") or {}
+            require(labels.get("com.docker.compose.project") == project, "Unexpected data volume owner")
+        require(mounted(config, migration, "/var/lib/mega2") == (kind, source), "Wrong migration volume")
+        run_job(compose, project, migration, iid)
+    if fresh or through:
+        args = ["service", "migrate", "--confirm-snowflake-cutover"]
+        if through:
+            args += ["--recover-snowflake-through", through]
+        if join:
+            args += ["--join-snowflake-generation", join]
+        output = run_job(compose, project, cutover, iid, *args)
+        match = re.search(r"^snowflake_db_id=([0-9a-f]+) snowflake_generation=([0-9a-f-]{36})$", output, re.M)
+        require(match and matches_generation(before, match[1], match[2]), "Cutover receipt mismatch")
+        record = {"identity": before, "db": match[1], "generation": match[2]}
+    require(redis_state(config) == before, "Backing service changed during cutover")
+    tmp = root / ("receipt-" + secrets.token_hex(16))
+    tmp.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    tmp.replace(receipt)
+    compose("up", "-d", "--wait", "--pull", pull, "--no-deps", "rustfs")
+    compose("up", "-d", "--wait", "--pull", pull, "--no-deps", "rustfs-init")
+    require(redis_state(config) == before, "Redis identity changed before application startup")
+    (root / "image.id").write_text(iid + "\n", encoding="utf-8")
+    return 0
+
+
+def verify_app(state, project):
+    item = project_container(project, "mega2")
+    require(
+        item and item["Image"] == (Path(state) / "image.id").read_text(encoding="utf-8").strip(),
+        "Running application image mismatch",
+    )
+    print("mega2 image", item["Image"])
+    return 0
 
 
 def gateway_overlay(
@@ -1980,13 +2495,14 @@ def gateway_overlay(
             blocking=True,
         ):
             release = Path(tempfile.mkdtemp(prefix="gateway-", dir=tls_gateway._validate_root_arg(root)))
-            services = tls_gateway.build_gateway_overlay_services(
+            overlay_doc = tls_gateway.build_gateway_overlay_services(
                 base, Path(release_dir).parents[1], release, bind, domain, webport, gitport, objport, sshport,
                 tls_mounts=[tls_gateway._gateway_bind_mount(release_dir, "/etc/mega-tls")],
                 platform=platform,
                 role_meta=role_meta,
+                return_document=True,
             )
-            overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+            overlay_bytes = (json.dumps(overlay_doc, indent=2) + "\n").encode("utf-8")
             tls_gateway._validate_auto_ca_overlay_dest(root, dest_path, install_lock=eff_install_lock)
             staged = tls_gateway._stage_sibling_file(dest_path, overlay_bytes, mode=0o600)
             try:
@@ -2875,6 +3391,15 @@ def main(argv):
                 sys.stderr.write(json.dumps({"error": {"code": code, "message": str(exc)}}, sort_keys=True) + "\n")
                 return 2
             raise
+    if command in ("prepare-stack", "verify-app", "retire-private"):
+        try:
+            return {
+                "prepare-stack": prepare_stack,
+                "verify-app": verify_app,
+                "retire-private": retire_private,
+            }[command](*argv[1:])
+        except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
+            return die(str(error) if type(error) is ValueError else "Deployment check failed: " + type(error).__name__)
     if command == "audit-bindings":
         return audit_bindings(argv[1])
     if command == "normalize-image" and len(argv) == 3:

@@ -100,20 +100,17 @@ keeps the existing 6+8 layout (64 workers, shift 14) because ADR-FC-04 forbids
 mixing old and new writers, and this deploy cannot fence every previous
 `worker_id(1)` process before the new bits go live.
 
-Worker id is chosen once at startup, in order:
+At admission, an unset `MEGA_ID_GENERATOR_WORKER_ID` selects one of 48 dynamic
+slots (`0..=47`). An explicit value must contain only decimal digits and be in
+`48..=63`. Assign each concurrent job its own unused reserved ID. Invalid
+values, duplicate leases, Redis failures and pool exhaustion prevent startup.
+The FNV-1a hash exists only in isolated unit tests.
 
-1. `MEGA_ID_GENERATOR_WORKER_ID` when it parses as an integer in `0..=63`.
-   Invalid or out-of-range values log a warning (not the raw value) and fall
-   through.
-2. Redis `SET NX PX` on `mega2:snowflake:worker:<id>` with a 30s TTL.
-   The owner refreshes with a compare-and-PEXPIRE token every 15s. Redis
-   errors or a full 0..=63 map fall through.
-3. Stable FNV-1a of `POD_UID`, else `HOSTNAME`, else `mega2-local`,
-   reduced into `0..=63`.
-
-ID generation after init does not talk to Redis. Logs include source
-(`Env`/`Redis`/`Hash`), worker id, bit lengths, and process identity — never
-the lease token, Redis URL, or pod secrets.
+Both pools use `SET NX PX` on `mega2:snowflake:worker:<id>` with a `v2:<uuid>`
+owner and a 30 second TTL. Every 15 seconds the owner compares the token and
+extends the lease atomically. Each request starts a 25 second validity window
+before transmission. A late renewal cannot revive a lost lease. ID generation
+does not query Redis. Lease logs identify the slot and omit the token.
 
 ## Notification settings
 

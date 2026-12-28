@@ -1095,6 +1095,220 @@ impl super::MonoApiService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ceres::api_service::mono_api_service) async fn create_release_tag_mono(
+        &self,
+        repo_path: Option<String>,
+        name: String,
+        target: Option<String>,
+        tagger_info: String,
+        message: Option<String>,
+        full_ref: String,
+        is_annotated: bool,
+    ) -> Result<TagInfo, GitError> {
+        use sea_orm::TransactionTrait;
+
+        use crate::{
+            ceres::model::tag::{
+                normalize_tag_selector_path, release_tag_namespace, release_tag_operation_id,
+                strip_tag_ref_prefix,
+            },
+            common::utils::{ZERO_ID, canonicalize_mono_ref_path},
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationReceiptError, PublicationRequest,
+            },
+        };
+
+        let path_str = normalize_tag_selector_path(repo_path.as_deref()).to_string();
+        let canonical_path = canonicalize_mono_ref_path(&path_str)
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+        let (tag_id_opt, object_id) = if is_annotated {
+            let (tag_id_hex, oid) = self.build_git_internal_tag_mono(
+                name.clone(),
+                target.clone(),
+                tagger_info.clone(),
+                message.clone(),
+            )?;
+            (Some(tag_id_hex), oid)
+        } else {
+            let oid = target.clone().unwrap_or_default();
+            if oid.is_empty() {
+                return Err(GitError::CustomError(
+                    "[code:400] Missing target commit for lightweight tag".to_string(),
+                ));
+            }
+            (None, oid)
+        };
+        let tree_hash = self.resolve_tree_hash_for_commit(&object_id).await?;
+        let mono_storage = self.storage.mono_storage();
+        let mst2 = &self.storage.config().mst2;
+        let rel_ns = release_tag_namespace(&canonical_path);
+        let op_id = release_tag_operation_id(&canonical_path, &name, &object_id);
+        let req = PublicationRequest::for_writer(
+            op_id,
+            rel_ns,
+            "release_tag",
+            &[
+                canonical_path.as_bytes(),
+                strip_tag_ref_prefix(&name).as_bytes(),
+                object_id.as_bytes(),
+                if is_annotated {
+                    b"annotated"
+                } else {
+                    b"lightweight"
+                },
+            ],
+            mst2.writer_epoch_i64(),
+        )
+        .map_err(|error| GitError::CustomError(format!("[code:409] {error}")))?;
+
+        let txn = mono_storage
+            .get_connection()
+            .begin()
+            .await
+            .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+
+        let prep = match mono_storage.begin_publication_in_txn(&txn, req).await {
+            Ok(prep) => prep,
+            Err(PublicationReceiptError::Database(e)) => {
+                let _ = txn.rollback().await;
+                return Err(GitError::CustomError(format!("[code:500] DB error: {e}")));
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(GitError::CustomError(format!("[code:409] {e}")));
+            }
+        };
+
+        match prep {
+            PublicationPreparation::AlreadyCommitted(_) => {
+                if let Some(tag) = mono_storage
+                    .get_tag_by_path_and_name_in_txn(&path_str, &name, &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    && tag.object_id == object_id
+                {
+                    txn.commit()
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                    return Ok(self.tag_model_to_info(tag));
+                }
+                if !is_annotated
+                    && let Some(r) = mono_storage
+                        .get_ref_in_txn(&path_str, &full_ref, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    && r.ref_commit_hash == object_id
+                {
+                    txn.commit()
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                    return Ok(TagInfo {
+                        name,
+                        tag_id: object_id.clone(),
+                        object_id,
+                        object_type: "commit".to_string(),
+                        tagger: tagger_info,
+                        message: String::new(),
+                        created_at: r.created_at.and_utc().to_rfc3339(),
+                    });
+                }
+                let _ = txn.rollback().await;
+                Err(GitError::CustomError(format!(
+                    "[code:409] Immutable release tag '{name}' state conflict"
+                )))
+            }
+            PublicationPreparation::AlreadyCommittedNoop(_) => {
+                let _ = txn.rollback().await;
+                Err(GitError::CustomError(
+                    "[code:409] Immutable release tag replayed a no-op".to_string(),
+                ))
+            }
+            PublicationPreparation::Prepared(prepared) => {
+                let existing_tag = mono_storage
+                    .get_tag_by_path_and_name_in_txn(&path_str, &name, &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                let existing_ref = mono_storage
+                    .get_ref_in_txn(&path_str, &full_ref, &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                if existing_tag.is_some() || existing_ref.is_some() {
+                    let _ = txn.rollback().await;
+                    return Err(GitError::CustomError(format!(
+                        "[code:409] Immutable release tag '{name}' already exists and cannot be mutated"
+                    )));
+                }
+                let refs = mega_refs::Model::new(
+                    &path_str,
+                    full_ref.clone(),
+                    object_id.clone(),
+                    tree_hash,
+                    false,
+                );
+                let saved_info = if let Some(tag_id_hex) = tag_id_opt {
+                    let tag_model = self.build_mega_tag_model(
+                        tag_id_hex,
+                        object_id.clone(),
+                        name,
+                        path_str.clone(),
+                        tagger_info,
+                        message,
+                    );
+                    let saved = mono_storage
+                        .insert_tag_in_txn(tag_model, &txn)
+                        .await
+                        .map_err(|e| {
+                            GitError::CustomError(format!("[code:500] DB insert error: {e}"))
+                        })?;
+                    mono_storage
+                        .save_refs(refs, Some(&txn))
+                        .await
+                        .map_err(|e| {
+                            GitError::CustomError(format!("[code:500] Failed to write ref: {e}"))
+                        })?;
+                    self.tag_model_to_info(saved)
+                } else {
+                    mono_storage
+                        .save_refs(refs, Some(&txn))
+                        .await
+                        .map_err(|e| {
+                            GitError::CustomError(format!(
+                                "[code:500] Failed to write lightweight tag ref: {e}"
+                            ))
+                        })?;
+                    let saved_ref = mono_storage
+                        .get_ref_in_txn(&path_str, &full_ref, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(e.to_string()))?
+                        .ok_or_else(|| {
+                            GitError::CustomError("Ref not found after creation".to_string())
+                        })?;
+                    TagInfo {
+                        name,
+                        tag_id: object_id.clone(),
+                        object_id: object_id.clone(),
+                        object_type: "commit".to_string(),
+                        tagger: tagger_info,
+                        message: String::new(),
+                        created_at: saved_ref.created_at.and_utc().to_rfc3339(),
+                    }
+                };
+                if let Err(e) = mono_storage
+                    .record_publication_in_txn(&txn, prepared, ZERO_ID, &object_id)
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(GitError::CustomError(format!("[code:409] {e}")));
+                }
+                txn.commit()
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                Ok(saved_info)
+            }
+        }
+    }
+
     /// Resolve the tree hash for a given commit id with proper error mapping/logging
     pub(in crate::ceres::api_service::mono_api_service) async fn resolve_tree_hash_for_commit(
         &self,

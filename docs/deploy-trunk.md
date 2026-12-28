@@ -110,28 +110,23 @@ Object PUT/GET 仍走 batch 注册后的能力 URL，不逐请求鉴权。Review
 
 ## 8. 本地 Compose 栈
 
-仓库根 `docker/docker-compose-storage-only.yml` 对照 IT 的 `docker/docker-compose.test.yml`，保留 Postgres / Redis / **RustFS** / mega2，挂载 `config/config-storage-only.toml` 与 `/run/secrets/mega2-push-token`（默认 `secrets/mega2-push-token.local`）。不含 website、mailpit、OAuth。
+使用根目录纯存储模板和 `deploy-local.sh` 共享访问时，先阅读[网关私有文件与保留数据重装](./deployment.zh.md#网关私有文件与保留数据重装)。保留 `0600` 的 `push-token` 源文件，按停写、备份、替换、重新安装的顺序轮换。应用从只读秘密卷取令牌。失败时先停服，恢复原文件与匹配快照，再核对发号回执和旧数据。不要清空保留卷。
+
+[独立桥接模板](../docker/docker-compose-storage-only.yml) 使用项目 `mega2-trunk`，包含 PostgreSQL、Redis、RustFS 和 mega2。按[部署指南第 2.2 节](./deployment.zh.md) 初始化并保留其中的 Bash 变量和 `offline` 函数。仅在证实全新空库后执行普通割接。已有数据须先停写、验证备份、按 [Redis AOF](./deployment.zh.md#redis-aof) 在线转换旧 RDB，再迁移卷和显式恢复。仅 UID 0 条目会被改为 `10001:10001`。重启 Redis 后也须核对历史上界，等待时钟越界并显式恢复。
 
 对象存储默认 **RustFS**（`s3compatible`）。**默认启动不要加 `--env-file`**；只有把 mega2 改成本地文件系统后端时，才需要 `--env-file config/compose.env.storage-only.local`（RustFS 容器仍会启动，仅切换 mega2 的 `storage_type`）。
 
+停写并备份后，用 `MEGA2_PUSH_TOKEN_FILE` 指定新的 `0600` 源文件，设置项目内新的 `MEGA2_PRIVATE_REVISION`。令牌和配置分别写入专属卷，应用及割接任务只读挂载。执行下列轮换步骤，确认 `/readyz` 和原对象。若交付或读检失败，保持停服，恢复原文件、旧版本和匹配快照，重新验证。仅回收本项目不再使用的退役配置和秘密卷。
+
+使用 `export MEGA2_PRIVATE_REVISION=rev02`（示例）及 `export MEGA2_PUSH_TOKEN_FILE=/absolute/path/to/token`。把版本和源路径保存在受保护的部署环境文件中，每个新 shell 都重新导出，所有 Compose 操作包括 smoke 均使用同一组值。重建前核实当前容器挂载的卷名与预期版本。遗漏版本会回到 `initial`，可能重新启用旧令牌。
+
 ```bash
-# 默认 RustFS（s3compatible）——无需 --env-file
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-
-# 空卷 bootstrap（可复制）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
-  mega2 --config /etc/mega2/config.toml service init --yes
-
-# 干净重跑（破坏性：删 named volume）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml down -v
-
-# 可选：mega2 改用本地文件系统（仅此情况加 --env-file）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-  --env-file config/compose.env.storage-only.local up -d --wait
-
-# HTTP http://127.0.0.1:9000/  SSH ssh://git@127.0.0.1:2222/
-# RustFS API/console: 127.0.0.1:29000 / 29001
-# push token 默认: mega2-storage-only-local-dev-token-0001
+set -e
+"${bridge[@]}" stop mega2
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --wait --no-deps --force-recreate mega2
+curl -fsS http://127.0.0.1:9000/readyz
 ```
 
 presigned URL 签名主机（[plan-20261001](plan/plan-20261001.md) FIX-BB-03）：mega2 在网内经 `http://rustfs:9000` 读写对象，compose 默认把 `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL` 设为 `http://127.0.0.1:29000`，artifacts / LFS 的 presigned URL 按宿主发布的 RustFS 端口签名，宿主机客户端可以直接跟随（键语义见 [orbit](refactoring/orbit.md)；网内 LFS 见 §8.1）。宿主侧往返检查（batch → presigned PUT → commit → 跟随 302 下载 → 比对 sha256，整轮限时 60 秒，可用 `MEGA2_PRESIGN_CHECK_BUDGET` 调整）：
@@ -151,19 +146,19 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 
 容器内的环回中继让 `127.0.0.1:9000`（HTTP）、`127.0.0.1:2222`（SSH）、`127.0.0.1:29000`（RustFS）与宿主机地址一致。
 
-opt-in case（需要切换 mega2 配置的 case）一律经宿主侧 helper 运行，helper 用 `trap` 保证无论成败都把 mega2 恢复为默认配置；切换后与恢复后都读取运行中 mega2 容器的 compose config hash 标签，分别与切换配置、默认配置的 hash 比对（[plan-20261001](plan/plan-20261001.md) FIX-BB-07）：
+需要临时切换配置的用例由宿主机脚本串行执行。先启动并核对默认 token 栈，保持相同的镜像、项目、凭据版本和源文件。脚本在栈锁内检查默认运行状态，然后停止应用，按目标文件集运行 `mega2-private-init` 和 `mega2-private-check`。启动前核对专属卷内配置与目标源的摘要，使用 `--no-deps --force-recreate` 重建后再核对运行容器的 Compose 哈希、健康状态、挂载和实际配置。匿名模式只改变初始化器来源，应用哈希可能相同。任一检查失败均不得运行用例。交付和启动各限时 180 秒。用例结束后，无论成败都按相同步骤恢复默认配置。日志只保留状态与结果标记，禁止分享凭据和敏感摘要。
 
 ```bash
 scripts/bb_optin_run.sh <none|gc|local|views> <script> '<case>' target/tmp/<log>
 scripts/bb_optin_run.sh --selftest local target/tmp/<log>   # 自测：桩命令退出 1
 ```
 
-`views` 模式叠加 `docker/docker-compose-storage-only.views.yml`，只接受 `libra_view_smoke.sh`；切栈前重建独立库 `mega2_hp25_views` 并清空 Redis 逻辑库 1。`--selftest views` 执行 reset、切栈、桩命令及默认栈恢复，不执行 prepare。
+`views` 只接受 `libra_view_smoke.sh`。必须使用独占、可丢弃的测试项目。脚本将旧目录隔离到同一数据卷的 `hp25-views.retired-<随机值>`，然后重建 `mega2_hp25_views`、清空 Redis 逻辑库 1 并在该新库显式割接。退役目录含旧密钥，核实归属并按备份策略单独保管。`--selftest views` 会重置、切换、自测并恢复，跳过视图准备。
 
 - `scripts/bb_optin_run.sh` 退出码 0：case 通过，且 mega2 已恢复默认配置（log 含 `bb-optin: restored mega2 (config hash match)`）。
-- `scripts/bb_optin_run.sh` 退出码 1：case 失败，或切换后运行中 mega2 容器的 compose config hash 标签不是切换配置的 hash（case 未运行）；两种情况下 mega2 都已恢复默认配置。
-- `scripts/bb_optin_run.sh` 退出码 2：参数或前置错误（未知模式、env-file 缺失、脚本与模式不匹配、另一个 helper 持有栈锁），未切栈。
-- `scripts/bb_optin_run.sh` 退出码 3：恢复失败（运行中 mega2 的 config hash 不是默认配置的 hash，或 mega2 不健康），需人工执行 `docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait --force-recreate mega2`。
+- 退出码 1 表示用例失败或切换核验未通过，默认配置已恢复。
+- 退出码 2 可能表示参数错误、已有栈锁、一次性任务活动中或默认基线不符，此时未切换。若已运行用例，用例自身也可能返回 2，请核对日志中的恢复结果。
+- 退出码 3 表示恢复未通过。立即确认应用已停止，隔离写入，检查失败的一次性任务是否已退出。核实应用镜像、原始私有文件及 `MEGA2_PRIVATE_REVISION`，移除模式覆盖参数。按第 8 节轮换步骤重新交付默认文件并读检。确认实际配置与 `config/config-storage-only.toml` 一致后重建，验证 `/readyz`、默认鉴权和保留数据，再恢复访问。若 Redis 实例或数据库身份有变，先按部署指南停写并显式恢复。
 
 ### 8.1 Compose 黑盒 Git 协议 smoke（`git` 客户端）
 
@@ -207,13 +202,15 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
   git-smoke bash /repo/scripts/git_protocol_smoke_storage_only.sh
 ```
 
-`push_auth=none` 栈（ADR-SO-06）：双 `-f` 覆盖挂载 `config/config-storage-only.none.toml`，并 `--force-recreate mega2`。opt-in case：`HTTP trunk push (none)`（无凭据 tip 前进）、`HTTP reject Git-client tag push (none)`（tag push 非 0 且远端无残留）。
+`push_auth=none`（ADR-SO-06）仅允许在隔离本机使用。第二个 `-f` 只切换初始化器的输入文件，必须重新交付和读检。验证 `HTTP trunk push (none)` 可匿名推进 tip，`HTTP reject Git-client tag push (none)` 不留远端 tag。
 
 ```bash
-docker compose -p mega2-trunk \
-  -f docker/docker-compose-storage-only.yml \
-  -f docker/docker-compose-storage-only.auth-none.yml \
-  up -d --wait --force-recreate mega2
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" stop mega2
+bridge+=(-f docker/docker-compose-storage-only.auth-none.yml)
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --wait --no-deps --force-recreate mega2
 
 docker compose -p mega2-trunk \
   -f docker/docker-compose-storage-only.yml \
@@ -226,7 +223,7 @@ docker compose -p mega2-trunk \
   git-smoke bash /repo/scripts/git_protocol_smoke_storage_only.sh
 ```
 
-切回默认 token 样例：去掉第二个 `-f`，再 `--force-recreate mega2`。
+去掉第二个 `-f`，再次停服、交付、读检和重建，核对默认令牌模式已恢复。
 
 LFS 网内 URL（ADR-SO-04）：`--env-file config/compose.env.storage-only.lfs-innetwork` 把 `MEGA_HTTP__PUBLIC_BASE_URL` / `MEGA_LFS__SSH__HTTP_URL` 设为 `http://mega2:8000`，并设 `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL=http://rustfs:9000`（presigned LFS URL 改按网内 RustFS 签名，plan-20261001 FIX-BB-03），供 `git-smoke` 容器内 LFS href 可达。opt-in case：`HTTP LFS push and pull (trunk)`（需 `MEGA2_GIT_SMOKE_PUSH=1` + `MEGA2_GIT_SMOKE_LFS=1` + token）。
 
@@ -365,12 +362,7 @@ SELECT ref_name, ref_git_id FROM import_refs WHERE repo_id = <同一 id> ORDER B
 
 ### 10.1 启用条件
 
-`/v2` **双重门**：必须同时满足
-
-1. storage-only：配置显式 `git.push_auth`（`token` 或 `none`）——与第 3 节相同；
-2. `[oci] enabled = true`。
-
-缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关（review 形态保留既有 `/api/v1/user/ssh` 等路由）。
+存储模式和评审模式都默认挂载 `/v2`。省略 `[oci]` 时 `oci.enabled` 默认为 `true`，如需关闭，请显式设置 `[oci]` 下的 `enabled = false`。切换到匿名写模式不会自动关闭 OCI。
 
 若要让同一 storage-only OCI 进程经 website 会话签发/吊销 `access_token`，必须同时满足 `oci.enabled = true`、`oci.accept_user_tokens = true`（默认 `false`）以及 `[oauth].website_api_base_url` 非空；此时进程把浏览器会话切换为 `WebsiteSessionStore`，并仅挂载 `/api/v1/user/token/generate`、`/api/v1/user/token/list`、`/api/v1/user/token/{key_id}` 三条路由（不挂 SSH、通知或 `GET /api/v1/user`）。只打开 `oci.enabled` 不挂这些路由，也不切换会话；`accept_user_tokens` 不改变 `/v2` 对 `access_token` 的接受。部署时 megaui 的 mega2 基址必须指向这个同时提供 `/v2` 与 token API 的进程，并且共用同一个 Postgres。
 
@@ -413,6 +405,8 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 已登记 case：`OCI ping`、`OCI oras push and pull`、`OCI reject unauthenticated push`、`OCI chunked blob upload`、`OCI cross-repo blob mount`、`OCI manifest HEAD and conditional GET`、`OCI blob range`、`OCI tags list pagination`、`OCI image index manifest`、`OCI reject manifest with unknown blob`、`OCI delete unsupported`、`OCI catalog not implemented`、`OCI not mounted without oci section (none)`。
 
 不设 `MEGA2_SMOKE_CASE` 时整跑全部默认栈 case；opt-in case（auth-none）只经 `scripts/bb_optin_run.sh none oci_client_smoke_storage_only.sh '<case>' <log>` 运行。
+
+注意，旧用例 `OCI not mounted without oci section (none)` 预期 404。当前省略 `[oci]` 时默认开启 OCI，实测 `GET /v2/` 为 200。可用 `scripts/bb_optin_run.sh none artifacts_smoke_storage_only.sh 'ART anonymous write (none)' target/tmp/anonymous.log` 验证匿名写入、提交、读回及默认恢复。
 
 ## 11. storage-only Artifacts 协议黑盒（curl）
 
@@ -543,7 +537,9 @@ HTTP 服务即可从已提交水位继续。
 
 ### 13.4 Libra 视图 smoke（opt-in）
 
-先用当前工作树重建 mega2 镜像并启动 `interop-smoke`，命令见 §8。三个 case 逐一运行；每次 helper 都重建独立库、切到 views 配置、准备视图状态，并在退出时恢复默认栈：
+**客户端兼容性**。Libra 0.30.808 的 `--version` 返回版本和通道两行。现有 `scripts/libra_view_smoke.sh` 按单行解析，可能在用例执行前以 2 退出。先核对容器中的 `libra --version` 和 `libra -V`。后者在该版本输出单行，仍需满足脚本的最低版本要求。若缺少运行库，先修复测试镜像。
+
+按第 8 节准备隔离栈及 `interop-smoke`。三个用例逐一执行。每轮脚本都会隔离上轮的 views 目录，重置专用测试库，完成私有文件交付、读检及新库割接后才启动 views。准备完成后执行用例，退出时重新交付默认配置并核验。
 
 ```bash
 scripts/bb_optin_run.sh views libra_view_smoke.sh '<case>' target/tmp/hp25-<case>.log
@@ -555,7 +551,7 @@ SSH case 用 `LIBRA_SSH_COMMAND` 指向本次运行的包装脚本，脚本从�
 
 views 栈的数据库 `mega2_hp25_views` 不会继承默认库 `mega2` 里的 `pg_trgm`。已有 volume 也不会重跑 `docker/traces_pg_trgm_init.sql`。对这个库单独设置 `MEGA2_TRACES_PG_ADMIN_URL` 和 `MEGA2_TRACES_PG_APP_ROLE`，再执行 `scripts/traces_pg_trgm_bootstrap.sh --apply`。`--check` 只读 catalog。扩展若已在其它 schema，脚本拒绝并保持 catalog 不变。auth-none overlay 不改 Postgres 服务，因此沿用 base 的 init 挂载。
 
-views 栈与默认栈共用 RustFS bucket `mega2`；独立库与 Redis 逻辑库 1 可在 helper 没有运行时手工清理：
+views 栈与默认栈共用 RustFS 存储桶 `mega2`，不得清空该桶。以下删除仅用于独占且可丢弃的测试项目。先停写并确认 helper 已退出，核实数据库和 Redis 逻辑库 1 的归属。备份并从 `mega2-trunk-data` 卷中移走对应的 `hp25-views` 子目录，保留原有权限。重置数据库后不要复用旧的 Vault 密钥。新库须重新完成显式割接。
 
 ```bash
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T postgres psql -U mega2 -d postgres -c 'DROP DATABASE IF EXISTS mega2_hp25_views WITH (FORCE)'

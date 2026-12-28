@@ -1,15 +1,13 @@
 //! Persist logical transcript fragments. Identical content in one stream and
 //! index version keeps a single row; membership is recorded separately.
 
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
-use uuid::Uuid;
+use std::collections::HashSet;
 
-use crate::{
-    callisto::trace_fragment::{self, membership},
-    ceres::traces::fragments::TextFragment,
-    common::errors::MegaError,
-};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+use crate::{ceres::traces::fragments::TextFragment, common::errors::MegaError};
+
+pub(crate) const FRAGMENT_BATCH: usize = 32;
 
 pub async fn store_fragments(
     txn: &impl ConnectionTrait,
@@ -24,48 +22,58 @@ pub async fn store_fragments(
             "trace fragment index version must be positive".into(),
         ));
     }
-    for fragment in fragments {
-        let existing = trace_fragment::Entity::find()
-            .filter(trace_fragment::Column::StreamId.eq(stream_id))
-            .filter(trace_fragment::Column::ContentDigest.eq(fragment.content_digest.clone()))
-            .filter(trace_fragment::Column::IndexVersion.eq(index_version))
-            .one(txn)
+    // Transmit only digests for the unchanged prefix. The unique keys also
+    // arbitrate a concurrent search-index rebuild in another transaction.
+    for batch in fragments.chunks(FRAGMENT_BATCH) {
+        let digests: Vec<String> = batch.iter().map(|f| f.content_digest.clone()).collect();
+        let rows = txn
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT content_digest FROM trace_fragment WHERE stream_id=$1 AND index_version=$2
+              AND content_digest=ANY($3::text[])",
+                [
+                    stream_id.into(),
+                    index_version.into(),
+                    digests.clone().into(),
+                ],
+            ))
             .await?;
-        let fragment_id = if let Some(existing) = existing {
-            existing.id
-        } else {
-            let id = Uuid::new_v4().to_string();
-            trace_fragment::ActiveModel {
-                id: Set(id.clone()),
-                stream_id: Set(stream_id.to_owned()),
-                content_digest: Set(fragment.content_digest.clone()),
-                index_version: Set(index_version),
-                body: Set(fragment.body.clone()),
-                ascii_fold: Set(fragment.ascii_fold.clone()),
-                created_at: Set(Utc::now().fixed_offset()),
-            }
-            .insert(txn)
-            .await?;
-            id
-        };
-        let linked = membership::Entity::find()
-            .filter(membership::Column::FragmentId.eq(fragment_id.clone()))
-            .filter(membership::Column::CheckpointId.eq(checkpoint_id))
-            .filter(membership::Column::ResourceId.eq(resource_id))
-            .one(txn)
-            .await?;
-        if linked.is_none() {
-            membership::ActiveModel {
-                id: Set(Uuid::new_v4().to_string()),
-                fragment_id: Set(fragment_id),
-                stream_id: Set(stream_id.to_owned()),
-                checkpoint_id: Set(checkpoint_id.to_owned()),
-                resource_id: Set(resource_id.to_owned()),
-                created_at: Set(Utc::now().fixed_offset()),
-            }
-            .insert(txn)
-            .await?;
+        let mut seen = HashSet::<String>::with_capacity(batch.len());
+        for row in rows {
+            seen.insert(row.try_get("", "content_digest")?);
         }
+        let mut fresh = vec![];
+        let mut bodies = vec![];
+        let mut folds = vec![];
+        for fragment in batch {
+            if seen.insert(fragment.content_digest.clone()) {
+                fresh.push(fragment.content_digest.clone());
+                bodies.push(fragment.body.clone());
+                folds.push(fragment.ascii_fold.clone());
+            }
+        }
+        if !fresh.is_empty() {
+            txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "INSERT INTO trace_fragment(id,stream_id,content_digest,index_version,body,ascii_fold)
+                 SELECT gen_random_uuid()::text,$1,digest,$2,body,fold
+                 FROM unnest($3::text[],$4::text[],$5::text[]) AS batch(digest,body,fold)
+                 ORDER BY digest ON CONFLICT (stream_id,content_digest,index_version) DO NOTHING",
+                [stream_id.into(),index_version.into(),fresh.into(),bodies.into(),folds.into()])).await?;
+        }
+        // The same fragment may occur at multiple offsets or in a later
+        // batch. Keep its first occurrence, also filling pre-migration links.
+        let starts: Vec<i64> = batch.iter().map(|f| f.byte_start as i64).collect();
+        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO trace_fragment_membership AS m(id,fragment_id,stream_id,checkpoint_id,resource_id,byte_start)
+             SELECT gen_random_uuid()::text,f.id,f.stream_id,$4,$5,b.first_byte FROM trace_fragment f
+             JOIN (SELECT digest,min(pos) AS first_byte
+                   FROM unnest($3::text[],$6::bigint[]) AS input(digest,pos) GROUP BY digest) b
+               ON b.digest=f.content_digest
+             WHERE f.stream_id=$1 AND f.index_version=$2
+             ORDER BY f.id ON CONFLICT (fragment_id,checkpoint_id,resource_id)
+             DO UPDATE SET byte_start=EXCLUDED.byte_start
+             WHERE m.byte_start IS NULL OR m.byte_start>EXCLUDED.byte_start",
+            [stream_id.into(),index_version.into(),digests.into(),checkpoint_id.into(),resource_id.into(),starts.into()])).await?;
     }
     Ok(())
 }
@@ -79,8 +87,9 @@ mod tests {
     use super::*;
     use crate::{
         callisto::{
-            trace_checkpoint, trace_fragment::membership, trace_principal, trace_resource,
-            trace_stream, trace_target,
+            trace_checkpoint,
+            trace_fragment::{self, membership},
+            trace_principal, trace_resource, trace_stream, trace_target,
         },
         ceres::traces::fragments::TextFragment,
         jupiter::{migration::apply_migrations, tests::test_db_connection},
@@ -161,6 +170,42 @@ mod tests {
         let db = test_db_connection(directory.path()).await;
         apply_migrations(&db, true).await.unwrap();
         (directory, db)
+    }
+
+    #[tokio::test]
+    async fn fragment_membership_replay_fills_the_earliest_offset() {
+        let (_dir, db) = database().await;
+        let (stream, checkpoint, resource) = resource(&db).await;
+        let mut pieces = vec![piece("echo"); FRAGMENT_BATCH + 1];
+        for (i, fragment) in pieces.iter_mut().enumerate() {
+            fragment.byte_start = 12 + i * 4;
+        }
+        let txn = db.begin().await.unwrap();
+        for round in 0..2 {
+            if round == 1 {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "UPDATE trace_fragment_membership SET byte_start=NULL WHERE stream_id=$1",
+                    [stream.clone().into()],
+                ))
+                .await
+                .unwrap();
+            }
+            store_fragments(&txn, &stream, &checkpoint, &resource, 1, &pieces)
+                .await
+                .unwrap();
+            let row = txn
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT byte_start FROM trace_fragment_membership WHERE stream_id=$1",
+                    [stream.clone().into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<i64>("", "byte_start").unwrap(), 12);
+        }
+        txn.rollback().await.unwrap();
     }
 
     #[tokio::test]

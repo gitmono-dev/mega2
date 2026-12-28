@@ -1730,6 +1730,8 @@ def _is_recorded_megaui_deployment(root, saved):
 EXPECTED_DB_BY_SERVICE_KEY = {
     ('mega2', 'MEGA_DATABASE__DB_URL'): 'mega2',
     ('mega2', 'MEGA_DATABASE__VIEWS_URL'): 'mega2',
+    ('mega2-snowflake-cutover', 'MEGA_DATABASE__DB_URL'): 'mega2',
+    ('mega2-snowflake-cutover', 'MEGA_DATABASE__VIEWS_URL'): 'mega2',
     ('megaui-next', 'DATABASE_URL'): 'megaui',
     ('website-db-init', 'DATABASE_URL'): 'megaui',
     ('website-db-init', 'DATABASE_ADMIN_URL'): 'postgres',
@@ -2496,10 +2498,42 @@ def _parse_json_compose(text):
 
 
 def _expand_base_default(value):
-    match = re.fullmatch(r'\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}', value)
-    if not match:
+    if '${' not in value:
         return value, False
-    return match.group(1), True
+    out = []
+    i = 0
+    n = len(value)
+    while i < n:
+        if value[i] == '$' and i + 1 < n and value[i + 1] == '{':
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if value[j] == '$' and j + 1 < n and value[j + 1] == '{':
+                    depth += 1
+                    j += 2
+                    continue
+                if value[j] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth != 0:
+                return value, False
+            expr = value[i + 2 : j]
+            match = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)(:?-)([\s\S]*)', expr)
+            if not match:
+                return value, False
+            word = match.group(3)
+            if '${' in word:
+                word, ok = _expand_base_default(word)
+                if not ok:
+                    return value, False
+            out.append(word)
+            i = j + 1
+            continue
+        out.append(value[i])
+        i += 1
+    return ''.join(out), True
 
 
 def _strip_yaml_comment(line):
@@ -2871,6 +2905,11 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
     env_indent = None
     env_file_indent = None
     top_volumes_indent = None
+    top_anchor_indent = None
+    top_anchor_name = ''
+    top_anchor_seen = set()
+    top_skip_indent = None
+    base_env_anchors = {}
     declared_svcs = []
     env_files_by_svc = {}
     env_vars_by_svc = {}
@@ -2910,6 +2949,33 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             services_indent = None
         if top_volumes_indent is not None and depth <= top_volumes_indent:
             top_volumes_indent = None
+        if top_anchor_indent is not None and depth <= top_anchor_indent:
+            top_anchor_indent = None
+            top_anchor_name = ''
+            top_anchor_seen = set()
+        if top_skip_indent is not None and depth <= top_skip_indent:
+            top_skip_indent = None
+        if top_skip_indent is not None:
+            continue
+        if top_anchor_indent is not None:
+            stripped_line = line.strip()
+            match = re.fullmatch(
+                r'([A-Z_0-9]+|"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\')\s*[:=]\s*(.+)',
+                stripped_line,
+            )
+            if not match:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            raw_key, raw_val = match.groups()
+            key = _unquote_yaml_key(raw_key)
+            if not re.fullmatch(r'[A-Z_0-9]+', key):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if key in top_anchor_seen:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            top_anchor_seen.add(key)
+            val = _parse_yaml_scalar(raw_val, allow_base_defaults=allow_base_defaults)
+            if val is not None:
+                base_env_anchors[top_anchor_name].append((key, val))
+            continue
         if top_volumes_indent is not None:
             if reject_unpreserved_yaml:
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
@@ -2981,6 +3047,22 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if reject_unpreserved_yaml and depth == 0 and top_key not in ('services', 'volumes', 'name'):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if allow_base_defaults and not reject_unpreserved_yaml and depth == 0 and top_key.startswith('x-'):
+                    rest_ext = rest_top.strip()
+                    if rest_ext.startswith('&'):
+                        anchor_name = rest_ext[1:].strip()
+                        if not re.fullmatch(r'[A-Za-z0-9_.-]+', anchor_name):
+                            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                        if anchor_name in base_env_anchors:
+                            raise Refusal('CREDENTIAL_CONFLICT')
+                        base_env_anchors[anchor_name] = []
+                        top_anchor_indent = depth
+                        top_anchor_name = anchor_name
+                        top_anchor_seen = set()
+                        continue
+                    if not rest_ext:
+                        top_skip_indent = depth
+                        continue
                 if top_key == 'volumes' and depth == 0:
                     rest_vol = rest_top.strip()
                     if reject_unpreserved_yaml and rest_vol not in ('', '{}'):
@@ -3030,6 +3112,13 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                     seen_env_keys = set()
                 elif rest.startswith('{'):
                     for key, val in _parse_inline_yaml_map(rest, allow_base_defaults=allow_base_defaults):
+                        if include_nonsecret_env or key in SERVICE_KEYS:
+                            env_vars_by_svc.setdefault(current_svc, []).append((key, val))
+                elif allow_base_defaults and not reject_unpreserved_yaml and rest.startswith('*'):
+                    alias_name = rest[1:].strip()
+                    if alias_name not in base_env_anchors:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    for key, val in base_env_anchors[alias_name]:
                         if include_nonsecret_env or key in SERVICE_KEYS:
                             env_vars_by_svc.setdefault(current_svc, []).append((key, val))
                 else:
@@ -3511,7 +3600,10 @@ def _legacy_read_with_sources(root, *, mode=None, base_compose=None, ignore_file
     for svc, key, value, is_raw in gateway_envs:
         effective_services.setdefault(svc, {})[key] = (value, is_raw)
 
+    overridden_services = {svc for svc, *_ in overlay_envs} | {svc for svc, *_ in gateway_envs}
     for svc, svc_env in effective_services.items():
+        if svc == 'mega2-snowflake-cutover' and svc not in overridden_services and 'mega2' in effective_services:
+            continue
         for key, (value, is_raw) in svc_env.items():
             if key not in SERVICE_KEYS:
                 continue
@@ -3519,6 +3611,18 @@ def _legacy_read_with_sources(root, *, mode=None, base_compose=None, ignore_file
                 if re.search(r'\$(?!\$)', checked(value).replace('$$', '')):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 value = value.replace('$$', '$')
+                file_ref = re.fullmatch(r'\$\{file:/run/secrets/(rustfs-secret|admin-token)\}', value)
+                if file_ref and svc in ('mega2', 'mega2-snowflake-cutover'):
+                    sec_name = file_ref.group(1)
+                    priv_map = gateway_doc.get('x-mega2-private') if isinstance(gateway_doc, dict) else None
+                    if not (isinstance(priv_map, dict) and isinstance(priv_map.get(sec_name), str)):
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    if sec_name in ignored:
+                        continue
+                    sec_path = root / sec_name
+                    if not (sec_path.exists() or sec_path.is_symlink()):
+                        raise Refusal('LEGACY_CREDENTIAL_MISSING')
+                    value = read_private(sec_path).removesuffix('\n')
             if key in DB_KEYS:
                 expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, key))
                 if expected_db is None:
@@ -6113,14 +6217,13 @@ def _parse_implicit_yaml_volumes(text):
     top_vols_indent = None
     svc_vols = {}
     top_vols = []
+    skip_section = False
     try:
         for raw_ln in text.splitlines():
             clean = _strip_yaml_comment(raw_ln).strip()
             if not clean:
                 continue
-            if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean) or re.match(
-                r'^["\']?(?:<<|extends)["\']?\s*:', clean
-            ):
+            if re.match(r'^["\']?(?:<<|extends)["\']?\s*:', clean):
                 return True, {}, []
             indent = len(raw_ln) - len(raw_ln.lstrip(' \t'))
             if indent == 0 and not clean.startswith('-'):
@@ -6130,13 +6233,25 @@ def _parse_implicit_yaml_volumes(text):
                 current_svc = None
                 svc_volumes_indent = None
                 top_vols_indent = 0 if key == 'volumes' else None
+                skip_section = key.startswith('x-')
                 section = key
+                after = clean.split(':', 1)[1].strip() if ':' in clean else ''
                 if key == 'volumes':
-                    after = clean.split(':', 1)[1].strip() if ':' in clean else ''
                     if after and after not in ('{}', 'null', '~'):
                         return True, {}, []
+                elif skip_section:
+                    if after and not re.fullmatch(r'&[A-Za-z0-9_.-]+', after):
+                        return True, {}, []
+                elif re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                    return True, {}, []
+                continue
+            if skip_section:
+                if clean.startswith('-'):
+                    return True, {}, []
                 continue
             if top_vols_indent is not None:
+                if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                    return True, {}, []
                 if clean.startswith('-') or ':' not in clean:
                     return True, {}, []
                 vkey, _, vrest = clean.partition(':')
@@ -6148,6 +6263,8 @@ def _parse_implicit_yaml_volumes(text):
                 continue
             if section == 'services':
                 if svc_volumes_indent is not None:
+                    if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                        return True, {}, []
                     if indent <= svc_volumes_indent and not (clean.startswith('-') and indent == svc_volumes_indent):
                         svc_volumes_indent = None
                     else:
@@ -6162,6 +6279,8 @@ def _parse_implicit_yaml_volumes(text):
                             svc_vols.setdefault(current_svc, []).append(item)
                         continue
                 if svc_indent is None or indent <= svc_indent:
+                    if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                        return True, {}, []
                     if clean.startswith('-') or ':' not in clean:
                         return True, {}, []
                     svc_key, _, svc_rest = clean.partition(':')
@@ -6179,12 +6298,24 @@ def _parse_implicit_yaml_volumes(text):
                 if ':' in clean and not clean.startswith('-'):
                     k, _, rest = clean.partition(':')
                     k_unq = _unquote_yaml_key(k.strip())
-                    if k_unq == 'profiles':
+                    if k_unq == 'environment' and re.fullmatch(r'\*[A-Za-z0-9_.-]+', rest.strip()):
+                        continue
+                    if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
                         return True, {}, []
+                    if k_unq == 'profiles':
+                        if not (
+                            current_svc == 'mega2-snowflake-cutover'
+                            and re.fullmatch(r'\[\s*["\']upgrade["\']\s*\]', rest.strip())
+                        ):
+                            return True, {}, []
                     if k_unq == 'volumes':
                         if rest.strip():
                             return True, {}, []
                         svc_volumes_indent = indent
+                elif re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                    return True, {}, []
+            elif re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean):
+                return True, {}, []
     except Refusal:
         return True, {}, []
     return False, svc_vols, top_vols
@@ -6220,6 +6351,48 @@ def _service_is_active(model, service_name):
         raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
 
 
+def _has_non_upgrade_yaml_profiles(text):
+    if not re.search(r'(?im)^\s*["\']?profiles["\']?\s*:', text):
+        return False
+    in_services = False
+    svc_indent = None
+    prop_indent = None
+    cur_svc = None
+    for raw_ln in text.splitlines():
+        clean = _strip_yaml_comment(raw_ln).strip()
+        if not clean:
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(' \t'))
+        if indent == 0 and not clean.startswith('-'):
+            key = _unquote_yaml_key(clean.split(':', 1)[0]) if ':' in clean else ''
+            in_services = (key == 'services')
+            svc_indent = None
+            prop_indent = None
+            cur_svc = None
+            continue
+        if not in_services:
+            continue
+        if svc_indent is None or indent <= svc_indent:
+            if ':' in clean and not clean.startswith('-'):
+                svc_indent = indent
+                prop_indent = None
+                cur_svc = _unquote_yaml_key(clean.split(':', 1)[0])
+            continue
+        if prop_indent is None:
+            prop_indent = indent
+        if indent > prop_indent:
+            continue
+        if ':' in clean and not clean.startswith('-'):
+            k_raw, _, rest = clean.partition(':')
+            if _unquote_yaml_key(k_raw.strip()) == 'profiles':
+                if not (
+                    cur_svc == 'mega2-snowflake-cutover'
+                    and re.fullmatch(r'\[\s*["\']upgrade["\']\s*\]', rest.strip())
+                ):
+                    return True
+    return False
+
+
 def _inspect_external_compose_model(values, *, include_yaml_volumes=False, require_source=False,
                                     require_init_command=False, require_full=False):
     explicit = bool(values.get('compose.file'))
@@ -6251,7 +6424,7 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
                 return None
     else:
         ambiguous = _has_ambiguous_yaml_top_level(text)
-        has_profiles = bool(re.search(r'(?im)^\s*["\']?profiles["\']?\s*:', text))
+        has_profiles = _has_non_upgrade_yaml_profiles(text)
         has_replica_keys = bool(
             re.search(r'(?im)^\s*["\']?(?:scale|deploy|replicas)["\']?\s*:', text)
         )
@@ -7133,7 +7306,9 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 profile_path = '/etc/mega2/config.gateway.toml'
                 token_path = '/run/secrets/mega2-push-token'
                 destinations = [m.get('Destination') for m in mounts if isinstance(m, dict)]
-                if destinations.count(profile_path) != 1 or destinations.count(token_path) != 1:
+                exact_files = destinations.count(profile_path) == 1 and destinations.count(token_path) == 1
+                private_dirs = destinations.count('/etc/mega2') == 1 and destinations.count('/run/secrets') == 1
+                if not (exact_files or private_dirs):
                     return False
                 try:
                     profile = quiet(['docker', 'exec', cid, 'cat', profile_path])

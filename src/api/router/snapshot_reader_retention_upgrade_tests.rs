@@ -517,3 +517,52 @@ async fn publication_handoff_refuses_a_non_landed_revision() {
         "unexpected refusal: {error}"
     );
 }
+
+#[tokio::test]
+async fn publication_writers_forward_rolls_post_handoff_family_idempotently() {
+    use crate::jupiter::{
+        migration::{
+            qualified_native_runtime_upgrade::POST_HANDOFF_IMPLEMENTATION,
+            test_upgrade_publication_writers,
+        },
+        storage::qualified_metadata_family::{
+            implementation_fingerprint, reader_previous_fixture::restore_post_handoff_reader_family,
+        },
+    };
+
+    let fixture = Fixture::new_with_pg_config(true).await;
+    let schema = qualified_schema(&fixture).await;
+    let mono = fixture.state.storage.mono_storage();
+    let core = mono.get_connection();
+    let core_schema: String = core
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT core_schema FROM mst2_metadata_namespace WHERE graph_domain='qualified-v1'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    let before_rows = core_rows(core, &schema).await;
+    restore_post_handoff_reader_family(core, &schema, true).await;
+    let restored = core_fingerprints(core, &core_schema, &schema).await;
+    assert!(
+        restored
+            .iter()
+            .all(|row| row.1 == POST_HANDOFF_IMPLEMENTATION)
+    );
+
+    test_upgrade_publication_writers(core).await.unwrap();
+    let after = core_fingerprints(core, &core_schema, &schema).await;
+    assert!(
+        after
+            .iter()
+            .all(|row| row.1 == hex::encode(implementation_fingerprint()))
+    );
+    assert_eq!(core_rows(core, &schema).await, before_rows);
+
+    // Replay is idempotent on already-current schema and retains mst2_composed_publication.
+    test_upgrade_publication_writers(core).await.unwrap();
+    assert_eq!(core_fingerprints(core, &core_schema, &schema).await, after);
+}

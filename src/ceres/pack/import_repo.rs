@@ -48,7 +48,7 @@ use crate::{
         service::push_queue_service::{
             AttachCommand, AttachExecContext, AttachOp, AttachPayload, EnqueueRequest,
             ExecuteOutcome, ExecuteRequest, QueueWaitResult, attach_operation_id,
-            detach_operation_id, normalize_attach_commands,
+            detach_operation_id,
         },
         storage::{
             Storage,
@@ -1481,27 +1481,100 @@ impl ImportRepo {
             .collect())
     }
 
-    /// One receive-pack tag write inside `txn`: the liveness lock, then
-    /// exactly one CAS statement; whether the CAS applied.
+    /// Ordinary tags use only the Git ref CAS. Only protected releases
+    /// participate in publication, as on the web tag paths.
     pub(crate) async fn write_tag_ref_in_txn(
         &self,
         refs: &RefCommand,
         txn: &DatabaseTransaction,
     ) -> Result<bool, MegaError> {
+        use crate::{
+            ceres::model::tag::is_immutable_release_tag,
+            common::utils::canonicalize_mono_ref_path,
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationRequest,
+            },
+        };
+
         let storage = self.storage.git_db_storage();
         storage
             .lock_live_import_repo(txn, self.repo.repo_id, &self.repo.repo_path)
             .await?;
-        match refs.command_type {
+
+        let mst2 = &self.storage.config().mst2;
+        let release = mst2.publication_enabled
+            && refs.ref_type == RefTypeEnum::Tag
+            && is_immutable_release_tag(&refs.ref_name);
+        if release && matches!(refs.command_type, CommandType::Delete | CommandType::Update) {
+            return Err(MegaError::Other(format!(
+                "MST2_PUBLICATION_CONFLICT: immutable release tag '{}' cannot be mutated or deleted",
+                refs.ref_name
+            )));
+        }
+
+        let publication = if release {
+            let mono = self.storage.mono_storage();
+            let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)?;
+            let cmd_kind = match refs.command_type {
+                CommandType::Create => "create",
+                CommandType::Update => "update",
+                CommandType::Delete => "delete",
+            };
+            let op_id = format!(
+                "mst2:import-tag:{}:{}:{}:{}",
+                self.repo.repo_id, refs.ref_name, refs.old_id, refs.new_id
+            );
+            let req = PublicationRequest::for_writer(
+                op_id,
+                canonical_path,
+                "import_tag",
+                &[
+                    cmd_kind.as_bytes(),
+                    refs.ref_name.as_bytes(),
+                    refs.old_id.as_bytes(),
+                    refs.new_id.as_bytes(),
+                ],
+                mst2.writer_epoch_i64(),
+            )
+            .map_err(|error| MegaError::Other(error.to_string()))?;
+            match mono
+                .begin_publication_in_txn(txn, req)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?
+            {
+                PublicationPreparation::AlreadyCommitted(_) => {
+                    let current = storage
+                        .get_ref_by_name_in_txn(self.repo.repo_id, &refs.ref_name, txn)
+                        .await?;
+                    let matches_committed = match refs.command_type {
+                        CommandType::Create | CommandType::Update => current
+                            .as_ref()
+                            .is_some_and(|row| row.ref_git_id == refs.new_id),
+                        CommandType::Delete => current.is_none(),
+                    };
+                    return Ok(matches_committed);
+                }
+                PublicationPreparation::AlreadyCommittedNoop(_) => {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_INTEGRITY_ERROR: import tag replayed a no-op".into(),
+                    ));
+                }
+                PublicationPreparation::Prepared(prepared) => Some((mono, prepared)),
+            }
+        } else {
+            None
+        };
+
+        let applied = match refs.command_type {
             CommandType::Create => {
                 storage
                     .create_ref_if_absent(self.repo.repo_id, refs.clone().into(), txn)
-                    .await
+                    .await?
             }
             CommandType::Delete => {
                 storage
                     .remove_ref_if_unchanged(self.repo.repo_id, &refs.ref_name, &refs.old_id, txn)
-                    .await
+                    .await?
             }
             CommandType::Update => {
                 storage
@@ -1512,9 +1585,15 @@ impl ImportRepo {
                         &refs.new_id,
                         txn,
                     )
-                    .await
+                    .await?
             }
+        };
+        if applied && let Some((mono, prepared)) = publication {
+            mono.record_publication_in_txn(txn, prepared, &refs.old_id, &refs.new_id)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?;
         }
+        Ok(applied)
     }
 
     /// `(blob_id, path)` of every blob under this push's head.
@@ -1654,20 +1733,9 @@ impl ImportRepo {
             op: AttachOp::Attach,
             repo_id: self.repo.repo_id,
             repo_path: path.clone(),
-            commands: attach_cmds.clone(),
+            commands: attach_cmds,
         };
-        let fingerprint_rows: Vec<_> = attach_cmds
-            .iter()
-            .map(|c| {
-                (
-                    c.ref_name.clone(),
-                    c.command_type.clone(),
-                    c.old_id.clone(),
-                    c.new_id.clone(),
-                )
-            })
-            .collect();
-        let fingerprint = normalize_attach_commands(&fingerprint_rows);
+        let fingerprint = payload.normalize_fingerprint_input();
         let mut operation_id = attach_operation_id(&self.repo.repo_id.to_string(), &fingerprint);
         let payload_json = serde_json::to_value(&payload)
             .map_err(|e| MegaError::Other(format!("attach payload encode: {e}")))?;

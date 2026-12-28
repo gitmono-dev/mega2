@@ -36,9 +36,10 @@ use sea_orm::{
 };
 
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
 static DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -49,7 +50,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, name: &str) -> String {

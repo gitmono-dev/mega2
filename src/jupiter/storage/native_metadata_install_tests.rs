@@ -1387,3 +1387,104 @@ async fn native_metadata_query_loss_after_recovery_barrier_preserves_typed_unkno
 
 #[path = "native_metadata_install_capability_fault_tests.rs"]
 mod capability_fault_tests;
+
+/// GC-09 (spec 16 §6, space shortage; spec 10 §9): under
+/// `mst2.max_retention_bytes` a new prepare that would not fit is refused
+/// with a typed space-pressure error. Nothing an active lease covers is
+/// reclaimed to make room; the prepare fits only after the lease releases
+/// and GC actually removes the data.
+#[tokio::test]
+async fn gc_09_space_pressure_refuses_new_prepares_and_keeps_active_lease_data() {
+    use crate::ceres::snapshot::retention::{
+        NodeState, RetainedKind, RetentionNode, RetentionSpacePressure,
+    };
+
+    let (first, _second, _schema, _url) = fixture().await;
+    let graph = PostgresRetentionRepository::new(first.clone());
+    let lease = RetentionRoot::Lease("gc-09".into());
+    graph
+        .retain_group(
+            &[RetentionNode {
+                id: "frame:gc-09".into(),
+                kind: RetainedKind::Frame,
+                state: NodeState::Live,
+                bytes: 900,
+            }],
+            &[],
+            std::slice::from_ref(&lease),
+        )
+        .await
+        .unwrap();
+    let prepared = prepared("/");
+    let requested = prepared.install_plan().unwrap().total_bytes;
+    let budget = 900 + requested - 1;
+    let repository = PostgresMetadataInstallRepository::new(first.clone())
+        .await
+        .unwrap()
+        .with_space_budget(Some(budget));
+    let refused = |result: Result<MetadataPrepareIntent, MetadataInstallError>| match result {
+        Err(MetadataInstallError::SpacePressure(pressure)) => pressure,
+        other => panic!("expected space pressure, got {other:?}"),
+    };
+    let pressure = refused(repository.begin_intent("gc-09", &prepared).await);
+    assert_eq!(
+        pressure,
+        RetentionSpacePressure {
+            retained: 900,
+            requested,
+            budget,
+        }
+    );
+    let wire = crate::ceres::snapshot::error::SnapshotError::from(pressure);
+    assert_eq!(wire.code, SnapshotErrorCode::TemporaryUnavailable);
+    assert!(
+        wire.message.starts_with("SPACE_PRESSURE"),
+        "{}",
+        wire.message
+    );
+    assert_eq!(
+        crate::jupiter::storage::native_snapshot_session::install_error(
+            MetadataInstallError::SpacePressure(RetentionSpacePressure {
+                retained: 1,
+                requested: 2,
+                budget: 2,
+            })
+        )
+        .code,
+        SnapshotErrorCode::TemporaryUnavailable
+    );
+    // The refusal deleted nothing and recorded no prepare.
+    let kept = graph.node("frame:gc-09").await.unwrap().unwrap();
+    assert_eq!((kept.state.as_str(), kept.bytes), ("LIVE", 900));
+    assert_eq!(
+        mst2_metadata_prepare::Entity::find()
+            .count(&first)
+            .await
+            .unwrap(),
+        0
+    );
+    // Without a budget the same prepare is admitted (default unlimited).
+    let unlimited = PostgresMetadataInstallRepository::new(first.clone())
+        .await
+        .unwrap();
+    assert!(unlimited.space_budget.is_none());
+
+    // Releasing the lease is not enough: DELETING data still holds bytes.
+    graph.release_root(&lease).await.unwrap();
+    assert_eq!(
+        graph
+            .mark_deleting("gc-09-op", "frame:gc-09")
+            .await
+            .unwrap(),
+        super::super::mst2_retention::GcClaim::Marked
+    );
+    refused(repository.begin_intent("gc-09", &prepared).await);
+    graph.complete_gc("gc-09-op").await.unwrap();
+    repository.begin_intent("gc-09", &prepared).await.unwrap();
+    // Replaying the committed prepare is never refused.
+    repository
+        .with_space_budget(Some(1))
+        .begin_intent("gc-09", &prepared)
+        .await
+        .unwrap();
+}

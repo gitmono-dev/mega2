@@ -51,47 +51,52 @@ impl TracesRuntime {
 
         let port = reserve_port();
         let binary = env!("CARGO_BIN_EXE_mega2");
-        let mut init = Command::new(binary);
-        init.arg("--config")
-            .arg(&config_path)
-            .args(["service", "init", "--yes"])
-            .current_dir(root.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for key in [
-            "MEGA_DATABASE__DB_TYPE",
-            "MEGA_REDIS__URL",
-            "MEGA_BASE_DIR",
-            "MEGA_CACHE_DIR",
-            "MEGA_OBJECT_STORAGE__STORAGE_TYPE",
-            "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
-            "MEGA_GIT__PUSH_AUTH",
-            "MEGA_MONOREPO__PUSH_POLICY",
-            "MEGA_TRACES__ENABLED",
-            "MEGA_TRACES__SERVER_ID",
-            "MEGA_CEDAR__ENFORCEMENT",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                init.env(key, value);
+        let prepare = || {
+            let mut init = Command::new(binary);
+            init.arg("--config")
+                .arg(&config_path)
+                .current_dir(root.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for key in [
+                "MEGA_DATABASE__DB_TYPE",
+                "MEGA_BASE_DIR",
+                "MEGA_CACHE_DIR",
+                "MEGA_OBJECT_STORAGE__STORAGE_TYPE",
+                "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
+                "MEGA_GIT__PUSH_AUTH",
+                "MEGA_MONOREPO__PUSH_POLICY",
+                "MEGA_TRACES__ENABLED",
+                "MEGA_TRACES__SERVER_ID",
+                "MEGA_CEDAR__ENFORCEMENT",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    init.env(key, value);
+                }
             }
-        }
-        init.env("MEGA_BASE_DIR", root.path().join("base"));
-        init.env("MEGA_CACHE_DIR", root.path().join("cache"));
-        init.env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local");
-        init.env(
-            "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
-            root.path().join("objects"),
-        );
-        init.env("MEGA_GIT__PUSH_AUTH", "token");
-        init.env("MEGA_MONOREPO__PUSH_POLICY", "trunk");
-        init.env("MEGA_TRACES__ENABLED", "true");
-        init.env(
-            "MEGA_TRACES__SERVER_ID",
-            "11111111-1111-4111-8111-111111111111",
-        );
-        init.env("MEGA_CEDAR__ENFORCEMENT", "off");
-        init.env("MEGA_DATABASE__DB_URL", &database_url);
+            init.env("MEGA_BASE_DIR", root.path().join("base"));
+            init.env("MEGA_CACHE_DIR", root.path().join("cache"));
+            init.env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local");
+            init.env(
+                "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
+                root.path().join("objects"),
+            );
+            init.env("MEGA_GIT__PUSH_AUTH", "token");
+            init.env("MEGA_MONOREPO__PUSH_POLICY", "trunk");
+            init.env("MEGA_TRACES__ENABLED", "true");
+            init.env(
+                "MEGA_TRACES__SERVER_ID",
+                "11111111-1111-4111-8111-111111111111",
+            );
+            init.env("MEGA_CEDAR__ENFORCEMENT", "off");
+            init.env("MEGA_DATABASE__DB_URL", &database_url);
+            init.env("MEGA_REDIS__URL", crate::snowflake::redis_url());
+            init
+        };
+        crate::snowflake::confirm(&mut prepare());
+        let mut init = prepare();
+        init.args(["service", "init", "--yes"]);
         let status = init.status().expect("run service init");
         assert!(
             status.success(),
@@ -128,11 +133,7 @@ impl TracesRuntime {
                 std::env::var("MEGA_DATABASE__DB_TYPE").unwrap_or_else(|_| "postgres".to_owned()),
             )
             .env("MEGA_DATABASE__DB_URL", &database_url)
-            .env(
-                "MEGA_REDIS__URL",
-                std::env::var("MEGA_REDIS__URL")
-                    .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned()),
-            );
+            .env("MEGA_REDIS__URL", crate::snowflake::redis_url());
         let log_path = root.path().join("service.log");
         let log_file = fs::File::create(&log_path).expect("create service log");
         command.stderr(Stdio::from(log_file.try_clone().expect("clone log file")));

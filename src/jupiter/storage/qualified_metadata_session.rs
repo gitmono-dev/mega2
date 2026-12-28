@@ -117,6 +117,7 @@ impl RootedQualifiedMetadataRepository {
         built: &BuiltDescriptor,
         receipt: Option<&RootedMetadataReceipt>,
         seconds: u64,
+        authorization_epoch: &str,
     ) -> Result<Option<SnapshotContext>, SnapshotError> {
         let txn = self.transaction().await?;
         let result = async {
@@ -135,7 +136,7 @@ impl RootedQualifiedMetadataRepository {
             let request = json!({
                 "snapshot_id":built.snapshot_id,"canonical_descriptor":hex::encode(built.descriptor.encode().map_err(internal)?),
                 "instance_id":expected.instance_id,"commit_oid":expected.root.commit,"root_tree_oid":expected.root.tree,
-                "publication_sequence":expected.token.sequence,"writer_epoch":expected.token.epoch,
+                "publication_sequence":expected.token.sequence,"writer_epoch":expected.publication_writer_epoch(),
                 "certificate_receipt_id":expected.token.certificate,"authorization_epoch":1,
                 "lease_id":uuid::Uuid::new_v4().to_string(),"lease_seconds":seconds.clamp(1,3600),
                 "session_incarnation":uuid::Uuid::new_v4().to_string(),
@@ -149,6 +150,10 @@ impl RootedQualifiedMetadataRepository {
             let row = txn.query_one_raw(sql("SELECT * FROM mst2_metadata_handoff($1::jsonb)", [request.into()]))
                 .await.map_err(database_error)?.ok_or_else(|| integrity("qualified handoff returned no lease"))?;
             let lease: String = row.try_get("", "lease_id").map_err(internal)?;
+            txn.execute_raw(sql(
+                format!("INSERT INTO {}.mst2_lease_authorization (lease_id, authorization_epoch) VALUES ($1,$2)", identifier(&self.namespace.core_schema)),
+                [lease.clone().into(), authorization_epoch.into()],
+            )).await.map_err(database_error)?;
             let row = self.session_row(&txn, &built.snapshot_id, &lease, &expected.instance_id).await?;
             let context = context(&row, &built.snapshot_id, &lease, &expected.instance_id)?;
             if context.built.descriptor != built.descriptor || context.commit_oid != expected.root.commit

@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     collections::HashMap,
@@ -146,6 +148,11 @@ impl Case {
             .local_addr()
             .unwrap()
             .port();
+        let mut migrate = Self::command(&temp, &database, &config_path, enabled, port);
+        for (key, value) in extra_env {
+            migrate.env(key, value);
+        }
+        snowflake::confirm(&mut migrate);
         let mut init = Self::command(&temp, &database, &config_path, enabled, port);
         for (key, value) in extra_env {
             init.env(key, value);
@@ -227,11 +234,7 @@ impl Case {
             .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "60")
             .env("MEGA_DATABASE__CONNECT_TIMEOUT", "60")
             .env("MEGA_DATABASE__SQLX_LOGGING", "false")
-            .env(
-                "MEGA_REDIS__URL",
-                std::env::var("MEGA_REDIS__URL")
-                    .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned()),
-            )
+            .env("MEGA_REDIS__URL", snowflake::redis_url())
             .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
             .env(
                 "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",

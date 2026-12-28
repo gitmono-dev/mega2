@@ -22,7 +22,11 @@ level = "info"
 # print std log in console, disable it on production for performance
 print_std = true
 
-# enable ANSI colors for stdout logs (has no effect on file logs)
+# Use "text" (default) or "json" for one JSON event per line.
+# MEGA_LOG__FORMAT overrides this setting. Restart after changing it.
+# format = "text"
+
+# Enable ANSI colors only for text logs on stdout.
 with_ansi = true
 
 
@@ -54,6 +58,23 @@ connect_timeout = 3
 
 # Whether to enable SQLx logging
 sqlx_logging = false
+# Set to false for a runtime role after a separate migration has finished.
+# Startup then verifies history, the queue seed and the metadata family.
+auto_migrate = true
+# 存量、恢复及克隆部署须设置 MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true。
+# 仅首次迁移空目录且无签发历史时可自动登记。中断后请手动割接。
+# 只有完整应用先迁移才可自动登记。独立 init 前按部署手册停写并核实签发历史，
+# 用直连 Redis 配置执行 service migrate --confirm-snowflake-cutover。
+# 停写并审计后，确认命令仅在首库用 --recover-snowflake-through <epoch_ms> 换代。
+# 后续库必须使用相同上界并加 --join-snowflake-generation <uuid>，全部登记后再启动。
+# Set MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true for existing, restored or cloned deployments.
+# Only first migration of an empty catalog without prior issuance allows automatic
+# registration. If interrupted, complete cutover manually.
+# Only a full application migrating first can register automatically. Before
+# standalone init, stop writers and verify issuance history per the deployment
+# guide. Run service migrate --confirm-snowflake-cutover with a direct Redis URL.
+# For audited offline recovery, use --recover-snowflake-through <epoch_ms> on the first database.
+# For all others add --join-snowflake-generation <uuid> with the same bound before any startup.
 
 [monorepo]
 ## Monorepo product rules (authoritative: docs/monorepo.md):
@@ -92,6 +113,9 @@ root_dirs = ["third-party", "project", "doc", "artifact", "release", "model", "d
 # "sha1" (default) is the stock Git format. "sha256" and "blake3" are
 # git-internal / Libra extensions — do not claim interoperability with
 # stock Git clients for those values.
+# 独立初始化前先迁移并完成本库的 Snowflake 割接。重复调用也须通过 Redis 准入。
+# Migrate and complete Snowflake cutover for this database before standalone
+# initialization. Repeat calls also require Redis admission.
 # Bootstrap with: mega2 --config config/config.toml service init --yes
 object_format = "sha1"
 
@@ -230,6 +254,11 @@ max_commits_in_memory = 50
 enable_caching = true
 
 [redis]
+# 迁移不启动 Vault。若 redis.url 使用 Vault 引用，显式确认时仅为迁移进程
+# 安全注入同端点、同逻辑库的 MEGA_REDIS__URL。用后移除，不将覆盖值写回配置。
+# Migration never opens Vault. For explicit confirmation with a Vault reference,
+# inject MEGA_REDIS__URL for the same endpoint and logical database only into
+# that command. Remove the override afterward and never save it over the reference.
 url = "redis://127.0.0.1:6379"
 
 # Buck upload API configuration (optional)
@@ -307,6 +336,10 @@ enabled = true
 # enabled = true
 # url = "https://hooks.example.com/notify"
 # token_ref = "vault://secret/config/<profile>/notification/webhook/token#value"
+
+# [vault]
+# Override with MEGA_VAULT__CORE_KEY_PATH. Changes require a restart.
+# core_key_path = "/var/lib/mega2/vault/core_key.json"
 
 [vault.audit]
 # Secret-access auditing (docs/vault.md stage H). When enabled (the default),
@@ -437,3 +470,28 @@ enabled = false
 # previous_kid = "bot-hmac-v0"
 # previous_hmac_secret = "${file:/run/secrets/bot_auth_previous_hmac_secret}"
 # max_skew_secs = 10
+
+# MST/2 snapshot API. Generate a stable, non-nil UUID per deployment.
+# Use a deployment secret. Review mode requires it when enabled.
+# Replace the secret and bump the epoch together when rotating credentials.
+# [mst2]
+# Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
+# frame_cache_bytes = 0
+# Optional existing directory for sealed temporary segments instead of RAM.
+# frame_cache_dir = "/var/cache/mega2/frames"
+# scheduling_enabled = false
+# region_hints_enabled = false
+# prefetch_streams = 0
+# hydrate_reserved_streams = 1
+# enabled = true
+# publication_enabled = false
+# writer_epoch = 1
+# instance_uuid = "<deployment-uuid>"
+# auth_token = "${file:/run/secrets/mega2_mst2_token}"
+# authorization_epoch = "1"
+# Reclamation capability (restart to apply). "derived_only" never deletes shared
+# Git raw blobs; "derived_and_shared_git" needs mst2.enabled,
+# mst2.publication_enabled, PostgreSQL and the GitRetentionPort.
+# reclamation_mode = "derived_only"
+# Optional retained-bytes ceiling for new prepares; unset means unlimited.
+# max_retention_bytes = 107374182400

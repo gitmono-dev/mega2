@@ -97,7 +97,10 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     ensure_schema_current(&config.database).await?;
     let db = Arc::new(postgres_connection(&config.database).await?);
     let mono = MonoStorage {
-        base: BaseStorage::new(db.clone()),
+        base: BaseStorage::new(db.clone()).with_mst2_publication(
+            config.mst2.publication_enabled,
+            config.mst2.writer_epoch_i64(),
+        ),
     };
     let result = mono
         .initialize_native_publication_for_maintenance(

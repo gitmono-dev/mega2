@@ -94,7 +94,7 @@ reset_runtime_state() {
   DL45_PREVIEW_DIR=""
   DL45_PREVIEW_PARENT=""
   DL45_PREVIEW_OWNER_PID=""
-  DL45_RESOLVED_PATH=""
+  CLEAN_PRIVATE=0
   DL_VERIFY_BATCH=0
   DL_VERIFY_FILES=()
   DL_VERIFY_WANTS=()
@@ -422,6 +422,8 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
   MEGA2_COMPOSE_REF, MEGA2_COMPOSE_BASE_URL   Select the Compose download source
   MEGA2_DEPLOY_DIR     Deployment directory (default: ~/.mega2)
+  MEGA2_DEPLOY_RECOVER_THROUGH_MS   Audited recovery bound in milliseconds after stopping all writers
+  MEGA2_DEPLOY_JOIN_GENERATION      Join a recovered generation with the same bound
   MEGA2_DEPLOY_PULL_POLICY   always (default), missing, or never
   MEGA2_DATA_DIR       Host root directory for data volumes (rustfs/postgres/redis/mega2)
   MEGA2_RUSTFS_DIR     Custom host directory for the RustFS volume (/data)
@@ -469,6 +471,8 @@ EN_HELP
       MEGA2_COMPOSE_REF       官方仓库分支或标签（默认 main）
       MEGA2_COMPOSE_BASE_URL  自定义下载基地址（默认 https://raw.githubusercontent.com/gitmono-dev/mega2/<ref>）
       MEGA2_DEPLOY_DIR        自定义配置保存目录（默认 $HOME/.mega2）
+      MEGA2_DEPLOY_RECOVER_THROUGH_MS   停止全部写入后审计得到的恢复毫秒上界
+      MEGA2_DEPLOY_JOIN_GENERATION      以相同上界加入已恢复的代际
       MEGA2_DEPLOY_PULL_POLICY 镜像拉取策略 always（默认）、missing 或 never
       MEGA2_DATA_DIR          数据卷宿主机根目录（自动划分 rustfs/postgres/redis/mega2）
       MEGA2_RUSTFS_DIR        自定义 RustFS 卷宿主机目录（挂载到 /data）
@@ -567,6 +571,9 @@ cleanup_tmp() {
         fi
         ;;
     esac
+  fi
+  if [[ "${CLEAN_PRIVATE:-0}" == 1 ]]; then
+    run_py retire-private "$PROJECT" "$GATEWAY_DIR/gateway.json" || true
   fi
   if [[ ${#rm_targets[@]} -gt 0 ]]; then
     rm -rf -- "${rm_targets[@]}"

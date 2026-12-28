@@ -1,7 +1,6 @@
 use std::ops::Deref;
 
 use chrono::Utc;
-use idgenerator::IdInstance;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
@@ -16,7 +15,10 @@ use crate::{
         sea_orm_active_enums::{ActorTypeEnum, AuditActionEnum, TargetTypeEnum},
     },
     common::errors::MegaError,
-    jupiter::storage::base_storage::{BaseStorage, StorageConnector},
+    jupiter::{
+        storage::base_storage::{BaseStorage, StorageConnector},
+        utils::id_generator,
+    },
 };
 
 #[derive(Clone)]
@@ -71,7 +73,7 @@ impl AuditStorage {
     ) -> Result<audit_logs::Model, MegaError> {
         let created_at: DateTimeWithTimeZone = Utc::now().into();
         let model = audit_logs::ActiveModel {
-            id: Set(IdInstance::next_id()),
+            id: Set(id_generator::try_next_id()?),
             actor_id: Set(actor_id),
             actor_type: Set(actor_type),
             action: Set(action),
@@ -417,11 +419,72 @@ pub(crate) mod test_fault_injection {
     }
 }
 
+// Run lease-loss regressions in their own process so the global worker stays isolated.
+#[cfg(test)]
+pub(crate) async fn isolated_expired_worker() -> bool {
+    use crate::jupiter::redis::snowflake_worker::tests::{PrivateRedis, install_expired_worker};
+    const CHILD: &str = "MEGA2_TEST_EXPIRED_STORAGE_WORKER";
+    if let Ok(address) = std::env::var(CHILD) {
+        let addr = address.parse::<std::net::SocketAddr>().unwrap();
+        assert!(addr.ip().is_loopback());
+        let client = redis::Client::open(format!("redis://{addr}")).unwrap();
+        install_expired_worker(&client).await;
+        return true;
+    }
+    let server = PrivateRedis::initialized().await;
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([std::thread::current().name().unwrap(), "--exact"])
+        .env(CHILD, server.url.strip_prefix("redis://").unwrap())
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "{stdout}"
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use sea_orm::{DbBackend, QueryTrait, Statement, TransactionTrait};
 
     use super::*;
+
+    #[tokio::test]
+    async fn k8s_readiness_fenced_ids() {
+        if !isolated_expired_worker().await {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(temp.path()).await;
+        crate::jupiter::migration::apply_migrations(&db, true)
+            .await
+            .unwrap();
+        let txn = db.begin().await.unwrap();
+        let result = AuditStorage::log_audit_in_txn(
+            &txn,
+            0,
+            ActorTypeEnum::Human,
+            AuditActionEnum::Delete,
+            TargetTypeEnum::Repository,
+            7,
+            Some(serde_json::json!({"kind":"import_repo.remove","phase":"swept"})),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(MegaError::Other(message)) if message == "Snowflake worker lease unavailable")
+        );
+        assert!(
+            audit_logs::Entity::find()
+                .one(&txn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        txn.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     async fn log_audit_in_txn_rolls_back() {

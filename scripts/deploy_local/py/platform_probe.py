@@ -916,7 +916,9 @@ TARGETS = {
     "rustfs": "/data",
     "redis": "/data",
     "mega2": "/var/lib/mega2",
+    "mega2-data-migrate": "/var/lib/mega2",
 }
+_MEGA2_DATA_CO_OWNERS = frozenset(("mega2", "mega2-data-migrate"))
 
 # The directory itself is a system tree. A dedicated subdirectory is not.
 _BLOCKED_EXACT = {
@@ -1290,11 +1292,23 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
         row.update(uid=uid, gid=gid, groups=groups, pgdata=pg, image_id=image_id,
                    host_uid=mapped(snap.mode, uids, uid), host_gid=mapped(snap.mode, gids, gid),
                    host_groups=[mapped(snap.mode, gids, group) for group in groups])
-    for row, path, shared, service in plans:
+    for row, path, shared, service in sorted(
+        plans,
+        key=lambda item: (0 if item[0]["role"] == "mega2" else 1),
+    ):
+        co_roles = {
+            r
+            for (r, _svc, m), p in zip(binds, sources)
+            if p == path and not m.get("read_only", False)
+        }
+        allow_shared_app_data = shared and bool(co_roles) and co_roles <= _MEGA2_DATA_CO_OWNERS and not any(
+            path != p and (path in p.parents or p in path.parents)
+            for p in sources
+        )
         engine.check(snap)
         fresh = False
         if not path.exists():
-            require(not shared, "shared directory must already exist")
+            require(not shared or allow_shared_app_data, "shared directory must already exist")
             _ensure_parent_dir(path)
             _assert_protected_parent(path.parent)
             try:
@@ -1327,7 +1341,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                 mac_reason = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
                 if mac_reason:
                     raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({mac_reason})") from exc
-                if str(exc) != "permission denied" or not fresh or shared:
+                if str(exc) != "permission denied" or not fresh or (shared and not allow_shared_app_data):
                     raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({exc}). Check AppArmor and SELinux audit logs. If this directory is empty, delete it and retry, or {hint}") from exc
                 if _mac_policy_enabled(engine) and not (audit_before.get("ok") and audit_before.get("text", "").strip()):
                     raise Refusal(

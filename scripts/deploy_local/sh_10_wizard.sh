@@ -423,28 +423,42 @@ platform_of_file() {
 }
 
 service_csv_of_file() {
-  awk '
+  awk -v view="${2:-all}" '
+    function flush() {
+      if (name && (view != "default" || !profile)) print name
+      name = ""; profile = 0
+    }
     /^services:[[:space:]]*$/ { ins = 1; next }
-    ins && /^[^[:space:]#]/ { ins = 0 }
+    ins && /^[^[:space:]#]/ { flush(); ins = 0 }
     ins && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      flush()
       name = $1
       sub(/:$/, "", name)
-      print name
     }
+    ins && /^    profiles:/ { profile = 1 }
+    END { flush() }
   ' "$1" | LC_ALL=C sort | paste -sd, -
 }
 
 mode_of_csv() {
-  case "$1" in
-    "mega2,megaui-collab,megaui-next,postgres,redis,rustfs,rustfs-init,website-db-init")
-      MODE=megaui
-      ;;
-    "mega2,postgres,redis,rustfs,rustfs-init")
-      MODE=storage
-      ;;
-    *)
-      MODE=invalid
-      ;;
+  local item storage=0 web=0 seen=","
+  local -a names
+  MODE=invalid
+  [[ "$1" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || return 0
+  IFS=, read -r -a names <<< "$1"
+  for item in "${names[@]}"; do
+    [[ "$seen" != *",$item,"* ]] || return 0
+    seen+="$item,"
+    case "$item" in
+      mega2|postgres|redis|rustfs|rustfs-init) storage=$((storage + 1)) ;;
+      megaui-collab|megaui-next|website-db-init) web=$((web + 1)) ;;
+      mega2-data-migrate|mega2-snowflake-cutover) ;;
+      *) return 0 ;;
+    esac
+  done
+  case "$storage,$web" in
+    5,3) MODE=megaui ;;
+    5,0) MODE=storage ;;
   esac
 }
 
@@ -1919,6 +1933,37 @@ docker_compose() {
   if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi
   if [[ -n "${dl15_authority_file:-}" ]]; then cmd+=(-f "$dl15_authority_file"); fi
   if [[ -n "${dl15_pin_file:-}" ]]; then cmd+=(-f "$dl15_pin_file"); fi
+  if [[ "${1:-}" == "_prepare_stack" ]]; then
+    local -a ps_cmd
+    if [[ -n "${2:-}" && -f "${2:-}" ]]; then
+      if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
+        ps_cmd=(docker --host "$ENGINE_ENDPOINT" compose --project-directory "$COMPOSE_DIR")
+      else
+        ps_cmd=(docker compose --project-directory "$COMPOSE_DIR")
+      fi
+      [[ -n "${PROJECT:-}" ]] && ps_cmd+=(-p "$PROJECT")
+      ps_cmd+=(-f "$2")
+    else
+      ps_cmd=("${cmd[@]}")
+    fi
+    make_py_runtime
+    env \
+      -u COMPOSE_PROJECT_NAME \
+      -u DOCKER_HOST \
+      -u DOCKER_CONTEXT \
+      -u DOCKER_API_VERSION \
+      -u MEGA2_IMAGE \
+      -u MEGA2_PULL_POLICY \
+      -u MEGAUI_IMAGE \
+      -u MEGAUI_DB_INIT_IMAGE \
+      -u MEGAUI_COLLAB_IMAGE \
+      -u MEGAUI_PULL_POLICY \
+      -u MEGA_SITE_NAME \
+      -u MEGA_WORKSPACE_NAME \
+      COMPOSE_PROFILES= python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" \
+      prepare-stack "$GATEWAY_DIR" "${ACTIVE_GATEWAY:-}" "$DEPLOY_PULL_POLICY" "$VOLUME_ACTION" "${ps_cmd[@]}"
+    return $?
+  fi
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -1933,7 +1978,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
-      "${cmd[@]}" "$@" </dev/null
+      COMPOSE_PROFILES= "${cmd[@]}" "$@" </dev/null
   else
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -1948,7 +1993,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
-      "${cmd[@]}" "$@"
+      COMPOSE_PROFILES= "${cmd[@]}" "$@"
   fi
 }
 
@@ -2079,6 +2124,7 @@ run_builder() {
       DL_RESEND_KEY DL_ADMIN_EMAILS DL_AI_BASE DL_AI_KEY DL_AI_MODEL \
       DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS \
       DL_VOL_RUSTFS DL_VOL_POSTGRES DL_VOL_REDIS DL_VOL_MEGA2 DL_SSH_ENABLED DL_PORT_SSH
+    export DL_INITDB_GRACE=${3:-0}
     run_py build-override "$1" "$2"
   )
 }
@@ -4573,11 +4619,12 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   DL26_PUBLISH_SAVED_INT_TRAP=""
   DL26_PUBLISH_SAVED_TERM_TRAP=""
   DL26_PUBLISH_SAVED_EXIT_TRAP=""
+  export MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true
   reset_builder_env
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
   [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
   tui_task_start "$label"
-  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml"); then
+  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 1); then
     die "$(ui_text "生成覆盖文件失败。未启动，也未删除数据卷。" "Could not generate the override. Services were not started and volumes were preserved.")"
   fi
   if [[ "$result" == changed ]]; then
@@ -4587,6 +4634,16 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
     fi
   elif [[ "$result" != unchanged ]]; then
     die "$(ui_text "生成覆盖文件时返回了无法识别的结果。未启动，也未删除数据卷。" "Unexpected override result. Services were not started and volumes were preserved.")"
+  fi
+  local dl53_has_upgrade=0 dl53_services=""
+  if [[ ",${SERVICES:-}," == *",mega2-data-migrate,"* && ",${SERVICES:-}," == *",mega2-snowflake-cutover,"* ]]; then
+    dl53_has_upgrade=1
+  elif [[ -f "${COMPOSE_FILE:-}" ]] && grep -q 'mega2-data-migrate' "${COMPOSE_FILE}" && grep -q 'mega2-snowflake-cutover' "${COMPOSE_FILE}"; then
+    if dl53_services=$(docker_compose --profile upgrade config --services 2>>"${TUI_LOG:-/dev/stderr}"); then
+      if grep -Fxq mega2-data-migrate <<<"$dl53_services" && grep -Fxq mega2-snowflake-cutover <<<"$dl53_services"; then
+        dl53_has_upgrade=1
+      fi
+    fi
   fi
   local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
   if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
@@ -4651,8 +4708,17 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   DL28_OTP_POST_WRITER=""
   DL28_OTP_RETAINED_BACKUP_DIR=""
   if [[ "$ACCESS" == external ]]; then
-    dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
-      || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    if [[ "$dl53_has_upgrade" == 1 ]]; then
+      dl28_run_stderr_to_log docker_compose --profile upgrade config --format json >"$TMP_DIR/effective.json" \
+        || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+      if [[ ! -s "$TMP_DIR/effective.json" ]]; then
+        dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
+          || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+      fi
+    else
+      dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
+        || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    fi
     if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
@@ -5442,6 +5508,8 @@ finally:
 data=json.load(open(sys.argv[1]))
 labels=data.get("services",{}).get("nginx",{}).get("labels",{})
 out={"services":{"nginx":{"labels":labels}}}
+if isinstance(data.get("volumes"), dict) and data["volumes"]:
+    out["volumes"] = data["volumes"]
 open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
         || ! (umask 077; cp "$TMP_DIR/gateway-meta.json" "$GATEWAY_DIR/gateway.json.tmp.$$" && chmod 600 "$GATEWAY_DIR/gateway.json.tmp.$$") \
         || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json.tmp.$$" "$TMP_DIR/gateway-meta.json" \
@@ -5536,6 +5604,49 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
     fi
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
+  if [[ "$dl53_has_upgrade" == 1 ]]; then
+    if ! dl28_run_stderr_to_log docker_compose --profile upgrade config --format json >"$TMP_DIR/prepare-upgrade.json" \
+        || { [[ ! -s "$TMP_DIR/prepare-upgrade.json" ]] && ! dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/prepare-upgrade.json"; } \
+        || ! run_python_code 'import copy, json, sys
+doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+upg = json.loads(open(sys.argv[2], encoding="utf-8").read())
+svcs = doc.setdefault("services", {})
+mega2 = svcs["mega2"]
+cut = (upg.get("services") or {}).get("mega2-snowflake-cutover")
+if isinstance(cut, dict):
+    copy_cut = copy.deepcopy(cut)
+    copy_cut["image"] = mega2["image"]
+    if "env_file" in mega2:
+        copy_cut["env_file"] = copy.deepcopy(mega2["env_file"])
+    env = copy_cut.get("environment")
+    if isinstance(env, dict):
+        for k in (
+            "MEGA_DATABASE__DB_URL",
+            "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID",
+            "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
+            "MEGA_OAUTH__INTERNAL_ADMIN_TOKEN",
+        ):
+            env.pop(k, None)
+    svcs["mega2-snowflake-cutover"] = copy_cut
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+' "$OVERRIDE_FILE" "$TMP_DIR/prepare-upgrade.json" "$TMP_DIR/prepare-stack.json" \
+        || ! chmod 600 "$TMP_DIR/prepare-stack.json"; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法准备升级任务配置。未启动，也未删除数据卷。" \
+        "Could not prepare upgrade job configuration. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法准备升级任务配置；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not prepare upgrade job configuration after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    tui_task_start "$(ui_text "核对数据卷、Redis 和割接状态" "Checking volumes, Redis and cutover state")"
+    CLEAN_PRIVATE=1
+    if ! tui_run docker_compose _prepare_stack "$TMP_DIR/prepare-stack.json"; then
+      dl07_restore_publication || true
+      fail_with_logs "安装中止。请使用带升级任务的新模板。检查私有文件属主与 0600 权限，确认数据目录无链接并授予 10001 写权限。旧库或 Redis 变化须停写、备份、转换 AOF 并按部署指南手动恢复（MEGA2_DEPLOY_RECOVER_THROUGH_MS）。" \
+        "Installation stopped. Use a template with upgrade jobs. Check private file ownership and mode 0600. Grant UID 10001 write access to a non-symlink data directory. For existing data or Redis changes, stop writers, verify backups, convert AOF and follow the deployment guide for manual recovery (MEGA2_DEPLOY_RECOVER_THROUGH_MS)." postgres redis mega2
+    fi
+    tui_task_end ok
+  fi
   dl_assert_engine_pin
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
@@ -5719,16 +5830,56 @@ YAML
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
   fi
   dl_assert_engine_pin
-  tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
-  if ! tui_run docker_compose "${up_args[@]}"; then
-    EXTRA_BOOTSTRAP_COMPOSE=""
-    if [[ "$MODE" == megaui ]]; then
-      fail_with_logs "启动失败。" "Startup failed." website-db-init postgres mega2 megaui-next megaui-collab
+  if [[ "$dl53_has_upgrade" == 1 ]]; then
+    tui_task_start "$(ui_text "启动应用" "Starting the application")"
+    local -a up_mega2=(up -d --no-deps --wait)
+    local saved_never_m2="${DL59_PULL_NEVER_FILE:-}"
+    if [[ "${COMPOSE_UP_PULL:-1}" != 1 ]]; then
+      _dl_activate_pull_never mega2 \
+        || die "$(ui_text "无法强制使用 pull_policy: never 启动 Mega2。" "Cannot enforce pull_policy: never for Mega2 startup.")"
     fi
-    fail_with_logs "启动失败。" "Startup failed." mega2
+    while IFS= read -r _pull_flag; do
+      [[ -n "$_pull_flag" ]] && up_mega2+=("$_pull_flag")
+    done < <(_dl_compose_pull_flags up never)
+    if [[ "$RECREATE" == 1 ]]; then up_mega2+=(--force-recreate); fi
+    if ! tui_run docker_compose "${up_mega2[@]}" mega2 || ! tui_run run_py verify-app "$GATEWAY_DIR" "$PROJECT"; then
+      DL59_PULL_NEVER_FILE="$saved_never_m2"
+      docker_compose stop mega2 >>"$TUI_LOG" 2>&1 || true
+      fail_with_logs "启动失败。" "Startup failed." redis mega2
+    fi
+    DL59_PULL_NEVER_FILE="$saved_never_m2"
+    if [[ "$MODE" == megaui ]]; then
+      local -a run_dbinit=(run --rm --no-deps -T)
+      local -a up_web=(up -d --no-deps --wait)
+      while IFS= read -r _pull_flag; do
+        [[ -n "$_pull_flag" ]] && run_dbinit+=("$_pull_flag")
+      done < <(_dl_compose_pull_flags run "${DEPLOY_PULL_POLICY:-always}")
+      while IFS= read -r _pull_flag; do
+        [[ -n "$_pull_flag" ]] && up_web+=("$_pull_flag")
+      done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
+      if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then up_web+=(--force-recreate); fi
+      if ! tui_run docker_compose "${run_dbinit[@]}" website-db-init ||
+         ! tui_run docker_compose "${up_web[@]}" megaui-collab megaui-next; then
+        fail_with_logs "启动失败。" "Startup failed." website-db-init postgres redis mega2 megaui-next megaui-collab
+      fi
+    fi
+    run_py retire-private "$PROJECT" "$GATEWAY_DIR/gateway.json"
+    CLEAN_PRIVATE=0
+    tui_task_end ok
+    tui_task_start "$(ui_text "健康检查" "Health checks")"
+    check_health "http://127.0.0.1:${PORT_MEGA2}/readyz" mega2
+  else
+    tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
+    if ! tui_run docker_compose "${up_args[@]}"; then
+      EXTRA_BOOTSTRAP_COMPOSE=""
+      if [[ "$MODE" == megaui ]]; then
+        fail_with_logs "启动失败。" "Startup failed." website-db-init postgres mega2 megaui-next megaui-collab
+      fi
+      fail_with_logs "启动失败。" "Startup failed." mega2
+    fi
+    tui_task_end ok
+    tui_task_start "$(ui_text "健康检查" "Health checks")"
   fi
-  tui_task_end ok
-  tui_task_start "$(ui_text "健康检查" "Health checks")"
   if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" |
     dl28_run_stderr_to_log run_python_code 'import json, sys
 paths = json.load(sys.stdin)["paths"]
@@ -6347,6 +6498,25 @@ resolve_compose_file() {
   return 0
 }
 
+# Drop obsolete upgrade jobs from files written by emit(), keeping user settings.
+previous_override() {
+  awk -v services=",$SERVICES," '
+    /^services:$/ { pending = 1; next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      sub(/^  website-next:[[:space:]]*$/, "  megaui-next:")
+      name = $1
+      sub(/:$/, "", name)
+      drop = (name == "mega2-data-migrate" || name == "mega2-snowflake-cutover") &&
+             !index(services, "," name ",")
+    }
+    !drop {
+      if (pending && $0 !~ /^[[:space:]]*(#|$)/) { print "services:"; pending = 0 }
+      print
+    }
+    END { if (pending) print "services: {}" }
+  ' "$1"
+}
+
 load_rendered_config() {
   local parsed dl26_held_read_lock=0 dl26_lock_target="" dl26_rebound="" dl26_lpath="" dl26_pre_base_id="" dl26_post_base_id="" dl26_base_id="" dl26_src_name_rc=0
   PROJECT=""
@@ -6396,10 +6566,17 @@ load_rendered_config() {
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
-  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/config.json"; then
+  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose --profile upgrade config --format json >"$TMP_DIR/config.json"; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
+  fi
+  if [[ ! -s "$TMP_DIR/config.json" ]]; then
+    if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/config.json"; then
+      DL26_VERIFIED_COMPOSE_FILE=""
+      [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+      die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
+    fi
   fi
   if ! parsed=$(run_py parse-config "$TMP_DIR/config.json"); then
     DL26_VERIFIED_COMPOSE_FILE=""
@@ -6414,6 +6591,17 @@ load_rendered_config() {
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "Compose 配置里没有项目名。未写入文件，也未启动。" "Compose project name is missing. No files were written or services started.")"
+  fi
+  local all_services=""
+  if ! all_services=$(docker_compose --profile '*' config --services 2>>"${TUI_LOG:-/dev/stderr}" | LC_ALL=C sort | paste -sd, -); then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+    die "$(ui_text "无法读取所有配置的服务清单。" "Could not read the service list for all profiles.")"
+  fi
+  if [[ "$all_services" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ && "$SERVICES" != "$all_services" ]]; then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+    die "$(ui_text "模板与 upgrade 配置的服务清单不一致。" "Template and upgrade service lists differ.")"
   fi
   source_name_of_file "${dl26_lock_target:-$COMPOSE_FILE}" || dl26_src_name_rc=$?
   DL26_VERIFIED_COMPOSE_FILE=""
@@ -6519,15 +6707,29 @@ gateway_self_test() {
       settings="$TMP_DIR/base.json"; json="$TMP_DIR/nginx.json"; out="$TMP_DIR/merged.json"
       docker compose -f "$file" config --format json >"$settings"
       run_py audit-bindings "$settings"
+      docker compose -f "$file" --profile upgrade config --format json >"$settings"
       run_py gateway "$settings" "$json" "$state" "$sample_ip" workspace.mega2.internal 8443 9443 10443 2>"$TMP_DIR/ssl.err" || {
         cat "$TMP_DIR/ssl.err" >&2; fail "TLS gateway: $platform $mode";
       }
       docker compose -f "$file" -f "$json" config --format json >"$out"
       run_py audit-bindings "$out"
-      run_python_stdin "$out" "$mode" "$platform" "$sample_ip" <<'PY_GATE'
+      docker compose -f "$file" -f "$json" --profile upgrade config --format json >"$out"
+      run_python_stdin "$out" "$mode" "$platform" "$sample_ip" "$state" "$json" <<'PY_GATE'
 import json, sys
 from pathlib import Path
 services = json.load(open(sys.argv[1]))["services"]
+private = json.load(open(sys.argv[6]))
+keys = {"admin-token"} if sys.argv[2] == "megaui" else {"config.gateway.toml", "mega2-push-token"}
+assert set(private["x-mega2-private"]) == keys | {"rustfs-secret"}
+for name in ("mega2", "mega2-snowflake-cutover"):
+    if name not in services and name == "mega2-snowflake-cutover" and sys.argv[3] != "linux":
+        continue
+    assert services[name]["user"] == "10001:10001"
+    mounts = {v["target"]: v for v in services[name]["volumes"]}
+    for target, key in (("/etc/mega2", "mega2-config"), ("/run/secrets", "mega2-secrets")):
+        mount = mounts[target]
+        assert mount["type"] == "volume" and mount["source"] == key and mount["read_only"]
+        assert private["volumes"][key]["external"] and mount["volume"]["nocopy"]
 nginx = services["nginx"]
 config = Path(nginx["volumes"][0]["source"]).read_text()
 assert "ssl_certificate_key" in config and "location = /_mega_gateway_health" in config
@@ -6538,7 +6740,8 @@ if sys.argv[3] == "linux":
 else:
     assert all(p["host_ip"] == sys.argv[4] for p in nginx["ports"])
 if sys.argv[2] == "megaui":
-    admin_token = services["mega2"]["environment"]["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"]
+    admin_token = (Path(sys.argv[5]) / "admin-token").read_text().strip()
+    assert services["mega2"]["environment"]["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"].replace("$$", "$") == "${file:/run/secrets/admin-token}"
     assert len(admin_token) >= 32
     assert services["megaui-next"]["environment"]["MEGA2_INTERNAL_ADMIN_BEARER"] == admin_token
     assert services["megaui-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
@@ -7410,8 +7613,10 @@ PY_DL83
         macos-orbstack-storage-only-compose.yml
       do
         csv=$(service_csv_of_file "$root/$file")
-        rendered=$(docker compose -f "$root/$file" config --format json | run_python_code 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"])))')
-        assert_eq "$rendered" "$csv" "$file services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$(service_csv_of_file "$root/$file" default)" "$file default services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" --profile upgrade config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$csv" "$file upgrade services"
       done
       ok "rendered services match"
       (
@@ -8152,8 +8357,7 @@ prepare_deployment() {
       if [[ "$rc" != 3 ]]; then
         die "$(ui_text "无法读取已保存的部署配置或凭据文件。" "Could not read the saved deployment configuration or credential files.")"
       fi
-      # Settings saved before the web service was renamed from website-next.
-      (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+      (umask 077; previous_override "$saved_settings" >"$TMP_DIR/previous-override.yml")
       saved_settings="$TMP_DIR/previous-override.yml"
       EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
       settings_json="$TMP_DIR/previous.json"
@@ -10267,6 +10471,7 @@ reset_runtime_state() {
   DL45_PREVIEW_PARENT=""
   DL45_PREVIEW_OWNER_PID=""
   DL45_RESOLVED_PATH=""
+  CLEAN_PRIVATE=0
   DL_VERIFY_BATCH=0
   DL_VERIFY_FILES=()
   DL_VERIFY_WANTS=()
@@ -11875,8 +12080,17 @@ def parse_compose_file(path):
     svc_envs = {}
     vol_src = None
     vol_mounts = {}
+    vol_ro = {}
+    private_files = {}
+    top_vols = {}
     if stripped_start.startswith("{"):
         doc = json.loads(raw_text)
+        raw_priv = doc.get("x-mega2-private")
+        if isinstance(raw_priv, dict):
+            private_files = {str(k): str(v) for k, v in raw_priv.items() if isinstance(v, str)}
+        raw_tvols = doc.get("volumes")
+        if isinstance(raw_tvols, dict):
+            top_vols = {str(k): v for k, v in raw_tvols.items() if isinstance(v, dict)}
         services = doc.get("services") or {}
         if isinstance(services, dict):
             for svc, body in services.items():
@@ -11905,16 +12119,19 @@ def parse_compose_file(path):
                                     eff_type = str(vtype) if vtype is not None else ("bind" if vsrc else "volume")
                                     eff_src = "" if vsrc is None else str(vsrc).replace("$$", "$")
                                     vol_mounts[str(vtgt)] = (eff_type, eff_src)
+                                    vol_ro[posixpath.normpath(str(vtgt))] = (v.get("read_only") is True)
                                 if vtgt == CONTAINER_POLICY and vsrc and (vtype is None or vtype == "bind"):
                                     vol_src = str(vsrc).replace("$$", "$")
                             elif isinstance(v, str):
                                 tgt, src, mtype = parse_volume_mount_pair(v)
                                 if tgt:
                                     vol_mounts[tgt] = (mtype, src.replace("$$", "$"))
+                                    parts_v = v.split(":")
+                                    vol_ro[posixpath.normpath(tgt)] = (len(parts_v) >= 3 and "ro" in parts_v[2].split(","))
                                 cand = parse_volume_entry(v)
                                 if cand:
                                     vol_src = cand.replace("$$", "$")
-        return svc_envs, vol_src, vol_mounts, True
+        return svc_envs, vol_src, vol_mounts, True, vol_ro, private_files, top_vols
 
     lines = []
     for raw_line in raw_text.splitlines():
@@ -11923,6 +12140,8 @@ def parse_compose_file(path):
             lines.append(cleaned)
 
     in_services = False
+    in_anchor = ""
+    yaml_anchors = {}
     svc_indent = -1
     cur_svc = ""
     sec_indent = -1
@@ -11954,10 +12173,24 @@ def parse_compose_file(path):
         if indent == 0:
             flush_vol_obj()
             in_services = (item == "services:")
+            m_anc = re.match(r"^[A-Za-z0-9_.-]+:\s*&([A-Za-z0-9_.-]+)$", item)
+            if m_anc and not in_services:
+                in_anchor = m_anc.group(1)
+                yaml_anchors.setdefault(in_anchor, {})
+            else:
+                in_anchor = ""
             svc_indent = -1
             cur_svc = ""
             sec_indent = -1
             cur_sec = ""
+            i += 1
+            continue
+        if in_anchor:
+            ek, ev_raw = split_kv(item)
+            if ek is not None:
+                ek = decode_scalar(ek, map_value=False)
+                ev = decode_scalar(ev_raw, map_value=True)
+                yaml_anchors[in_anchor][ek] = ev
             i += 1
             continue
         if not in_services:
@@ -11990,7 +12223,15 @@ def parse_compose_file(path):
                         ) and i + 1 < len(lines):
                             i += 1
                             inline_buf += " " + lines[i].strip()
-                        if inline_buf.lstrip().startswith("{"):
+                        if inline_buf.lstrip().startswith("*"):
+                            alias_name = inline_buf.lstrip()[1:].strip()
+                            for ek, ev in yaml_anchors.get(alias_name, {}).items():
+                                if ev is None:
+                                    svc_envs.setdefault(cur_svc, {}).pop(ek, None)
+                                else:
+                                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+                            cur_sec = ""
+                        elif inline_buf.lstrip().startswith("{"):
                             for ek, ev in parse_inline_map(inline_buf):
                                 svc_envs.setdefault(cur_svc, {})[ek] = ev
                             cur_sec = ""
@@ -12063,15 +12304,18 @@ def parse_compose_file(path):
                     vol_obj_target = decode_scalar(vv)
         i += 1
     flush_vol_obj()
-    return svc_envs, vol_src, vol_mounts, False
+    return svc_envs, vol_src, vol_mounts, False, vol_ro, private_files, top_vols
 
 merged_envs = {}
 mega2_vol_mounts = {}
+mega2_vol_ro = {}
+merged_private = {}
+merged_top_vols = {}
 compose_volume_source = ""
 compose_volume_is_json = False
 try:
     for cpath in compose_paths:
-        svc_envs, vol_src, vol_mounts, is_json = parse_compose_file(cpath)
+        svc_envs, vol_src, vol_mounts, is_json, vol_ro, priv_files, top_vols = parse_compose_file(cpath)
         for svc, env_map in svc_envs.items():
             dst = merged_envs.setdefault(svc, {})
             for k, v in env_map.items():
@@ -12083,6 +12327,10 @@ try:
             mtype, src = mount_pair
             norm_tgt = posixpath.normpath(str(tgt))
             mega2_vol_mounts[norm_tgt] = (project_dir, mtype, src, True)
+        for tgt_ro, is_ro_flag in vol_ro.items():
+            mega2_vol_ro[tgt_ro] = is_ro_flag
+        merged_private.update(priv_files)
+        merged_top_vols.update(top_vols)
         if vol_src:
             compose_volume_source = vol_src
             compose_volume_is_json = True
@@ -13038,6 +13286,78 @@ def verify_custom_mega_config_tokens(mega2_config, mega2_vol_mounts):
     tokens = parsed_mounted[0]
     return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
 
+def _read_private_overlay_file(path_str, label_name):
+    p = Path(path_str)
+    try:
+        if p.is_symlink():
+            return None
+        st_mode = os.lstat(p).st_mode
+        if stat.S_ISLNK(st_mode) or not stat.S_ISREG(st_mode):
+            return None
+        if not os.access(p, os.R_OK):
+            raise MountedConfigInvalidError("CONFIG_READ_FAILED", str(p), f"Mounted Mega2 config file is not readable: {p}")
+        with p.open("rb") as fh:
+            if os.fstat(fh.fileno()).st_size > MAX_MOUNTED_CONFIG_BYTES:
+                raise MountedConfigTooLargeError(str(p))
+            raw_bytes = fh.read(MAX_MOUNTED_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_MOUNTED_CONFIG_BYTES:
+            raise MountedConfigTooLargeError(str(p))
+        return raw_bytes.decode("utf-8")
+    except (MountedConfigTooLargeError, MountedConfigInvalidError):
+        raise
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MountedConfigInvalidError("CONFIG_READ_FAILED", str(p), f"Mounted Mega2 config file could not be read: {p}") from exc
+
+def verify_private_gateway_volume_tokens(gateway_profile_path):
+    if posixpath.normpath(gateway_profile_path or "") != "/etc/mega2/config.gateway.toml":
+        return False
+    cfg_m = mega2_vol_mounts.get("/etc/mega2")
+    sec_m = mega2_vol_mounts.get("/run/secrets")
+    if not (cfg_m and cfg_m[1] == "volume" and cfg_m[2] == "mega2-config" and mega2_vol_ro.get("/etc/mega2")):
+        return False
+    if not (sec_m and sec_m[1] == "volume" and sec_m[2] == "mega2-secrets" and mega2_vol_ro.get("/run/secrets")):
+        return False
+    v_cfg = merged_top_vols.get("mega2-config")
+    v_sec = merged_top_vols.get("mega2-secrets")
+    if not (isinstance(v_cfg, dict) and v_cfg.get("external") is True and re.fullmatch(r"mega2-config-[0-9a-f]{32}", str(v_cfg.get("name") or ""))):
+        return False
+    if not (isinstance(v_sec, dict) and v_sec.get("external") is True and re.fullmatch(r"mega2-secrets-[0-9a-f]{32}", str(v_sec.get("name") or ""))):
+        return False
+    priv = dict(merged_private)
+    if "config.gateway.toml" not in priv:
+        for base_dir_env in ("DL08_TMP_DIR", "DL08_GATEWAY_DIR"):
+            d_raw = os.environ.get(base_dir_env, "").strip()
+            if not d_raw:
+                continue
+            gw_json = Path(d_raw) / "gateway.json"
+            try:
+                if gw_json.is_file() and not gw_json.is_symlink():
+                    gw_doc = json.loads(gw_json.read_text(encoding="utf-8"))
+                    gw_vols = gw_doc.get("volumes") if isinstance(gw_doc, dict) else None
+                    if (
+                        isinstance(gw_vols, dict)
+                        and (gw_vols.get("mega2-config") or {}).get("name") == v_cfg.get("name")
+                        and (gw_vols.get("mega2-secrets") or {}).get("name") == v_sec.get("name")
+                        and isinstance(gw_doc.get("x-mega2-private"), dict)
+                    ):
+                        priv = {str(k): str(v) for k, v in gw_doc["x-mega2-private"].items() if isinstance(v, str)}
+                        break
+            except Exception:
+                continue
+    cfg_host = priv.get("config.gateway.toml")
+    if not cfg_host:
+        return False
+    raw_text = _read_private_overlay_file(cfg_host, gateway_profile_path)
+    if raw_text is None:
+        return False
+    parsed_mounted = parse_toml_mounted_config(raw_text)
+    if parsed_mounted is None:
+        raise MountedConfigInvalidError("INVALID_CONFIG", str(gateway_profile_path), f"Mounted Mega2 config file is not valid TOML: {gateway_profile_path}")
+    tokens = parsed_mounted[0]
+    return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
+
 try:
     for svc, env_map in merged_envs.items():
         if "MEGA_CEDAR__ENFORCEMENT" in env_map:
@@ -13156,7 +13476,10 @@ try:
         mega2_profile == "gateway"
         and eff_mode != "megaui"
         and eff_access != "local"
-        and verify_custom_mega_config_tokens(gateway_profile_path, mega2_vol_mounts)
+        and (
+            verify_custom_mega_config_tokens(gateway_profile_path, mega2_vol_mounts)
+            or verify_private_gateway_volume_tokens(gateway_profile_path)
+        )
     )
     if push_token_env_present:
         # An explicit MEGA_GIT__PUSH_TOKENS* setting (including "[]") takes precedence over
@@ -13289,7 +13612,7 @@ except MountedConfigInvalidError as exc:
 
 print(json.dumps({"err": ""}))
 PY_C
-    } | python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "$compose_dir" "${compose_files[@]}"
+    } | DL08_GATEWAY_DIR="${GATEWAY_DIR:-}" DL08_TMP_DIR="${TMP_DIR:-}" python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "$compose_dir" "${compose_files[@]}"
   ) || guard_rc=$?
   if [[ "$guard_rc" -ne 0 ]]; then
     die "$(ui_text "无法校验 Cedar / 推送策略配置。" "Failed to validate Cedar / push policy configuration.")"

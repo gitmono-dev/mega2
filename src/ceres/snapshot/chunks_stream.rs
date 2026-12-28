@@ -202,7 +202,7 @@ async fn build_stream_with_inline(
                 "content producer item exceeds the consumer processing limit",
             ));
         }
-        full_hash.update(&bytes);
+        super::super::metrics::verify(|| full_hash.update(&bytes));
         if inline {
             raw.extend_from_slice(&bytes);
         }
@@ -222,7 +222,7 @@ async fn build_stream_with_inline(
         let mut rest = bytes.as_ref();
         while !rest.is_empty() {
             let len = rest.len().min(CHUNK_SIZE as usize - chunk_bytes);
-            chunk_hash.update(&rest[..len]);
+            super::super::metrics::verify(|| chunk_hash.update(&rest[..len]));
             chunk_bytes += len;
             rest = &rest[len..];
             if chunk_bytes == CHUNK_SIZE as usize {

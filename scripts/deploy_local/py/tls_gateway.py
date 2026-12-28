@@ -3262,6 +3262,83 @@ def _overlay_tls_mounts_all_readonly(root, overlay_path, document, *, release_id
     return True
 
 
+def _match_required_krd53_private_mounts(
+    document,
+    m2_vols,
+    *,
+    gw_path,
+    gw_dir_res,
+    root_path,
+    expected_push_token_sha256=None,
+):
+    """Verify KRD-53 external private volume mounts + `x-mega2-private` paths for gateway activation/recovery."""
+    private_inputs = document.get("x-mega2-private")
+    top_volumes = document.get("volumes")
+    if not isinstance(private_inputs, dict) or not isinstance(top_volumes, dict):
+        return False
+    cfg_raw = private_inputs.get("config.gateway.toml")
+    if not isinstance(cfg_raw, str) or not cfg_raw.strip():
+        return False
+    try:
+        cfg_resolved = _resolve_gateway_member_path(
+            Path(cfg_raw), gateway_root=gw_path, invalid_code="TLS_FILE_UNREADABLE", allow_home_symlink=True
+        )
+    except sm.Refusal:
+        return False
+    expected_cfg = (gw_dir_res / "config.gateway.toml").resolve()
+    cfg_resolved_real = cfg_resolved.resolve()
+    if str(cfg_resolved_real) != str(expected_cfg) or not cfg_resolved_real.is_file() or cfg_resolved.is_symlink():
+        return False
+    if expected_push_token_sha256 is not None:
+        pt_raw = private_inputs.get("mega2-push-token")
+        if not isinstance(pt_raw, str) or not pt_raw.strip():
+            return False
+        try:
+            pt_resolved = _resolve_gateway_member_path(
+                Path(pt_raw), gateway_root=root_path, invalid_code="TLS_FILE_UNREADABLE", allow_home_symlink=True
+            )
+        except sm.Refusal:
+            return False
+        expected_pt = root_path.resolve() / "push-token"
+        pt_resolved_real = pt_resolved.resolve()
+        if str(pt_resolved_real) != str(expected_pt) or not pt_resolved_real.is_file() or pt_resolved.is_symlink():
+            return False
+
+    for vol_key in ("mega2-config", "mega2-secrets"):
+        vspec = top_volumes.get(vol_key)
+        if not isinstance(vspec, dict) or vspec.get("external") is not True:
+            return False
+        if not re.fullmatch(rf"{vol_key}-[0-9a-f]{{32}}", str(vspec.get("name") or "")):
+            return False
+
+    expected_targets = {
+        app.CONFIG_DIR: "mega2-config",
+        app.SECRET_DIR: "mega2-secrets",
+    }
+    matched = set()
+    for volume in m2_vols:
+        if not isinstance(volume, dict):
+            if isinstance(volume, str) and ":" in volume:
+                tgt = posixpath.normpath(volume.split(":", 2)[1].strip())
+                if tgt in expected_targets or tgt.startswith(app.CONFIG_DIR + "/") or tgt.startswith(app.SECRET_DIR + "/"):
+                    return False
+            continue
+        tgt = posixpath.normpath(str(volume.get("target") or ""))
+        is_private_target = tgt in expected_targets or tgt.startswith(app.CONFIG_DIR + "/") or tgt.startswith(app.SECRET_DIR + "/")
+        if not is_private_target:
+            continue
+        exp_src = expected_targets.get(tgt)
+        if exp_src is None or tgt in matched:
+            return False
+        if volume.get("type") != "volume" or volume.get("source") != exp_src or volume.get("read_only") is not True:
+            return False
+        vol_opts = volume.get("volume")
+        if not isinstance(vol_opts, dict) or vol_opts.get("nocopy") is not True:
+            return False
+        matched.add(tgt)
+    return matched == set(expected_targets)
+
+
 def _overlay_mounts_exact_release(
     root,
     overlay_path,
@@ -3324,22 +3401,30 @@ def _overlay_mounts_exact_release(
             m2_vols = mega2.get("volumes") if isinstance(mega2, dict) else None
             if not isinstance(m2_vols, list):
                 return False
-            if not _match_required_ro_binds(
+            if not _match_required_krd53_private_mounts(
+                document,
                 m2_vols,
-                {"/etc/mega2/config.gateway.toml": (gw_dir_res / "config.gateway.toml").resolve()},
-                gw_path,
-                overlay_dir=overlay_dir,
+                gw_path=gw_path,
+                gw_dir_res=gw_dir_res,
+                root_path=Path(root),
+                expected_push_token_sha256=expected_push_token_sha256,
             ):
-                return False
-            if expected_push_token_sha256 is not None:
-                root_path = Path(root)
                 if not _match_required_ro_binds(
                     m2_vols,
-                    {"/run/secrets/mega2-push-token": (root_path.resolve() / "push-token")},
-                    root_path,
+                    {"/etc/mega2/config.gateway.toml": (gw_dir_res / "config.gateway.toml").resolve()},
+                    gw_path,
                     overlay_dir=overlay_dir,
                 ):
                     return False
+                if expected_push_token_sha256 is not None:
+                    root_path = Path(root)
+                    if not _match_required_ro_binds(
+                        m2_vols,
+                        {"/run/secrets/mega2-push-token": (root_path.resolve() / "push-token")},
+                        root_path,
+                        overlay_dir=overlay_dir,
+                    ):
+                        return False
 
     return True
 
@@ -6984,6 +7069,7 @@ def build_gateway_overlay_services(
     tls_mounts,
     platform=None,
     role_meta=None,
+    return_document=False,
 ):
     """Build the Nginx HTTPS gateway service map.
 
@@ -7005,13 +7091,29 @@ def build_gateway_overlay_services(
     sshport = str(sshport).strip()
     entry_ports = ([webport] if web else []) + [gitport, objport] + ([sshport] if sshport else [])
 
+    _saved_secret_map = {
+        "rustfs-secret": sm.S3,
+        "admin-token": sm.ADMIN,
+        "auth-secret": sm.AUTH,
+        "collab-token": sm.COLLAB,
+        "mail-token": sm.MAIL,
+    }
+
     def secret(name):
         file = root / name
         if not file.exists():
+            seed_val = None
+            if name in _saved_secret_map and (root / sm.GENERATION_FILE).exists():
+                try:
+                    cand = sm.saved_values(root, validate_dsns=False).get(_saved_secret_map[name])
+                    if isinstance(cand, str) and re.fullmatch("[a-f0-9]{64}", cand):
+                        seed_val = cand
+                except (sm.Refusal, OSError, ValueError):
+                    seed_val = None
             fd, tmp = tempfile.mkstemp(dir=root)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(secrets.token_hex(32) + "\n")
+                    handle.write((seed_val or secrets.token_hex(32)) + "\n")
                     handle.flush()
                     os.fsync(handle.fileno())
                 try:
@@ -7022,6 +7124,7 @@ def build_gateway_overlay_services(
                     sm.sync_dir(root)
             finally:
                 os.unlink(tmp)
+        app.private_source(file)
         value = file.read_text(encoding="utf-8").strip()
         if not re.fullmatch("[a-f0-9]{64}", value):
             raise ValueError(app.ui_text("无效的部署凭据文件 ", "Invalid deployment credential file: ") + name)
@@ -7049,10 +7152,12 @@ def build_gateway_overlay_services(
         '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && '
         '/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity',
     ]
-    env("mega2", MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=s3key)
+    inputs = {"rustfs-secret": str(root / "rustfs-secret")}
+    env("mega2", MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY="$${file:/run/secrets/rustfs-secret}")
     if web:
         admin_token = secret("admin-token")
-        env("mega2", MEGA_OAUTH__INTERNAL_ADMIN_TOKEN=admin_token)
+        inputs["admin-token"] = str(root / "admin-token")
+        env("mega2", MEGA_OAUTH__INTERNAL_ADMIN_TOKEN="$${file:/run/secrets/admin-token}")
         env("megaui-next", MEGA2_INTERNAL_ADMIN_BEARER=admin_token)
         env(
             "megaui-next",
@@ -7087,10 +7192,24 @@ def build_gateway_overlay_services(
             '[[git.push_tokens]]\nname = "installer"\ntoken = "${file:/run/secrets/mega2-push-token}"\n',
         )
         env("mega2", MEGA_PROFILE="gateway", MEGA_GIT__PUSH_AUTH="token")
-        services["mega2"]["volumes"] = [
-            _gateway_bind_mount(profile, "/etc/mega2/config.gateway.toml"),
-            _gateway_bind_mount(root / "push-token", "/run/secrets/mega2-push-token"),
-        ]
+        inputs.update({"config.gateway.toml": str(profile), "mega2-push-token": str(root / "push-token")})
+
+    nonce = secrets.token_hex(16)
+    private = {}
+    for key in ("mega2-config", "mega2-secrets"):
+        private[key] = {"external": True, "name": key + "-" + nonce}
+    for name in ("mega2", *app.UPGRADE_SERVICES[1:]):
+        if name not in services_map:
+            continue
+        if name != "mega2":
+            env(name, **services["mega2"]["environment"])
+        services[name].update(
+            user="10001:10001",
+            volumes=[
+                {"type": "volume", "source": key, "target": target, "read_only": True, "volume": {"nocopy": True}}
+                for key, target in (("mega2-config", app.CONFIG_DIR), ("mega2-secrets", app.SECRET_DIR))
+            ],
+        )
 
     linux = platform == "linux"
     if linux:
@@ -7261,6 +7380,8 @@ map $http_x_mega_probe $mega_probe_result {
     services["nginx"] = nginx
     sm.sync_dir(release)
     sm.sync_dir(root)
+    if return_document:
+        return {"services": services, "volumes": private, "x-mega2-private": inputs}
     return services
 
 
@@ -7453,7 +7574,7 @@ def custom_gateway_overlay(
                     _gateway_bind_mount(published["cert_file"], "/etc/mega-tls/server.crt"),
                     _gateway_bind_mount(published["key_file"], "/etc/mega-tls/key.pem"),
                 ]
-                services = build_gateway_overlay_services(
+                overlay_doc = build_gateway_overlay_services(
                     base,
                     root,
                     release,
@@ -7466,6 +7587,7 @@ def custom_gateway_overlay(
                     tls_mounts=tls_mounts,
                     platform=platform,
                     role_meta=role_meta,
+                    return_document=True,
                 )
                 expected_gateway_digests = _dir_digests(release)
                 if not expected_gateway_digests or "default.conf" not in expected_gateway_digests:
@@ -7477,7 +7599,7 @@ def custom_gateway_overlay(
                         _read_regular_file_checked(push_token_path)
                     ).hexdigest()
 
-                overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+                overlay_bytes = (json.dumps(overlay_doc, indent=2) + "\n").encode("utf-8")
                 overlay_tmp = _stage_sibling_file(dest_path, overlay_bytes)
 
                 incoming_stage = Path(tempfile.mkdtemp(prefix=".tls-next-", dir=root))

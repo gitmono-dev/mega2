@@ -4,6 +4,7 @@ use std::{future::Future, path::PathBuf, time::Duration};
 
 use clap::{ArgMatches, Command};
 use tokio::{sync::watch, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::config_reload_log_subscriber,
@@ -11,11 +12,16 @@ use crate::{
     common::errors::{MegaError, MegaResult},
     config::reload::{ConfigHandle, ConfigReloadWatcher},
     context::AppContext,
-    jupiter::service::storage_event_emitter::StorageEventEmitter,
+    jupiter::{
+        redis::snowflake_worker::close_process_worker,
+        service::storage_event_emitter::StorageEventEmitter,
+    },
 };
 
+pub mod advance_writer_epoch;
 pub mod http;
 pub mod init;
+pub mod migrate;
 pub mod multi;
 pub mod native_publication_init;
 pub mod ssh;
@@ -24,7 +30,9 @@ const CONFIG_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 pub fn cli() -> Command {
     let subcommands = vec![
+        advance_writer_epoch::cli(),
         init::cli(),
+        migrate::cli(),
         native_publication_init::cli(),
         http::cli(),
         ssh::cli(),
@@ -35,10 +43,91 @@ pub fn cli() -> Command {
         .subcommands(subcommands)
 }
 
+#[cfg(unix)]
+fn preflight_data_dir(path: &std::path::Path) -> MegaResult {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    // SAFETY: the NUL-terminated path remains live throughout the syscall.
+    let result = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            libc::access(path.as_ptr(), libc::W_OK | libc::X_OK)
+        }
+    };
+    // A missing directory can still be created during normal initialization.
+    if result != 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES | libc::EPERM)
+        )
+    {
+        return Err(MegaError::Other(
+            "Permission denied on base_dir. For the official container, stop writers, back up the dedicated data directory and run chown -R 10001:10001 <host-data-dir> on the host.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preflight_vault_key(path: &std::path::Path) -> MegaResult {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+
+    // Resolve kubelet's ..data chain. Vault still validates its own descriptor at use.
+    let probe = fs::canonicalize(path).and_then(|target| {
+        if target.symlink_metadata()?.is_file() {
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+                .open(target)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = probe
+        && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+    {
+        return Err(MegaError::Other(
+            "vault core key: permission denied".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn forward_shutdown(rx: Option<watch::Receiver<bool>>) -> (CancellationToken, JoinHandle<()>) {
+    let shutdown = CancellationToken::new();
+    if rx.as_ref().is_some_and(|receiver| *receiver.borrow()) {
+        shutdown.cancel();
+    }
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        if let Some(mut receiver) = rx {
+            let _ = receiver.wait_for(|recorded| *recorded).await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        token.cancel();
+    });
+    (shutdown, task)
+}
+
 #[tokio::main]
 pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     if let Some(("native-publication-init", subcommand_args)) = args.subcommand() {
         return native_publication_init::exec(ctx, subcommand_args).await;
+    }
+    if let Some(("advance-writer-epoch", subcommand_args)) = args.subcommand() {
+        return advance_writer_epoch::exec(ctx, subcommand_args).await;
     }
     let config_path = ctx.config_path.clone();
     let config_profile_path = ctx.config_profile_path.clone();
@@ -49,7 +138,11 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         _ => return Ok(()),
     };
 
+    if cmd == "migrate" {
+        return migrate::exec(config, subcommand_args).await;
+    }
     if cmd == "init" {
+        // The outer CLI retires the worker after this standalone runtime drops.
         return init::exec(config, subcommand_args).await;
     }
 
@@ -59,82 +152,82 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         )));
     }
 
-    // The CLI installed a recording Ctrl+C handler before config load, so a
-    // signal arriving this early is already captured in the watch channel
-    // instead of default-terminating the process.
-    let sigint = crate::cli::service_sigint_receiver();
-    let context = AppContext::new(config).await?;
+    #[cfg(unix)]
+    {
+        use crate::contract::vault::integration::vault_core::VaultCore;
 
-    // Every exit after a successful AppContext creation — subscriber or
-    // watcher setup failure, subcommand parse/startup/runtime error, Ctrl+C
-    // or normal return — goes through the cleanup tail (WH-13). A failed
-    // AppContext::new has no emitter to drain; that path belongs to WH-11.
-    let emitter = context.storage.storage_event_emitter.clone();
-    // Forward the first Ctrl+C to the shared shutdown token: the token is
-    // sticky, so a signal landing before a server registers its own handler
-    // is still observed by the first select that polls it.
-    let signal_forwarder = tokio::spawn({
-        let service_shutdown = context.service_shutdown.clone();
-        async move {
-            match sigint {
-                // A signal recorded before this point is already visible in
-                // the channel state, so nothing is lost.
-                Some(mut rx) => {
-                    if !*rx.borrow() {
-                        let _ = rx.changed().await;
-                    }
-                }
-                // The recording handler is always installed for service
-                // subcommands; absent in-process (tests), fall back to a
-                // direct lazy listener.
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+        preflight_data_dir(&config.base_dir)?;
+        preflight_vault_key(&VaultCore::resolve_key_path(config.vault.as_ref()))?;
+    }
+
+    let result: MegaResult = async {
+        let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
+        let context = match AppContext::new_with_shutdown(config, shutdown).await {
+            Ok(context) => context,
+            Err(error) => {
+                signal_forwarder.abort();
+                let _ = signal_forwarder.await;
+                return Err(error);
             }
-            service_shutdown.cancel();
-        }
-    });
-    let setup = async {
-        context
-            .config_handle
-            .subscribe(config_reload_log_subscriber())?;
-        spawn_config_reload_watcher(
-            context.config_handle.clone(),
-            config_path,
-            config_profile_path,
-        )
-        .await
-    };
+        };
 
-    let result = match setup.await {
-        Err(error) => cleanup_tail(Err(error), emitter, None, signal_forwarder).await,
-        Ok(reload_watcher) => {
-            let service = context.clone();
-            run_service_with_cleanup(
-                emitter,
-                reload_watcher,
-                signal_forwarder,
-                move || async move {
-                    match cmd {
-                        "http" => http::exec(service.clone(), subcommand_args).await,
-                        "ssh" => ssh::exec(service.clone(), subcommand_args).await,
-                        "multi" => multi::exec(service.clone(), subcommand_args).await,
-                        _ => Err(MegaError::Other(format!(
-                            "Unknown service subcommand: {cmd}"
-                        ))),
-                    }
-                },
+        // Every exit after a successful AppContext creation — subscriber or
+        // watcher setup failure, subcommand parse/startup/runtime error, Ctrl+C
+        // or normal return — goes through the cleanup tail (WH-13). A failed
+        // AppContext::new has no emitter to drain; that path belongs to WH-11.
+        let emitter = context.storage.storage_event_emitter.clone();
+        let setup = async {
+            context
+                .config_handle
+                .subscribe(config_reload_log_subscriber())?;
+            spawn_config_reload_watcher(
+                context.config_handle.clone(),
+                config_path,
+                config_profile_path,
             )
             .await
+        };
+
+        let result = match setup.await {
+            Err(error) => cleanup_tail(Err(error), emitter, None, signal_forwarder).await,
+            Ok(reload_watcher) => {
+                let service = context.clone();
+                run_service_with_cleanup(
+                    emitter,
+                    reload_watcher,
+                    signal_forwarder,
+                    move || async move {
+                        match cmd {
+                            "http" => http::exec(service.clone(), subcommand_args).await,
+                            "ssh" => ssh::exec(service.clone(), subcommand_args).await,
+                            "multi" => multi::exec(service.clone(), subcommand_args).await,
+                            _ => Err(MegaError::Other(format!(
+                                "Unknown service subcommand: {cmd}"
+                            ))),
+                        }
+                    },
+                )
+                .await
+            }
+        };
+        if let Some(sink) = &context.storage.projection_observation_sink {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            if sink.shutdown(deadline).await.is_err() && result.is_ok() {
+                return Err(MegaError::Other(
+                    "typed projection writer did not drain successfully".into(),
+                ));
+            }
         }
-    };
-    if let Some(sink) = &context.storage.projection_observation_sink {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        if sink.shutdown(deadline).await.is_err() && result.is_ok() {
-            return Err(MegaError::Other(
-                "typed projection writer did not drain successfully".into(),
-            ));
-        }
+        result
+    }
+    .await;
+    let code = result
+        .as_ref()
+        .err()
+        .map_or(0, MegaError::process_exit_code);
+    let actual = close_process_worker(code).await;
+    if actual != code {
+        return Err(MegaError::cli_exit(actual, "Snowflake worker lease lost"));
     }
     result
 }
@@ -272,6 +365,125 @@ mod tests {
     };
 
     #[test]
+    #[cfg(unix)]
+    fn k8s_readiness_preflight_access_not_uid() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        preflight_data_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        for mode in [0o2775, 0o500, 0o700] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let check = preflight_data_dir(&dir);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            // A privileged runner may still be allowed to write to a 0500 directory.
+            let file = dir.join("probe");
+            match fs::File::create_new(&file) {
+                Ok(_) => {
+                    check.unwrap();
+                    fs::remove_file(file).unwrap();
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(
+                        check
+                            .unwrap_err()
+                            .to_string()
+                            .contains("chown -R 10001:10001")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn k8s_readiness_preflight_vault_symlink_access() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("core_key.json");
+        let slice = "..2026_12_12_00_00_00.0001";
+        let dir = root.path().join(slice);
+        let target = dir.join("core_key.json");
+        preflight_vault_key(&key).unwrap();
+        assert!(!key.exists());
+        fs::create_dir(&dir).unwrap();
+        symlink(slice, root.path().join("..data")).unwrap();
+        symlink("..data/core_key.json", &key).unwrap();
+        fs::write(&target, b"probe only").unwrap();
+        for (dir_mode, file_mode) in [(0o755, 0o440), (0o755, 0), (0o600, 0o440)] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(file_mode)).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode)).unwrap();
+            let check = preflight_vault_key(&key);
+            match fs::File::open(&key) {
+                Ok(_) => check.unwrap(),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(
+                        matches!(check, Err(MegaError::Other(message)) if message == "vault core key: permission denied")
+                    );
+                }
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                file_mode
+            );
+        }
+        assert_eq!(fs::read(&key).unwrap(), b"probe only");
+    }
+
+    #[test]
+    fn k8s_readiness_signal_forwarder_before_context() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (database, _schema) =
+            runtime.block_on(crate::jupiter::tests::test_db_config(root.path()));
+        let lock = env_lock();
+        let _base = crate::config::testing::EnvVarGuard::set(
+            &lock,
+            "MEGA_BASE_DIR",
+            root.path().to_str().unwrap(),
+        );
+        let mut config = isolated_config(root.path().join("config"));
+        config.database = database;
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.redis.url = format!("redis://{}", listener.local_addr().unwrap());
+            let (tx, rx) = watch::channel(false);
+            let (shutdown, task) = forward_shutdown(Some(rx));
+            let startup = AppContext::new_with_shutdown(config, shutdown.clone());
+            tokio::pin!(startup);
+            // Observe Redis initialization on the real context, before the
+            // peer has answered any handshake or the service can start.
+            let _peer = tokio::select! {
+                peer = listener.accept() => peer.unwrap(),
+                result = &mut startup => panic!("unexpected bootstrap result: {:?}", result.err()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("Redis connection not attempted"),
+            };
+            tx.send_replace(true);
+            let result = tokio::time::timeout(Duration::from_secs(5), startup).await.unwrap();
+            assert!(matches!(result, Err(MegaError::Other(message)) if message == "service startup cancelled"));
+            assert!(shutdown.is_cancelled());
+            task.await.unwrap();
+
+            let (early, task) = forward_shutdown(Some(tx.subscribe()));
+            assert!(early.is_cancelled());
+            assert!(crate::context::startup_stage(&early, async { Ok(()) }).await.is_err());
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
     fn service_cli_contains_mega_service_subcommands() {
         let names = cli()
             .get_subcommands()
@@ -280,7 +492,15 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["init", "native-publication-init", "http", "ssh", "multi"]
+            vec![
+                "advance-writer-epoch",
+                "init",
+                "migrate",
+                "native-publication-init",
+                "http",
+                "ssh",
+                "multi"
+            ]
         );
     }
 
@@ -365,7 +585,6 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
     use crate::{

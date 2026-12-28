@@ -118,7 +118,7 @@ docker compose -f <compose 文件> [-p <项目名>] exec -T -e MEGA_LOG__PRINT_S
 mega2 --config /etc/mega2/config.toml import-repo remove --path /third-party/<repo> --yes
 ```
 
-- 前提：需要 0.40.11 及以上；服务正在运行（中断遗留的写入队列行由服务回收）；使用与服务相同的镜像或二进制——二进制与数据库 schema 不一致时拒绝执行，命令从不迁移数据库。只接受 storage-only 部署（`git.push_auth` 为 `token` 或 `none`）。配置必须经 `--config` 或 `MEGA_CONFIG` 点名，不会生成默认配置。本次运行的 `redis.url` 与 S3 凭据必须是字面值（`vault://` 引用会被拒绝，可用 `MEGA_REDIS__URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID` 与 `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY` 覆盖）；命令不打开 vault。不要为本次运行设置 `MEGA_ID_GENERATOR_WORKER_ID`：设置后 CLI 不再从 Redis 领取 worker 租约，可能与服务使用同一个 worker id。缺少 `--yes` 时不执行任何操作。
+- 前提：需要 0.40.11 及以上；服务正在运行（中断遗留的写入队列行由服务回收）；使用与服务相同的镜像或二进制——二进制与数据库 schema 不一致时拒绝执行，命令从不迁移数据库。只接受 storage-only 部署（`git.push_auth` 为 `token` 或 `none`）。配置必须经 `--config` 或 `MEGA_CONFIG` 点名，不会生成默认配置。本次运行的 `redis.url` 与 S3 凭据必须是字面值（`vault://` 引用会被拒绝，可用 `MEGA_REDIS__URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID` 与 `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY` 覆盖）；命令不打开 vault。与服务并行执行前，列出在用的固定编号，为每个 `import-repo remove` 任务选择一个不同且未占用的 `48..=63` 编号，只在本次命令环境中设置 `MEGA_ID_GENERATOR_WORKER_ID`。固定编号仍须通过 Redis 独占，留空字符串、非法值、冲突或 Redis 不可用时拒绝启动。完全未设置时使用动态池 `0..=47`，池满即失败，不回退到哈希。缺少 `--yes` 时不执行任何操作。 清理和审计写入前会验证[数据库准入](deployment.zh.md#snowflake-发号进程)。割接标记、代号或租约检查失败时不会开始删除。
 - 输出：stdout 的最后一行是结局行，路径中的控制字符会被转义；日志打到 stdout 时（`MEGA_LOG__PRINT_STD=true`），此前各行是日志。退出码 1 与 2 时不输出结局行，原因写在 stderr；退出码 3 与 130 时 stdout 有结局行，stderr 给出说明。
 - Ctrl-C：下表的 130 适用于在前台直接运行 CLI 的情形。在 `docker compose exec -T` 下按 Ctrl-C 只会结束 compose 客户端（它以 130 退出、没有结局行），容器内的命令会继续运行到结束：不要立即重跑，按下文确认它已结束后再查询台账。
 
@@ -134,7 +134,7 @@ mega2 --config /etc/mega2/config.toml import-repo remove --path /third-party/<re
 
 - 续做：`--cleanup-id <C>`（配合同一个 `--path`）只继续清扫台账中的这一行，从不摘除存活的仓库，即使该路径已被重新推送也是安全的；不带 `--cleanup-id` 重跑，则会摘除当时存活的仓库（包括期间重新导入的仓库）。主清理完成之后，运行还会按台账清扫该路径其余未完成的清理（`--cleanup-id` 时可能包括更新的行），期间同样不摘除任何仓库；以 `pending` 结束时，其余的行可能尚未处理。
 - 台账无法读取：失败或中断之后，CLI 读取清理台账来给出续做句柄；stderr 说明台账无法读取时（退出码 1，或 130 且结局行不带 id），摘除可能已经提交，先按下一条查台账，再决定续做或重跑。
-- 查询台账：进程被杀死（SIGTERM、SIGHUP 与 SIGKILL 均不处理）、崩溃，或在 `exec -T` 下按了 Ctrl-C 时，先确认命令已结束（Compose 栈可用 `docker compose -f <compose 文件> [-p <项目名>] top mega2` 查看容器内是否还有 `mega2 import-repo remove`），再查询该路径的清理台账（评估栈的库用户与库名都是 `mega2`，其它部署使用服务配置中的数据库）：
+- 查询台账：进程收到 `SIGTERM`（立即以 143 退出，不保证打印续跑句柄）、被 `SIGHUP` 或 `SIGKILL` 终止、崩溃，或在 `exec -T` 下按了 Ctrl-C 时，先确认命令已结束（Compose 栈可用 `docker compose -f <compose 文件> [-p <项目名>] top mega2` 查看容器内是否还有 `mega2 import-repo remove`），再查询该路径的清理台账（评估栈的库用户与库名都是 `mega2`，其它部署使用服务配置中的数据库）：
 
   ```bash
   docker compose -f <compose 文件> [-p <项目名>] exec -T postgres psql -U mega2 -d mega2 -c "SELECT id, repo_id, state FROM import_repo_cleanups WHERE path = '/third-party/<repo>' ORDER BY id"
@@ -268,6 +268,10 @@ mega2 --config config/config.toml traces credentials retire \
 
 保存成功输出中的 binding UUID，供后续轮换或退役使用。命令要求数据库 schema 与当前二进制一致，不执行迁移。凭据 key、principal、幂等、冲突与退役的完整规则以 [Traces 协议](./refactoring/traces.md) 第 2.6 节为准；这些维护命令不改变 `[traces].enabled` 开关。SSH key 示例使用已经保存的 Mono SSH 公钥记录的实际 ID；SSH login、账户显示名和指纹不是这个记录 ID，也不决定 principal。不要将 token 密文或私钥作为 credential key。
 
+**网站账户与快照读取。** 在 Website 会话模式下启用 Cedar enforce。使用 `traces credentials bind --principal <UUID> --namespace web_account --credential <user.id>`，经非交互标准输入传入单个有效会话 Cookie（`name=value`，至多 8192 字节）。禁止把 Cookie 写进命令参数、环境或日志。回调返回的稳定用户 ID 必须与参数一致。为 `web_<user.id>` 授予相应目标的 `viewRepo` 权限。轮换时使用新用户的 Cookie，撤销使用 `retire --binding <UUID>`。绑定仅用于网页读取，Git 推送仍使用原凭据。
+
+客户端先检查 `GET /api/v1/traces/capabilities` 的 `snapshot_read_version=2`，再按项目、流、会话和检查点读取脱敏正文。分页遇到临时 503 时保留原游标重试。游标失效时重新打开资源。若投影需要修复，在应用迁移后执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`。默认续跑。校验失败时先排查原始归档和日志，再用 `--restart` 丢弃未发布的候选及其校验副本，从头重放。成功切换前保留当前可读代。
+
 ### 5.2 HTTP traces Git
 
 HTTP upload-pack 只接受未压缩（identity）或 gzip 的请求体；压缩字节和解压后的命令各不得超过 64 KiB。receive-pack 只接受未压缩请求体。其它编码或损坏的 gzip 返回 400，超过请求预算返回 413。Mono 账户的读取和写入都要求有效 Cedar 授权；`cedar.enforcement=off` 不会放行 traces。
@@ -323,11 +327,22 @@ libra mega2 browser
 
 ## 7. CLI 速查
 
-全局参数为 `--config <PATH>`（环境变量 `MEGA_CONFIG`）和 `--profile <NAME>`（环境变量 `MEGA_PROFILE`，加载同目录的 `config.<profile>.toml`）。配置加载顺序、环境变量覆盖、未知字段拒绝与热加载白名单见 [`refactoring/config.md`](./refactoring/config.md)。对于新建数据库，运行 `mega2 service init --yes` 会根据 `root_dirs` 创建初始 Monorepo，然后退出，不会启动监听；目录默认值见带注释的 [`config/config.toml`](../config/config.toml)。
+[首次迁移自动登记](deployment.zh.md#snowflake-发号进程)只适用于能确认没有签发历史的新环境。`authz bootstrap-admin` 和 `debug storage-smoke` 也会构建完整应用上下文，请按部署要求为这些任务和所有服务副本统一设置 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`。已迁移库、`service init` 和 `import-repo remove` 需要现有准入记录。遇到 `marker_missing` 时先核对数据库身份和割接状态。
+
+旧版迁入、回退后重升、恢复或克隆前，禁用调度并隔离全部旧实例，排空共享 Redis 分配域所有库的 `0..=63` 槽位和无租约的旧进程。按[停机割接步骤](deployment.zh.md#snowflake-发号进程)核实历史，先恢复首库，再逐库加入，全部核验后才启动。
+
+`service migrate` 不启动 Vault。若 Redis 使用引用，请在[显式确认](deployment.zh.md#snowflake-发号进程)时仅为该进程安全注入同端点和逻辑库的 `MEGA_REDIS__URL`。移除覆盖后再执行 `service init`。
+
+`service init` 和 `import-repo remove` 成功、失败或收到退出信号时，最多用 1 秒归还 Snowflake 槽位。正常清理保留原退出码。若租约已丢失，进程返回 1。SIGINT 返回 130，SIGTERM 返回 143。中断删除时，若输出含 `--cleanup-id`，请用同一路径和该编号继续。收到 SIGTERM 或强杀后可能没有提示，重试前先按 [2.6 节](#26-importrepo-生命周期)核对清理记录。若归还超时或进程被强杀，保留预留窗口，等租约自然到期后再重试固定槽。不要手工删除租约或降低高水位。
+
+全局参数为 `--config <PATH>`（环境变量 `MEGA_CONFIG`）和 `--profile <NAME>`（环境变量 `MEGA_PROFILE`，加载同目录的 `config.<profile>.toml`）。配置加载顺序、环境变量覆盖、未知字段拒绝与热加载白名单见 [`refactoring/config.md`](./refactoring/config.md)。新库完成[割接](deployment.zh.md#snowflake-发号进程)后，运行 `mega2 service init --yes` 会根据 `root_dirs` 创建初始 Monorepo，然后退出，不会启动监听；目录默认值见带注释的 [`config/config.toml`](../config/config.toml)。
 
 | 命令 | 用途 |
 |---|---|
-| `mega2 service init --yes` | 初始化空 Monorepo 并退出(不启动监听);空卷 bootstrap 的固定动作 |
+| `mega2 service migrate [--confirm-snowflake-cutover]` | 普通迁移不访问 Redis。仅完整应用先迁移空库时可自动登记。独立初始化前停写，核对已有健康绑定，或确认未绑定库从未签发 ID，再使用显式选项。 |
+| `mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>` | [单库历史恢复](deployment.zh.md#snowflake-发号进程)会更换整个分配域的代号。先隔离并排空所有写入者，提供经审计的 UTC 毫秒上界，核对新代号后再启动。 |
+| `mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms> --join-snowflake-generation <uuid>` | [共享域后续库](deployment.zh.md#snowflake-发号进程)使用首库的代号和相同上界。所有成员登记完成后才能领取首笔租约。 |
+| `mega2 service init --yes` | 初始化空 Monorepo 并退出(不启动监听);空卷 bootstrap 的固定动作。 先迁移并完成本库的显式割接，重复调用也要求 Redis 准入。 |
 | `mega2 service http --host 0.0.0.0 -p 8000` | 启动 HTTP 面(Git smart HTTP + LFS + `/api/v1` + 可选 OCI / Traces);与 Dockerfile 默认 CMD 一致 |
 | `mega2 service ssh [--ssh-port 2222]` | 启动 SSH 面（storage-only 普通代码只读；scoped traces Git 与身份见 5.3）；standalone 形态要求 `cedar.enforcement=off`，否则改用 `multi` |
 | `mega2 service multi http ssh` | 单进程同时启动 HTTP + SSH(共享授权快照) |
@@ -335,6 +350,7 @@ libra mega2 browser
 | `mega2 import-repo remove --path <P> --yes [--cleanup-id <ID>] [--max-rounds <N>]` | 在服务器上清理 ImportRepo(storage-only;`--config` 放在 `import-repo` 之前或设 `MEGA_CONFIG`);结局行与退出码见 2.6 |
 | `mega2 --config <现存配置> traces rebind-target --target <UUID> --path <canonical-path>` | 把已有 trace target 指到已经是目录的 canonical 路径（第 5 节）。不生成默认配置 |
 | `mega2 --config <现存配置> traces rebuild-index --stream <UUID> --index-version <N>` | 将指定 stream 的已索引连续前缀重建到新索引版本 |
+| `mega2 --config <path> traces rebuild-snapshots --stream <UUID> [--restart]` | 从 Git 归档重建指定流的快照投影 |
 | `mega2 --config <现存配置> traces storage prepare-indexes` | 在独立连接上用 `COLLATE "C"` 建立 `trace_object_visible_keyset` 与 `trace_ref_update_journal_keyset`（第 5 节） |
 | `mega2 --config <现存配置> traces storage begin --maintenance-id <ID>` | 记下水位并把 legacy 存储改为 importing。生产 begin 保持关闭，直到后续版本（第 5 节） |
 | `mega2 --config <现存配置> traces storage abort` | 把 importing 或 ready 存储返回 legacy，并清除本轮水位、游标和恢复记录（第 5 节） |

@@ -19,7 +19,7 @@ use crate::{
         vault::integration::vault_core::{VaultCore, with_audit_caller},
     },
     jupiter::{
-        redis::{ConnectionManager, init_connection},
+        redis::{ConnectionManager, DbSnowflakeContext, init_connection_with_context},
         service::{
             git_service::GitService,
             mono_service::MonoService,
@@ -59,7 +59,7 @@ pub struct AppContext {
     pub notification_shutdown: CancellationToken,
 
     /// Service-level shutdown token (WH-13). The `service` command forwards the
-    /// first Ctrl+C here, so a signal arriving before a server registers its own
+    /// first SIGINT or SIGTERM here, so a signal arriving before a server registers its own
     /// signal handler is still observed (the token is sticky) and every exit
     /// passes through the cleanup tail.
     pub service_shutdown: CancellationToken,
@@ -77,9 +77,8 @@ pub struct AppContext {
 
 /// Initializes a Monorepo without bringing up normal service dependencies.
 ///
-/// Vault is opened read-only only when object-storage credentials are SecretRefs;
-/// Redis, notification workers, and Git listeners are deliberately
-/// outside this one-shot path.
+/// Resolve object storage and Redis SecretRefs through a read-only Vault when
+/// needed, then require Redis admission. No notification workers or listeners.
 pub(crate) async fn bootstrap_monorepo(config: crate::config::Config) -> Result<(), MegaError> {
     bootstrap_monorepo_with_commit_time(config, None).await
 }
@@ -91,27 +90,50 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
     config.validate()?;
     config.monorepo.object_hash_kind()?;
     let config = Arc::new(config);
-    let db_connection =
-        Arc::new(crate::jupiter::storage::init::database_connection(&config.database).await?);
-
-    let object_storage_config = if object_storage_needs_vault(&config.object_storage) {
-        let vault_audit = config
-            .vault
-            .as_ref()
-            .map(|vault| vault.audit.clone())
-            .unwrap_or_default();
-        let vault = VaultCore::open_readonly(
-            VaultStorage {
-                base: BaseStorage::new(db_connection.clone()),
-            },
-            VaultCore::default_key_path(),
+    let shutdown = CancellationToken::new();
+    let db_connection = Arc::new(
+        crate::jupiter::storage::init::database_connection_with_shutdown(
+            &config.database,
+            &shutdown,
         )
-        .await?
-        .with_audit_config(vault_audit);
-        resolve_object_storage_secrets(&config.object_storage, &vault).await?
-    } else {
-        config.object_storage.clone()
+        .await?,
+    );
+
+    let (object_storage_config, redis_config) =
+        if object_storage_needs_vault(&config.object_storage)
+            || is_secret_ref_value(config.redis.url.trim_start())
+        {
+            let vault_audit = config
+                .vault
+                .as_ref()
+                .map(|vault| vault.audit.clone())
+                .unwrap_or_default();
+            let vault = VaultCore::open_readonly(
+                VaultStorage {
+                    base: BaseStorage::new(db_connection.clone()),
+                },
+                VaultCore::resolve_key_path(config.vault.as_ref()),
+            )
+            .await?
+            .with_audit_config(vault_audit);
+            (
+                resolve_object_storage_secrets(&config.object_storage, &vault).await?,
+                resolve_redis_url_secret(&config.redis, &vault).await?,
+            )
+        } else {
+            (config.object_storage.clone(), config.redis.clone())
+        };
+    // Unit bootstrap fixtures use per-test schemas and no shared Redis.
+    // Keep a private lease through graph creation. CLI process tests use the\n    // configured endpoint, including the read-only Vault resolution path.
+    #[cfg(test)]
+    let (_fixture, redis_config) = {
+        let id = crate::jupiter::redis::snowflake_db_id(&db_connection, &config.database).await?;
+        let fixture = crate::jupiter::redis::snowflake_worker::tests::bootstrap_lease(&id).await?;
+        let mut redis_config = redis_config;
+        redis_config.url.clone_from(&fixture.0.url);
+        (fixture, redis_config)
     };
+    admit_existing_database(&db_connection, &config.database, &redis_config, &shutdown).await?;
     let object_store =
         crate::jupiter::storage::object_storage::build_object_storage(&object_storage_config)
             .await?;
@@ -129,6 +151,29 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
         .await
 }
 
+/// Bind an existing catalog to the process worker before bootstrap or other writes.
+pub async fn admit_existing_database(
+    db: &sea_orm::DatabaseConnection,
+    config: &crate::config::DbConfig,
+    redis: &crate::config::RedisConfig,
+    shutdown: &CancellationToken,
+) -> Result<(), MegaError> {
+    let context = DbSnowflakeContext::existing(db, config).await?;
+    init_connection_with_context(redis, Some(&context), shutdown).await?;
+    Ok(())
+}
+
+pub(crate) async fn startup_stage<T>(
+    shutdown: &CancellationToken,
+    stage: impl Future<Output = Result<T, MegaError>>,
+) -> Result<T, MegaError> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(MegaError::Other("service startup cancelled".into())),
+        result = stage => result,
+    }
+}
+
 impl AppContext {
     /// Creates a new application context with the given configuration.
     ///
@@ -141,23 +186,21 @@ impl AppContext {
     /// is built here via the inlined orbit factory, so callers no longer
     /// pre-build and inject it.
     pub async fn new(config: crate::config::Config) -> Result<Self, MegaError> {
-        // TP-15 ①④⑤ (and the rest of Config::validate) must fail-close here:
-        // `config validate` is a CLI path; service http/ssh/debug go through
-        // AppContext without that command.
-        config.validate()?;
-        config.monorepo.ensure_normal_service_object_format()?;
-        Self::new_with_monorepo_initialization(config).await
+        Self::new_with_shutdown(config, CancellationToken::new()).await
     }
 
-    async fn new_with_monorepo_initialization(
-        config: crate::config::Config,
-    ) -> Result<Self, MegaError> {
-        let config = Arc::new(config);
-
-        // One DB connection, shared by the bootstrap vault and the full storage.
-        let db_connection =
-            Arc::new(crate::jupiter::storage::init::database_connection(&config.database).await?);
-
+    async fn bootstrap_storage(
+        shutdown: &CancellationToken,
+        config: &Arc<crate::config::Config>,
+        db_connection: Arc<sea_orm::DatabaseConnection>,
+    ) -> Result<
+        (
+            crate::jupiter::storage::Storage,
+            VaultCore,
+            Arc<SharedEntityStore>,
+        ),
+        MegaError,
+    > {
         // Vault first (DB-only bootstrap), so SecretRef object-storage credentials
         // can be resolved before the object store is built.
         let vault_audit = config
@@ -165,43 +208,69 @@ impl AppContext {
             .as_ref()
             .map(|vault| vault.audit.clone())
             .unwrap_or_default();
-        let vault =
-            crate::contract::vault::integration::vault_core::VaultCore::from_database_connection(
-                db_connection.clone(),
-                crate::contract::vault::integration::vault_core::VaultCore::default_key_path(),
-            )
-            .await?
-            .with_audit_config(vault_audit);
-
-        // Resolve any `vault://` SecretRef object-storage credentials post-vault,
-        // then build the concrete object store from the resolved config.
-        let object_storage_config =
-            resolve_object_storage_secrets(&config.object_storage, &vault).await?;
-        let object_store =
-            crate::jupiter::storage::object_storage::build_object_storage(&object_storage_config)
-                .await?;
-
-        let storage = crate::jupiter::storage::Storage::new_with_connection(
-            config.clone(),
-            db_connection,
-            object_store,
+        let vault = VaultCore::config_with_shutdown(
+            VaultStorage {
+                base: BaseStorage::new(db_connection.clone()),
+            },
+            VaultCore::resolve_key_path(config.vault.as_ref()),
+            shutdown,
         )
-        .await?;
-        let config_handle = storage.config_handle();
+        .await?
+        .with_audit_config(vault_audit);
 
-        // Create the shared authorization snapshot holder (ADR-UN-02) and inject
-        // the same `Arc` into `Storage` (write-path notify) and the HTTP state
-        // (read-path guard/push). First-build `ensure` happens before the HTTP
-        // listener binds (UN-02).
-        let entity_store = Arc::new(SharedEntityStore::new());
-        let mut storage = storage;
-        storage.set_entity_store(entity_store.clone());
-        // WH-11: with the vault ready and storage constructed, resolve the
-        // static targets' HMAC secrets and bind the real HTTPS transport as
-        // the single application emitter owner. Disabled configs return
-        // without resolving anything (AC1); any failure is a startup error
-        // (AC3) before an owner exists, so nothing needs draining here.
-        bind_storage_event_emitter(&config, &mut storage, &vault).await?;
+        startup_stage(shutdown, async {
+            // Resolve any `vault://` SecretRef object-storage credentials post-vault,
+            // then build the concrete object store from the resolved config.
+            let object_storage_config =
+                resolve_object_storage_secrets(&config.object_storage, &vault).await?;
+            let object_store = crate::jupiter::storage::object_storage::build_object_storage(
+                &object_storage_config,
+            )
+            .await?;
+
+            let storage = crate::jupiter::storage::Storage::new_with_connection(
+                config.clone(),
+                db_connection,
+                object_store,
+            )
+            .await?;
+
+            // Create the shared authorization snapshot holder (ADR-UN-02) and inject
+            // the same `Arc` into `Storage` (write-path notify) and the HTTP state
+            // (read-path guard/push). First-build `ensure` happens before the HTTP
+            // listener binds (UN-02).
+            let entity_store = Arc::new(SharedEntityStore::new());
+            let mut storage = storage;
+            storage.set_entity_store(entity_store.clone());
+            // WH-11: with the vault ready and storage constructed, resolve the
+            // static targets' HMAC secrets and bind the real HTTPS transport as
+            // the single application emitter owner. Disabled configs return
+            // without resolving anything (AC1); any failure is a startup error
+            // (AC3) before an owner exists, so nothing needs draining here.
+            bind_storage_event_emitter(config, &mut storage, &vault).await?;
+            Ok((storage, vault, entity_store))
+        })
+        .await
+    }
+
+    pub(crate) async fn new_with_shutdown(
+        config: crate::config::Config,
+        service_shutdown: CancellationToken,
+    ) -> Result<Self, MegaError> {
+        config.validate()?;
+        config.monorepo.ensure_normal_service_object_format()?;
+        let config = Arc::new(config);
+        // The migration stage handles cancellation itself so it can finish unlocking.
+        let (db_connection, was_fresh_before_migrate) =
+            crate::jupiter::storage::init::database_connection_with_history(
+                &config.database,
+                &service_shutdown,
+            )
+            .await?;
+        let db_connection = Arc::new(db_connection);
+        let (storage, vault, entity_store) =
+            Self::bootstrap_storage(&service_shutdown, &config, db_connection.clone()).await?;
+        let config_handle = storage.config_handle();
         // MC-09: the server-signing vault handle reaches the synthetic-commit
         // sites through storage; vault is built before storage above.
         let storage = storage.with_vault(vault.clone());
@@ -216,7 +285,17 @@ impl AppContext {
             // the shared Redis connection from the resolved config
             // (docs/refactoring/integration.md: redis.url SecretRef support).
             let redis_config = resolve_redis_url_secret(&config.redis, &vault).await?;
-            let connection = init_connection(&redis_config).await?;
+            // Cache connections follow this context, but all writers in the same Redis
+            // allocation domain share the process worker across database runtimes.
+            let db_ctx = DbSnowflakeContext {
+                id: crate::jupiter::redis::snowflake_db_id(&db_connection, &config.database)
+                    .await?,
+                was_fresh_before_migrate,
+                auto_migrate: config.database.auto_migrate,
+            };
+            let connection =
+                init_connection_with_context(&redis_config, Some(&db_ctx), &service_shutdown)
+                    .await?;
             crate::ceres::github_sync::key::ensure(&config.github_sync, &vault, connection.clone())
                 .await?;
 
@@ -316,20 +395,21 @@ impl AppContext {
                 notification_shutdown,
             ))
         };
-        let (connection, notification_shutdown) = match post_owner_tail.await {
-            Ok(parts) => parts,
-            Err(error) => {
-                storage.storage_event_emitter.shutdown().await;
-                // The completion is recorded only after the drain, matching
-                // the WH-13 service-tail receipt ordering; the line carries
-                // category fields only — no URIs, secrets or bodies.
-                tracing::info!(
-                    category = "lifecycle",
-                    "storage_events_startup_failure_drained"
-                );
-                return Err(error);
-            }
-        };
+        let (connection, notification_shutdown) =
+            match startup_stage(&service_shutdown, post_owner_tail).await {
+                Ok(parts) => parts,
+                Err(error) => {
+                    storage.storage_event_emitter.shutdown().await;
+                    // The completion is recorded only after the drain, matching
+                    // the WH-13 service-tail receipt ordering; the line carries
+                    // category fields only — no URIs, secrets or bodies.
+                    tracing::info!(
+                        category = "lifecycle",
+                        "storage_events_startup_failure_drained"
+                    );
+                    return Err(error);
+                }
+            };
 
         let mut storage = storage;
         if config.mst2.projection_observation_enabled {
@@ -374,7 +454,7 @@ impl AppContext {
             config_handle,
             connection,
             notification_shutdown,
-            service_shutdown: CancellationToken::new(),
+            service_shutdown,
             entity_store,
             github_sync_worker,
         })
@@ -604,19 +684,11 @@ impl ReadOnlyContext {
         config: crate::config::Config,
         config_summary: Option<crate::commands::LoadedConfigSummary>,
     ) -> Result<Self, MegaError> {
-        Self::open_with_vault_key_path(
-            config,
-            config_summary,
-            crate::contract::vault::integration::vault_core::VaultCore::default_key_path(),
-        )
-        .await
+        let key_path = VaultCore::resolve_key_path(config.vault.as_ref());
+        Self::open_with_vault_key_path(config, config_summary, key_path).await
     }
 
     /// [`Self::open`] with the vault key file named explicitly.
-    ///
-    /// Production always uses the default path; naming it is what lets the
-    /// zero-side-effect proof point at a vault it created itself instead of the
-    /// developer's real one.
     pub(crate) async fn open_with_vault_key_path(
         config: crate::config::Config,
         config_summary: Option<crate::commands::LoadedConfigSummary>,
@@ -1669,7 +1741,11 @@ mod readonly_assembly {
         let rows_before = vault_digest(&observer).await;
         let key_before = std::fs::read(&key_path).expect("read the key file");
 
-        let context = ReadOnlyContext::open_with_vault_key_path(config, None, key_path.clone())
+        config
+            .vault
+            .get_or_insert_with(Default::default)
+            .core_key_path = Some(key_path.clone());
+        let context = ReadOnlyContext::open(config, None)
             .await
             .expect("a deployment whose credentials live in the vault must still open");
         let vault = context

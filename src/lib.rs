@@ -45,6 +45,15 @@ pub mod import_repo_ops {
     pub use crate::ceres::pack::import_repo::detach_for_integration_test;
 }
 
+/// Production admission primitives for integration fixtures.
+#[doc(hidden)]
+pub mod snowflake_ops {
+    pub use crate::{
+        context::admit_existing_database,
+        jupiter::redis::{snowflake_db_id, snowflake_worker::close_process_worker},
+    };
+}
+
 /// Internal seam so schema integration tests can run the real migration
 /// runner. Not a product CLI or API.
 #[doc(hidden)]

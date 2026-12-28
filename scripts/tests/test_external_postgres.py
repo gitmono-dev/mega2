@@ -34,15 +34,7 @@ def config(extra=''):
 
 
 def real_website_db_init_node_wrapper():
-    template = STAGE / 'linux-megaui-compose.yml'
-    if not template.is_file():
-        # Script-only archives still carry the stock command in the renderer.
-        # The dedicated template contract test reads both YAML files directly.
-        return '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
-    lines = template.read_text(encoding='utf-8').splitlines()
-    start = next(i for i, ln in enumerate(lines) if ln.strip() == 'node -e "')
-    end = next(i for i in range(start + 1, len(lines)) if 'drizzle-kit migrate' in lines[i])
-    return '\n'.join(line[8:] for line in lines[start:end + 1])
+    return '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
 
 
 def _storage_cwd(tmp, model='storage.json'):
@@ -12161,12 +12153,14 @@ die() {{ echo "$1" >&2; exit 2; }}
         #    while canonical stock script with /tenant_web rewrites BOTH SELECT and CREATE DATABASE.
         stock = real_website_db_init_node_wrapper()
         for tpl_name in ('linux-megaui-compose.yml', 'macos-orbstack-megaui-compose.yml'):
-            tpl_lines = (STAGE / tpl_name).read_text(encoding='utf-8').splitlines()
-            start = next(i for i, ln in enumerate(tpl_lines) if ln.strip() == 'node -e "')
-            end = next(i for i in range(start + 1, len(tpl_lines)) if 'drizzle-kit migrate' in tpl_lines[i])
-            tpl_script = '\n'.join(line[8:] for line in tpl_lines[start:end + 1]) + '\n'
+            tpl_text = (STAGE / tpl_name).read_text(encoding='utf-8')
+            self.assertIn('"/app/packages/database/src/migrate-locked.ts"', tpl_text)
             compose_gen.validate_website_db_init_command(
-                {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', tpl_script]}}},
+                {'services': {'website-db-init': {'working_dir': '/app', 'command': ['node', '--import', 'tsx', '/app/packages/database/src/migrate-locked.ts']}}},
+                target='tenant_web',
+            )
+            compose_gen.validate_website_db_init_command(
+                {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', stock + '\n']}}},
                 target='tenant_web',
             )
 

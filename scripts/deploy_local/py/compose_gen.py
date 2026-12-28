@@ -46,6 +46,8 @@ SERVICE_ORDER = (
     "rustfs",
     "rustfs-init",
     "mega2",
+    "mega2-data-migrate",
+    "mega2-snowflake-cutover",
     "website-db-init",
     "megaui-collab",
     "megaui-next",
@@ -267,6 +269,8 @@ def rustfs_container_name(project):
 _MACOS_S3_MANAGED_ENV = (
     ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
     ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
     ("megaui-next", "S3_ENDPOINT"),
     ("megaui-next", "S3_PUBLIC_URL"),
 )
@@ -811,8 +815,11 @@ def base_model(project, authority_root, mode):
     return stamp_labels(model, project, authority_root)
 
 ONESHOT = "website-db-init"
+_ONESHOT_SERVICES = frozenset(("website-db-init", "mega2-data-migrate", "mega2-snowflake-cutover"))
 CANONICAL_IMAGES = {
     "mega2": "images.mega2",
+    "mega2-data-migrate": "images.mega2",
+    "mega2-snowflake-cutover": "images.mega2",
     "postgres": "images.postgres",
     "redis": "images.redis",
     "rustfs": "images.rustfs",
@@ -915,7 +922,7 @@ def apply_images(model, state, config=None):
         body = model["services"][service]
         body["image"] = ref
         body["pull_policy"] = policy
-        body["restart"] = "no" if service == ONESHOT else restart
+        body["restart"] = "no" if service in _ONESHOT_SERVICES else restart
     return model
 
 
@@ -5475,6 +5482,24 @@ _WEBSITE_DB_INIT_STOCK_LINES = (
 )
 
 
+_WEBSITE_DB_INIT_KRD19_COMMAND = ("node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts")
+_WEBSITE_DB_INIT_KRD19_WRAPPER_SCRIPT = (
+    'node -e "\n'
+    "const { createRequire } = require('module');\n"
+    "const requireFromDb = createRequire('/app/packages/database/package.json');\n"
+    "const { Client } = requireFromDb('pg');\n"
+    '(async () => {\n'
+    'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });\n'
+    'await admin.connect();\n'
+    'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");\n'
+    "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');\n"
+    'await admin.end();\n'
+    '})().catch((error) => { console.error(error); process.exit(1); });\n'
+    '"\n'
+    'exec node --import tsx /app/packages/database/src/migrate-locked.ts\n'
+)
+
+
 def _is_stock_website_db_init_script(script):
     if not isinstance(script, str) or "\r" in script or "#" in script:
         return False
@@ -5970,7 +5995,10 @@ def _resolve_megaui_host_invocation(
                 is_non_listening = True
             else:
                 return _ret("unresolved")
-    elif cmd_bin in ("node", "nodejs"):
+        elif tuple(tail) == _WEBSITE_DB_INIT_KRD19_COMMAND and eff_wdir in _MEGAUI_SAFE_WORKDIRS:
+            used_bins.extend(_expand_megaui_bin_candidates("tsx", eff_wdir, eff_env))
+            is_non_listening = True
+    if not is_non_listening and cmd_bin in ("node", "nodejs"):
         if (
             svc_name in ("megaui-next", "website-next")
             and len(tail) == 2
@@ -11705,6 +11733,11 @@ def validate_website_db_init_command(model, *, target=None):
     if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
         raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
     command = spec.get("command")
+    if isinstance(command, list) and tuple(command) == _WEBSITE_DB_INIT_KRD19_COMMAND:
+        wdir = spec.get("working_dir")
+        if wdir is not None and wdir != "/app":
+            raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        return _WEBSITE_DB_INIT_KRD19_WRAPPER_SCRIPT
     if (
         not isinstance(command, list)
         or len(command) != 3
@@ -11783,10 +11816,14 @@ def collect_external_base_ports(model):
 
 
 _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
-    "ports.redis": (("mega2", "MEGA_REDIS__URL"),),
+    "ports.redis": (
+        ("mega2", "MEGA_REDIS__URL"),
+        ("mega2-snowflake-cutover", "MEGA_REDIS__URL"),
+    ),
     "ports.rustfs_api": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
     ),
@@ -11801,6 +11838,9 @@ _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("megaui-collab", "MEGA_COLLAB_AUTHZ_URL"),
     ),
     "ports.collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -12248,7 +12288,13 @@ def external_compose(model, root, plan, env, *, project=None):
         script = script.replace(create_stmt_old, bootstrap_block, 1)
         if target != "megaui" and (select_old in script or create_old in script):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-        result["services"]["website-db-init"]["command"][-1] = script
+        orig_cmd = result["services"]["website-db-init"].get("command")
+        shell_bin = (
+            orig_cmd[0]
+            if isinstance(orig_cmd, list) and len(orig_cmd) == 3 and orig_cmd[0] in ("/bin/sh", "sh")
+            else "/bin/sh"
+        )
+        result["services"]["website-db-init"]["command"] = [shell_bin, "-ec", script]
     for spec in result["services"].values():
         deps = spec.get("depends_on", {})
         if isinstance(deps, dict):

@@ -1,12 +1,15 @@
-// Release gate for paired megaui / mega2 releases (ER-08, ADR-FSL-04).
+// Release gate for coordinated megaui / mega2 / orion2 releases (ER-08, ADR-FSL-04).
 //
-// This file is kept byte-identical in gitmono-dev/megaui and gitmono-dev/mega2
-// (`.github/scripts/release-gate.mjs`). It has no third-party dependencies.
+// This file is kept byte-identical in gitmono-dev/megaui, gitmono-dev/mega2 and
+// gitmono-dev/orion2 (`.github/scripts/release-gate.mjs`). It has no third-party
+// dependencies.
 //
 // Command line: `node .github/scripts/release-gate.mjs`, configured only by
-// GH_TOKEN, REF_NAME, SELF_REPOSITORY, SELF_CI_WORKFLOW, PARTNER_REPOSITORY,
-// PARTNER_CI_WORKFLOW and the optional GITHUB_API_URL. Exit code 0 lets the
-// release proceed; 1 rejects it.
+// GH_TOKEN, REF_NAME, SELF_REPOSITORY, SELF_CI_WORKFLOW, the partners and the
+// optional GITHUB_API_URL. Name one partner with PARTNER_REPOSITORY and
+// PARTNER_CI_WORKFLOW, or one or more with PARTNERS_JSON, a JSON array such as
+// `[{"repository": "owner/repo", "ciWorkflow": "ci.yml"}]`; setting both is an
+// error. Exit code 0 lets the release proceed; 1 rejects it.
 
 import { pathToFileURL } from "node:url";
 
@@ -35,25 +38,32 @@ const realClock = {
  *   workflow has no `main` push run, otherwise to
  *   `{ head_sha, status, conclusion }` of the latest one.
  *
- * Both tags must dereference (lightweight `commit`, or annotated `tag` ->
- * `commit`) to the `main` HEAD read at the start; the partner tag is polled
- * while it answers 404 with the bounded slot protocol described below; both `main` HEADs are read again at
- * the end and must not have moved. Any thrown error is a rejection
- * (fail-closed).
+ * Every tag must dereference (lightweight `commit`, or annotated `tag` ->
+ * `commit`) to the `main` HEAD read at the start; each partner tag is polled in
+ * turn while it answers 404 with the bounded slot protocol described below; all
+ * `main` HEADs are read again at the end and must not have moved. Any thrown
+ * error is a rejection (fail-closed).
+ *
+ * Partners come from `partners` when it is given, otherwise from the single
+ * `partnerRepository` / `partnerCiWorkflow` pair.
  *
  * @param {{ client: object, inputs: {
  *   refName: string,
  *   selfRepository: string, selfCiWorkflow: string,
- *   partnerRepository: string, partnerCiWorkflow: string,
+ *   partnerRepository?: string, partnerCiWorkflow?: string,
+ *   partners?: { repository: string, ciWorkflow: string }[],
  * }, clock?: { now(): number, sleep(ms: number): Promise<void> },
  *   log?: (line: string) => void }} args
  * @returns {Promise<{ ok: boolean, reason: string }>}
  */
 export async function evaluateReleaseGate({ client, inputs, clock = realClock, log = (line) => process.stdout.write(line) }) {
   const self = { repository: inputs.selfRepository, workflow: inputs.selfCiWorkflow };
-  const partner = { repository: inputs.partnerRepository, workflow: inputs.partnerCiWorkflow };
+  const partners = (inputs.partners ?? [{ repository: inputs.partnerRepository, ciWorkflow: inputs.partnerCiWorkflow }])
+    .map(({ repository, ciWorkflow }) => ({ repository, workflow: ciWorkflow }));
+  if (partners.length === 0) return reject("no partner repository is configured");
+  const targets = [self, ...partners];
   try {
-    for (const target of [self, partner]) {
+    for (const target of targets) {
       target.head = await client.getMainHead(target.repository);
       if (!isSha(target.head)) {
         return reject(`main HEAD of ${target.repository} is not a commit SHA`);
@@ -70,17 +80,19 @@ export async function evaluateReleaseGate({ client, inputs, clock = realClock, l
       return reject(`tag ${inputs.refName} in ${self.repository} points at ${selfCommit.sha}, not main HEAD ${self.head}`);
     }
 
-    const partnerTag = await pollPartnerTag(client, partner.repository, inputs.refName, clock, log);
-    if (partnerTag === "absent") {
-      return reject(`tag ${inputs.refName} did not appear in ${partner.repository} within ${PARTNER_TAG_DEADLINE_MS / 1000} s`);
-    }
-    const partnerCommit = await tagCommit(client, partner.repository, inputs.refName, partnerTag);
-    if (!partnerCommit.ok) return partnerCommit;
-    if (partnerCommit.sha !== partner.head) {
-      return reject(`tag ${inputs.refName} in ${partner.repository} points at ${partnerCommit.sha}, not main HEAD ${partner.head}`);
+    for (const partner of partners) {
+      const partnerTag = await pollPartnerTag(client, partner.repository, inputs.refName, clock, log);
+      if (partnerTag === "absent") {
+        return reject(`tag ${inputs.refName} did not appear in ${partner.repository} within ${PARTNER_TAG_DEADLINE_MS / 1000} s`);
+      }
+      const partnerCommit = await tagCommit(client, partner.repository, inputs.refName, partnerTag);
+      if (!partnerCommit.ok) return partnerCommit;
+      if (partnerCommit.sha !== partner.head) {
+        return reject(`tag ${inputs.refName} in ${partner.repository} points at ${partnerCommit.sha}, not main HEAD ${partner.head}`);
+      }
     }
 
-    for (const { repository, workflow, head } of [self, partner]) {
+    for (const { repository, workflow, head } of targets) {
       const run = await client.getLatestMainPushRun(repository, workflow);
       if (run === null) {
         return reject(`${repository} has no main push run of ${workflow}`);
@@ -99,7 +111,7 @@ export async function evaluateReleaseGate({ client, inputs, clock = realClock, l
       }
     }
 
-    for (const { repository, head } of [self, partner]) {
+    for (const { repository, head } of targets) {
       const again = await client.getMainHead(repository);
       if (again !== head) {
         return reject(`main HEAD of ${repository} moved from ${head} to ${again} during the check`);
@@ -108,13 +120,15 @@ export async function evaluateReleaseGate({ client, inputs, clock = realClock, l
   } catch (error) {
     return reject(`lookup failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+  const scope = partners.length === 1 ? "both repositories and both" : `all ${targets.length} repositories and all`;
   return {
     ok: true,
-    reason: `tag ${inputs.refName} points at the verified main HEAD in both repositories and both HEADs passed their quality gates`,
+    reason: `tag ${inputs.refName} points at the verified main HEAD in ${scope} HEADs passed their quality gates`,
   };
 }
 
-// Partner tag polling protocol (plan-20261118 FSL-39): a bounded poll. Queries
+// Partner tag polling protocol (plan-20261118 FSL-39): a bounded poll, run once
+// per partner with its own start time, so N partners take at most N polls. Queries
 // are planned at slots start + k * 15 s for k = 0..8 (at most nine queries) on
 // a monotonic clock and run strictly one after another. A slot's query is sent
 // only if it starts at most 1 s (PARTNER_TAG_JITTER_MS) after the slot, which
@@ -291,6 +305,44 @@ export const REQUIRED_ENV = [
   "PARTNER_CI_WORKFLOW",
 ];
 
+const PARTNER_ENV = ["PARTNER_REPOSITORY", "PARTNER_CI_WORKFLOW"];
+
+/**
+ * Parses PARTNERS_JSON. Every entry needs an `owner/repo` repository and a
+ * workflow file name, and no repository may be the releasing one or appear
+ * twice: a mistake here would otherwise gate on fewer repositories than meant.
+ *
+ * @param {string} text
+ * @param {string} selfRepository
+ * @returns {{ repository: string, ciWorkflow: string }[]}
+ */
+export function parsePartners(text, selfRepository) {
+  let entries;
+  try {
+    entries = JSON.parse(text);
+  } catch {
+    throw new Error("PARTNERS_JSON is not valid JSON");
+  }
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new Error("PARTNERS_JSON must be a non-empty array");
+  }
+  const seen = new Set([selfRepository.toLowerCase()]);
+  return entries.map((entry, index) => {
+    const { repository, ciWorkflow } = entry ?? {};
+    if (typeof repository !== "string" || !/^[\w-][\w.-]*\/[\w.-]*[\w-][\w.-]*$/.test(repository)) {
+      throw new Error(`PARTNERS_JSON[${index}].repository must be "owner/repo"`);
+    }
+    if (typeof ciWorkflow !== "string" || !/^[\w.-]+\.ya?ml$/.test(ciWorkflow)) {
+      throw new Error(`PARTNERS_JSON[${index}].ciWorkflow must be a workflow file name`);
+    }
+    if (seen.has(repository.toLowerCase())) {
+      throw new Error(`PARTNERS_JSON[${index}].repository repeats ${repository}`);
+    }
+    seen.add(repository.toLowerCase());
+    return { repository, ciWorkflow };
+  });
+}
+
 /**
  * Runs the gate from environment variables and returns the exit code.
  *
@@ -301,10 +353,22 @@ export const REQUIRED_ENV = [
 export async function main({ env, stdout, stderr, fetch: fetchImpl = globalThis.fetch, clock = realClock }) {
   const token = env.GH_TOKEN || "";
   const mask = (text) => (token ? text.split(token).join("***") : text);
-  const missing = REQUIRED_ENV.filter((name) => !env[name]);
+  const missing = REQUIRED_ENV.filter((name) => !env[name] && !(env.PARTNERS_JSON && PARTNER_ENV.includes(name)));
   if (missing.length > 0) {
     stderr.write(mask(`release-gate: missing environment variables: ${missing.join(", ")}\n`));
     return 1;
+  }
+  let partners;
+  if (env.PARTNERS_JSON) {
+    try {
+      if (PARTNER_ENV.some((name) => env[name])) {
+        throw new Error(`PARTNERS_JSON cannot be combined with ${PARTNER_ENV.join(" or ")}`);
+      }
+      partners = parsePartners(env.PARTNERS_JSON, env.SELF_REPOSITORY);
+    } catch (error) {
+      stderr.write(mask(`release-gate: reject: ${error.message}\n`));
+      return 1;
+    }
   }
   const client = createGitHubClient({
     baseUrl: env.GITHUB_API_URL || "https://api.github.com",
@@ -321,6 +385,7 @@ export async function main({ env, stdout, stderr, fetch: fetchImpl = globalThis.
       selfCiWorkflow: env.SELF_CI_WORKFLOW,
       partnerRepository: env.PARTNER_REPOSITORY,
       partnerCiWorkflow: env.PARTNER_CI_WORKFLOW,
+      partners,
     },
   });
   if (result.ok) {

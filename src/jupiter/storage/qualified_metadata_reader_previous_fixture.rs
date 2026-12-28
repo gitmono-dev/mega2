@@ -292,7 +292,22 @@ async fn restore_reader_family(
     legacy_shape: bool,
     implementation: &str,
 ) {
-    restore_reader_family_with(core, q_schema, keep_q, legacy_shape, implementation, false).await;
+    restore_reader_family_with(
+        core,
+        q_schema,
+        keep_q,
+        legacy_shape,
+        implementation,
+        PriorRenderFlavor::None,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorRenderFlavor {
+    None,
+    PublicationHandoff,
+    PublicationWriters,
 }
 
 pub(crate) async fn restore_last_landed_reader_family(
@@ -306,7 +321,23 @@ pub(crate) async fn restore_last_landed_reader_family(
         keep_q,
         false,
         crate::jupiter::migration::qualified_native_runtime_upgrade::PUBLICATION_HANDOFF_PRIOR_IMPLEMENTATION,
-        true,
+        PriorRenderFlavor::PublicationHandoff,
+    )
+    .await;
+}
+
+pub(crate) async fn restore_post_handoff_reader_family(
+    core: &DatabaseConnection,
+    q_schema: &str,
+    keep_q: bool,
+) {
+    restore_reader_family_with(
+        core,
+        q_schema,
+        keep_q,
+        false,
+        crate::jupiter::migration::qualified_native_runtime_upgrade::POST_HANDOFF_IMPLEMENTATION,
+        PriorRenderFlavor::PublicationWriters,
     )
     .await;
 }
@@ -317,7 +348,7 @@ async fn restore_reader_family_with(
     keep_q: bool,
     legacy_shape: bool,
     implementation: &str,
-    publication_handoff_prior: bool,
+    prior_flavor: PriorRenderFlavor,
 ) {
     use crate::jupiter::migration::qualified_native_runtime_upgrade::render_prior_family;
 
@@ -341,8 +372,32 @@ async fn restore_reader_family_with(
     let oid: i64 = registry.try_get("", "metadata_schema_oid").unwrap();
     let namespace: String = registry.try_get("", "namespace_uuid").unwrap();
     let storage: String = registry.try_get("", "metadata_storage_uuid").unwrap();
-    let rendered = if publication_handoff_prior {
-        crate::jupiter::migration::qualified_native_runtime_upgrade::render_publication_handoff_prior(
+    let rendered = match prior_flavor {
+        PriorRenderFlavor::PublicationHandoff => {
+            crate::jupiter::migration::qualified_native_runtime_upgrade::render_publication_handoff_prior(
+                &core_schema,
+                core_oid,
+                q_schema,
+                oid,
+                &namespace,
+                &storage,
+                implementation,
+            )
+            .unwrap()
+        }
+        PriorRenderFlavor::PublicationWriters => {
+            crate::jupiter::migration::qualified_native_runtime_upgrade::render_publication_writers_prior(
+                &core_schema,
+                core_oid,
+                q_schema,
+                oid,
+                &namespace,
+                &storage,
+                implementation,
+            )
+            .unwrap()
+        }
+        PriorRenderFlavor::None => render_prior_family(
             &core_schema,
             core_oid,
             q_schema,
@@ -351,23 +406,12 @@ async fn restore_reader_family_with(
             &storage,
             implementation,
         )
-        .unwrap()
-    } else {
-        render_prior_family(
-            &core_schema,
-            core_oid,
-            q_schema,
-            oid,
-            &namespace,
-            &storage,
-            implementation,
-        )
-        .unwrap()
+        .unwrap(),
     };
     txn.execute_unprepared(&format!("SET LOCAL search_path={q},pg_catalog,pg_temp"))
         .await
         .unwrap();
-    if publication_handoff_prior {
+    if prior_flavor != PriorRenderFlavor::None {
         // The prior render stamps the released implementation fingerprint into every function
         // body, so a partial install would leave a mixed-stamp family that can never match the
         // migration's template render. Install the whole prior family instead.

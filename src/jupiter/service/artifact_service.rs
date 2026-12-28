@@ -4,7 +4,6 @@ use std::{
 };
 
 use chrono::Utc;
-use idgenerator::IdInstance;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, TransactionTrait};
 use uuid::Uuid;
 
@@ -798,7 +797,7 @@ impl ArtifactService {
             });
         }
 
-        id_generator::ensure_initialized();
+        let set_id = id_generator::try_next_id()?;
 
         let conn = self.st.get_connection();
         let txn = conn.begin().await?;
@@ -810,7 +809,7 @@ impl ArtifactService {
         });
 
         let set_am = artifact_sets::ActiveModel {
-            id: Set(IdInstance::next_id()),
+            id: Set(set_id),
             repo: Set(repo.to_string()),
             namespace: Set(req.namespace.clone()),
             object_type: Set(object_type_label),
@@ -956,6 +955,8 @@ mod artifact_sets_cursor_tests {
 
 #[cfg(test)]
 mod commit_registration_tests {
+    use sea_orm::EntityTrait;
+
     use super::*;
     use crate::jupiter::{migration::apply_migrations, tests::test_db_connection};
 
@@ -982,6 +983,38 @@ mod commit_registration_tests {
             metadata: None,
             expires_in_seconds: None,
         }
+    }
+
+    #[tokio::test]
+    async fn expired_worker_rejects_artifact_set_commit() {
+        if !crate::jupiter::storage::audit_storage::isolated_expired_worker().await {
+            return;
+        }
+        let (_temp, service) = service_with_db().await;
+        let oid = Uuid::new_v4().to_string();
+        service
+            .obj_storage
+            .inner
+            .put_stream(
+                &ArtifactService::artifact_object_key(&oid),
+                vec![42u8].into_stream(),
+                ObjectMeta::default(),
+            )
+            .await
+            .unwrap();
+        let result = service
+            .commit_artifacts("mega2", &commit_request(&oid, 1))
+            .await;
+        assert!(
+            matches!(result, Err(MegaError::Other(message)) if message == "Snowflake worker lease unavailable")
+        );
+        assert!(
+            artifact_sets::Entity::find()
+                .one(service.st.get_connection())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Presigned PUT bypasses the server: bytes land in object storage with no

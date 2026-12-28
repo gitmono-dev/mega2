@@ -25,13 +25,14 @@ WORKDIR /src/mega2
 COPY . /src/mega2
 
 ARG TARGETARCH
+ARG MEGA2_CARGO_FEATURES=""
 # A different checkout can have older source timestamps than the shared Cargo
 # cache. Rebuild this package on a Docker cache miss and retain its dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=mega2-it-cargo-registry-${TARGETARCH},sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=mega2-it-cargo-git-${TARGETARCH},sharing=locked \
     --mount=type=cache,target=/src/mega2/target,id=mega2-it-target-${TARGETARCH},sharing=locked \
     cargo clean --release -p mega2 \
-    && cargo build --release -p mega2 \
+    && cargo build --release -p mega2 --features "$MEGA2_CARGO_FEATURES" \
     && cp /src/mega2/target/release/mega2 /usr/local/bin/mega2
 
 FROM debian:bookworm-slim AS runtime
@@ -41,15 +42,20 @@ RUN apt-get update \
         ca-certificates \
         curl \
         libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 mega2 \
+    && useradd --uid 10001 --gid mega2 --no-create-home --home-dir /var/lib/mega2 --shell /usr/sbin/nologin mega2 \
+    && install -d -o mega2 -g mega2 /var/lib/mega2 /var/lib/mega2/cache /etc/mega2
 
 COPY --from=builder /usr/local/bin/mega2 /usr/local/bin/mega2
-COPY config/config.toml /etc/mega2/config.toml
-COPY config/config-review.toml /etc/mega2/config-review.toml
+COPY --chmod=0444 config/config.toml /etc/mega2/config.toml
+COPY --chmod=0444 config/config-review.toml /etc/mega2/config-review.toml
 
 ENV MEGA_BASE_DIR=/var/lib/mega2 \
+    MEGA_CACHE_DIR=/var/lib/mega2/cache \
     MEGA_CONFIG=/etc/mega2/config.toml
 
-EXPOSE 8000
+USER 10001:10001
+EXPOSE 8000 2222
 ENTRYPOINT ["/usr/local/bin/mega2"]
-CMD ["--config", "/etc/mega2/config.toml", "service", "http", "--host", "0.0.0.0", "-p", "8000"]
+CMD ["service", "http", "--host", "0.0.0.0", "-p", "8000"]

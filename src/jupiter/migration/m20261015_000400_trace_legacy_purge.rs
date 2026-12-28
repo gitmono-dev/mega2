@@ -174,9 +174,11 @@ mod tests {
         assert_eq!(function.try_get::<i64>("", "n").unwrap(), 1);
 
         // AC-8: rolling this migration back runs its explicit no-op down; the
-        // durable journal and the barrier survive.
-        use sea_orm_migration::MigratorTrait;
-        crate::jupiter::migration::Migrator::down(&db, Some(1))
+        // durable journal and the barrier survive. Call it directly, because
+        // `Migrator::down` would roll back whichever migration is newest.
+        use sea_orm_migration::{MigrationTrait, SchemaManager};
+        super::Migration
+            .down(&SchemaManager::new(&db))
             .await
             .expect("the down migration is a no-op");
         let journal = db

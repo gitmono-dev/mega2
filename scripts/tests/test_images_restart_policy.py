@@ -227,6 +227,15 @@ dl_resources() { cat >/dev/null; echo '{"warnings":[],"compose":{"up":{"pull":tr
 dl_volumes() { dl-volumes-stub; }
 """
 
+# Simulated-engine tests using stock Compose templates with fake docker ps/inspect
+# stubs cannot run real prepare_stack/verify-app/retire-private container probes.
+_SIMULATED_UPGRADE_HOOKS = r"""
+eval "$(declare -f docker_compose | sed '1s/^docker_compose/dl_test_real_dc/')"
+docker_compose() { [[ "${1:-}" == _prepare_stack ]] && return 0; dl_test_real_dc "$@"; }
+eval "$(declare -f run_py | sed '1s/^run_py/dl_test_real_run_py/')"
+run_py() { [[ "${1:-}" == verify-app || "${1:-}" == retire-private ]] && return 0; dl_test_real_run_py "$@"; }
+"""
+
 
 _PUBLISH_FAULT = (
     'if [[ -f "$2/bin/fail-dlwb-publish" ]]; then '
@@ -3293,7 +3302,7 @@ class ImageTests(unittest.TestCase):
             )
             self.assertEqual(merged_proc.returncode, 0, merged_proc.stderr)
             merged_services = json.loads(merged_proc.stdout)["services"]
-            self.assertEqual(set(merged_services), set(compose_gen.SERVICES["storage-only"]))
+            self.assertEqual(set(merged_services), set(compose_gen.SERVICES["storage-only"]) | {"mega2-data-migrate"})
             for ui_svc in ("megaui-next", "megaui-collab", "website-db-init"):
                 self.assertNotIn(ui_svc, merged_services)
 
@@ -3542,7 +3551,7 @@ class ImageTests(unittest.TestCase):
                             'ADMIN_LIST=mega2; ADMIN_EMAILS=""; TEST_ACCOUNT_ENABLED=false; FEISHU_ENABLED=0; '
                             'VOLUME_ACTION=create; VOL_DIR_RUSTFS="$2/rustfs-data"; VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                             'export TMP_DIR; '
-                            + _IMAGE_APPLY + 'apply_stack && cp "$TMP_DIR/final.json" "$3"',
+                            + _IMAGE_APPLY + _SIMULATED_UPGRADE_HOOKS + 'apply_stack && cp "$TMP_DIR/final.json" "$3"',
                             "bash",
                             str(SCRIPT),
                             str(tmp_path),
@@ -7072,7 +7081,7 @@ class ImageTests(unittest.TestCase):
                         f'VOLUME_ACTION=create; VOL_DIR_RUSTFS="{rdir}"; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_MEGA2=""; '
                         'IMAGE_MEGA2=reg.example/team/mega2:r9-custom; DEPLOY_PULL_POLICY=never; '
-                        'export TMP_DIR; ' + _IMAGE_APPLY + 'apply_stack; '
+                        'export TMP_DIR; ' + _IMAGE_APPLY + _SIMULATED_UPGRADE_HOOKS + 'apply_stack; '
                         f'cp "$TMP_DIR/final.json" "{captured_final}"; '
                         'python3 -I -B -c \'import json, sys; print(json.dumps({"pre_compose_file": sys.argv[1], "pre_compose_dir": sys.argv[2], "pre_tmp_dir": sys.argv[3], "post_compose_file": sys.argv[4], "post_compose_dir": sys.argv[5], "extra": sys.argv[6], "dlwb": sys.argv[7], "labels": sys.argv[8], "override_file": sys.argv[9]}))\' '
                         '"$PRE_COMPOSE_FILE" "$PRE_COMPOSE_DIR" "$PRE_TMP_DIR" "$COMPOSE_FILE" "$COMPOSE_DIR" '

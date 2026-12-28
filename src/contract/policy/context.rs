@@ -67,10 +67,34 @@ pub fn evaluate_additive_path_action(
     else {
         return Ok(false);
     };
+    evaluate_resources(snapshot, principal, action, &chain)
+}
+
+/// MST/2 serves a fixed subtree. A nested repository's own read ACL must
+/// still apply when the caller can see the parent snapshot.
+pub(crate) fn evaluate_nearest_path_action(
+    snapshot: &EntitySnapshot,
+    principal: &SaturnEUid,
+    action: &SaturnEUid,
+    path: &str,
+) -> Result<bool, SaturnContextError> {
+    let resolution = resolve_ancestor_resources(path, snapshot.store());
+    let Some(resource) = resolution.resources().and_then(|chain| chain.first()) else {
+        return Ok(false);
+    };
+    evaluate_resources(snapshot, principal, action, std::slice::from_ref(resource))
+}
+
+fn evaluate_resources(
+    snapshot: &EntitySnapshot,
+    principal: &SaturnEUid,
+    action: &SaturnEUid,
+    resources: &[SaturnEUid],
+) -> Result<bool, SaturnContextError> {
     let engine = static_cedar_engine()?;
     let entities = snapshot.entities();
 
-    for resource in &chain {
+    for resource in resources {
         let request = Request::new(
             principal.clone().into(),
             action.clone().into(),

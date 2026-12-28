@@ -301,31 +301,17 @@ pub async fn read_search_page(
         },
     };
 
-    let budget = SearchBudget {
-        candidate_limit: request.limit,
-        ..SearchBudget::from_protocol_limits()
-    };
+    let budget = SearchBudget::from_protocol_limits();
     let search = crate::jupiter::service::trace_search_service::SearchRequest {
         stream_id: request.stream_id.clone(),
         query: request.query.clone(),
+        cursor: request.cursor.clone(),
+        limit: request.limit,
     };
     let outcome = search_stream(db, index, &search, budget).await?;
-    let snapshot =
-        pin_query_snapshot(db, &request.stream_id)
-            .await
-            .map_err(|error| match error {
-                StreamDirectoryError::UnknownScope => {
-                    crate::common::errors::TracesError::UnknownScope
-                }
-                StreamDirectoryError::InvalidParameter => {
-                    crate::common::errors::TracesError::InvalidParameter
-                }
-                StreamDirectoryError::Database(_) => {
-                    crate::common::errors::TracesError::search_unavailable("search_unavailable")
-                }
-            })?;
+    let snapshot = outcome.result.snapshot;
     let coverage = coverage_of(snapshot, &outcome.result);
-    let hits = hits_of(db, &outcome.result).await?;
+    let hits = hits_of(&outcome.result);
     Ok(SearchPage {
         schema_version: 1,
         snapshot: QuerySnapshotEnvelope::project(snapshot),
@@ -343,7 +329,7 @@ pub async fn read_search_page(
                 occurrence_count: hit.occurrence_count,
             })
             .collect(),
-        next_cursor: None,
+        next_cursor: outcome.result.next_cursor,
     })
 }
 
@@ -432,18 +418,6 @@ pub async fn read_stream_projection_state(
     ))
 }
 
-/// One persisted session with the metadata the sessions API projects.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedSession {
-    pub session_id: String,
-    pub session_key: String,
-    pub checkpoint_count: u64,
-    pub capture_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub accepted_watermark: Option<String>,
-    pub indexed_watermark: Option<String>,
-    pub code_link: Option<String>,
-}
-
 /// Errors returned when a session read fails.
 #[derive(Debug)]
 pub enum SessionReadError {
@@ -452,467 +426,23 @@ pub enum SessionReadError {
     Database(crate::common::errors::MegaError),
 }
 
-/// Sessions of one stream, ordered by session key, with the fixed page budget.
-///
-/// The scope snapshot is the stream itself and the cursor is a keyset over the
-/// session key. `may_read` is the traces Read decision for that stream.
-pub async fn list_stream_sessions(
-    db: &sea_orm::DatabaseConnection,
-    stream_id: &str,
-    request: &crate::api_model::traces::SessionRequest,
-    may_read: bool,
-) -> Result<crate::api_model::traces::SessionPage, SessionReadError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-
-    use crate::{
-        api_model::traces::{
-            STREAM_DIRECTORY_SCHEMA_VERSION, SessionPage, SessionSummary, session_cursor,
-        },
-        callisto::{
-            trace_checkpoint, trace_code_link, trace_ref_update, trace_session, trace_stream,
-        },
-        config::TracesProtocolLimits,
-    };
-    if !may_read {
-        return Err(SessionReadError::UnknownScope);
-    }
-    if request.limit == 0 || request.limit > TracesProtocolLimits::METADATA_LIMIT_MAX {
-        return Err(SessionReadError::InvalidParameter);
-    }
-    let stream = trace_stream::Entity::find_by_id(stream_id.to_owned())
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let mut query =
-        trace_session::Entity::find().filter(trace_session::Column::StreamId.eq(stream_id));
-    if let Some(session) = &request.session {
-        query = query.filter(trace_session::Column::SessionKey.eq(session));
-    }
-    if let Some(after) = &request.after_key {
-        query = query.filter(trace_session::Column::SessionKey.gt(after));
-    }
-    let rows = query
-        .order_by_asc(trace_session::Column::SessionKey)
-        .limit(request.limit.saturating_add(1))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-
-    let updates = trace_ref_update::Entity::find()
-        .filter(trace_ref_update::Column::StreamId.eq(stream_id))
-        .order_by_asc(trace_ref_update::Column::RefSequence)
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let (indexed_seq, indexed_watermark) = contiguous_indexed_watermark(&updates);
-    let accepted_watermark = stream.tip_oid.clone();
-
-    let checkpoints = trace_checkpoint::Entity::find()
-        .filter(trace_checkpoint::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let links = trace_code_link::Entity::find()
-        .filter(trace_code_link::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-
-    let mut items = Vec::new();
-    for row in &rows {
-        let count = checkpoints
-            .iter()
-            .filter(|checkpoint| checkpoint.stream_id == row.id)
-            .count() as u64;
-        let code_link = links
-            .iter()
-            .find_map(|link| link.code_oid.clone())
-            .or_else(|| Some("unresolved".to_owned()));
-        items.push(ProjectedSession {
-            session_id: row.id.clone(),
-            session_key: row.session_key.clone(),
-            checkpoint_count: count,
-            capture_time: None,
-            accepted_watermark: accepted_watermark.clone(),
-            indexed_watermark: if indexed_seq > 0 {
-                indexed_watermark.clone()
-            } else {
-                None
-            },
-            code_link,
-        });
-    }
-    let next_cursor = if items.len() > usize::try_from(request.limit).unwrap_or(usize::MAX) {
-        items.pop();
-        items
-            .last()
-            .map(|session| session_cursor(stream_id, request, &session.session_key))
-    } else {
-        None
-    };
-    Ok(SessionPage {
-        schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
-        items: items
-            .into_iter()
-            .map(|session| SessionSummary {
-                session_id: session.session_id,
-                session_key: session.session_key,
-                checkpoint_count: session.checkpoint_count,
-                capture_time: session.capture_time.map(|time| time.to_rfc3339()),
-                accepted_watermark: session.accepted_watermark,
-                indexed_watermark: session.indexed_watermark,
-                code_link: session.code_link,
-            })
-            .collect(),
-        next_cursor,
-    })
-}
-
-/// One session of one stream, with the validated capture completeness.
-pub async fn read_stream_session(
-    db: &sea_orm::DatabaseConnection,
-    stream_id: &str,
-    session_key: &str,
-    may_read: bool,
-) -> Result<crate::api_model::traces::SessionDetail, SessionReadError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-
-    use crate::{
-        api_model::traces::SessionDetail,
-        callisto::{
-            trace_checkpoint, trace_code_link, trace_ref_update, trace_session, trace_stream,
-        },
-    };
-    if !may_read {
-        return Err(SessionReadError::UnknownScope);
-    }
-    let stream = trace_stream::Entity::find_by_id(stream_id.to_owned())
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-    let session = trace_session::Entity::find()
-        .filter(trace_session::Column::StreamId.eq(stream_id))
-        .filter(trace_session::Column::SessionKey.eq(session_key))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let updates = trace_ref_update::Entity::find()
-        .filter(trace_ref_update::Column::StreamId.eq(stream_id))
-        .order_by_asc(trace_ref_update::Column::RefSequence)
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let (indexed_seq, indexed_watermark) = contiguous_indexed_watermark(&updates);
-    let checkpoints = trace_checkpoint::Entity::find()
-        .filter(trace_checkpoint::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let count = checkpoints
-        .iter()
-        .filter(|checkpoint| checkpoint.stream_id == session.id)
-        .count() as u64;
-    let code_link = trace_code_link::Entity::find()
-        .filter(trace_code_link::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .into_iter()
-        .find_map(|link| link.code_oid)
-        .or_else(|| Some("unresolved".to_owned()));
-
-    let index_caught_up =
-        indexed_seq > 0 && stream.tip_oid.is_some() && indexed_watermark == stream.tip_oid;
-    let completeness = crate::api_model::traces::CaptureCompleteness::from_validated_checkpoint(
-        true, true, false, false, false,
-    );
-    Ok(SessionDetail {
-        session_id: session.id,
-        session_key: session.session_key,
-        checkpoint_count: count,
-        capture_time: None,
-        accepted_watermark: stream.tip_oid,
-        indexed_watermark: if indexed_seq > 0 {
-            indexed_watermark
-        } else {
-            None
-        },
-        code_link,
-        completeness: if index_caught_up {
-            completeness
-        } else {
-            crate::api_model::traces::CaptureCompleteness {
-                complete: false,
-                redacted: completeness.redacted,
-                missing_raw: false,
-                status: "index_pending".to_owned(),
-            }
-        },
-    })
-}
-
-/// Checkpoints of one session, ordered by checkpoint key, with the fixed budget.
-pub async fn list_session_checkpoints(
-    db: &sea_orm::DatabaseConnection,
-    stream_id: &str,
-    session_id: &str,
-    request: &crate::api_model::traces::CheckpointRequest,
-    may_read: bool,
-) -> Result<crate::api_model::traces::CheckpointPage, SessionReadError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-
-    use crate::{
-        api_model::traces::{
-            CheckpointPage, CheckpointSummary, STREAM_DIRECTORY_SCHEMA_VERSION, checkpoint_cursor,
-        },
-        callisto::{trace_checkpoint, trace_code_link, trace_resource, trace_session},
-        config::TracesProtocolLimits,
-    };
-    if !may_read {
-        return Err(SessionReadError::UnknownScope);
-    }
-    if request.limit == 0 || request.limit > TracesProtocolLimits::METADATA_LIMIT_MAX {
-        return Err(SessionReadError::InvalidParameter);
-    }
-    let session = trace_session::Entity::find()
-        .filter(trace_session::Column::Id.eq(session_id))
-        .filter(trace_session::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let mut query =
-        trace_checkpoint::Entity::find().filter(trace_checkpoint::Column::StreamId.eq(stream_id));
-    if let Some(after) = &request.after_key {
-        query = query.filter(trace_checkpoint::Column::CheckpointKey.gt(after));
-    }
-    let rows = query
-        .order_by_asc(trace_checkpoint::Column::CheckpointKey)
-        .limit(request.limit.saturating_add(1))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-
-    let resources = trace_resource::Entity::find()
-        .filter(trace_resource::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let links = trace_code_link::Entity::find()
-        .filter(trace_code_link::Column::StreamId.eq(stream_id))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-
-    let mut items = Vec::new();
-    for row in &rows {
-        let mut owned = resources
-            .iter()
-            .filter(|resource| resource.checkpoint_id == row.id)
-            .collect::<Vec<_>>();
-        owned.sort_by_key(|resource| resource.ordinal);
-        let code_link = links
-            .iter()
-            .find(|link| link.checkpoint_id == row.id)
-            .and_then(|link| link.code_oid.clone());
-        items.push(CheckpointSummary {
-            checkpoint_id: row.id.clone(),
-            checkpoint_key: row.checkpoint_key.clone(),
-            session_id: session.id.clone(),
-            original_tree: row.original_tree.clone(),
-            resource_count: owned.len() as u64,
-            byte_start: owned.first().map(|resource| resource.byte_start),
-            byte_end: owned.last().map(|resource| resource.byte_end),
-            code_link,
-            completeness: crate::api_model::traces::CaptureCompleteness::from_validated_checkpoint(
-                true, true, false, false, false,
-            ),
-        });
-    }
-    let next_cursor = if items.len() > usize::try_from(request.limit).unwrap_or(usize::MAX) {
-        items.pop();
-        items
-            .last()
-            .map(|checkpoint| checkpoint_cursor(stream_id, session_id, &checkpoint.checkpoint_key))
-    } else {
-        None
-    };
-    Ok(CheckpointPage {
-        schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
-        items,
-        next_cursor,
-    })
-}
-
-/// One checkpoint of one session, with its resource range and code link.
-pub async fn read_session_checkpoint(
-    db: &sea_orm::DatabaseConnection,
-    stream_id: &str,
-    session_id: &str,
-    checkpoint_id: &str,
-    may_read: bool,
-) -> Result<crate::api_model::traces::CheckpointSummary, SessionReadError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-
-    use crate::{
-        api_model::traces::CheckpointSummary,
-        callisto::{trace_checkpoint, trace_code_link, trace_resource, trace_session},
-    };
-    if !may_read {
-        return Err(SessionReadError::UnknownScope);
-    }
-    let session = trace_session::Entity::find()
-        .filter(trace_session::Column::Id.eq(session_id))
-        .filter(trace_session::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-    let checkpoint = trace_checkpoint::Entity::find_by_id(checkpoint_id.to_owned())
-        .filter(trace_checkpoint::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-    let mut resources = trace_resource::Entity::find()
-        .filter(trace_resource::Column::StreamId.eq(stream_id))
-        .filter(trace_resource::Column::CheckpointId.eq(checkpoint.id.clone()))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    resources.sort_by_key(|resource| resource.ordinal);
-    let code_link = trace_code_link::Entity::find()
-        .filter(trace_code_link::Column::StreamId.eq(stream_id))
-        .filter(trace_code_link::Column::CheckpointId.eq(checkpoint.id.clone()))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .and_then(|link| link.code_oid);
-    Ok(CheckpointSummary {
-        checkpoint_id: checkpoint.id,
-        checkpoint_key: checkpoint.checkpoint_key,
-        session_id: session.id,
-        original_tree: checkpoint.original_tree,
-        resource_count: resources.len() as u64,
-        byte_start: resources.first().map(|resource| resource.byte_start),
-        byte_end: resources.last().map(|resource| resource.byte_end),
-        code_link,
-        completeness: crate::api_model::traces::CaptureCompleteness::from_validated_checkpoint(
-            true, true, false, false, false,
-        ),
-    })
-}
-
-/// The transcript text of one checkpoint resource.
-pub async fn read_session_checkpoint_transcript(
-    db: &sea_orm::DatabaseConnection,
-    stream_id: &str,
-    session_id: &str,
-    checkpoint_id: &str,
-    request: &crate::api_model::traces::TranscriptRequest,
-    may_read: bool,
-) -> Result<crate::api_model::traces::TranscriptPage, SessionReadError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-
-    use crate::{
-        api_model::traces::{TranscriptPage, transcript_cursor},
-        callisto::{
-            trace_checkpoint, trace_fragment, trace_fragment::membership, trace_resource,
-            trace_session,
-        },
-    };
-    if !may_read {
-        return Err(SessionReadError::UnknownScope);
-    }
-    let session = trace_session::Entity::find()
-        .filter(trace_session::Column::Id.eq(session_id))
-        .filter(trace_session::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-    let checkpoint = trace_checkpoint::Entity::find_by_id(checkpoint_id.to_owned())
-        .filter(trace_checkpoint::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let mut memberships = membership::Entity::find()
-        .filter(membership::Column::StreamId.eq(stream_id))
-        .filter(membership::Column::CheckpointId.eq(checkpoint.id.clone()))
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    memberships.sort_by_key(|row| row.resource_id.clone());
-    let Some(first) = memberships.first().cloned() else {
-        return Err(SessionReadError::UnknownScope);
-    };
-    let resources = trace_resource::Entity::find()
-        .filter(trace_resource::Column::StreamId.eq(stream_id))
-        .filter(trace_resource::Column::CheckpointId.eq(checkpoint.id.clone()))
-        .order_by_asc(trace_resource::Column::Ordinal)
-        .all(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?;
-    let resource = resources
-        .into_iter()
-        .find(|row| row.id == first.resource_id)
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let fragment = trace_fragment::Entity::find_by_id(first.fragment_id.clone())
-        .filter(trace_fragment::Column::StreamId.eq(stream_id))
-        .one(db)
-        .await
-        .map_err(|err| SessionReadError::Database(crate::common::errors::MegaError::from(err)))?
-        .ok_or(SessionReadError::UnknownScope)?;
-
-    let body = fragment.body;
-    let bytes = body.as_bytes();
-    let start = usize::try_from(request.byte_offset)
-        .unwrap_or(bytes.len())
-        .min(bytes.len());
-    let budget = usize::try_from(request.max_bytes).unwrap_or(0);
-    let mut end = start.saturating_add(budget).min(bytes.len());
-    while end > start && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    let text = body.get(start..end).unwrap_or_default().to_owned();
-    let truncated = end < bytes.len();
-    Ok(TranscriptPage {
-        schema_version: crate::api_model::traces::STREAM_DIRECTORY_SCHEMA_VERSION,
-        checkpoint_id: checkpoint.id,
-        resource_id: resource.id,
-        content_digest: fragment.content_digest,
-        byte_start: resource.byte_start,
-        byte_end: resource.byte_end,
-        text,
-        truncated,
-        next_cursor: if truncated {
-            Some(transcript_cursor(
-                stream_id,
-                &session.id,
-                checkpoint_id,
-                u64::try_from(end).unwrap_or(0),
-            ))
-        } else {
-            None
-        },
-    })
-}
-
 /// Streams of one active target. `may_read` is the traces Read decision for that target.
+#[cfg(test)]
 pub async fn list_target_streams(
     db: &sea_orm::DatabaseConnection,
     target_id: &str,
     request: &crate::api_model::traces::StreamDirectoryRequest,
     may_read: bool,
+) -> Result<crate::api_model::traces::StreamDirectory, StreamDirectoryError> {
+    target_streams(db, target_id, request, may_read, false).await
+}
+
+async fn target_streams(
+    db: &impl sea_orm::ConnectionTrait,
+    target_id: &str,
+    request: &crate::api_model::traces::StreamDirectoryRequest,
+    may_read: bool,
+    snapshot: bool,
 ) -> Result<crate::api_model::traces::StreamDirectory, StreamDirectoryError> {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
@@ -969,7 +499,30 @@ pub async fn list_target_streams(
         None
     };
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let updates = if ids.is_empty() {
+    let mut heads = std::collections::HashMap::<String, String>::new();
+    if snapshot && !ids.is_empty() {
+        use sea_orm::{DbBackend, Statement};
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT h.stream_id, u.new_tip FROM trace_snapshot_head h
+             JOIN trace_ref_update u ON u.stream_id=h.stream_id AND u.ref_sequence=h.indexed_seq
+             WHERE h.stream_id=ANY($1::text[])",
+            [ids.clone().into()],
+        );
+        for row in db
+            .query_all_raw(statement)
+            .await
+            .map_err(|e| StreamDirectoryError::Database(e.into()))?
+        {
+            heads.insert(
+                row.try_get("", "stream_id")
+                    .map_err(|e| StreamDirectoryError::Database(e.into()))?,
+                row.try_get("", "new_tip")
+                    .map_err(|e| StreamDirectoryError::Database(e.into()))?,
+            );
+        }
+    }
+    let updates = if snapshot || ids.is_empty() {
         Vec::new()
     } else {
         trace_ref_update::Entity::find()
@@ -990,7 +543,11 @@ pub async fn list_target_streams(
                 .cloned()
                 .collect();
             mine.sort_by_key(|update| update.ref_sequence);
-            let indexed = contiguous_indexed_tip(&mine);
+            let indexed = if snapshot {
+                heads.remove(&row.id)
+            } else {
+                contiguous_indexed_tip(&mine)
+            };
             let status = stream_status(row.tip_oid.as_deref(), indexed.as_deref());
             StreamDirectoryItem {
                 stream_id: row.id,
@@ -1010,6 +567,480 @@ pub async fn list_target_streams(
         items,
         next_cursor,
     })
+}
+
+/// The v2 directory reads one committed generation per request. The cursor
+/// carries the original sequence, never the current tip of a later page.
+pub mod snapshot {
+    use chrono::{DateTime, Utc};
+    use sea_orm::{
+        ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+        FromQueryResult, IsolationLevel, Statement, TransactionTrait,
+    };
+
+    use super::SessionReadError as Error;
+    use crate::{
+        api_model::traces::{
+            CaptureCompleteness, CaptureQueryFilter, CheckpointPage, CheckpointQuery,
+            CheckpointSummary, STREAM_DIRECTORY_SCHEMA_VERSION, SessionDetail, SessionPage,
+            SessionQuery, SessionSummary, admit_checkpoint_query, admit_session_query,
+        },
+        ceres::traces::cursor::{QuerySnapshot, SnapshotBinding, decode_cursor, encode_cursor},
+        common::errors::TracesError,
+    };
+
+    pub async fn list_target_streams(
+        db: &sea_orm::DatabaseConnection,
+        target_id: &str,
+        request: &crate::api_model::traces::StreamDirectoryRequest,
+        may_read: bool,
+    ) -> Result<crate::api_model::traces::StreamDirectory, super::StreamDirectoryError> {
+        use super::StreamDirectoryError;
+        // The accepted tip and the projection head must come from the same
+        // snapshot even when a push finishes between the two queries.
+        if !may_read {
+            return Err(StreamDirectoryError::UnknownScope);
+        }
+        let database = |e: DbErr| StreamDirectoryError::Database(e.into());
+        let tx = db
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await
+            .map_err(database)?;
+        let directory = super::target_streams(&tx, target_id, request, may_read, true).await?;
+        tx.commit().await.map_err(database)?;
+        Ok(directory)
+    }
+
+    impl From<DbErr> for Error {
+        fn from(value: DbErr) -> Self {
+            let error = value.into();
+            if crate::jupiter::storage::trace_search_storage::is_timeout_error(&error) {
+                TracesError::QueryTimeout.into()
+            } else {
+                Self::Database(error)
+            }
+        }
+    }
+    impl From<TracesError> for Error {
+        fn from(value: TracesError) -> Self {
+            Self::Database(value.into())
+        }
+    }
+
+    async fn begin(db: &DatabaseConnection, may_read: bool) -> Result<DatabaseTransaction, Error> {
+        if !may_read {
+            return Err(Error::UnknownScope);
+        }
+        let tx = db
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await?;
+        tx.execute_unprepared("SET LOCAL statement_timeout = '2s'")
+            .await?;
+        Ok(tx)
+    }
+
+    pub async fn ready_head(db: &impl ConnectionTrait, stream: &str) -> Result<(i64, i64), Error> {
+        let head = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT h.generation, h.indexed_seq, s.tip_oid, u.new_tip
+             FROM trace_stream s LEFT JOIN trace_snapshot_head h ON h.stream_id=s.id
+             LEFT JOIN trace_ref_update u ON u.stream_id=h.stream_id AND u.ref_sequence=h.indexed_seq
+             WHERE s.id=$1",
+            [stream.into()],
+        );
+        let row = db.query_one_raw(head).await?.ok_or(Error::UnknownScope)?;
+        let tip: Option<String> = row.try_get("", "tip_oid")?;
+        let indexed: Option<String> = row.try_get("", "new_tip")?;
+        let generation: Option<i64> = row.try_get("", "generation")?;
+        if tip != indexed || (generation.is_none() && tip.is_some()) {
+            return Err(TracesError::IndexPending.into());
+        }
+        Ok((
+            generation.unwrap_or_default(),
+            row.try_get::<Option<i64>>("", "indexed_seq")?
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// A canonical id takes priority over aliases. Old directory ids and keys
+    /// named individual checkpoints, and must identify a single current owner.
+    pub async fn resolve_session(
+        db: &impl ConnectionTrait,
+        stream: &str,
+        path: &str,
+    ) -> Result<String, Error> {
+        // Canonical ids are the hot path for each transcript page. Hit the
+        // membership index directly, without scanning all legacy keys.
+        let canonical = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
+             WHERE s.stream_id=$1 AND s.session_id=$2 AND s.first_seq<=h.indexed_seq LIMIT 1",
+            [stream.into(), path.into()],
+        );
+        if db.query_one_raw(canonical).await?.is_some() {
+            return Ok(path.to_owned());
+        }
+        // The old writer only created a resource for supported captures.
+        // Recreate its exact key so a legal key starting with "unsupported:"
+        // cannot also match a different, supported checkpoint.
+        let aliases = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT DISTINCT s.session_id FROM trace_snapshot_head h
+             JOIN trace_snapshot s USING(stream_id,generation)
+             JOIN trace_snapshot_session a USING(stream_id,session_id)
+             JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+             LEFT JOIN trace_session l ON l.stream_id=s.stream_id AND l.session_key=
+                 CASE WHEN s.resource_id IS NULL THEN 'unsupported:'||c.checkpoint_key
+                      ELSE c.checkpoint_key END
+             WHERE s.stream_id=$1 AND s.first_seq<=h.indexed_seq
+               AND (a.session_key='libra:'||$2 OR (a.session_key LIKE 'fallback:%' AND a.session_key=$2)
+                    OR l.id=$2 OR l.session_key=$2)
+             LIMIT 2",
+            [stream.into(), path.into()],
+        );
+        let ids = db
+            .query_all_raw(aliases)
+            .await?
+            .into_iter()
+            .map(|r| r.try_get::<String>("", "session_id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        match ids.as_slice() {
+            [id] => Ok(id.clone()),
+            _ => Err(Error::UnknownScope),
+        }
+    }
+
+    struct Page {
+        generation: i64,
+        seq: i64,
+        binding: SnapshotBinding,
+        after: Option<(String, String)>,
+    }
+
+    impl Page {
+        fn pin(
+            (generation, seq): (i64, i64),
+            filters: serde_json::Value,
+            cursor: Option<&str>,
+        ) -> Result<Self, TracesError> {
+            let binding = SnapshotBinding {
+                scope: "snapshot-directory-v2".into(),
+                filters: filters.to_string(),
+                index_version: generation as u64,
+            };
+            let Some(cursor) = cursor else {
+                return Ok(Self {
+                    generation,
+                    seq,
+                    binding,
+                    after: None,
+                });
+            };
+            let decoded = decode_cursor(cursor, &binding)?;
+            let w = decoded.snapshot.indexed_seq;
+            if w == 0 || w > seq as u64 || decoded.snapshot.accepted_seq != w {
+                return Err(TracesError::InvalidCursor);
+            }
+            let after: (String, String) = serde_json::from_slice(
+                &hex::decode(decoded.after_key).map_err(|_| TracesError::InvalidCursor)?,
+            )
+            .map_err(|_| TracesError::InvalidCursor)?;
+            if after.0.is_empty()
+                || after.1.is_empty()
+                || after.0.contains('\0')
+                || after.1.contains('\0')
+            {
+                return Err(TracesError::InvalidCursor);
+            }
+            Ok(Self {
+                generation,
+                seq: w as i64,
+                binding,
+                after: Some(after),
+            })
+        }
+        fn cursor(&self, key: &str, id: &str) -> String {
+            encode_cursor(
+                &self.binding,
+                &QuerySnapshot::new(self.seq as u64, self.seq as u64, self.generation as u64),
+                &hex::encode(serde_json::json!([key, id]).to_string()),
+            )
+        }
+    }
+
+    fn completeness(status: String, redacted: bool, partial: bool) -> CaptureCompleteness {
+        let status = if status == "complete" && partial {
+            "partial".to_owned()
+        } else {
+            status
+        };
+        CaptureCompleteness {
+            complete: status == "complete",
+            redacted,
+            missing_raw: status == "missing_raw",
+            status,
+        }
+    }
+
+    #[derive(FromQueryResult)]
+    struct SessionRow {
+        session_id: String,
+        session_key: String,
+        total: i64,
+        capture_time: Option<i64>,
+        code_oid: Option<String>,
+        new_tip: String,
+        status: String,
+        capture_partial: bool,
+        redacted: bool,
+    }
+
+    async fn sessions(
+        db: &impl ConnectionTrait,
+        stream: &str,
+        query: SessionQuery,
+        id: Option<String>,
+    ) -> Result<(SessionPage, Option<CaptureCompleteness>), Error> {
+        let req = admit_session_query(query)?;
+        let filter =
+            CaptureQueryFilter::new(None, None, req.since.as_deref(), req.until.as_deref())
+                .map_err(|_| Error::InvalidParameter)?;
+        let page = Page::pin(
+            ready_head(db, stream).await?,
+            serde_json::json!([
+                "sessions",
+                stream,
+                req.agent,
+                req.session,
+                req.code_commit,
+                req.since,
+                req.until
+            ]),
+            req.cursor.as_deref(),
+        )?;
+        // Capture timestamps are integral Unix seconds. Ceil both bounds to
+        // preserve [since, until) for fractional and pre-epoch timestamps.
+        let ceil =
+            |time: DateTime<Utc>| time.timestamp() + i64::from(time.timestamp_subsec_nanos() != 0);
+        let (key, after_id) = page.after.clone().unzip();
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "WITH visible AS (
+               SELECT s.*, c.checkpoint_key, regexp_replace(a.session_key,'^libra:', '') COLLATE \"C\" AS session_key
+               FROM trace_snapshot s JOIN trace_snapshot_session a USING(stream_id,session_id)
+               JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+               WHERE s.stream_id=$1 AND generation=$2 AND first_seq<=$3
+                 AND ($4::text IS NULL OR s.session_id=$4)
+             ), ranked AS (
+               SELECT *, count(*) OVER w AS total,
+                  bool_or(($5::text IS NULL OR agent_kind=$5)
+                     AND ($6::text IS NULL OR code_oid=lower($6))
+                     AND ($7::bigint IS NULL OR capture_time>=$7)
+                     AND ($8::bigint IS NULL OR capture_time<$8)) OVER w AS matched,
+                  row_number() OVER (w ORDER BY capture_time DESC NULLS LAST,checkpoint_key COLLATE \"C\" DESC) AS rank
+               FROM visible WHERE ($9::text IS NULL OR session_key=$9)
+                 AND ($10::text IS NULL OR (session_key,session_id)>($10,$11))
+               WINDOW w AS (PARTITION BY session_id)
+             )
+             SELECT r.*,u.new_tip FROM ranked r JOIN trace_ref_update u ON u.stream_id=r.stream_id AND u.ref_sequence=$3
+             WHERE rank=1 AND matched ORDER BY session_key,session_id LIMIT $12",
+            [stream.into(),page.generation.into(),page.seq.into(),id.into(),req.agent.into(),req.code_commit.into(),filter.window.since.map(ceil).into(),filter.window.until.map(ceil).into(),req.session.into(),key.into(),after_id.into(),((req.limit+1) as i64).into()],
+        );
+        let rows = SessionRow::find_by_statement(statement).all(db).await?;
+        let mut items = Vec::new();
+        let mut latest = None;
+        for row in rows {
+            // A legacy checkpoint may have a verified body but no trustworthy
+            // session key. Preserve the body status at checkpoint scope.
+            let status = if row.session_key.starts_with("fallback:") && row.status == "complete" {
+                "incomplete_session".to_owned()
+            } else {
+                row.status
+            };
+            latest = Some(completeness(status, row.redacted, row.capture_partial));
+            items.push(SessionSummary {
+                session_id: row.session_id,
+                session_key: row.session_key,
+                checkpoint_count: row.total as u64,
+                capture_time: row
+                    .capture_time
+                    .and_then(|t| DateTime::from_timestamp(t, 0))
+                    .map(|t| t.to_rfc3339()),
+                accepted_watermark: Some(row.new_tip.clone()),
+                indexed_watermark: Some(row.new_tip),
+                code_link: row.code_oid,
+            });
+        }
+        let next_cursor = if items.len() > req.limit as usize {
+            items.pop();
+            items
+                .last()
+                .map(|r| page.cursor(&r.session_key, &r.session_id))
+        } else {
+            None
+        };
+        Ok((
+            SessionPage {
+                schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
+                items,
+                next_cursor,
+            },
+            latest,
+        ))
+    }
+
+    pub async fn list_stream_sessions(
+        db: &DatabaseConnection,
+        stream: &str,
+        query: &SessionQuery,
+        may_read: bool,
+    ) -> Result<SessionPage, Error> {
+        let tx = begin(db, may_read).await?;
+        let (page, _) = sessions(&tx, stream, query.clone(), None).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    pub async fn read_stream_session(
+        db: &DatabaseConnection,
+        stream: &str,
+        path: &str,
+        may_read: bool,
+    ) -> Result<SessionDetail, Error> {
+        let tx = begin(db, may_read).await?;
+        ready_head(&tx, stream).await?;
+        let id = resolve_session(&tx, stream, path).await?;
+        let query = SessionQuery {
+            agent: None,
+            session: None,
+            code_commit: None,
+            since: None,
+            until: None,
+            limit: Some(1),
+            cursor: None,
+        };
+        let (mut page, state) = sessions(&tx, stream, query, Some(id)).await?;
+        tx.commit().await?;
+        let r = page.items.pop().ok_or(Error::UnknownScope)?;
+        Ok(SessionDetail {
+            session_id: r.session_id,
+            session_key: r.session_key,
+            checkpoint_count: r.checkpoint_count,
+            capture_time: r.capture_time,
+            accepted_watermark: r.accepted_watermark,
+            indexed_watermark: r.indexed_watermark,
+            code_link: r.code_link,
+            completeness: state.ok_or(Error::UnknownScope)?,
+        })
+    }
+
+    #[derive(FromQueryResult)]
+    struct CheckpointRow {
+        checkpoint_id: String,
+        checkpoint_key: String,
+        original_tree: String,
+        session_id: String,
+        byte_len: Option<i64>,
+        code_oid: Option<String>,
+        status: String,
+        capture_partial: bool,
+        redacted: bool,
+        has_resource: bool,
+    }
+
+    async fn checkpoints(
+        db: &DatabaseConnection,
+        stream: &str,
+        path: &str,
+        query: CheckpointQuery,
+        id: Option<&str>,
+        may_read: bool,
+    ) -> Result<CheckpointPage, Error> {
+        let tx = begin(db, may_read).await?;
+        let req = admit_checkpoint_query(query)?;
+        let head = ready_head(&tx, stream).await?;
+        let page = Page::pin(
+            head,
+            serde_json::json!(["checkpoints", stream, path]),
+            req.cursor.as_deref(),
+        )?;
+        let session = resolve_session(&tx, stream, path).await?;
+        let (key, after_id) = page.after.clone().unzip();
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT s.*,c.checkpoint_key,c.original_tree,s.resource_id IS NOT NULL AS has_resource
+             FROM trace_snapshot s JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+             WHERE s.stream_id=$1 AND generation=$2 AND first_seq<=$3 AND s.session_id=$4
+                AND ($5::text IS NULL OR s.checkpoint_id=$5)
+                AND ($6::text IS NULL OR (c.checkpoint_key COLLATE \"C\",s.checkpoint_id)>($6,$7))
+             ORDER BY c.checkpoint_key COLLATE \"C\",s.checkpoint_id LIMIT $8",
+            [stream.into(),page.generation.into(),page.seq.into(),session.into(),id.into(),key.into(),after_id.into(),((req.limit+1) as i64).into()],
+        );
+        let rows = CheckpointRow::find_by_statement(statement).all(&tx).await?;
+        tx.commit().await?;
+        let mut items = Vec::new();
+        for row in rows {
+            let end = row.byte_len.filter(|_| row.status == "complete");
+            items.push(CheckpointSummary {
+                checkpoint_id: row.checkpoint_id,
+                checkpoint_key: row.checkpoint_key,
+                session_id: row.session_id,
+                original_tree: row.original_tree,
+                resource_count: u64::from(row.has_resource),
+                byte_start: end.map(|_| 0),
+                byte_end: end,
+                code_link: row.code_oid,
+                completeness: completeness(row.status, row.redacted, row.capture_partial),
+            });
+        }
+        let next_cursor = if items.len() > req.limit as usize {
+            items.pop();
+            items
+                .last()
+                .map(|r| page.cursor(&r.checkpoint_key, &r.checkpoint_id))
+        } else {
+            None
+        };
+        Ok(CheckpointPage {
+            schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
+            items,
+            next_cursor,
+        })
+    }
+
+    pub async fn list_session_checkpoints(
+        db: &DatabaseConnection,
+        stream: &str,
+        session: &str,
+        query: &CheckpointQuery,
+        may_read: bool,
+    ) -> Result<CheckpointPage, Error> {
+        checkpoints(db, stream, session, query.clone(), None, may_read).await
+    }
+
+    pub async fn read_session_checkpoint(
+        db: &DatabaseConnection,
+        stream: &str,
+        session: &str,
+        id: &str,
+        may_read: bool,
+    ) -> Result<CheckpointSummary, Error> {
+        checkpoints(
+            db,
+            stream,
+            session,
+            CheckpointQuery {
+                limit: Some(1),
+                cursor: None,
+            },
+            Some(id),
+            may_read,
+        )
+        .await?
+        .items
+        .pop()
+        .ok_or(Error::UnknownScope)
+    }
 }
 
 #[cfg(test)]
@@ -1902,5 +1933,256 @@ mod tests {
         assert!(!mixed.coverage_complete);
         assert!(!mixed.completeness.complete);
         assert!(!mixed.completeness.missing_raw);
+    }
+    #[tokio::test]
+    async fn traces_snapshot_sessions_checkpoints_generation_and_aliases() {
+        use sea_orm::ConnectionTrait;
+
+        use super::{SessionReadError as Error, snapshot::*};
+        use crate::{
+            api_model::traces::{CheckpointQuery, SessionQuery, StreamDirectoryRequest},
+            common::errors::{MegaError, TracesError},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(tmp.path()).await;
+        crate::jupiter::migration::apply_migrations(&db, true)
+            .await
+            .unwrap();
+        let s = uuid::Uuid::new_v4().to_string();
+        let old = uuid::Uuid::new_v4().to_string();
+        db.execute_unprepared(&format!("
+        INSERT INTO trace_principal(id,created_at) VALUES ('{s}',now());
+        INSERT INTO trace_target(id,target_kind,project_path,active,created_at) VALUES ('{s}','native','/app',true,now());
+        INSERT INTO trace_stream(id,principal_id,target_id,source_repo_id,epoch_id,hash_kind,tip_oid)
+            VALUES ('{s}','{s}','{s}','src','{s}','sha1','tip1');
+        INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
+            VALUES (gen_random_uuid()::text,'{s}',1,'one','tip1','indexed');
+        INSERT INTO trace_session(id,stream_id,session_key) VALUES ('{old}','{s}','c1');
+        INSERT INTO trace_snapshot_session VALUES ('{s}','libra:a','one'),('{s}','libra:b.b','two');
+        ")).await.unwrap();
+        let list: SessionQuery = serde_json::from_str(r#"{"limit":1}"#).unwrap();
+        assert!(matches!(
+            list_stream_sessions(&db, &s, &list, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::IndexPending
+            )))
+        ));
+        let directory = StreamDirectoryRequest {
+            source: None,
+            owner: None,
+            epoch: None,
+            limit: 50,
+            after_id: None,
+        };
+        assert_eq!(
+            list_target_streams(&db, &s, &directory, true)
+                .await
+                .unwrap()
+                .items[0]
+                .status,
+            "index_pending"
+        );
+        let add = |key: &str, owner: &str, time: i64, code: &str, seq: i64| {
+            let c = uuid::Uuid::new_v4();
+            format!("
+            INSERT INTO trace_checkpoint(id,stream_id,checkpoint_key,original_tree) VALUES ('{c}','{s}','{key}','tree');
+            INSERT INTO trace_resource(id,stream_id,checkpoint_id,ordinal,byte_start,byte_end) VALUES ('{c}','{s}','{c}',0,0,11);
+            INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,capture_time,code_oid,redacted,resource_id,content_digest,byte_len,status)
+            VALUES ('{s}',1,'{c}',{seq},'{owner}','agent',{time},repeat('{code}',40),true,'{c}',repeat('a',64),11,'complete');")
+        };
+        db.execute_unprepared(&format!("INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{s}',1,1);{}{}{}",
+            add("c1","two",1,"a",1),add("c2","two",2,"b",1),add("ca","one",3,"c",1))).await.unwrap();
+        let indexed = list_target_streams(&db, &s, &directory, true)
+            .await
+            .unwrap();
+        assert_eq!(indexed.items[0].status, "indexed");
+        assert_eq!(indexed.items[0].accepted_tip.as_deref(), Some("tip1"));
+        assert_eq!(indexed.items[0].indexed_tip.as_deref(), Some("tip1"));
+        let detail = read_stream_session(&db, &s, &old, true).await.unwrap();
+        assert_eq!(detail.session_id, "two");
+        assert_eq!(
+            detail,
+            read_stream_session(&db, &s, "c1", true).await.unwrap()
+        );
+        // An unsupported checkpoint used a prefixed detail key as well as
+        // an opaque directory UUID. A matching key in another stream must
+        // not make that stream's UUID an alias here.
+        let alias = uuid::Uuid::new_v4();
+        let foreign = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "
+            INSERT INTO trace_stream(id,principal_id,target_id,source_repo_id,epoch_id,hash_kind)
+                VALUES ('{other}','{s}','{s}','other','{other}','sha1');
+            INSERT INTO trace_session(id,stream_id,session_key) VALUES
+                ('{alias}','{s}','unsupported:c2'),('{foreign}','{other}','unsupported:c2');
+            UPDATE trace_snapshot SET status='unsupported',resource_id=NULL
+                WHERE stream_id='{s}' AND capture_time=2;
+        "
+        ))
+        .await
+        .unwrap();
+        for key in [alias.to_string(), "unsupported:c2".to_owned()] {
+            assert_eq!(resolve_session(&db, &s, &key).await.unwrap(), "two");
+        }
+        assert!(matches!(
+            resolve_session(&db, &s, &foreign.to_string()).await,
+            Err(Error::UnknownScope)
+        ));
+        db.execute_unprepared(&format!(
+            "
+            UPDATE trace_snapshot_session SET session_key='libra:unsupported:c2'
+                WHERE stream_id='{s}' AND session_id='one';
+        "
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_session(&db, &s, "unsupported:c2").await,
+            Err(Error::UnknownScope)
+        ));
+        db.execute_unprepared(&format!(
+            "
+            UPDATE trace_snapshot_session SET session_key='libra:a'
+                WHERE stream_id='{s}' AND session_id='one';
+            UPDATE trace_snapshot SET status='complete',resource_id=checkpoint_id
+                WHERE stream_id='{s}' AND capture_time=2;
+        "
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_session(&db, &s, "unsupported:c2").await,
+            Err(Error::UnknownScope)
+        ));
+        let mut filtered = list.clone();
+        filtered.agent = Some("agent".into());
+        filtered.session = Some("b.b".into());
+        filtered.code_commit = Some("a".repeat(40));
+        filtered.since = Some("1970-01-01T00:00:01.001Z".into());
+        assert!(
+            list_stream_sessions(&db, &s, &filtered, true)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        filtered.since = None;
+        let result = list_stream_sessions(&db, &s, &filtered, true)
+            .await
+            .unwrap();
+        assert_eq!(result.items[0].checkpoint_count, 2);
+        assert_eq!(result.items[0].code_link, Some("b".repeat(40)));
+        let first = list_stream_sessions(&db, &s, &list, true).await.unwrap();
+        let mut next = list.clone();
+        next.cursor = Some(first.next_cursor.unwrap());
+        let mut cp = CheckpointQuery {
+            limit: Some(1),
+            cursor: None,
+        };
+        let page = list_session_checkpoints(&db, &s, "two", &cp, true)
+            .await
+            .unwrap();
+        cp.cursor = Some(page.next_cursor.unwrap());
+        let item = &page.items[0];
+        assert_eq!(item.byte_end, Some(11));
+        assert_eq!(
+            item,
+            &read_session_checkpoint(&db, &s, "two", &item.checkpoint_id, true)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            read_session_checkpoint(&db, &s, "one", &item.checkpoint_id, true).await,
+            Err(Error::UnknownScope)
+        ));
+        assert!(matches!(
+            list_session_checkpoints(&db, &s, "one", &cp, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::InvalidCursor
+            )))
+        ));
+        db.execute_unprepared(&format!("
+            INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
+                VALUES (gen_random_uuid()::text,'{s}',2,'two','tip2','indexed');
+            UPDATE trace_stream SET tip_oid='tip2' WHERE id='{s}';
+            UPDATE trace_snapshot_head SET indexed_seq=2 WHERE stream_id='{s}';
+            INSERT INTO trace_snapshot_session VALUES ('{s}','libra:0','before'),('{s}','libra:z','after');
+            {}{}{}{}",add("c0","two",4,"a",2),add("c3","two",5,"b",2),add("cb","before",6,"a",2),add("cc","after",7,"b",2))).await.unwrap();
+        let second = list_stream_sessions(&db, &s, &next, true).await.unwrap();
+        assert!(second.next_cursor.is_none());
+        assert_eq!(second.items[0].checkpoint_count, 2);
+        assert_eq!(second.items[0].indexed_watermark.as_deref(), Some("tip1"));
+        assert_eq!(
+            read_stream_session(&db, &s, &second.items[0].session_id, true)
+                .await
+                .unwrap()
+                .checkpoint_count,
+            4
+        );
+        let second_cp = list_session_checkpoints(&db, &s, "two", &cp, true)
+            .await
+            .unwrap();
+        assert_eq!(second_cp.items[0].checkpoint_key, "c2");
+        assert!(second_cp.next_cursor.is_none());
+        db.execute_unprepared(&format!(
+            "INSERT INTO trace_snapshot_session VALUES ('{s}','fallback:legacy','isolated');{}",
+            add("legacy", "isolated", 8, "b", 2)
+        ))
+        .await
+        .unwrap();
+        let legacy = read_stream_session(&db, &s, "fallback:legacy", true)
+            .await
+            .unwrap();
+        assert_eq!(legacy.session_id, "isolated");
+        assert_eq!(legacy.checkpoint_count, 1);
+        assert!(!legacy.completeness.complete);
+        assert_eq!(legacy.completeness.status, "incomplete_session");
+        let legacy_checkpoints = list_session_checkpoints(
+            &db,
+            &s,
+            &legacy.session_id,
+            &CheckpointQuery {
+                limit: None,
+                cursor: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_checkpoints.items.len(), 1);
+        assert!(legacy_checkpoints.items[0].completeness.complete);
+        db.execute_unprepared(&format!("UPDATE trace_snapshot SET capture_partial=true WHERE stream_id='{s}' AND session_id='one'")).await.unwrap();
+        let partial = read_stream_session(&db, &s, "one", true).await.unwrap();
+        assert_eq!(partial.completeness.status, "partial");
+        assert!(!partial.completeness.complete);
+        let checkpoints = list_session_checkpoints(
+            &db,
+            &s,
+            "one",
+            &CheckpointQuery {
+                limit: None,
+                cursor: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(checkpoints.items[0].completeness, partial.completeness);
+        assert_eq!(checkpoints.items[0].byte_end, Some(11));
+        db.execute_unprepared(&format!("UPDATE trace_snapshot_head SET generation=2 WHERE stream_id='{s}'; INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,capture_time,code_oid,redacted,resource_id,content_digest,byte_len,status,capture_partial) SELECT stream_id,2,checkpoint_id,first_seq,session_id,agent_kind,capture_time,code_oid,redacted,resource_id,content_digest,byte_len,status,capture_partial FROM trace_snapshot WHERE stream_id='{s}' AND generation=1;")).await.unwrap();
+        assert!(matches!(
+            list_stream_sessions(&db, &s, &next, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::InvalidCursor
+            )))
+        ));
+        assert!(matches!(
+            list_session_checkpoints(&db, &s, "two", &cp, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::InvalidCursor
+            )))
+        ));
     }
 }

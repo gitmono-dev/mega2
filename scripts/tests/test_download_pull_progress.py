@@ -747,7 +747,12 @@ class DownloadPullTests(unittest.TestCase):
         image = "genedna/mega2:latest"
         digest = "sha256:" + "cd" * 32
         template = ROOT / "linux-storage-only-compose.yml"
-        self.assertIn("pull_policy: always", template.read_text(encoding="utf-8"))
+        template_text = template.read_text(encoding="utf-8")
+        self.assertTrue(
+            "pull_policy: always" in template_text
+            or "pull_policy: ${MEGA2_PULL_POLICY:-always}" in template_text,
+            "expected mega2 service pull policy defaulting to always",
+        )
         calls = []
         images = [
             "postgres:18.7-alpine3.24",
@@ -764,16 +769,36 @@ class DownloadPullTests(unittest.TestCase):
             image: "mega2",
         }
         local = {item: {"digest": digest} for item in images}
-        result = download_pull.execute_pinned_up(
-            images=images, help_text="", policy="never",
-            local_images=local, pinned={},
-            services=services, candidate=str(template),
-            runner=lambda argv: calls.append(argv) or True,
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["pull_count"], 0)
-        self.assertEqual(calls, [["docker", "compose", "-f", str(template), "up", "-d", "--pull", "never"]])
-        self.assertTrue(all(item["action"] == "keep-local" for item in result["items"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = self._write_candidate(
+                tmp,
+                "services:\n"
+                "  postgres:\n"
+                "    image: postgres:18.7-alpine3.24\n"
+                "    pull_policy: always\n"
+                "  redis:\n"
+                "    image: redis:8.10.1-alpine3.23\n"
+                "    pull_policy: always\n"
+                "  rustfs:\n"
+                "    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c\n"
+                "    pull_policy: always\n"
+                "  rustfs-init:\n"
+                "    image: rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a\n"
+                "    pull_policy: always\n"
+                "  mega2:\n"
+                "    image: genedna/mega2:latest\n"
+                "    pull_policy: always\n",
+            )
+            result = download_pull.execute_pinned_up(
+                images=images, help_text="", policy="never",
+                local_images=local, pinned={},
+                services=services, candidate=str(candidate),
+                runner=lambda argv: calls.append(argv) or True,
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["pull_count"], 0)
+            self.assertEqual(calls, [["docker", "compose", "-f", str(candidate), "up", "-d", "--pull", "never"]])
+            self.assertTrue(all(item["action"] == "keep-local" for item in result["items"]))
 
     def test_dl126_present_local_pin_requires_valid_digest_and_explicit_no_drift(self):
         image = "example/mega2:latest"

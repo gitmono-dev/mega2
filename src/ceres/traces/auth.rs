@@ -134,6 +134,7 @@ pub enum CredentialNamespace {
     StaticPushToken,
     /// Mono account mapping. The credential id is not the Cedar username.
     MonoAccount,
+    WebAccount,
 }
 
 impl CredentialNamespace {
@@ -141,6 +142,7 @@ impl CredentialNamespace {
         match self {
             Self::StaticPushToken => "static_push_token",
             Self::MonoAccount => "mono_account",
+            Self::WebAccount => "web_account",
         }
     }
 }
@@ -698,6 +700,20 @@ fn publish_unauthenticated() -> MegaError {
     MegaError::Traces(crate::common::errors::TracesError::Unauthenticated)
 }
 
+/// Only for an already authenticated website session. Web bindings never
+/// provide Git transport credentials or publication authority.
+pub(crate) async fn web_principal(
+    db: &DatabaseConnection,
+    website_id: &str,
+) -> Result<Option<String>, MegaError> {
+    active_principal(db, CredentialNamespace::WebAccount, website_id).await
+}
+
+pub(crate) fn web_read_allowed(snapshot: &EntitySnapshot, website_id: &str, path: &str) -> bool {
+    // Never use an editable display name as a Cedar identity.
+    cedar_allows(snapshot, &format!("web_{website_id}"), path, "viewRepo")
+}
+
 async fn active_principal<C: ConnectionTrait>(
     db: &C,
     namespace: CredentialNamespace,
@@ -707,9 +723,13 @@ async fn active_principal<C: ConnectionTrait>(
         .filter(trace_credential_binding::Column::Namespace.eq(namespace.as_str()))
         .filter(trace_credential_binding::Column::CredentialId.eq(credential_id))
         .filter(trace_credential_binding::Column::RetiredAt.is_null())
-        .one(db)
+        .limit(2)
+        .all(db)
         .await?;
-    Ok(row.map(|row| row.principal_id))
+    Ok(match row.as_slice() {
+        [binding] => Some(binding.principal_id.clone()),
+        _ => None,
+    })
 }
 
 /// Read the explicit key and token association in one database snapshot.
