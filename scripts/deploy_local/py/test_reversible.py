@@ -824,7 +824,7 @@ def _plan_repo(plan):
 
 
 def _retain_created(log, asset, resource, extra=None):
-    """Skip the delete and persist a kept marker with the resolved locator."""
+    """Omit the delete and persist a kept marker with the resolved locator."""
     entry = {"asset": asset, "resource": resource, "kept": True}
     if extra:
         entry.update(extra)

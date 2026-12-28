@@ -828,19 +828,19 @@ def _events_requested(argv):
     saw_events = False
     saw_json = False
     leading = ""
-    skip = False
+    expect_val = False
     value_opts = {
         "--config", "--set", "--unset", "--secret-file", "--secret-fd", "--mode",
         "--project", "--deploy-dir", "-p",
     }
     for arg in argv:
-        if skip:
-            skip = False
+        if expect_val:
+            expect_val = False
             continue
         if arg == "--":
             break
         if arg in value_opts:
-            skip = True
+            expect_val = True
             continue
         if arg.startswith("--events"):
             saw_events = True

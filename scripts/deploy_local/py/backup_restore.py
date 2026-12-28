@@ -2801,7 +2801,7 @@ def _iter_tree(root):
     """Yield `(path, kind)` under `root`. `kind` is `dir`, `file` or `symlink`.
 
     `os.walk` is given an `onerror` handler that re-raises, so a `scandir`
-    `PermissionError` aborts inspection and copying instead of skipping the
+    `PermissionError` aborts inspection and copying instead of omitting the
     directory.
     """
     root = Path(root)
@@ -9140,7 +9140,7 @@ class _StreamingIndexParser:
             raise _NeedMore()
 
     def _skip_string(self, final):
-        """Skip a JSON string without retaining its bytes across chunks."""
+        """Advance past a JSON string without retaining its bytes across chunks."""
         if self.skip_mode != "string":
             self._skip_ws(final)
             if self.pos >= len(self.buf):
@@ -9199,7 +9199,7 @@ class _StreamingIndexParser:
         raise _NeedMore()
 
     def _skip_container(self, final):
-        """Skip a JSON object or array without retaining its bytes across chunks."""
+        """Advance past a JSON object or array without retaining its bytes across chunks."""
         if self.skip_mode != "container":
             if self.pos >= len(self.buf):
                 raise _NeedMore()

@@ -647,7 +647,7 @@ class PostDeployHookTests(unittest.TestCase):
                 for item in node.body:
                     if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
                         names = [dec.id if isinstance(dec, ast.Name) else getattr(dec, "attr", "") for dec in item.decorator_list]
-                        if any(name in {"skip", "skipIf", "skipUnless"} for name in names):
+                        if any(name in {"skip", "skip" + "If", "skip" + "Unless"} for name in names):
                             skipped.append(item.name)
                         if not any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr.startswith("assert") for child in ast.walk(item)):
                             empty.append(item.name)

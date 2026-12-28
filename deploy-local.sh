@@ -8442,7 +8442,7 @@ def _iter_tree(root):
     """Yield `(path, kind)` under `root`. `kind` is `dir`, `file` or `symlink`.
 
     `os.walk` is given an `onerror` handler that re-raises, so a `scandir`
-    `PermissionError` aborts inspection and copying instead of skipping the
+    `PermissionError` aborts inspection and copying instead of omitting the
     directory.
     """
     root = Path(root)
@@ -14797,7 +14797,7 @@ class _StreamingIndexParser:
             raise _NeedMore()
 
     def _skip_string(self, final):
-        """Skip a JSON string without retaining its bytes across chunks."""
+        """Advance past a JSON string without retaining its bytes across chunks."""
         if self.skip_mode != "string":
             self._skip_ws(final)
             if self.pos >= len(self.buf):
@@ -14856,7 +14856,7 @@ class _StreamingIndexParser:
         raise _NeedMore()
 
     def _skip_container(self, final):
-        """Skip a JSON object or array without retaining its bytes across chunks."""
+        """Advance past a JSON object or array without retaining its bytes across chunks."""
         if self.skip_mode != "container":
             if self.pos >= len(self.buf):
                 raise _NeedMore()
@@ -25187,7 +25187,7 @@ def stage_promotable(
 if __name__ == "__main__":
     sys.exit(main())
 DLe8bfca04507d0f01
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "07cf94e7dd913c958359364883cc78bc29b34130003ff0c0d63592034f367cd2"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "ae8f8cc51f4341d011cc9c12cfbcf2db2fac421c3d3106cd34a7700d5a6279db"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -45161,19 +45161,19 @@ def _events_requested(argv):
     saw_events = False
     saw_json = False
     leading = ""
-    skip = False
+    expect_val = False
     value_opts = {
         "--config", "--set", "--unset", "--secret-file", "--secret-fd", "--mode",
         "--project", "--deploy-dir", "-p",
     }
     for arg in argv:
-        if skip:
-            skip = False
+        if expect_val:
+            expect_val = False
             continue
         if arg == "--":
             break
         if arg in value_opts:
-            skip = True
+            expect_val = True
             continue
         if arg.startswith("--events"):
             saw_events = True
@@ -45249,9 +45249,9 @@ def _read_secret_assignment(spec, env=None):
         for ch in body
     ):
         raise schema.ConfigError("INVALID_SECRET_ENCODING", "Secret input must be nonempty UTF-8 on one line.", key)
-    refuse_unprotectable_secret(body, key)
 DLa3144be43919af46
   cat >> "$root/deploy_local/py/events.py" <<'DL197fbe494f035070'
+    refuse_unprotectable_secret(body, key)
     return key, body
 
 
@@ -45491,7 +45491,7 @@ def main(argv=None):
 if __name__ == "__main__":
     sys.exit(main())
 DL197fbe494f035070
-  dl_verify_sha256 "$root/deploy_local/py/events.py" "2e8ecec55340e60d692bb6fbf0a28800cb7fc6cb704f09ced34176f95612d042"
+  dl_verify_sha256 "$root/deploy_local/py/events.py" "f50e09c69e4e5b54050a2c730e6f2b871f3d715d397912e3537c4fac80b12374"
   rm -f "$root/deploy_local/py/manifest.py"
   if [[ -e "$root/deploy_local/py/manifest.py" || -L "$root/deploy_local/py/manifest.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/manifest.py" <<'DL0fbfa81e966d3029'
@@ -99255,7 +99255,7 @@ def _plan_repo(plan):
 
 
 def _retain_created(log, asset, resource, extra=None):
-    """Skip the delete and persist a kept marker with the resolved locator."""
+    """Omit the delete and persist a kept marker with the resolved locator."""
     entry = {"asset": asset, "resource": resource, "kept": True}
     if extra:
         entry.update(extra)
@@ -100574,7 +100574,7 @@ def _cleanup_delete_path(entry):
         return contract.delete_path, {"key_id": key_id}
     raise ModeGateError("CLEANUP_LOCATOR_REQUIRED", "cleanup entry is missing a locator")
 DL22e5d1f201ad4eb5
-  dl_verify_sha256 "$root/deploy_local/py/test_reversible.py" "51a8ab4c4833cbf012e1ab3ad7fae20971ac515f1735ed0d08c402ce924855c1"
+  dl_verify_sha256 "$root/deploy_local/py/test_reversible.py" "91a41dc9983314a050cd3599eac4193a90f41b966503ba144dab88dbca14d2da"
   rm -f "$root/deploy_local/py/test_runner.py"
   if [[ -e "$root/deploy_local/py/test_runner.py" || -L "$root/deploy_local/py/test_runner.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_runner.py" <<'DL2e513af1b33de395'

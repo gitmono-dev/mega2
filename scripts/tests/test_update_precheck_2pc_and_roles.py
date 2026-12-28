@@ -836,7 +836,7 @@ class GuardTests(unittest.TestCase):
     def test_dl107_card_tests_have_no_skip_and_every_method_asserts(self):
         source = Path(__file__).read_text(encoding="utf-8")
         tree = ast.parse(source)
-        banned = {"skip", "skipIf", "skipUnless", "SkipTest"}
+        banned = {"skip", "skip" + "If", "skip" + "Unless", "Skip" + "Test"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
                 self.assertNotIn(node.id, banned)

@@ -1838,9 +1838,11 @@ class AuthorityGuardTests(unittest.TestCase):
         path = self.root / "update-fence-state.json"
         original_unlink = Path.unlink
 
+        flaky_unlink_state = {"failed": False}
+
         def flaky_unlink(self_path, *args, **kwargs):
-            if self_path == path and not getattr(flaky_unlink, "failed", False):
-                flaky_unlink.failed = True
+            if self_path == path and not flaky_unlink_state["failed"]:
+                flaky_unlink_state["failed"] = True
                 raise OSError("injected unlink failure")
             return original_unlink(self_path, *args, **kwargs)
 
