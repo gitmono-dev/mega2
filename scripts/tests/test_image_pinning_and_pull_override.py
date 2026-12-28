@@ -1041,7 +1041,9 @@ class PinningTests(unittest.TestCase):
         result = run()
         self.assertIn("IMAGE_DRIFT_BLOCKED", result.stderr)
         self.assertNotIn("up -d", log.read_text())
-        self.assertNotIn("pull", log.read_text())
+        logged = log.read_text()
+        self.assertNotIn("--pull", logged)
+        self.assertFalse(any("pull" in line.split() for line in logged.splitlines()), logged)
 
     def test_dl87_ops_entry_records_pinned_up_without_latest_pull(self):
         doc = self.ready_authority()

@@ -744,7 +744,9 @@ _dl_compose_pull_flags up "$pinned_pull"
         self.assertIn("dl15_run_guarded", ops)
         self.assertIn("_dl15_compose_files", wizard)
         self.assertIn("DL59_PULL_NEVER_FILE", wizard)
-        self.assertIn('for file in "${files[@]}"; do cmd+=(-f "$file"); done', wizard)
+        self.assertIn('for file in "${files[@]}"; do', wizard)
+        self.assertIn('cmd+=(-f "$file")', wizard)
+        self.assertIn('if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi', wizard)
         self.assertIn("_dl_compose_pull_flags", wizard)
         self.assertIn("dl15_run_guarded", wizard)
         with tempfile.TemporaryDirectory() as deploy:

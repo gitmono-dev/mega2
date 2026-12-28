@@ -81458,9 +81458,16 @@ def _planned_pull_overrides_never(probe):
             timeout_cap=8.0,
         )
     except Refusal as exc:
-        if "timed out" in str(exc) or "timeout" in str(exc).lower():
-            return False
-        return False
+        parts = [str(exc)]
+        cause = exc.__cause__
+        if cause is not None:
+            for attr in ("stdout", "output", "stderr"):
+                chunk = getattr(cause, attr, None)
+                if isinstance(chunk, bytes):
+                    parts.append(chunk.decode("utf-8", errors="replace"))
+                elif isinstance(chunk, str):
+                    parts.append(chunk)
+        text = "\n".join(parts)
     return bool(re.search(r"(?i)\bpulling\b", text or ""))
 
 
@@ -81865,13 +81872,13 @@ def resources(engine, request):
         except Refusal as exc:
             if exc.code != "PLATFORM_PREFLIGHT":
                 raise
+DL3c980decc2610315
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DLfade259801b5bf62'
             notices.append("OrbStack machine memory unavailable; using host availability and Docker MemTotal")
         else:
             available = re.search(r"(?m)^MemAvailable:\s+(\d+)\s+kB\s*$", vm)
             require(available, "invalid OrbStack memory measurement")
             limits.append(1024 * int(available[1]))
-DL3c980decc2610315
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DLfade259801b5bf62'
     require("MemTotal" in engine.info, "missing engine memory")
     limits.append(engine.info["MemTotal"])
     paths = _storage_paths(request)
@@ -82663,6 +82670,8 @@ def parse_mount_dropin(text):
             continue
         values[key] = value
     if pending_key is not None:
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
         raise ValueError("unterminated Options continuation in mount drop-in")
     return values
 
@@ -82672,8 +82681,6 @@ def _read_dropin_nofollow(path):
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     fd = os.open(path, flags)
     try:
         chunks = []
@@ -82926,7 +82933,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "f31f3353f800da118dcab5b6acdfde81b9769211d5333bdef1fd6766b9d37427"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "47faf5f28a9e6bff7c31a6c88cfb4fe684df3b139afea993f056ff3826727575"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -131180,7 +131187,7 @@ YAML
   up_args=(up -d --wait)
   # The configured hold replaces this requested policy only after readiness.
   while IFS= read -r _pull_flag; do
-    [[ -n "@_pull_flag" ]] && up_args+=("@_pull_flag")
+    [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
   done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
@@ -131638,6 +131645,21 @@ start_gateway() {
   dl_assert_engine_pin
   local -a nginx_run=(run --rm --no-deps)
   local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止 Nginx 配置检查。" "Pinned image state is incomplete; Nginx configuration check stopped.")"
+    if [[ "$pinned_pull" == never ]] && declare -F dl_pinned_override_for_up >/dev/null 2>&1; then
+      pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不可用，已停止 Nginx 配置检查。" "Pinned image override file is unavailable; Nginx configuration check stopped.")"
+      DL59_PULL_NEVER_FILE="$pinned_override"
+    fi
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never && -z "${DL59_PULL_NEVER_FILE:-}" ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx config check.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_run+=("$flag")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
   local dl15_runner=tui_run

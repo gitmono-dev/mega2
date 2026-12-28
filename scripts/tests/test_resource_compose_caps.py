@@ -1159,6 +1159,26 @@ start_gateway
         self.assertFalse(timed["pull_override"])
         self.assertTrue(timed["override"])
 
+        def pulling_before_eof(args, **kwargs):
+            if "--dry-run" in args:
+                raise p.Refusal(
+                    "PLATFORM_PREFLIGHT",
+                    "probe failed: docker:  ⠋ Image busybox:1.36 Pulling\nGet https://auth.docker.io/token: EOF",
+                )
+            return run(args, **kwargs)
+
+        eof_proven = p.compose_caps(pulling_before_eof, pull_policy="always")
+        self.assertTrue(eof_proven["pull_override"])
+
+        def pulling_before_timeout(args, **kwargs):
+            if "--dry-run" in args:
+                cause = subprocess.TimeoutExpired(args, 8.0, stderr=b" \xe2\xa0\x8b Image busybox:1.36 Pulling\n")
+                raise p.Refusal("PLATFORM_PREFLIGHT", "probe unavailable or timed out: docker") from cause
+            return run(args, **kwargs)
+
+        timeout_proven = p.compose_caps(pulling_before_timeout, pull_policy="always")
+        self.assertTrue(timeout_proven["pull_override"])
+
     def test_dl59_rerun_restores_operator_tag_and_keeps_typed_digest(self):
         dig = "sha256:" + "a" * 64
         typed = "sha256:" + "c" * 64

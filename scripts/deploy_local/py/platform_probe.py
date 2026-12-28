@@ -321,9 +321,16 @@ def _planned_pull_overrides_never(probe):
             timeout_cap=8.0,
         )
     except Refusal as exc:
-        if "timed out" in str(exc) or "timeout" in str(exc).lower():
-            return False
-        return False
+        parts = [str(exc)]
+        cause = exc.__cause__
+        if cause is not None:
+            for attr in ("stdout", "output", "stderr"):
+                chunk = getattr(cause, attr, None)
+                if isinstance(chunk, bytes):
+                    parts.append(chunk.decode("utf-8", errors="replace"))
+                elif isinstance(chunk, str):
+                    parts.append(chunk)
+        text = "\n".join(parts)
     return bool(re.search(r"(?i)\bpulling\b", text or ""))
 
 

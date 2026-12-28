@@ -5704,7 +5704,7 @@ YAML
   up_args=(up -d --wait)
   # The configured hold replaces this requested policy only after readiness.
   while IFS= read -r _pull_flag; do
-    [[ -n "@_pull_flag" ]] && up_args+=("@_pull_flag")
+    [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
   done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
@@ -6162,6 +6162,21 @@ start_gateway() {
   dl_assert_engine_pin
   local -a nginx_run=(run --rm --no-deps)
   local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
+  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
+  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
+    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止 Nginx 配置检查。" "Pinned image state is incomplete; Nginx configuration check stopped.")"
+    if [[ "$pinned_pull" == never ]] && declare -F dl_pinned_override_for_up >/dev/null 2>&1; then
+      pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不可用，已停止 Nginx 配置检查。" "Pinned image override file is unavailable; Nginx configuration check stopped.")"
+      DL59_PULL_NEVER_FILE="$pinned_override"
+    fi
+  fi
+  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never && -z "${DL59_PULL_NEVER_FILE:-}" ]]; then
+    _dl_activate_pull_never nginx \
+      || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx config check.")"
+  fi
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && nginx_run+=("$flag")
+  done < <(_dl_compose_pull_flags run "$pinned_pull")
   nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
   local dl15_runner=tui_run
