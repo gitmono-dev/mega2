@@ -1083,8 +1083,24 @@ impl AdmissionCase {
                 .unwrap(),
         );
         if let Some(port) = ready {
-            service.wait_for(|| TcpStream::connect(("127.0.0.1", port)).ok());
-            assert!(service.signal(libc::SIGTERM).success());
+            // A TCP handshake can complete before the HTTP router is serving.
+            // Require a ready service before testing graceful termination.
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let endpoint = format!("http://127.0.0.1:{port}/readyz");
+            service.wait_for(|| {
+                client
+                    .get(&endpoint)
+                    .send()
+                    .ok()
+                    .filter(|response| response.status().is_success())
+            });
+            let status = service.signal(libc::SIGTERM);
+            assert!(status.success(), "HTTP service exited with {status}");
         } else {
             let limit = Instant::now() + Duration::from_secs(75);
             loop {
