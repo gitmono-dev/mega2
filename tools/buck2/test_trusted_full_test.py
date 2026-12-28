@@ -2,11 +2,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess as sp
 import tempfile
 import unittest
 
 from gate_report import reconcile
-from trusted_full_test import digest, prepare_snapshot, supervised
+from trusted_full_test import digest, extract_snapshot, prepare_snapshot, supervised
 
 
 class GateTests(unittest.TestCase):
@@ -48,6 +49,35 @@ class GateTests(unittest.TestCase):
         self.assertEqual(init.stat().st_mode & 0o777, 0o644)
         self.assertEqual(private.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+
+    def test_relocated_snapshot_invalidates_embedded_cargo_manifest_dir(self):
+        # Cargo fingerprints for a reused target can outlive a Git archive.
+        # Rebuilding identical bytes in a second private directory must still
+        # produce a binary that reads fixtures from the second directory.
+        repo = self.root / "repo"
+        repo.mkdir()
+        sp.run(["git", "init", "-q"], cwd=repo, check=True)
+        (repo / "src").mkdir()
+        (repo / "src/main.rs").write_text(
+            'fn main() { println!("{}", env!("CARGO_MANIFEST_DIR")); }')
+        (repo / "Cargo.toml").write_text(
+            '[package]\nname="snapshot-test"\nversion="0.1.0"\nedition="2021"\n')
+        sp.run(["git", "add", "."], cwd=repo, check=True)
+        tree = sp.check_output(["git", "write-tree"], cwd=repo, text=True).strip()
+        old = "2001-01-01T00:00:00Z"
+        commit = sp.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+             "commit-tree", tree, "-m", "fixture"], cwd=repo, text=True,
+            env=dict(os.environ, GIT_AUTHOR_DATE=old, GIT_COMMITTER_DATE=old)).strip()
+        target = self.root / "target"
+        for _ in range(2):
+            with tempfile.TemporaryDirectory(dir=self.root) as checkout:
+                src = Path(checkout)
+                extract_snapshot(commit, src, repo)
+                sp.run(["cargo", "build", "--quiet", "--offline", "--target-dir", str(target)],
+                       cwd=src, check=True)
+                actual = sp.check_output([target / "debug/snapshot-test"], text=True).strip()
+                self.assertEqual(actual, str(src))
 
     def test_missing_binary_fails_despite_clean_exit(self):
         data = {"rust-suites": {

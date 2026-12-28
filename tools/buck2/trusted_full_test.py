@@ -166,6 +166,16 @@ def run(peer, src, out, temp, opts, revision):
     return status
 
 
+def extract_snapshot(revision, src, repo=None):
+    # git archive uses the commit time for every file. Cargo may then
+    # reuse a workspace binary embedding the previous, deleted checkout's
+    # CARGO_MANIFEST_DIR. Refresh only source mtimes, retaining dependencies.
+    with sp.Popen(["git", "archive", revision], cwd=repo, stdout=sp.PIPE) as archive:
+        sp.run(["tar", "-xmf", "-", "-C", str(src)], stdin=archive.stdout, check=True)
+        if archive.wait():
+            raise RuntimeError("git archive failed")
+
+
 def prepare_snapshot(src):
     # Validate the entire private archive before preparing any bind mount.
     expected = digest(src)
@@ -200,10 +210,7 @@ def serve(opts):
         src = temp / "snapshot"
         src.mkdir()
         # Never run a shell, script or Compose file supplied over the socket.
-        with sp.Popen(["git", "archive", revision], stdout=sp.PIPE) as archive:
-            sp.run(["tar", "-xf", "-", "-C", str(src)], stdin=archive.stdout, check=True)
-            if archive.wait():
-                raise RuntimeError("git archive failed")
+        extract_snapshot(revision, src)
         expected = prepare_snapshot(src)
         with socket.socket(socket.AF_UNIX) as server:
             server.bind(str(sock))
