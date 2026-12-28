@@ -5,9 +5,10 @@ import socket
 import subprocess as sp
 import tempfile
 import unittest
+from unittest import mock
 
 from gate_report import reconcile
-from trusted_full_test import digest, extract_snapshot, prepare_snapshot, supervised
+from trusted_full_test import check_probe_tools, digest, extract_snapshot, prepare_snapshot, supervised
 
 
 class GateTests(unittest.TestCase):
@@ -15,6 +16,19 @@ class GateTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_host_probe_clients_checked_before_opening_bridge(self):
+        with mock.patch.dict(os.environ, PATH=str(self.root)):
+            with self.assertRaisesRegex(RuntimeError, "psql"):
+                check_probe_tools()
+            psql = self.root / "psql"
+            psql.write_text("#!/bin/sh\nexit 1\n")
+            psql.chmod(0o700)
+            with self.assertRaisesRegex(RuntimeError, "psql"):
+                check_probe_tools()
+            psql.write_text('#!/bin/sh\ntest "$1" = "--version"\n')
+            with self.assertRaisesRegex(RuntimeError, "curl"):
+                check_probe_tools()
 
     def test_source_binding_rejects_drift_and_links(self):
         src = self.root / "BUCK"

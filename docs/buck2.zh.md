@@ -14,9 +14,11 @@
 
 ### 仅在受信任的独立 Linux 测试栈中启用
 
-使用已安装 stable Rust、Clippy、nightly rustfmt、cargo-nextest 0.9.143、Python 3.11 以上、protoc、pkg-config、OpenSSL 开发头文件及本地 Docker 的主机。按 [Compose 说明](orion-compose.md) 准备镜像和 SDK，参照[英文命令](buck2.md#run-a-full-gate-on-a-trusted-linux-host)执行。向服务器指定已审查的本地 Git commit 和独立的构建缓存路径。每次先启动一次性执行器，看到 Ready 后再提交测试。重试时更换结果目录并重新启动执行器。
+使用已安装 stable Rust、Clippy、nightly rustfmt、cargo-nextest 0.9.143、Python 3.11 以上、protoc、pkg-config、OpenSSL 开发头文件、PostgreSQL 客户端（psql）、curl 及本地 Docker 的主机。按 [Compose 说明](orion-compose.md) 准备镜像和 SDK，参照[英文命令](buck2.md#run-a-full-gate-on-a-trusted-linux-host)执行。向服务器指定已审查的本地 Git commit 和独立的构建缓存路径。每次先启动一次性执行器，看到 Ready 后再提交测试。重试时更换结果目录并重新启动执行器。
 
 在此模式下，Buck2 容器仅挂载私有 Unix 套接字和只读客户端。宿主进程只运行操作人指定的 Git 归档，按路径和文件内容与挂载工作区比对，保留归档中的权限。持有套接字的客户端能触发这个预先批准的任务。代码、测试和构建脚本能访问宿主 Docker，必须预先审查。禁止在不受信任的公共 CL 池启用或共享此缓存。
+
+旧版存储隔离探测直接调用宿主机上的 psql 和 curl。可信执行器在接受任务前会检查两者能否在当前 PATH 中运行。
 
 请用支持 `ORION_BUCK2_TEST_TIMEOUT` 的 Orion2 重建 agent 和 SDK。固定版本的 Buck2 执行器默认超时为 600 秒。受信任的 Compose 配置只对单独请求的 `//:mega2-all-tests` 生效。仓库脚本、测试执行器和 worker 的超时依次为 13,800、14,100 和 14,400 秒，给清理留出时间。其他测试使用原来的超时。客户端无法传入执行器参数。
 

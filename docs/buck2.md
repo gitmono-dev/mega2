@@ -160,7 +160,9 @@ The trusted Compose override selects only the exact single target
 the executor default. The client cannot supply executor arguments.
 
 Install stable Rust with Clippy, nightly rustfmt, cargo-nextest 0.9.143, Python
-3.11+, protoc, pkg-config and the OpenSSL development headers. Use a local
+3.11+, protoc, pkg-config and the OpenSSL development headers. The legacy
+fence probe also invokes the host's PostgreSQL client (psql) and curl.
+The runner checks both clients on its PATH before opening the socket. Use a local
 Linux Docker daemon and the [review stack](orion-compose.md) with its SDK.
 Build the Git fixture once if unavailable. Run the commands below from Mega2.
 

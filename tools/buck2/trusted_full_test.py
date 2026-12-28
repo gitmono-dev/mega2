@@ -189,8 +189,20 @@ def prepare_snapshot(src):
     return expected
 
 
+def check_probe_tools():
+    # The legacy fence probe runs on the host, outside the database container.
+    # Check the client binaries before accepting a multi-hour test job.
+    for tool in ("psql", "curl"):
+        try:
+            sp.run([tool, "--version"], stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                   check=True, timeout=10)
+        except (OSError, sp.SubprocessError) as exc:
+            raise RuntimeError(f"legacy fence probe requires a working {tool} on PATH") from exc
+
+
 def serve(opts):
     os.umask(0o077)
+    check_probe_tools()
     revision = sp.check_output(["git", "rev-parse", "--verify", "--end-of-options",
                                 opts.commit + "^{commit}"], text=True).strip()
     opts.target.mkdir(mode=0o700, parents=True, exist_ok=True)
