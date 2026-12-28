@@ -52,3 +52,42 @@ mega2_smoke = rule(
         "verify": attrs.source(),
     },
 )
+
+def _cli_test_impl(ctx: AnalysisContext) -> list[Provider]:
+    receipt = ctx.actions.declare_output("mega2-test.txt")
+    ctx.actions.run(
+        cmd_args("/bin/sh", ctx.attrs.verify, ctx.attrs.binary, receipt.as_output()),
+        category = "mega2_cli_test",
+        local_only = True,
+        allow_cache_upload = False,
+        always_print_stderr = True,
+    )
+    return [DefaultInfo(default_output = receipt)]
+
+mega2_test = rule(
+    impl = _cli_test_impl,
+    attrs = {"binary": attrs.source(), "verify": attrs.source()},
+)
+
+def _native_test_impl(ctx: AnalysisContext) -> list[Provider]:
+    command = ["/bin/bash", ctx.attrs.verify]
+    if ctx.attrs.binary != None:
+        command.append(ctx.attrs.binary)
+    return [
+        DefaultInfo(),
+        ExternalRunnerTestInfo(
+            type = "custom",
+            command = command,
+            env = {"LC_ALL": "C.UTF-8"},
+            run_from_project_root = True,
+            use_project_relative_paths = True,
+        ),
+    ]
+
+mega2_native_test = rule(
+    impl = _native_test_impl,
+    attrs = {
+        "binary": attrs.option(attrs.source(), default = None),
+        "verify": attrs.source(),
+    },
+)

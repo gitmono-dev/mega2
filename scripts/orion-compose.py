@@ -271,6 +271,8 @@ def main():
     p.add_argument("--runtime-dir", type=Path, default=runtime / "mega2-orion")
     p.add_argument("-p", "--project-name")
     p.add_argument("--postgres-ipv4", help="original IP/prefix or a free private subnet for a new stack")
+    p.add_argument("--trusted-full-test", action="store_true",
+                   help="mount the one-shot gate bridge on a dedicated trusted stack only")
     p.add_argument("--compile-cache", action="store_true",
                    help="persist CL-private Cargo state for trusted local reviews")
     mode = p.add_mutually_exclusive_group()
@@ -304,6 +306,12 @@ def main():
         print("Preserving the live Linux storage bridge and Redis process.", file=sys.stderr)
     for path in compose_files(options.base_only, options.require_checks, live, options.compile_cache):
         args.extend(["-f", path])
+    if options.trusted_full_test:
+        require(not options.base_only, "The gate needs Orion")
+        bridge = Path(os.environ.get("MEGA2_TRUSTED_BRIDGE", ""))
+        validate_path(bridge)
+        private_directory(bridge)
+        args.extend(["-f", "docker/compose.orion-trusted-full-test.yml"])
     args.extend([options.command, *options.args])
     os.execvpe("docker", args, dict(os.environ, **env))
 

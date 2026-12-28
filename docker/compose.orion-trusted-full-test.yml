@@ -1,0 +1,17 @@
+# Only for a dedicated, operator-approved pool. Do not add this to generic CL workers.
+services:
+  buck2:
+    volumes:
+      - type: bind
+        source: ./tools/buck2/trusted_full_test.py
+        target: /opt/mega2-full-test/runner.py
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${MEGA2_TRUSTED_BRIDGE:?private one-shot socket directory required}
+        target: /run/mega2-gate
+        read_only: true
+        bind: { create_host_path: false }
+  orion-worker:
+    environment:
+      ORION_WORKER_BUILD_TIMEOUT_SECS: "14400"

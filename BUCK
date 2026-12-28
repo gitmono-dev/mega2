@@ -1,4 +1,4 @@
-load("//tools/buck2:mega2.bzl", "mega2_binary", "mega2_smoke")
+load("//tools/buck2:mega2.bzl", "mega2_binary", "mega2_smoke", "mega2_test", "mega2_native_test")
 
 # Keep the source closure explicit, including migrations and other include_str! data.
 mega2_binary(
@@ -20,4 +20,24 @@ mega2_smoke(
     manifest = "Cargo.toml",
     lock = "Cargo.lock",
     verify = "tools/buck2/smoke.sh",
+)
+
+# Keep the build-action receipt for callers using buck2 build.
+mega2_test(
+    name = "mega2-test",
+    binary = ":mega2",
+    verify = "tools/buck2/cli_test.sh",
+)
+
+mega2_native_test(
+    name = "mega2-native-test",
+    binary = ":mega2",
+    verify = "tools/buck2/cli_test.sh",
+)
+
+# The entire repository (including hidden Cargo configuration, migrations and
+# fixtures) is the input. Never enumerate a smaller synthetic set of tests.
+mega2_native_test(
+    name = "mega2-all-tests",
+    verify = "tools/buck2/full_test.sh",
 )
