@@ -6,6 +6,9 @@ mod traces_retirement_inventory;
 #[path = "common/traces_runtime.rs"]
 mod traces_runtime;
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -25,6 +28,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 struct CredentialCliFixture {
+    binary: PathBuf,
     root: tempfile::TempDir,
     config: PathBuf,
     database_url: String,
@@ -63,6 +67,7 @@ impl CredentialCliFixture {
         }
         std::fs::write(&config, text).expect("named config");
         Self {
+            binary: PathBuf::from(env!("CARGO_BIN_EXE_mega2")),
             root,
             config,
             database_url: url.to_string(),
@@ -70,7 +75,7 @@ impl CredentialCliFixture {
     }
 
     fn command(&self, args: &[&str], named: bool) -> std::process::Command {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mega2"));
+        let mut command = std::process::Command::new(&self.binary);
         command
             .current_dir(self.root.path())
             .env_remove("MEGA_CONFIG")
@@ -1507,12 +1512,23 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .port();
     let stdout_path = temp.path().join("service.out");
     let stderr_path = temp.path().join("service.err");
+    snowflake::confirm(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_DATABASE__DB_TYPE", "postgres")
+            .env("MEGA_BASE_DIR", temp.path())
+            .env("MEGA_CACHE_DIR", temp.path().join("cache"))
+            .env("MEGA_REDIS__URL", snowflake::redis_url()),
+    );
     let mut service = Command::new(env!("CARGO_BIN_EXE_mega2"))
         .arg("--config")
         .arg(&config_path)
         .args(["service", "http", "--host", "127.0.0.1", "-p"])
         .arg(port.to_string())
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1587,6 +1603,7 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .arg(&config_path)
         .args(["import-repo", "remove", "--path", path, "--yes"])
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1652,6 +1669,7 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .arg(&config_path)
         .args(["import-repo", "remove", "--path", path, "--yes"])
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1828,12 +1846,23 @@ async fn rebind_target_cli_rebinds_existing_target_and_rejects_bad_paths() {
         .port();
     let stdout_path = temp.path().join("service.out");
     let stderr_path = temp.path().join("service.err");
+    snowflake::confirm(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_DATABASE__DB_TYPE", "postgres")
+            .env("MEGA_BASE_DIR", temp.path())
+            .env("MEGA_CACHE_DIR", temp.path().join("cache"))
+            .env("MEGA_REDIS__URL", snowflake::redis_url()),
+    );
     let mut service = std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
         .arg("--config")
         .arg(&config_path)
         .args(["service", "http", "--host", "127.0.0.1", "-p"])
         .arg(port.to_string())
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1896,6 +1925,7 @@ async fn rebind_target_cli_rebinds_existing_target_and_rejects_bad_paths() {
         command
             .current_dir(temp.path())
             .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_REDIS__URL", snowflake::redis_url())
             .env("MEGA_DATABASE__DB_TYPE", "postgres")
             .env("MEGA_BASE_DIR", base)
             .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -2154,6 +2184,7 @@ mod disabled_http {
     }
 
     struct Fixture {
+        binary: PathBuf,
         temp: tempfile::TempDir,
         shared: tempfile::TempDir,
         database_url: String,
@@ -2481,6 +2512,7 @@ mod disabled_http {
             let mut url = url::Url::parse(&admin).expect("test database URL");
             url.set_path(&name);
             let fixture = Self {
+                binary: PathBuf::from(env!("CARGO_BIN_EXE_mega2")),
                 temp,
                 shared,
                 database_url: url.to_string(),
@@ -2500,11 +2532,14 @@ mod disabled_http {
                     .unwrap_or_else(|_| "sha1".to_owned()),
             };
             qualify_fixture_local_root(&fixture).await;
+            let mut migrate = fixture.command(false, "trunk", "/third-party");
+            migrate.args(["service", "migrate", "--confirm-snowflake-cutover"]);
+            OwnedChild::spawn(&mut migrate).require_success().await;
             fixture
         }
 
         fn command(&self, enabled: bool, policy: &str, import_dir: &str) -> Command {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_mega2"));
+            let mut command = Command::new(&self.binary);
             command.env_clear().current_dir(self.temp.path());
             for key in ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
                 if let Some(value) = std::env::var_os(key) {
@@ -2523,11 +2558,7 @@ mod disabled_http {
                 .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "60")
                 .env("MEGA_DATABASE__CONNECT_TIMEOUT", "60")
                 .env("MEGA_DATABASE__SQLX_LOGGING", "false")
-                .env(
-                    "MEGA_REDIS__URL",
-                    std::env::var("MEGA_REDIS__URL")
-                        .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned()),
-                )
+                .env("MEGA_REDIS__URL", crate::snowflake::redis_url())
                 .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
                 .env(
                     "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
@@ -4324,14 +4355,49 @@ mod disabled_http {
         }
 
         async fn new_with_kind(db: &sea_orm::DatabaseConnection, kind: &str) -> Self {
+            Self::new_with_web(db, kind, None).await
+        }
+
+        async fn new_with_web(
+            db: &sea_orm::DatabaseConnection,
+            kind: &str,
+            web: Option<&WebOracle>,
+        ) -> Self {
+            Self::new_with_native_kind(db, kind, web, None).await
+        }
+
+        async fn new_with_native_kind(
+            db: &sea_orm::DatabaseConnection,
+            kind: &str,
+            web: Option<&WebOracle>,
+            native: Option<&str>,
+        ) -> Self {
             assert!(matches!(kind, "sha1" | "sha256"));
-            let fixture = Fixture::new(db).await;
+            let mut fixture = Fixture::new(db).await;
+            if web.is_some_and(|oracle| oracle.live) {
+                // Keep every process and restart on the executable that
+                // initialized this isolated test database.
+                let pinned = fixture.temp.path().join("mega2");
+                fs::copy(&fixture.binary, &pinned).unwrap();
+                fixture.binary = pinned;
+            }
+            if let Some(format) = native {
+                assert!(matches!(format, "sha1" | "sha256"));
+                fixture.object_format = format.to_owned();
+            }
             let config_path = fixture.temp.path().join("config.toml");
             let mut config: toml::Value =
                 toml::from_str(&fs::read_to_string(&config_path).expect("scope config"))
                     .expect("parse scope config");
             config["monorepo"]["admin"] =
                 toml::Value::Array(vec![toml::Value::String(SCOPE_WRITER.to_owned())]);
+            if let Some(web) = web {
+                config["monorepo"]["admin"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(toml::Value::String(format!("web_{}", web.ids[0])));
+                config["oauth"]["website_api_base_url"] = toml::Value::String(web.url.clone());
+            }
             fs::write(
                 &config_path,
                 toml::to_string(&config).expect("scope config TOML"),
@@ -4448,10 +4514,20 @@ mod disabled_http {
         }
 
         async fn start(&mut self, storage_only: bool, token: bool, enforcement: &str) {
+            self.start_on(storage_only, token, enforcement, None).await;
+        }
+
+        async fn start_on(
+            &mut self,
+            storage_only: bool,
+            token: bool,
+            enforcement: &str,
+            port: Option<u16>,
+        ) {
             self.stop();
             self.fixture.traces_auth = true;
             self.fixture.static_auth = token;
-            self.http_port = git_cli::reserve_ephemeral_port();
+            self.http_port = port.unwrap_or_else(git_cli::reserve_ephemeral_port);
             self.fixture.port = git_cli::reserve_ephemeral_port();
             git_cli::record_allocated_port(self.http_port);
             git_cli::record_allocated_port(self.fixture.port);
@@ -5562,6 +5638,7 @@ mod disabled_http {
                     "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
                     "transcript": {
                         "path": "transcript/claude_code.jsonl",
+                        "redaction": "redacted",
                         "byte_len": logical.len(),
                         "chunked": true,
                         "parts": [
@@ -5932,6 +6009,11 @@ mod disabled_http {
 
     // TRB-12: projection and transcript reads go through the unified reader.
     pub async fn trace_typed_projection_and_transcript() {
+        check_transcript_visibility(true).await;
+        check_transcript_visibility(false).await;
+    }
+
+    async fn check_transcript_visibility(redacted: bool) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut fixture = None;
         let result = AssertUnwindSafe(async {
@@ -5977,7 +6059,7 @@ mod disabled_http {
             let hash_file = format!("sha256:{}", hex::encode(covered.finalize()));
             fs::write(leaf.join("content_hash.txt"), &hash_file).expect("content hash");
             let hash_oid = oid("content_hash.txt");
-            let manifest = serde_json::json!({
+            let mut manifest = serde_json::json!({
                 "schema_version": 1,
                 "checkpoint_id": "abcd",
                 "content_hash": {
@@ -5993,6 +6075,9 @@ mod disabled_http {
                     "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
                 }
             });
+            if redacted {
+                manifest["entries"]["transcript"]["redaction"] = serde_json::json!("redacted");
+            }
             fs::write(leaf.join("manifest.json"), serde_json::to_vec(&manifest).expect("manifest json"))
                 .expect("manifest");
             f.fixture.git(&["-C", "trb12-source", "add", "."]);
@@ -6047,10 +6132,14 @@ mod disabled_http {
                 .into_iter()
                 .map(|row| row.try_get("", "body").expect("fragment body"))
                 .collect();
-            assert!(
-                bodies.iter().any(|body| body.contains("TRB12-UNIFIED-READER-TRANSCRIPT")),
-                "projection and transcript reads return the member body: {bodies:?}"
-            );
+            if redacted {
+                assert!(
+                    bodies.iter().any(|body| body.contains("TRB12-UNIFIED-READER-TRANSCRIPT")),
+                    "redacted transcript should reach the search projection"
+                );
+            } else {
+                assert!(bodies.is_empty(), "missing redaction must keep the body out of search");
+            }
         })
         .catch_unwind()
         .await;
@@ -6244,11 +6333,965 @@ mod disabled_http {
         closed.expect("close projection worker pool");
     }
 
+    struct WebOracle {
+        url: String,
+        ids: [String; 2],
+        cookies: [String; 2],
+        live: bool,
+    }
+
+    impl WebOracle {
+        async fn new() -> Self {
+            if let Ok(url) = std::env::var("MTS_UI_URL") {
+                assert!(url.starts_with("http://127.0.0.1:"));
+                return Self {
+                    url,
+                    ids: ["A", "B"].map(|k| std::env::var(format!("MTS_ID_{k}")).unwrap()),
+                    cookies: ["A", "B"].map(|k| {
+                        fs::read_to_string(std::env::var(format!("MTS_COOKIE_{k}")).unwrap())
+                            .unwrap()
+                            .trim()
+                            .to_owned()
+                    }),
+                    live: true,
+                };
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route("/api/auth/get-session", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let id = match headers.get("cookie").and_then(|v|v.to_str().ok()) {
+                    Some("better-auth.session_token=synthetic-a")=>"accountA",
+                    Some("better-auth.session_token=synthetic-b")=>"accountB",
+                    _=>return axum::Json(serde_json::Value::Null),
+                };
+                axum::Json(serde_json::json!({"session":{"id":"s","userId":id},"user":{"id":id,"name":SCOPE_WRITER}}))
+            }));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                url,
+                ids: ["accountA".into(), "accountB".into()],
+                cookies: ["a", "b"].map(|k| format!("better-auth.session_token=synthetic-{k}")),
+                live: false,
+            }
+        }
+
+        fn change(
+            &self,
+            cli: &CredentialCliFixture,
+            action: &str,
+            key: &str,
+            id: &str,
+            cookie: &str,
+        ) -> std::process::Output {
+            let mut cmd = cli.command(
+                &[
+                    "traces",
+                    "credentials",
+                    action,
+                    if action == "bind" {
+                        "--principal"
+                    } else {
+                        "--binding"
+                    },
+                    key,
+                ],
+                true,
+            );
+            cmd.env("MEGA_OAUTH__WEBSITE_API_BASE_URL", &self.url);
+            if action != "retire" {
+                cmd.args(["--namespace", "web_account", "--credential", id]);
+            }
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), cookie.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            for value in &self.cookies {
+                for bytes in [&out.stdout, &out.stderr] {
+                    assert!(!String::from_utf8_lossy(bytes).contains(value));
+                }
+            }
+            out
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_binding() {
+        let web = WebOracle::new().await;
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let cli = CredentialCliFixture::new(&db).await;
+        let p = Uuid::new_v4().to_string();
+        let [a, b] = &web.ids;
+        let [ca, cb] = &web.cookies;
+        assert_ne!(a, b);
+        for (id, cookie) in [
+            (a.as_str(), cb.as_str()),
+            ("unknown", ca.as_str()),
+            (a.as_str(), &format!("{ca}; {cb}")),
+        ] {
+            credential_output(&web.change(&cli, "bind", &p, id, cookie), false);
+        }
+        assert_eq!(credential_counts(&db).await, (0, 0));
+        let (old, _, _) = credential_success(&web.change(&cli, "bind", &p, a, ca), "bind");
+        credential_output(&web.change(&cli, "bind", &p, a, ca), false);
+        credential_output(
+            &web.change(&cli, "bind", &Uuid::new_v4().to_string(), a, ca),
+            false,
+        );
+        let (new, owner, _) =
+            credential_success(&web.change(&cli, "rotate", &old, b, cb), "rotate");
+        assert_eq!(owner, p);
+        assert!(credential_row(&db, &old).await.retired_at.is_some());
+        let row = credential_row(&db, &new).await;
+        assert_eq!(row.namespace, "web_account");
+        assert_eq!(&row.credential_id, b);
+        assert!(row.retired_at.is_none());
+        credential_success(&web.change(&cli, "retire", &new, "", ""), "retire");
+        assert!(credential_row(&db, &new).await.retired_at.is_some());
+        db.close().await.unwrap();
+        drop(guard);
+    }
+
+    async fn start_snapshot_replica(f: &ScopeAuthFixture, port: u16, cookie: &str) -> OwnedChild {
+        git_cli::record_allocated_port(port);
+        let mut command = f.fixture.command(true, "review", "/third-party");
+        let dir = f.fixture.temp.path().join("replica");
+        fs::create_dir_all(&dir).unwrap();
+        command
+            .env("MEGA_CACHE_DIR", dir.join("cache"))
+            .env("MEGA_GIT_OBJECT_CACHE_PREFIX", "disabled")
+            .env("MEGA_CEDAR__ENFORCEMENT", "enforce")
+            .env("TMPDIR", &dir);
+        git_cli::apply_mega2_public_http_base_env(&mut command, port);
+        command
+            .args([
+                "service",
+                "http",
+                "--host",
+                git_cli::service_listen_host(),
+                "-p",
+            ])
+            .arg(port.to_string());
+        let mut child = OwnedChild::spawn(&mut command);
+        git_cli::record_service_pid(child.0.as_ref().unwrap().id());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        let path = "/api/v1/traces/targets/resolve?path=%2Fproject";
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            assert!(
+                child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "replica exited"
+            );
+            if let Ok(res) = client
+                .get(git_cli::mega2_host_http_url(port, path))
+                .header("cookie", cookie)
+                .send()
+                .await
+                && res.status().is_success()
+            {
+                let primary = client
+                    .get(git_cli::mega2_host_http_url(f.http_port, path))
+                    .header("cookie", cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(res.bytes().await.unwrap(), primary.bytes().await.unwrap());
+                return child;
+            }
+            assert!(Instant::now() < deadline, "replica did not become ready");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_human() {
+        let web = WebOracle::new().await;
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut cli = CredentialCliFixture::new(&db).await;
+        let [a, b] = &web.ids;
+        let [ca, cb] = &web.cookies;
+        let kind = std::env::var("MEGA_TRACES_TEST_FORMAT").unwrap_or_else(|_| "sha1".to_owned());
+        let state = std::env::var("MTS_STORAGE").unwrap_or_else(|_| "legacy".to_owned());
+        assert!(matches!(state.as_str(), "legacy" | "active"));
+        let mut f = ScopeAuthFixture::new_with_web(&db, &kind, Some(&web)).await;
+        cli.binary = f.fixture.binary.clone();
+        let result = AssertUnwindSafe(async {
+            prepare_snapshot_storage(&db,&state).await;
+            let (binding, _, _) =
+                credential_success(&web.change(&cli, "bind", &f.owner, a, ca), "bind");
+            let token = format!("mts10-http-{}", Uuid::new_v4());
+            mega2_core::access_token::ActiveModel {
+                id: Set(1001),
+                username: Set(SCOPE_WRITER.to_owned()),
+                token: Set(token.clone()),
+                created_at: Set(Utc::now().naive_utc()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            f.bind(&f.owner, "mono_account", "access-token:1001").await;
+            let port = std::env::var("MTS_HUMAN_PORT").map(|s|s.parse::<u16>().unwrap()).unwrap_or(34672);
+            f.start_on(false, false, "enforce", web.live.then_some(port))
+                .await;
+            let url = git_cli::mega2_host_http_url(
+                f.http_port,
+                "/api/v1/traces/targets/resolve?path=%2Fproject",
+            );
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let request = |cookie: &str| client.get(&url).header("cookie", cookie);
+            assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+            assert_eq!(
+                request(ca)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+            assert_eq!(
+                request(&format!("{ca}; {cb}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+            assert_eq!(request(cb).send().await.unwrap().status(), 404);
+            assert_eq!(request(ca).send().await.unwrap().status(), 200);
+            assert_eq!(
+                client
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            let (other, _, _) =
+                credential_success(&web.change(&cli, "rotate", &binding, b, cb), "rotate");
+            assert_eq!(request(ca).send().await.unwrap().status(), 404);
+            assert_eq!(
+                client
+                    .get(git_cli::mega2_host_http_url(
+                        f.http_port,
+                        "/api/v1/traces/capabilities"
+                    ))
+                    .header("cookie", cb)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(request(cb).send().await.unwrap().status(), 404);
+            let (renewed, _, _) =
+                credential_success(&web.change(&cli, "rotate", &other, a, ca), "rotate");
+            assert_eq!(request(ca).send().await.unwrap().status(), 200);
+            credential_success(&web.change(&cli, "retire", &renewed, "", ""), "retire");
+            assert_eq!(request(ca).send().await.unwrap().status(), 404);
+            if web.live && std::env::var("MTS_HUMAN_HANDOFF").as_deref() == Ok("1") {
+                let mut current =
+                    credential_success(&web.change(&cli, "bind", &f.owner, a, ca), "bind").0;
+                let dir = f.fixture.temp.path().to_owned();
+                let mut opts = fs::OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                std::io::Write::write_all(
+                    &mut opts.open(dir.join("token")).unwrap(),
+                    token.as_bytes(),
+                )
+                .unwrap();
+                let pinned=f.fixture.binary.clone();
+                let binary=pinned.as_path();
+                let base=std::env::var("MTS_BASE_SHA").expect("identify the tested source revision");
+                assert!(base.len()==40 && base.bytes().all(|b|b.is_ascii_hexdigit()));
+                let replica_port=if port==34672 {34670} else {port.checked_add(10).unwrap()};
+                let mut replica=start_snapshot_replica(&f,replica_port,ca).await;
+                let metadata=serde_json::json!({
+                    "port":port,
+                    "replica_port":replica_port,
+                    "server_id":TRACE_SERVER_ID,
+                    "target_id":scalar(&db,"SELECT id AS value FROM trace_target WHERE project_path='/project'").await,
+                    "storage":scalar(&db,"SELECT state AS value FROM trace_storage_state WHERE singleton").await,
+                    "hash":f.fixture.object_format,
+                    "sha":base,
+                    "binary":binary,
+                    "binary_sha256":fixture_file_sha256(binary),
+                    "project_path":"/project"
+                });
+                fs::write(dir.join("metadata.json"),serde_json::to_vec(&metadata).unwrap()).unwrap();
+                let mut index_lock=None;
+                println!(
+                    "MTS_HUMAN_READY dir={} db={} port={}",
+                    dir.display(),
+                    guard.name,
+                    f.http_port
+                );
+                let deadline = Instant::now() + Duration::from_secs(6*3600);
+                let mut refresh=Instant::now()+Duration::from_secs(900);
+                while !dir.join("stop").exists() {
+                    assert!(Instant::now() < deadline, "human handoff timed out");
+                    if state=="active" && Instant::now()>=refresh {
+                        db.execute_unprepared("UPDATE mega2_volume_reading SET sampled_at=clock_timestamp() WHERE probe_id IN ('mts-data','mts-wal')").await.unwrap();
+                        refresh=Instant::now()+Duration::from_secs(900);
+                    }
+                    for action in ["revoke", "restore", "pause", "resume", "index-pause", "index-resume"] {
+                        if !dir.join(action).exists() {
+                            continue;
+                        }
+                        match action {
+                            "revoke" => {
+                                credential_success(
+                                    &web.change(&cli, "retire", &current, "", ""),
+                                    "retire",
+                                );
+                            }
+                            "restore" => {
+                                current = credential_success(
+                                    &web.change(&cli, "bind", &f.owner, a, ca),
+                                    "bind",
+                                )
+                                .0;
+                            }
+                            "index-pause" => {
+                                assert!(index_lock.is_none());
+                                let tx=db.begin().await.unwrap();
+                                tx.execute_unprepared("LOCK TABLE trace_snapshot IN SHARE MODE").await.unwrap();
+                                index_lock=Some(tx);
+                            }
+                            "index-resume"=>index_lock.take().expect("index lock held").rollback().await.unwrap(),
+                            "pause" => {replica.stop();f.stop();}
+                            "resume" => {
+                                assert_eq!(metadata["binary_sha256"],fixture_file_sha256(binary),"service binary changed during handoff");
+                                f.start_on(false, false, "enforce", Some(port)).await;
+                                replica=start_snapshot_replica(&f,replica_port,ca).await;
+                            }
+                            _ => unreachable!(),
+                        }
+                        fs::remove_file(dir.join(action)).unwrap();
+                        fs::write(dir.join(format!("{action}.done")), b"").unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    // Opt-in cross-repository service. Create a new temporary DB for each
+    // storage/hash cell. Signal teardown by creating "stop" next to token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_stack() {
+        let kind = std::env::var("LTS_HASH_KIND").unwrap_or_else(|_| "sha1".to_owned());
+        let state = std::env::var("MTS_STORAGE").unwrap_or_else(|_| "legacy".to_owned());
+        assert!(matches!(state.as_str(), "legacy" | "active"));
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new_with_kind(&db, &kind).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts-stack-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            prepare_snapshot_storage(&db,&state).await;
+            f.start(true, true, "off").await;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+            let endpoint = git_cli::mega2_host_http_url(f.http_port, "/api/v1/traces/capabilities");
+            let response = client.get(&endpoint).bearer_auth(&token).send().await.unwrap().error_for_status().unwrap();
+            let caps: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(caps["server_id"], TRACE_SERVER_ID);
+            assert_eq!(caps["protocol"], "libra-traces/v1");
+            assert_eq!(client.get(endpoint).send().await.unwrap().status(),reqwest::StatusCode::UNAUTHORIZED);
+            if std::env::var("MTS_HANDOFF").as_deref() != Ok("1") {
+                return;
+            }
+            let dir = f.fixture.temp.path();
+            let mut options = fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = dir.join("token");
+            std::io::Write::write_all(&mut options.open(&file).unwrap(), token.as_bytes()).unwrap();
+            let url = git_cli::mega2_host_http_url(f.http_port, "/project.git");
+            println!("MTS_READY LTS_MEGA2_URL={url} LTS_MEGA2_TOKEN_FILE={} LTS_HASH_KIND={kind} MTS_STORAGE={state} db={}",file.display(),guard.name);
+            let deadline = Instant::now() + Duration::from_secs(3 * 3600);
+            while !dir.join("stop").exists() {
+                assert!(Instant::now() < deadline, "handoff timed out");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }).catch_unwind().await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close handoff pool");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_rebuild() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts05-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts05";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            let publish = |key: &str| {
+                write_snapshot_checkpoint(&f, repo, key, key.as_bytes(), Some("fixture__S1"));
+                let code = key.repeat(10);
+                let tip = rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Checkpoint-ID: {key}\nLibra-Parent-Commit: {code}"),
+                );
+                let push = git_cli::git_cli(
+                    f.fixture.shared.path(),
+                    &token,
+                    &[
+                        "-C",
+                        repo,
+                        "-c",
+                        "pack.window=0",
+                        "push",
+                        "--no-thin",
+                        &url,
+                        "HEAD:refs/libra/traces",
+                    ],
+                );
+                assert!(
+                    push.status.success(),
+                    "snapshot push failed at {key}: {}",
+                    String::from_utf8_lossy(&push.stderr).replace(&token, "[redacted]")
+                );
+                tip
+            };
+            publish("aa01");
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stream.id;
+            wait_rebuild_indexed(&db, &f, &id, 1).await;
+            // Request a replay and publish another tip without waiting for
+            // cutover. The second update must appear in the serving generation.
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE trace_snapshot_head SET replay_generation=generation+1
+                 WHERE stream_id=$1",
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap();
+            let tip = publish("aa02");
+            wait_rebuild_indexed(&db, &f, &id, 2).await;
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let valid = scalar(
+                    &db,
+                    &format!(
+                        "SELECT count(*)::text AS value FROM trace_snapshot_head h
+                     JOIN trace_snapshot a USING(stream_id,generation)
+                     JOIN trace_checkpoint c ON c.id=a.checkpoint_id AND c.stream_id=h.stream_id
+                     JOIN trace_stream s ON s.id=h.stream_id
+                     WHERE h.stream_id='{id}' AND h.generation=2 AND h.indexed_seq=2
+                       AND h.replay_generation IS NULL AND s.tip_oid='{tip}'
+                       AND a.code_oid=repeat(c.checkpoint_key,10) AND a.status='complete'
+                       AND a.first_seq=right(c.checkpoint_key,1)::bigint
+                       AND a.content_digest IS NOT NULL"
+                    ),
+                )
+                .await;
+                if valid == "2" {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "rebuild did not publish both code links"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!(
+                        "SELECT count(*)::text AS value FROM trace_snapshot
+                 WHERE stream_id='{id}' AND generation=1 AND first_seq=1"
+                    )
+                )
+                .await,
+                "1"
+            );
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_descriptor() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts03-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts03";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            for (key, text) in [("cc01", ""), ("cc02", "valid"), ("cc03", "broken")] {
+                write_capture_fixture(&f, repo, key, text.as_bytes(), Some("fixture__S1"),key=="cc02");
+                if key == "cc03" {
+                    fs::write(
+                        f.fixture
+                            .shared
+                            .path()
+                            .join(repo)
+                            .join("checkpoint/cc/03/transcript/claude_code.jsonl"),
+                        b"wrong",
+                    )
+                    .unwrap();
+                }
+                let code = key.repeat(10);
+                rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Checkpoint-ID: {key}\nLibra-Parent-Commit: {code}"),
+                );
+            }
+            let push = git_cli::git_cli(
+                f.fixture.shared.path(),
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(push.status.success());
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            wait_for_trace_indexed(&db, &stream.id).await;
+            assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot WHERE capture_partial AND status='complete' AND byte_len=5").await,"1");
+            assert_eq!(
+                scalar(&db, "SELECT count(*)::text AS value FROM trace_checkpoint").await,
+                "3"
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT count(*)::text AS value FROM trace_fragment WHERE body='valid'"
+                )
+                .await,
+                "1"
+            );
+            assert_eq!(
+                scalar(&db, "SELECT count(*)::text AS value FROM trace_fragment").await,
+                "1"
+            );
+            assert_eq!(scalar(&db,"SELECT string_agg(status,',' ORDER BY checkpoint_key) AS value FROM trace_snapshot a JOIN trace_checkpoint c ON a.checkpoint_id=c.id").await,"complete,complete,invalid");
+            assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot a JOIN trace_checkpoint c ON a.checkpoint_id=c.id WHERE code_oid=repeat(checkpoint_key,10)").await,"2");
+            assert_eq!(scalar(&db,"SELECT content_digest AS value FROM trace_snapshot WHERE byte_len=0").await,hex::encode(Sha256::digest(b"")));
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_project() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result=AssertUnwindSafe(async{
+            let name=format!("mts04-{}",Uuid::new_v4().simple());
+            let token=f.static_token(&name,"/project");
+            f.bind(&f.owner,"static_push_token",&name).await;
+            f.start(true,true,"off").await;
+            for repo in ["mts04a","mts04b"] {
+                let path=wire_by_path("/project",repo,&f.fixture.epoch,"sha1");
+                let url=git_cli::mega2_http_url(f.http_port,&path);
+                f.fixture.git(&["init","--object-format=sha1",repo]);
+                for key in ["aa01","aa02"]{
+                    write_snapshot_checkpoint(&f,repo,key,b"same",Some("shared"));
+                    rebuild_commit(&f,repo,&format!("capture\n\nLibra-Checkpoint-ID: {key}"));
+                    let push=git_cli::git_cli(f.fixture.shared.path(),&token,&["-C",repo,"-c","pack.window=0","push","--no-thin",&url,"HEAD:refs/libra/traces"]);
+                    assert!(push.status.success());
+                    let stream=trace_stream::Entity::find().filter(trace_stream::Column::SourceRepoId.eq(repo)).one(&db).await.unwrap().unwrap();
+                    wait_for_trace_indexed(&db,&stream.id).await;
+                }
+            }
+            for _ in 0..2{
+                assert_eq!(scalar(&db,"SELECT count(DISTINCT session_id)::text AS value FROM trace_snapshot WHERE status='complete'").await,"2");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot a JOIN trace_checkpoint c ON c.id=a.checkpoint_id WHERE (first_seq=1 AND checkpoint_key='aa01') OR (first_seq=2 AND checkpoint_key='aa02')").await,"4");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_fragment").await,"2");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_fragment_membership").await,"4");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot_part").await,"4");
+                db.execute_unprepared("UPDATE trace_ref_update SET state='pending' WHERE ref_sequence=2").await.unwrap();
+                for stream in trace_stream::Entity::find().all(&db).await.unwrap(){
+                    if stream.source_repo_id.starts_with("mts04"){wait_for_trace_indexed(&db,&stream.id).await;}
+                }
+            }
+        }).catch_unwind().await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn prepare_snapshot_storage(db: &sea_orm::DatabaseConnection, state: &str) {
+        if state == "active" {
+            // Fresh test DB only. No historical objects to backfill.
+            assert_eq!(
+                scalar(db, "SELECT count(*)::text AS value FROM trace_object").await,
+                "0"
+            );
+            db.execute_unprepared(
+                    "INSERT INTO trace_typed_admission (
+                        singleton, reserved_bytes, reserved_byte_limit, archive_gate,
+                        data_probe_id, wal_probe_id, probe_fresh_seconds, instance_limit,
+                        wal_coefficient, external_wal_bytes, data_coefficient, external_data_bytes,
+                        data_free_bytes, wal_free_bytes, data_fixed_bytes, data_per_object_bytes,
+                        wal_fixed_bytes, wal_per_object_bytes
+                     ) VALUES (true, 0, 1073741824, 'closed', 'mts-data', 'mts-wal',
+                         3600, 64, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0);
+                     INSERT INTO mega2_volume_reading (probe_id, free_bytes, used_bytes, sampled_at, volume_id)
+                     VALUES ('mts-data', 10000000000000, 1, clock_timestamp(), 'mts-data'),
+                            ('mts-wal', 10000000000000, 1, clock_timestamp(), 'mts-wal');
+                     UPDATE trace_storage_state SET state='active' WHERE singleton;"
+                ).await.expect("isolated active setup");
+        }
+        assert_eq!(
+            scalar(
+                db,
+                "SELECT state AS value FROM trace_storage_state WHERE singleton"
+            )
+            .await,
+            state
+        );
+    }
+
+    // MTS-01: Use a fresh repo for fetch, never derive expected membership from SQL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_oracle() {
+        snapshot_chain("sha1", "legacy", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_search() {
+        snapshot_chain("sha1", "legacy", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_storage() {
+        for state in ["legacy", "active"] {
+            for kind in ["sha1", "sha256"] {
+                snapshot_chain(kind, state, true).await;
+            }
+        }
+    }
+
+    async fn snapshot_chain(kind: &str, state: &str, check_read: bool) {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new_with_native_kind(&db, kind, None, Some(kind)).await;
+        prepare_snapshot_storage(&db, state).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts01-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts01";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, kind);
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", &format!("--object-format={kind}"), repo]);
+            let s1 = Uuid::new_v4().to_string();
+            let s2 = Uuid::new_v4().to_string();
+            let long: String = (0..5000)
+                .map(|i| format!("{{\"turn\":{i},\"text\":\"正文\"}}\n"))
+                .collect();
+            let expected = [
+                ("aa01", &s1, "first\n"),
+                ("aa02", &s2, "second\n"),
+                ("aa03", &s1, long.as_str()),
+            ];
+            for (key, session, body) in expected {
+                write_snapshot_checkpoint(&f, repo, key, body.as_bytes(), Some(session));
+                rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Session: {session}\nLibra-Checkpoint-ID: {key}"),
+                );
+            }
+            let shared = f.fixture.shared.path();
+            let push = git_cli::git_cli(
+                shared,
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(push.status.success(), "oracle push failed ({})", push.status);
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            if check_read {
+                let count_sql = format!("SELECT count(*)::text AS value FROM trace_object WHERE visible AND stream_id='{}'",stream.id);
+                let before = scalar(&db,&count_sql).await;
+                let retry = git_cli::git_cli(shared,&token,&["-C",repo,"push",&url,"HEAD:refs/libra/traces"]);
+                assert!(retry.status.success());
+                assert_eq!(before,scalar(&db,&count_sql).await);
+            }
+            let read_url = git_cli::mega2_http_url(
+                f.http_port,
+                &format!("/.traces/by-scope/{}.git", stream.id),
+            );
+            f.fixture
+                .git(&["init", &format!("--object-format={kind}"), "recovered"]);
+            let fetch = git_cli::git_cli(
+                shared,
+                &token,
+                &["-C", "recovered", "fetch", &read_url, "refs/libra/traces"],
+            );
+            assert!(fetch.status.success(), "oracle fetch failed");
+            assert_eq!(
+                f.fixture
+                    .git_text(&["-C", "recovered", "rev-parse", "FETCH_HEAD"]),
+                f.fixture.git_text(&["-C", repo, "rev-parse", "HEAD"])
+            );
+            let mut membership = BTreeMap::<String, Vec<&str>>::new();
+            for (key, session, body) in expected {
+                let file = |name: &str| {
+                    f.fixture.git(&[
+                        "-C",
+                        "recovered",
+                        "show",
+                        &format!("FETCH_HEAD:checkpoint/aa/{}/{name}", &key[2..]),
+                    ])
+                };
+                let meta: serde_json::Value =
+                    serde_json::from_slice(&file("metadata.json")).unwrap();
+                assert_eq!(meta["session_id"].as_str(), Some(session.as_str()));
+                membership.entry(session.clone()).or_default().push(key);
+                assert_eq!(file("transcript/claude_code.jsonl"), body.as_bytes());
+            }
+            assert_eq!(membership[&s1], ["aa01", "aa03"]);
+            assert_eq!(membership[&s2], ["aa02"]);
+            wait_for_trace_indexed(&db, &stream.id).await;
+            let count = scalar(
+                &db,
+                &format!(
+                    "SELECT count(*)::text AS value FROM trace_fragment WHERE stream_id='{}'",
+                    stream.id
+                ),
+            )
+            .await;
+            assert!(count.parse::<usize>().unwrap() > 5);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let get = |path: String| async {
+                let response = client
+                    .get(path)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                serde_json::from_str::<serde_json::Value>(&response.text().await.unwrap()).unwrap()
+            };
+            let root = format!("http://127.0.0.1:{}/api/v1/traces", f.http_port);
+            let sessions = get(format!("{root}/streams/{}/sessions", stream.id)).await;
+            let caps = get(format!("{root}/capabilities")).await;
+            let rows = sessions["items"].as_array().unwrap();
+            if check_read {
+                assert_eq!(caps["snapshot_read_version"],2);
+                let deadline = Instant::now()+Duration::from_secs(60);
+                while get(format!("{root}/capabilities")).await["search_ready"] != true {
+                    assert!(Instant::now()<deadline,"trigram index unavailable");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let base=format!("{root}/streams/{}",stream.id);
+                let first=get(format!("{base}/search?q=turn&limit=1")).await;
+                let cursor=first["next_cursor"].as_str().expect("more than one matching fragment");
+                let mut following=url::Url::parse(&format!("{base}/search?q=turn&limit=1")).unwrap();
+                following.query_pairs_mut().append_pair("cursor",cursor);
+                let second=get(following.to_string()).await;
+                assert_eq!(first["snapshot"],second["snapshot"]);
+                assert_eq!(second["items"].as_array().unwrap().len(),1);
+                assert_ne!(first["items"][0]["fragment_id"],second["items"][0]["fragment_id"]);
+                let invalid=client.get(format!("{base}/search?q=turn&cursor=invalid")).bearer_auth(&token).send().await.unwrap();
+                assert!(invalid.status().is_client_error());
+                for (word,key,session,body) in [("first","aa01",&s1,"first\n"),("second","aa02",&s2,"second\n"),("4999","aa03",&s1,long.as_str())] {
+                    let hits=get(format!("{base}/search?q={word}")).await;
+                    let hit=&hits["items"][0];
+                    let start=hit["byte_start"].as_u64().unwrap() as usize;
+                    let end=hit["byte_end"].as_u64().unwrap() as usize;
+                    assert!(body[start..end].contains(word));
+                    assert_eq!(hit["content_digest"],hex::encode(Sha256::digest(&body.as_bytes()[start..end])));
+                    let owner=rows.iter().find(|row|row["session_key"]==*session).expect("expected session");
+                    assert_eq!(hit["session_id"],owner["session_id"]);
+                    let sid=hit["session_id"].as_str().unwrap();
+                    let cid=hit["checkpoint_id"].as_str().unwrap();
+                    let path=format!("{base}/sessions/{sid}/checkpoints/{cid}");
+                    let detail=get(path.clone()).await;
+                    assert_eq!(detail["checkpoint_key"],key);
+                    assert_eq!(detail["byte_end"],body.len());
+                    let digest=hex::encode(Sha256::digest(body.as_bytes()));
+                    let mut received=String::new();
+                    let mut next:Option<String>=None;
+                    loop {
+                        let mut url=url::Url::parse(&format!("{path}/transcript?max_bytes=16383")).unwrap();
+                        if let Some(cursor)=next.take() {url.query_pairs_mut().append_pair("cursor",&cursor);}
+                        let page=get(url.to_string()).await;
+                        assert_eq!(page["byte_start"],received.len());
+                        assert_eq!(page["content_digest"],digest);
+                        assert_eq!(page["resource_id"],hit["resource_id"]);
+                        let text=page["text"].as_str().unwrap();
+                        assert!(!text.is_empty() && text.len()<=16383);
+                        received.push_str(text);
+                        assert_eq!(page["byte_end"],received.len());
+                        assert!(received.len()<=body.len());
+                        next=page["next_cursor"].as_str().map(str::to_owned);
+                        assert_eq!(page["truncated"],next.is_some());
+                        if next.is_none(){break;}
+                    }
+                    assert_eq!(received.len(),body.len());
+                    assert!(received==body,"transcript did not match the fetched Git tree");
+                }
+            }
+            if caps["snapshot_read_version"] == 2 {
+                assert_eq!(rows.len(), membership.len());
+                for row in rows {
+                    let key = row["session_key"].as_str().unwrap();
+                    assert_eq!(
+                        row["checkpoint_count"].as_u64().unwrap() as usize,
+                        membership[key].len()
+                    );
+                }
+            } else {
+                // Baseline groups by checkpoint key, not Libra session_id.
+                let keys: BTreeSet<_> = rows
+                    .iter()
+                    .map(|row| row["session_key"].as_str().unwrap())
+                    .collect();
+                assert_eq!(keys, BTreeSet::from(["aa01", "aa02", "aa03"]));
+            }
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close snapshot fixture");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     fn write_rebuild_checkpoint(
         fixture: &ScopeAuthFixture,
         source_repo: &str,
         checkpoint_id: &str,
         transcript: &[u8],
+    ) -> String {
+        write_snapshot_checkpoint(fixture, source_repo, checkpoint_id, transcript, None)
+    }
+
+    fn write_snapshot_checkpoint(
+        fixture: &ScopeAuthFixture,
+        source_repo: &str,
+        checkpoint_id: &str,
+        transcript: &[u8],
+        session: Option<&str>,
+    ) -> String {
+        write_capture_fixture(
+            fixture,
+            source_repo,
+            checkpoint_id,
+            transcript,
+            session,
+            false,
+        )
+    }
+
+    fn write_capture_fixture(
+        fixture: &ScopeAuthFixture,
+        source_repo: &str,
+        checkpoint_id: &str,
+        transcript: &[u8],
+        session: Option<&str>,
+        partial: bool,
     ) -> String {
         let checkpoint_path = format!("checkpoint/{}/{}", &checkpoint_id[..2], &checkpoint_id[2..]);
         let leaf = fixture
@@ -6259,13 +7302,20 @@ mod disabled_http {
             .join(&checkpoint_path);
         fs::create_dir_all(leaf.join("events")).expect("rebuild events directory");
         fs::create_dir_all(leaf.join("transcript")).expect("rebuild transcript directory");
-        let metadata = serde_json::to_vec(&serde_json::json!({
+        let mut metadata = serde_json::json!({
             "schema_version": 2,
             "checkpoint_id": checkpoint_id,
             "agent_kind": "claude_code",
             "created_at": 1700000000
-        }))
-        .expect("rebuild checkpoint metadata");
+        });
+        if let Some(session) = session {
+            metadata["session_id"] = session.into();
+        }
+        if partial {
+            metadata["transcript_snapshot"] =
+                serde_json::json!({"completeness":"partial","partial_reason":"source_unavailable"});
+        }
+        let metadata = serde_json::to_vec(&metadata).expect("rebuild checkpoint metadata");
         let events = b"{}\n";
         let report = b"{}";
         fs::write(leaf.join("metadata.json"), &metadata).expect("rebuild metadata");
@@ -6282,11 +7332,32 @@ mod disabled_http {
         let content_hash = format!("sha256:{}", hex::encode(covered.finalize()));
         fs::write(leaf.join("content_hash.txt"), &content_hash).expect("rebuild content hash");
 
-        let oid = |relative: &str| {
-            let path = format!("{checkpoint_path}/{relative}");
+        // All callers stage these files with git add. Hash in-process so the
+        // 210-checkpoint fixtures do not start over 1,000 Git containers.
+        let config = fs::read_to_string(
             fixture
                 .fixture
-                .git_text(&["-C", source_repo, "hash-object", "-w", &path])
+                .shared
+                .path()
+                .join(source_repo)
+                .join(".git/config"),
+        )
+        .unwrap();
+        let sha256 = config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("objectformat") && value.trim() == "sha256"
+            });
+        let oid = |relative: &str| {
+            let bytes = fs::read(leaf.join(relative)).unwrap();
+            let mut raw = format!("blob {}\0", bytes.len()).into_bytes();
+            raw.extend_from_slice(&bytes);
+            if sha256 {
+                hex::encode(Sha256::digest(&raw))
+            } else {
+                hex::encode(sha1::Sha1::digest(&raw))
+            }
         };
         let metadata_oid = oid("metadata.json");
         let events_oid = oid("events/lifecycle.jsonl");
@@ -6316,6 +7387,7 @@ mod disabled_http {
                 "transcript": {
                     "path": "transcript/claude_code.jsonl",
                     "oid": transcript_oid,
+                    "redaction": "redacted",
                     "byte_len": transcript.len()
                 },
                 "redaction_report": {
@@ -6330,12 +7402,164 @@ mod disabled_http {
                 }
             }
         });
+
         fs::write(
             leaf.join("manifest.json"),
             serde_json::to_vec(&manifest).expect("rebuild manifest JSON"),
         )
         .expect("rebuild manifest");
         transcript_oid
+    }
+
+    pub(super) enum NavigationCase {
+        Transcript,
+        Checkpoints,
+        Sessions,
+    }
+
+    pub(super) struct NavigationClient {
+        client: reqwest::Client,
+        port: u16,
+        token: String,
+        pub(super) stream: String,
+    }
+
+    impl NavigationClient {
+        pub(super) async fn get(&self, path: &str) -> (u16, String) {
+            let response = self
+                .client
+                .get(format!("http://127.0.0.1:{}{path}", self.port))
+                .bearer_auth(&self.token)
+                .send()
+                .await
+                .expect("navigation request");
+            (
+                response.status().as_u16(),
+                response.text().await.expect("navigation response"),
+            )
+        }
+
+        pub(super) async fn items(&self, path: &str) -> Vec<serde_json::Value> {
+            let (status, body) = self.get(path).await;
+            assert_eq!(status, 200, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("navigation page");
+            page["items"].as_array().expect("navigation items").clone()
+        }
+    }
+
+    pub(super) const NAV_BODY: &str = "第一行中文\n第二行 english\n第三行 tail";
+    pub(super) const NAV_SESSION: &str = "00000000-0000-4000-8000-000000000000";
+    pub(super) const NAV_CODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Publish through the same Git and journal path as a real capture. The first
+    // checkpoint has a proven code link, the rest share a batch with no trailer.
+    pub(super) async fn with_navigation_snapshot<F: std::future::Future<Output = ()>>(
+        case: NavigationCase,
+        check: impl FnOnce(NavigationClient) -> F,
+    ) {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let repo = "snapshot-nav";
+            let name = format!("nav-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            write_snapshot_checkpoint(&f, repo, "aa0000", NAV_BODY.as_bytes(), Some(NAV_SESSION));
+            let message = format!(
+                "capture\n\nLibra-Session: {NAV_SESSION}\n\
+                 Libra-Parent-Commit: {NAV_CODE}\nLibra-Checkpoint-ID: aa0000"
+            );
+            rebuild_commit(&f, repo, &message);
+            if !matches!(case, NavigationCase::Transcript) {
+                for index in 1..210 {
+                    let session = match case {
+                        NavigationCase::Sessions => format!("00000000-0000-4000-8000-{index:012}"),
+                        _ => NAV_SESSION.to_owned(),
+                    };
+                    write_snapshot_checkpoint(
+                        &f,
+                        repo,
+                        &format!("aa{index:04}"),
+                        NAV_BODY.as_bytes(),
+                        Some(&session),
+                    );
+                }
+                if matches!(case, NavigationCase::Checkpoints) {
+                    write_snapshot_checkpoint(
+                        &f,
+                        repo,
+                        "aa0000b",
+                        b"other session\n",
+                        Some("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+                    );
+                }
+                rebuild_commit(&f, repo, "navigation batch");
+            }
+            f.start(true, true, "off").await;
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            let push = git_cli::git_cli(
+                f.fixture.shared.path(),
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(push.status.success(), "navigation push failed");
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .expect("navigation stream query")
+                .expect("published stream");
+            // A single batch contains up to 211 checkpoints. Cover both bounded
+            // background phases, but fail on a retry even if it later succeeds.
+            let started = Instant::now();
+            loop {
+                let journal = trace_ref_update::Entity::find()
+                    .filter(trace_ref_update::Column::StreamId.eq(&stream.id))
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .expect("published journal");
+                assert!(journal.attempt_count <= 1, "projection retried the batch");
+                if journal.state == "indexed" {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(245),
+                    "batch index deadline"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            check(NavigationClient {
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap(),
+                port: f.http_port,
+                token,
+                stream: stream.id,
+            })
+            .await;
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close navigation database");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn rebuild_commit(fixture: &ScopeAuthFixture, source_repo: &str, message: &str) -> String {
@@ -15553,81 +16777,39 @@ async fn gin_operator_lease_blocks_then_allows_repair() {
 /// MTR-18 VER-1: the real HTTP transcript read stays inside the fixed byte
 /// budget, never cuts a UTF-8 character, and continues with its cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_transcript_transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Transcript,
+        check_transcript_navigation,
+    )
+    .await;
+}
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    let checkpoint = uuid::Uuid::new_v4().to_string();
-    let resource = uuid::Uuid::new_v4().to_string();
-    let fragment = uuid::Uuid::new_v4().to_string();
-    // The search surface is served only when the reviewed extension and the
-    // canonical index are present, so the fixture installs them.
-    for statement in [
-        "CREATE SCHEMA IF NOT EXISTS mega2_extensions AUTHORIZATION mega2_traces_ext_owner",
-        "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA mega2_extensions VERSION '1.6'",
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("install the reviewed trigram extension");
-    }
-    let epoch = uuid::Uuid::new_v4().to_string();
-    let body = "第一行中文\n第二行 english\n第三行 tail";
-    let body_bytes = body.len() as i64;
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/transcript-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'transcript-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-        format!(
-            "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{session}', '{stream}', 'transcript-nav-session')"
-        ),
-        format!(
-            "INSERT INTO trace_checkpoint (id, stream_id, checkpoint_key, original_tree) VALUES ('{checkpoint}', '{stream}', 'transcript-nav-checkpoint', '{}')",
-            "a".repeat(40)
-        ),
-        format!(
-            "INSERT INTO trace_resource (id, stream_id, checkpoint_id, ordinal, byte_start, byte_end) VALUES ('{resource}', '{stream}', '{checkpoint}', 0, 0, {body_bytes})"
-        ),
-        format!(
-            "INSERT INTO trace_fragment (id, stream_id, content_digest, index_version, body, ascii_fold) VALUES ('{fragment}', '{stream}', 'transcript-nav-digest', 1, '{}', '{}')",
-            body.replace('\'', "''"),
-            body.to_lowercase().replace('\'', "''")
-        ),
-        format!(
-            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}')",
-            uuid::Uuid::new_v4()
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces transcript fixture");
-    }
-
-    let base = format!(
-        "/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints/{checkpoint}/transcript"
-    );
+async fn check_transcript_navigation(runtime: disabled_http::NavigationClient) {
+    let stream = &runtime.stream;
+    let sessions = format!("/api/v1/traces/streams/{stream}/sessions");
+    let rows = runtime.items(&sessions).await;
+    assert_eq!(rows[0]["session_key"], disabled_http::NAV_SESSION);
+    let session = rows[0]["session_id"].as_str().expect("returned session id");
+    let checkpoints = runtime
+        .items(&format!("{sessions}/{session}/checkpoints"))
+        .await;
+    assert_eq!(checkpoints.len(), 1);
+    let checkpoint = checkpoints[0]["checkpoint_id"]
+        .as_str()
+        .expect("returned checkpoint id");
+    let body = disabled_http::NAV_BODY;
+    let base = format!("{sessions}/{session}/checkpoints/{checkpoint}/transcript");
     let (status, text) = runtime.get(&base).await;
     assert_eq!(status, 200, "transcript status: {text}");
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript JSON");
     assert_eq!(json["text"], body);
+    assert_eq!(json["byte_start"], 0);
+    assert_eq!(json["byte_end"], body.len());
+    assert_eq!(
+        json["content_digest"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()))
+    );
     assert_eq!(json["truncated"], false);
     assert!(json["next_cursor"].is_null(), "{text}");
     assert_eq!(json["checkpoint_id"], checkpoint);
@@ -15637,6 +16819,7 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript budget JSON");
     assert_eq!(json["truncated"], true);
     let first = json["text"].as_str().expect("budgeted text").to_owned();
+    assert_eq!(first, "第一");
     assert!(first.len() < 7, "the budget must be respected: {first:?}");
     assert!(body.starts_with(first.as_str()), "{first:?}");
     let cursor = json["next_cursor"]
@@ -15651,6 +16834,8 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript cursor JSON");
     let second = json["text"].as_str().expect("continued text").to_owned();
     assert_eq!(json["truncated"], true);
+    assert_eq!(json["byte_start"], first.len());
+    assert!(!second.is_empty());
     assert!(
         body.starts_with(&format!("{first}{second}")),
         "the continuation must resume after the first page: {first:?} {second:?}"
@@ -15662,7 +16847,7 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
 
     let (status, text) = runtime
         .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints/{}/transcript",
+            "{sessions}/{session}/checkpoints/{}/transcript",
             uuid::Uuid::new_v4()
         ))
         .await;
@@ -15673,260 +16858,229 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
 /// MTR-90 VER-1: the real HTTP checkpoint list and detail honour the fixed
 /// metadata page budget and the target read decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_navigation_list_and_detail_follow_the_fixed_page_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_checkpoints_checkpoint_navigation_list_and_detail_follow_the_fixed_page_budget()
+ {
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Checkpoints,
+        |runtime| async move {
+            let stream = &runtime.stream;
+            let sessions = format!("/api/v1/traces/streams/{stream}/sessions");
+            let rows = runtime.items(&sessions).await;
+            assert_eq!(rows[0]["session_key"], disabled_http::NAV_SESSION);
+            let session = rows[0]["session_id"].as_str().expect("returned session id");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["checkpoint_count"], 210);
+            assert_eq!(rows[1]["checkpoint_count"], 1);
+            let other = rows[1]["session_id"].as_str().unwrap();
+            let other_base = format!("{sessions}/{other}/checkpoints");
+            let others = runtime.items(&other_base).await;
+            assert_eq!(others.len(), 1);
+            assert_eq!(others[0]["checkpoint_key"], "aa0000b");
+            let base = format!("/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints");
+            let (status, body) = runtime.get(&base).await;
+            assert_eq!(status, 200, "checkpoints list status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints list JSON");
+            let items = json["items"].as_array().expect("checkpoints items");
+            assert_eq!(
+                items.len(),
+                50,
+                "omitting limit must use the protocol default of 50"
+            );
+            let first_id = items[0]["checkpoint_id"].as_str().unwrap().to_owned();
+            for (index, item) in items.iter().enumerate() {
+                assert_eq!(item["checkpoint_key"], format!("aa{index:04}"));
+                assert_eq!(item["session_id"], session);
+            }
+            assert_eq!(items[0]["code_link"], disabled_http::NAV_CODE);
+            let first_key = items[0]["checkpoint_key"]
+                .as_str()
+                .expect("first checkpoint key")
+                .to_owned();
+            let cursor = json["next_cursor"]
+                .as_str()
+                .expect("checkpoints next cursor")
+                .to_owned();
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    let epoch = uuid::Uuid::new_v4().to_string();
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/checkpoint-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'checkpoint-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-        format!(
-            "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{session}', '{stream}', 'checkpoint-nav-session')"
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces identity");
-    }
-    let mut checkpoint_ids = Vec::new();
-    for index in 0..210 {
-        let checkpoint = uuid::Uuid::new_v4().to_string();
-        checkpoint_ids.push(checkpoint.clone());
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            format!(
-                "INSERT INTO trace_checkpoint (id, stream_id, checkpoint_key, original_tree) VALUES ('{checkpoint}', '{stream}', 'checkpoint-{index:04}', '{}')",
-                "a".repeat(40)
-            ),
-        ))
-        .await
-        .expect("seed checkpoint row");
-    }
+            let (status, body) = runtime.get(&format!("{base}?limit=200")).await;
+            assert_eq!(status, 200, "checkpoints limit=200 status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints limit=200 JSON");
+            assert_eq!(
+                json["items"].as_array().expect("checkpoints items").len(),
+                200,
+                "limit=200 must be accepted"
+            );
 
-    let base = format!("/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints");
-    let (status, body) = runtime.get(&base).await;
-    assert_eq!(status, 200, "checkpoints list status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints list JSON");
-    let items = json["items"].as_array().expect("checkpoints items");
-    assert_eq!(
-        items.len(),
-        50,
-        "omitting limit must use the protocol default of 50"
-    );
-    let first_key = items[0]["checkpoint_key"]
-        .as_str()
-        .expect("first checkpoint key")
-        .to_owned();
-    let cursor = json["next_cursor"]
-        .as_str()
-        .expect("checkpoints next cursor")
-        .to_owned();
+            let (status, body) = runtime.get(&format!("{base}?limit=201")).await;
+            assert_eq!(status, 400, "checkpoints limit=201 status: {body}");
+            assert!(body.contains("invalid_parameter"), "{body}");
 
-    let (status, body) = runtime.get(&format!("{base}?limit=200")).await;
-    assert_eq!(status, 200, "checkpoints limit=200 status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints limit=200 JSON");
-    assert_eq!(
-        json["items"].as_array().expect("checkpoints items").len(),
-        200,
-        "limit=200 must be accepted"
-    );
+            let (status, body) = runtime
+                .get(&format!("{base}?limit=50&cursor={cursor}"))
+                .await;
+            assert_eq!(status, 200, "checkpoints cursor status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints cursor JSON");
+            let items = json["items"].as_array().expect("checkpoints cursor items");
+            assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
+            assert_ne!(
+                items[0]["checkpoint_key"]
+                    .as_str()
+                    .expect("cursor page checkpoint key"),
+                first_key.as_str(),
+                "the cursor page must continue after the first page"
+            );
 
-    let (status, body) = runtime.get(&format!("{base}?limit=201")).await;
-    assert_eq!(status, 400, "checkpoints limit=201 status: {body}");
-    assert!(body.contains("invalid_parameter"), "{body}");
+            assert_eq!(items[0]["checkpoint_key"], "aa0050");
+            let (status, body) = runtime.get(&format!("{other_base}?cursor={cursor}")).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("invalid_cursor"), "{body}");
+            let (status, body) = runtime.get(&format!("{other_base}/{first_id}")).await;
+            assert_eq!(status, 404, "{body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime.get(&format!("{base}/{first_id}")).await;
+            assert_eq!(status, 200, "checkpoint detail status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoint detail JSON");
+            assert_eq!(json["checkpoint_key"], "aa0000");
+            assert_eq!(json["checkpoint_id"], first_id);
+            assert_eq!(json["code_link"], disabled_http::NAV_CODE);
+            assert_eq!(json["byte_start"], 0);
+            assert_eq!(json["byte_end"], disabled_http::NAV_BODY.len());
+            assert_eq!(json["session_id"], session);
 
-    let (status, body) = runtime
-        .get(&format!("{base}?limit=50&cursor={cursor}"))
-        .await;
-    assert_eq!(status, 200, "checkpoints cursor status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints cursor JSON");
-    let items = json["items"].as_array().expect("checkpoints cursor items");
-    assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
-    assert_ne!(
-        items[0]["checkpoint_key"]
-            .as_str()
-            .expect("cursor page checkpoint key"),
-        first_key.as_str(),
-        "the cursor page must continue after the first page"
-    );
+            let (status, body) = runtime
+                .get(&format!("{base}/{}", uuid::Uuid::new_v4()))
+                .await;
+            assert_eq!(status, 404, "unknown checkpoint status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
 
-    let (status, body) = runtime.get(&format!("{base}/{}", checkpoint_ids[0])).await;
-    assert_eq!(status, 200, "checkpoint detail status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoint detail JSON");
-    assert_eq!(json["checkpoint_key"], "checkpoint-0000");
-    assert_eq!(json["session_id"], session);
-
-    let (status, body) = runtime
-        .get(&format!("{base}/{}", uuid::Uuid::new_v4()))
-        .await;
-    assert_eq!(status, 404, "unknown checkpoint status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/{}/checkpoints",
-            uuid::Uuid::new_v4()
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown session status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/{}/checkpoints",
+                    uuid::Uuid::new_v4()
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown session status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+        },
+    )
+    .await;
 }
 
 /// MTR-17 VER-1: the real HTTP sessions list and detail honour the fixed
 /// metadata page budget and the target read decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_navigation_list_and_detail_follow_the_fixed_page_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_sessions_session_navigation_list_and_detail_follow_the_fixed_page_budget()
+{
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Sessions,
+        |runtime| async move {
+            let stream = &runtime.stream;
+            let (status, body) = runtime
+                .get(&format!("/api/v1/traces/streams/{stream}/sessions"))
+                .await;
+            assert_eq!(status, 200, "sessions list status: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("sessions list JSON");
+            let items = json["items"].as_array().expect("sessions items");
+            assert_eq!(
+                items.len(),
+                50,
+                "omitting limit must use the protocol default of 50"
+            );
+            let first_id = items[0]["session_id"].as_str().unwrap().to_owned();
+            assert_eq!(items[0]["session_key"], disabled_http::NAV_SESSION);
+            assert_eq!(items[0]["checkpoint_count"], 1);
+            let first_session_key = items[0]["session_key"]
+                .as_str()
+                .expect("first session key")
+                .to_owned();
+            let cursor = json["next_cursor"]
+                .as_str()
+                .expect("sessions next cursor")
+                .to_owned();
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let epoch = uuid::Uuid::new_v4().to_string();
-    let principal = db
-        .query_one_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT current_database() AS name",
-        ))
-        .await
-        .expect("database name")
-        .expect("database name row");
-    let _ = principal;
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/session-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'session-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces identity");
-    }
-    for index in 0..210 {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            format!(
-                "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{}', '{stream}', 'session-{index:04}')",
-                uuid::Uuid::new_v4()
-            ),
-        ))
-        .await
-        .expect("seed session row");
-    }
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=200"
+                ))
+                .await;
+            assert_eq!(status, 200, "sessions limit=200 status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("sessions limit=200 JSON");
+            assert_eq!(
+                json["items"].as_array().expect("sessions items").len(),
+                200,
+                "limit=200 must be accepted"
+            );
 
-    let (status, body) = runtime
-        .get(&format!("/api/v1/traces/streams/{stream}/sessions"))
-        .await;
-    assert_eq!(status, 200, "sessions list status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions list JSON");
-    let items = json["items"].as_array().expect("sessions items");
-    assert_eq!(
-        items.len(),
-        50,
-        "omitting limit must use the protocol default of 50"
-    );
-    let first_session_key = items[0]["session_key"]
-        .as_str()
-        .expect("first session key")
-        .to_owned();
-    let cursor = json["next_cursor"]
-        .as_str()
-        .expect("sessions next cursor")
-        .to_owned();
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=201"
+                ))
+                .await;
+            assert_eq!(status, 400, "sessions limit=201 status: {body}");
+            assert!(body.contains("invalid_parameter"), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=200"
-        ))
-        .await;
-    assert_eq!(status, 200, "sessions limit=200 status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions limit=200 JSON");
-    assert_eq!(
-        json["items"].as_array().expect("sessions items").len(),
-        200,
-        "limit=200 must be accepted"
-    );
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=50&cursor={cursor}"
+                ))
+                .await;
+            assert_eq!(status, 200, "sessions cursor status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("sessions cursor JSON");
+            let items = json["items"].as_array().expect("sessions cursor items");
+            assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
+            assert_ne!(
+                items[0]["session_key"]
+                    .as_str()
+                    .expect("cursor page session key"),
+                first_session_key.as_str(),
+                "the cursor page must continue after the first page"
+            );
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=201"
-        ))
-        .await;
-    assert_eq!(status, 400, "sessions limit=201 status: {body}");
-    assert!(body.contains("invalid_parameter"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/{first_id}"
+                ))
+                .await;
+            assert_eq!(status, 200, "session detail status: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("session detail JSON");
+            assert_eq!(json["session_key"], disabled_http::NAV_SESSION);
+            assert_eq!(json["session_id"], first_id);
+            assert_eq!(json["code_link"], disabled_http::NAV_CODE);
+            let filtered = runtime
+                .items(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?session={}&code_commit={}",
+                    disabled_http::NAV_SESSION,
+                    disabled_http::NAV_CODE
+                ))
+                .await;
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0]["session_id"], first_id);
+            assert!(json["code_link"].is_string(), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=50&cursor={cursor}"
-        ))
-        .await;
-    assert_eq!(status, 200, "sessions cursor status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions cursor JSON");
-    let items = json["items"].as_array().expect("sessions cursor items");
-    assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
-    assert_ne!(
-        items[0]["session_key"]
-            .as_str()
-            .expect("cursor page session key"),
-        first_session_key.as_str(),
-        "the cursor page must continue after the first page"
-    );
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/session-missing"
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown session status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/session-0000"
-        ))
-        .await;
-    assert_eq!(status, 200, "session detail status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("session detail JSON");
-    assert_eq!(json["session_key"], "session-0000");
-    assert!(json["code_link"].is_string(), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/session-missing"
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown session status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{}/sessions",
-            uuid::Uuid::new_v4()
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown stream status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{}/sessions",
+                    uuid::Uuid::new_v4()
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown stream status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+        },
+    )
+    .await;
 }
 
 /// MTR-89 VER-1: the real HTTP capabilities response carries the same fixed
@@ -16256,7 +17410,7 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
             uuid::Uuid::new_v4()
         ),
         format!(
-            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}')",
+            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id, byte_start) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}', 0)",
             uuid::Uuid::new_v4()
         ),
     ] {
@@ -16267,12 +17421,33 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
         .await
         .expect("seed traces search fixture");
     }
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream}',1,1);
+         INSERT INTO trace_snapshot_session VALUES ('{stream}','actual-session','{session}');
+         INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state,attempt_count)
+           VALUES ('{stream}','{stream}',1,'test','abc','indexed',1);
+         INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,redacted,status,resource_id,byte_len,content_digest)
+           VALUES ('{stream}',1,'{checkpoint}',1,'{session}','sample',true,'complete','{resource}',20,repeat('a',64))"
+    )).await.expect("publish current generation");
     db.execute_raw(Statement::from_string(
         sea_orm::DatabaseBackend::Postgres,
         "CREATE INDEX IF NOT EXISTS trace_fragment_ascii_fold_trgm_v1 ON public.trace_fragment USING gin (ascii_fold mega2_extensions.gin_trgm_ops)",
     ))
     .await
     .expect("build the canonical search index");
+
+    // Installing the index does not synchronously update the background
+    // catalog reader. The real HTTP server must advertise readiness first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, body) = runtime.get("/api/v1/traces/capabilities").await;
+        assert_eq!(status, 200);
+        if serde_json::from_str::<serde_json::Value>(&body).unwrap()["search_ready"] == true {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "search not ready");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 
     let (status, body) = runtime
         .get(&format!("/api/v1/traces/streams/{stream}/search?q=needle"))
@@ -16288,6 +17463,8 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
     assert_eq!(hit["resource_id"], resource, "{body}");
     assert_eq!(hit["session_id"], session, "{body}");
     assert_eq!(hit["occurrence_count"], 1, "{body}");
+    assert_eq!(hit["byte_start"], 0);
+    assert_eq!(hit["byte_end"], 18);
     // The hit carries one representative evidence, not a list of origins.
     assert!(hit["occurrences"].is_null(), "{body}");
 
@@ -16295,8 +17472,22 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
     assert!(json["coverage"]["coverage_complete"].is_boolean(), "{body}");
     assert!(json["coverage"]["scan_complete"].is_boolean(), "{body}");
     assert!(json["coverage"]["index_complete"].is_boolean(), "{body}");
-    assert_eq!(json["snapshot"]["accepted_seq"], 0, "{body}");
+    assert_eq!(json["snapshot"]["accepted_seq"], 1, "{body}");
+    assert_eq!(json["snapshot"]["indexed_seq"], 1, "{body}");
     assert_eq!(json["snapshot"]["index_version"], 1, "{body}");
+
+    // A member retained by the old generation must not appear in the new one.
+    db.execute_unprepared(&format!(
+        "UPDATE trace_snapshot_head SET generation=2 WHERE stream_id='{stream}'"
+    ))
+    .await
+    .unwrap();
+    let (status, body) = runtime
+        .get(&format!("/api/v1/traces/streams/{stream}/search?q=needle"))
+        .await;
+    assert_eq!(status, 200);
+    let after: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(after["items"], serde_json::json!([]));
 
     // An empty query is rejected, and the error is valid JSON.
     let (status, body) = runtime
@@ -19483,4 +20674,61 @@ mod typed_offline_import {
         db.close().await.expect("close database");
         drop(guard);
     }
+}
+
+#[tokio::test]
+async fn traces_snapshot_schema() {
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let stream = published_stream(&db).await;
+    let other = published_stream(&db).await;
+    let checkpoint = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let update = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_head(stream_id,generation) VALUES ('{stream}',1);
+         INSERT INTO trace_checkpoint(id,stream_id,checkpoint_key,original_tree) VALUES ('{checkpoint}','{stream}','aa01','abc');
+         INSERT INTO trace_snapshot_session VALUES ('{stream}','key','{session}');
+         INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state,attempt_count)
+           VALUES ('{update}','{stream}',1,'test','abc','indexed',1);"
+    )).await.unwrap();
+    let insert = |id: &str| {
+        format!(
+        "INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,redacted,status)
+         VALUES ('{id}',1,'{checkpoint}',1,'{session}','example',false,'missing')"
+    )
+    };
+    db.execute_unprepared(&insert(&stream)).await.unwrap();
+    assert!(db.execute_unprepared(&insert(&other)).await.is_err());
+    assert!(db.execute_unprepared(&insert(&stream)).await.is_err());
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_part VALUES
+          ('{stream}',1,'{checkpoint}',0,repeat('a',40),0,5),
+          ('{stream}',1,'{checkpoint}',1,repeat('a',40),5,10)"
+    ))
+    .await
+    .unwrap();
+    mega2_core::traces_migration_ops::apply_migrations(&db, false)
+        .await
+        .unwrap();
+    let count = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM trace_snapshot_part".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count.try_get::<i64>("", "n").unwrap(), 2);
+    for state in ["importing", "ready", "active"] {
+        db.execute_unprepared(&format!("UPDATE trace_storage_state SET state='{state}'"))
+            .await
+            .unwrap();
+        assert!(
+            db.execute_unprepared("DELETE FROM trace_snapshot_part")
+                .await
+                .is_err()
+        );
+    }
+    db.close().await.unwrap();
+    drop(guard);
 }

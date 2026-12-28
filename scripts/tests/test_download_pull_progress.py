@@ -747,7 +747,9 @@ class DownloadPullTests(unittest.TestCase):
         image = "genedna/mega2:latest"
         digest = "sha256:" + "cd" * 32
         template = ROOT / "linux-storage-only-compose.yml"
-        self.assertIn("pull_policy: always", template.read_text(encoding="utf-8"))
+        model = download_pull._candidate_service_map(template)
+        self.assertEqual(model["mega2"]["pull_policy"], "always")
+        self.assertEqual(model["mega2-data-migrate"]["pull_policy"], "always")
         calls = []
         images = [
             "postgres:18.7-alpine3.24",
@@ -761,9 +763,15 @@ class DownloadPullTests(unittest.TestCase):
             "redis:8.10.1-alpine3.23": "redis",
             "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c": "rustfs",
             "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a": "rustfs-init",
-            image: "mega2",
+            image: ["mega2", "mega2-data-migrate"],
         }
         local = {item: {"digest": digest} for item in images}
+        with self.assertRaisesRegex(ValueError, "CANDIDATE_SERVICE_MISMATCH"):
+            download_pull.execute_pinned_up(
+                images=images, help_text="", policy="never", local_images=local, pinned={},
+                services={**services, image: "mega2"}, candidate=str(template),
+                runner=lambda argv: self.fail("unverified migration service"),
+            )
         result = download_pull.execute_pinned_up(
             images=images, help_text="", policy="never",
             local_images=local, pinned={},
@@ -774,6 +782,19 @@ class DownloadPullTests(unittest.TestCase):
         self.assertEqual(result["pull_count"], 0)
         self.assertEqual(calls, [["docker", "compose", "-f", str(template), "up", "-d", "--pull", "never"]])
         self.assertTrue(all(item["action"] == "keep-local" for item in result["items"]))
+
+    def test_dl126_shared_image_keeps_each_explicit_service(self):
+        image = "example/mega2:latest"
+        services = download_pull._parse_services(f"{image}=mega2,{image}=mega2-data-migrate")
+        plan = download_pull.plan_pull(
+            images=[image], help_text="", policy="always", local_images={}, pinned={}, services=services,
+        )
+        self.assertEqual(plan["items"][0]["argv"][-2:], ["mega2", "mega2-data-migrate"])
+        with self.assertRaisesRegex(ValueError, "SERVICE_SET_MISMATCH"):
+            download_pull.execute_pinned_up(
+                images=[image], help_text="", policy="always", local_images={}, pinned={},
+                services={image: ["mega2", "mega2"]}, runner=lambda argv: self.fail("duplicate service"),
+            )
 
     def test_dl126_present_local_pin_requires_valid_digest_and_explicit_no_drift(self):
         image = "example/mega2:latest"

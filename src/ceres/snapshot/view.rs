@@ -27,6 +27,25 @@ impl SnapshotView {
             root_tree_oid: root_tree_oid.to_string(),
         }
     }
+
+    pub fn from_composed(
+        commit_oid: &str,
+        root_tree_oid: &str,
+        scope_identity_digest: &str,
+    ) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"mega.mst2.namespaceview.composed\0");
+        h.update((commit_oid.len() as u64).to_le_bytes());
+        h.update(commit_oid.as_bytes());
+        h.update((scope_identity_digest.len() as u64).to_le_bytes());
+        h.update(scope_identity_digest.as_bytes());
+        let view_id = format!("sha256:{}", hex(&h.finalize()));
+        SnapshotView {
+            view_id,
+            commit_oid: commit_oid.to_string(),
+            root_tree_oid: root_tree_oid.to_string(),
+        }
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -35,6 +54,15 @@ pub fn hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Scope-relative request path -> absolute view path (spec 04 section 1).
+pub(crate) fn abs_view_path(scope: &str, path: &str) -> String {
+    if path == "/" {
+        scope.to_string()
+    } else {
+        format!("{}{}", scope.trim_end_matches('/'), path)
+    }
 }
 
 /// Validate a scope-relative request path per spec 04 §1: absolute shape

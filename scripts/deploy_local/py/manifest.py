@@ -3489,6 +3489,27 @@ def _live_container_fields(live):
     }
 
 
+_UPGRADE_JOBS = ("mega2-data-migrate", "mega2-snowflake-cutover")
+
+
+def _completed_upgrade_image(root, services):
+    # prepare_stack writes image.id after both upgrade phases and before starting mega2.
+    app = services.get("mega2")
+    if not root or not app or app["classification"] != "in_sync":
+        return None
+    marker = Path(root) / "image.id"
+    if not _is_regular_file(marker) or not _is_regular_file(Path(root) / "snowflake.json"):
+        return None
+    try:
+        image = marker.read_text(encoding="ascii").strip()
+        receipt = json.loads((Path(root) / "snowflake.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or not all(receipt.get(k) for k in ("identity", "db", "generation")):
+        return None
+    return image if _image_ids_equal(image, app["container_image_id"]) else None
+
+
 def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, authority_root=None):
     """Compare live container digests and project tags against the manifest."""
     validate_manifest(manifest_doc)
@@ -3533,9 +3554,10 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
             classification = "container_exited"
             state = live.get("State") or {}
             restart = (live.get("HostConfig") or {}).get("RestartPolicy") or {}
-            if (service == "website-db-init" and len(exited) == 1 and state.get("Status") == "exited"
+            if ((service == "website-db-init" or service in _UPGRADE_JOBS)
+                    and len(exited) == 1 and state.get("Status") == "exited"
                     and type(state.get("ExitCode")) is int and restart.get("Name") == "no"):
-                if state["ExitCode"] != 0:
+                if state["ExitCode"] != 0 or state.get("OOMKilled"):
                     classification = "container_exit_failed"
                 elif not _image_ids_equal(container_image_id(live), pinned_id):
                     classification = "image_id_drift"
@@ -3559,6 +3581,19 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
         }
         item.update(_live_container_fields(live))
         services[service] = item
+    # run_job removes the one-off containers. Never override a failed job or a tag mismatch.
+    if any(job in services for job in _UPGRADE_JOBS):
+        completed = _completed_upgrade_image(manifest_doc.get("authority_root"), services)
+        for job in _UPGRADE_JOBS:
+            item = services.get(job)
+            if not item or item["classification"] != "container_missing" or not completed:
+                continue
+            if not _image_ids_equal(item["pinned_image_id"], completed):
+                item["classification"] = "image_id_drift"
+            elif config_refs and job in config_refs and config_refs[job] != item["pinned_image_ref"]:
+                item["classification"] = "config_ref_drift"
+            else:
+                item["classification"] = "in_sync"
     if not pinned:
         overall = "unmanaged"
     elif all(item["classification"] == "in_sync" for item in services.values()):

@@ -1,3 +1,23 @@
+**MTS-12 真人绑定**　Mega2 不维护 Better Auth 用户表。运营者通过命名配置的 `mega2 --config <path> traces credentials bind --principal <uuid> --namespace web_account --credential <user.id>` 登记用户。仅从非交互标准输入提供一个有效的 Better Auth 会话 Cookie（单个 `name=value`，最多 8192 字节）。不要将 Cookie 放入命令参数、环境或日志。命令以配置的 OAuth 回调校验当前用户 ID，与指定的稳定主键精确匹配。支持 1 到 128 位 ASCII 字母、数字、连字符和下划线。重复绑定会失败。用 `rotate --binding <uuid> --namespace web_account --credential <new-id>` 和新账户的 Cookie 事务性替换绑定，或用 `retire --binding <uuid>` 直接撤销。PAT 和 SSH 仍属于 mono_account。
+
+增量投影在同一事务中锁定每流代际，按已发布日志顺序写入会话、checkpoint 首次序号、资源区间、搜索关联与消费水位。
+已有相同 key 和 tree 的快照不二次展开。正文额外工作集只保留一个对象、UTF-8 尾部及片段写批，单片最大 16 KiB，相邻至少重叠 256 字节。
+每批最多写入 32 个片段，已有片段只传摘要和归属。capture_partial 标记源采集降级，已验证的脱敏回退内容仍可读取，不能视为完整会话。
+失败时回滚投影和水位，保留原始归档。缺少已验证的会话键时使用独立的 fallback 归属。
+
+**MTS-05 快照重放与 MTS-14 按流修复**　使用具名配置执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`。即使索引水位已追平，也可以从首条已索引日志创建新代。已有未完成的重放时默认续跑。该命令要求应用完现有迁移且至少有一条连续的已索引日志，存储处于 importing 或 ready 时拒绝执行。原有 `traces rebuild-index --stream <UUID> --index-version <VERSION>` 只重建搜索片段。
+
+每个序号在一个事务内从原始 Git 对象分别生成候选和校验副本，并提交进度。进程中断后，后台 worker 或同一命令可续跑。切换时锁定流并验证日志连续性、tip、已索引前缀和两份投影的全量双向差集。存在差异则保持原代，排查原始对象、日志及存储状态后，明确执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID> --restart`。该选项仅在有待完成重放时生效，同一事务中清除两份未发布数据并从序号 1 重新开始，首步失败则回滚。不会删除可读代或改写原始归档。修复后核对目录水位、会话归属和分页正文摘要，旧游标从首页重开。增量索引遇到故障流时跳过该流剩余序号，继续其他流，在本轮结束后报告首个错误。
+
+快照描述按 manifest 顺序校验并累计 SHA-256，重复 OID 按出现次数计费。
+超过 999 个 part 或逻辑 transcript 超过 256 MiB 的记录不可展示，原 Git 数据仍可 fetch。
+仅声明 redacted 且通过覆盖校验的资源可供正文投影。session_id 接受 1 至 256 字节的 ASCII 字母、数字及 _.-，排除 . 和 ..，其他值按 checkpoint 独立降级。
+代码关联仅采纳首次引入该子树的线性历史提交中唯一成对的 Libra-Checkpoint-ID 与 Libra-Parent-Commit，无法证明则留空。
+
+**MTS-10 真人读取**　仅在 Website 会话模式与 Cedar enforce 下启用。给稳定的 Cedar 用户 `web_<user.id>` 显式配置目标的 viewRepo 权限，保留该前缀供真人主键使用。每次 GET 独立解析单个会话 Cookie、复核有效绑定和目标权限。禁止用显示名、邮箱或请求自报用户名替代。匿名或混用 Authorization、Bot 与会话凭据返回 401，无有效绑定、无权限与目标不存在统一返回 404。能力接口只核对身份、绑定和授权模式。真人无搜索及 Git 发布权限，撤销绑定从下一次请求生效。管理时只向受信任的部署提交会话凭据，生产回调应使用 HTTPS。
+
+**MTS-02 可重建快照表**　迁移 `m20261222_000100_trace_snapshot` 新增四张表。每条流的 `trace_snapshot_head` 保存可读代与重放进度，`trace_snapshot_session` 在同一流内将源会话键映射到稳定 ID。`trace_snapshot` 通过流和首次发布序号关联日志，同代内每个检查点只归属一个会话。`trace_snapshot_part` 以序号区分同一 OID 的多次出现，记录逻辑字节半开区间。四表沿用 typed 写入状态约束，不保存正文。迁移不切换读接口，旧进程仍可使用旧表。down 为空，恢复时保留新表并前滚修复，不删除 Git 历史。
+
 **TRB-56 typed row in publish transaction:** A typed publish inserts its commit/tree rows inside the same transaction that writes membership, tip, checkpoint, and journal. Blob bodies were already written before the transaction. The transaction locks the reservation rows for this stream and idempotency key for at most 2 seconds; a missing or mismatched reservation rolls the whole publish back, leaving no typed row and no membership. A finish short transaction deletes this publish's reservation rows and subtracts each counted byte once. Commit and tree raw bytes stay within the existing 1 GiB decoded publish bound.
 
 **TRB-64 publish transaction guard:** The typed publish first admits the publish, then prewrites only blob bodies. Commit and tree raw bytes and blob witnesses are inserted inside the same transaction that writes membership, tip, checkpoint, and journal, after the transaction sets the typed-v2 mark and locks this stream's reservation rows for at most 2 seconds. A missing admission or reservation rolls the transaction back, leaving no typed row, no membership, and no tip change. A retry at the same tip is idempotent and writes no second membership. The prewrite and the transaction share the typed write mode so TRB-10's production constant switches both.
@@ -888,13 +908,27 @@ HTTP命令段与解压后的upload请求解析上限各64KiB、单ref receive；
 
 **MTR-43 只读响应预算：** metadata、search 与 transcript 共用 `api_model::traces_budget` 的同一套预算 helper，所有数字直接读取唯一 `TracesProtocolLimits` 常量：search 页大小默认 20、最大 100；正文默认 16 KiB、最大 128 KiB；整个 JSON envelope 最多 1 MiB（`RESPONSE_BYTES_MAX`）。`fit_body` 把超长正文按 UTF-8 字符边界截断，并给出下一段续读的字节 cursor；`fit_envelope` 先把整个响应序列化成客户端实际读到的 JSON 再量字节，超预算时整体拒绝并返回 413 `response_budget`，**绝不截断 JSON bytes**，因此客户端读到的永远是合法 JSON。放不下一整个字符的正文直接拒绝，不切成非法文本。
 
+**快照读取 v2。** 认证后通过 capabilities.snapshot_read_version=2 识别。搜索只取同流当前代已发布、完整且已脱敏的资源，按 checkpoint 和 resource 联合匹配片段成员，直接返回所属 session_id。片段摘要与完整正文摘要分别计算。搜索与覆盖水位在同一可重复读事务内读取，后台切代不会改变该次查询的归属。未补建的历史流返回 503 index_pending。部署切换时单独隔离 /api/v1/traces，在所有副本完成补建、能力和水位一致后再开放，期间保留 Git push/fetch。
+
 **MTR-20 关键词 API：** `GET /api/v1/traces/streams/{stream_id}/search` 已挂载，查询名是 `q`、`limit` 与 `cursor`。`q` 走 MTR-41 的字面定义，空或超长查询是 400 `invalid_parameter`；`limit` 省略时是 20，最大 100。命中只给一个固定代表 evidence：`fragment_id`、`content_digest`、`byte_start`、`byte_end`、`checkpoint_id`、`resource_id`、`session_id`，不展开无界的 checkpoint 出处列表；同一条 evidence 再次命中时只提高 `occurrence_count`，不新增行。命中的 bytes 可经 transcript 接口按同一 checkpoint/resource 范围重读。响应是 `{schema_version, snapshot, coverage, items, next_cursor}`；`coverage` 按 MTR-66 在固定快照上分别报告 `scan_complete`、`index_complete` 与 `coverage_complete`。搜索就绪读取进程 `IndexState`：不可用时返回 503 `search_unavailable` 与同一稳定 reason，不谎称无命中；普通 Git 与 metadata 不因此停服。实际挂载后 FIX-MTR-31 的未挂载限制被前滚移除。
 
-**MTR-18 transcript 正文读取：** `GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript` 只返回该 checkpoint 的固定 resource 范围正文，按 `trace_fragment_membership` 的 checkpoint→resource→fragment 关联读取，不跨 stream 取用对象。授权与 MTR-90 相同：缺凭据 401，未知或无权 scope 404 `unknown_scope`。查询名是 `max_bytes` 和 `cursor`；省略 `max_bytes` 时是 `TracesProtocolLimits::TEXT_BYTES_DEFAULT`（16 KiB），大于 `TEXT_BYTES_MAX`（128 KiB）或 0 是 400 `invalid_parameter`。响应是 `{schema_version, checkpoint_id, resource_id, content_digest, byte_start, byte_end, text, truncated, next_cursor}`。截断按 UTF-8 字符边界回退，不会切断字符；`next_cursor` 绑定该 checkpoint 范围并从下一字节续读，范围变化是 400 `invalid_cursor`。加密 reasoning 不作为可检索正文返回。
+搜索按投影代、stream、查询原文、索引版本及首页接受和索引水位固定结果。续页重新鉴权，允许调整 limit，跨代或跨查询复用返回 400 invalid_cursor。只统计已确认正文偏移且区间有效的成员。旧成员须经投影重建补齐 byte_start 才参与搜索。同一片段在多个快照出现时，occurrence_count 统计不同 checkpoint/resource 关联数，同一正文内重复出现只计一次并取首次偏移。代表记录优先取最新 capture_time，未知时间排末尾，再按 checkpoint_id、byte_start 和片段 ID 升序分页。命中区间为代表正文中完整片段的 UTF-8 字节半开区间，长度等于片段字节数。短词扫描达到预算时，即使没有命中也可能返回 next_cursor，客户端应续读至无游标。
+
+**MTR-18 / MTS-08 transcript 正文读取**。`GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript` 按当前代 `trace_snapshot_part` 的顺序和字节范围读取已验证的可见 Git Blob。每页重新核验权限、会话归属、资源、脱敏状态及对象可见性。搜索未就绪仍可读取。缺凭据返回 401，未知或无权 scope 返回 404，已授权但损坏的正文返回 409 `object_integrity`。加密 reasoning 不返回。
+
+响应为 `{schema_version, checkpoint_id, resource_id, content_digest, byte_start, byte_end, text, truncated, next_cursor}`。`content_digest` 为完整脱敏正文的 SHA-256，字节区间为当前页的左闭右开区间。`max_bytes` 默认 16 KiB，可在续页时调整，范围为 1 到 131072。超出范围或不足以容纳首字符返回 400 `invalid_parameter`。游标绑定投影代、流、会话、检查点、资源、摘要和总长，过期或错用返回 400 `invalid_cursor`。
+
+单进程最多缓存 128 MiB 的已验证 Blob，同时最多加载两个对象，同键合并。每页最多加载两个未缓存对象，必要时在 UTF-8 字符边界提前结束。若外部写入器把首字符分散在三个或四个独立冷对象中，服务端返回 503 `query_timeout`，客户端可按原游标重试以利用已验证的缓存，不得自行推进字节位置。Libra 按行分片，不会产生这种布局。
+
+**MTS-06 与 MTS-07 的 v2 快照目录**
+
+`snapshot_read_version=2` 时，目录从当前投影代读取。已接受但尚未完成投影的流在 streams 中标为 `index_pending`，读取其中的会话和检查点返回 503 `index_pending`。客户端逐层使用响应里的 `session_id` 和 `checkpoint_id`。旧会话 UUID 和旧详情键只有在同一流内能解析到唯一会话时才有效。归属错配与未知资源均返回 404 `unknown_scope`。没有可信会话键的检查点独立归组，`session_key` 以 `fallback:` 开头。即使正文完整，会话详情仍返回 `complete=false` 和 `status=incomplete_session`，检查点按正文实际状态显示。若 Libra 只采集到部分事件，已验证的脱敏快照显示 `status=partial` 和 `complete=false`，仍可按完整归档字节区间分页。
+
+会话以 `(session_key, session_id)`、检查点以 `(checkpoint_key, checkpoint_id)` 升序分页。首页固定投影代与连续已索引序号，后续页的成员、计数及汇总保持该水位。切换代际、过滤条件或作用域后重用游标会返回 400 `invalid_cursor`，客户端从首页重读。检查点的 `[byte_start,byte_end)` 覆盖完整可读正文，正文不可读时两个端点均为 null。
 
 **MTR-90 checkpoints 列表与详情：** `GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints` 只返回该 session 的 checkpoint，`GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}` 返回单个 checkpoint。两条路由与 MTR-17 相同，先按 stream 找到其 active target 的 canonical 路径再走 traces Git 的 Read 判定；缺凭据 401，未知或无权 scope 404 `unknown_scope`。查询名是 `limit` 和 `cursor`；省略 `limit` 时是 `TracesProtocolLimits::METADATA_LIMIT_DEFAULT`（50），0 或大于 `METADATA_LIMIT_MAX`（200）是 400 `invalid_parameter`。响应是 `{schema_version: 1, items, next_cursor}`；每项包含 `checkpoint_id`、`checkpoint_key`、`session_id`、`original_tree`、`resource_count`、`byte_start`、`byte_end`、`code_link` 与 `completeness`。`next_cursor` 绑定 stream 与 session，范围变化是 400 `invalid_cursor`。
 
-**MTR-17 sessions 列表与详情：** `GET /api/v1/traces/streams/{stream_id}/sessions` 只返回该 stream 的 session，`GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}` 返回单个 session。两条路由都先按 stream 找到其 active target 的 canonical 路径，再用与 traces Git 相同的 Read 判定授权；缺凭据 401，未知或无权 scope 404 `unknown_scope`。查询名是 `agent`、`session`、`code_commit`、`since`、`until`、`limit` 和 `cursor`。`limit` 省略时是 `TracesProtocolLimits::METADATA_LIMIT_DEFAULT`（50），0 或大于 `METADATA_LIMIT_MAX`（200）是 400 `invalid_parameter`。响应是 `{schema_version: 1, items, next_cursor}`；每项包含 `session_id`、`session_key`、`checkpoint_count`、`capture_time`、`accepted_watermark`、`indexed_watermark` 和 `code_link`（未解析时是 `unresolved`）。详情另带来自验证结果的 `completeness`。`next_cursor` 绑定 stream 与当前筛选，筛选变化是 400 `invalid_cursor`。
+**MTR-17 sessions 列表与详情：** `GET /api/v1/traces/streams/{stream_id}/sessions` 只返回该 stream 的 session，`GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}` 返回单个 session。两条路由都先按 stream 找到其 active target 的 canonical 路径，再用与 traces Git 相同的 Read 判定授权；缺凭据 401，未知或无权 scope 404 `unknown_scope`。查询名是 `agent`、`session`、`code_commit`、`since`、`until`、`limit` 和 `cursor`。`limit` 省略时是 `TracesProtocolLimits::METADATA_LIMIT_DEFAULT`（50），0 或大于 `METADATA_LIMIT_MAX`（200）是 400 `invalid_parameter`。响应是 `{schema_version: 1, items, next_cursor}`；每项包含 `session_id`、`session_key`、`checkpoint_count`、`capture_time`、`accepted_watermark`、`indexed_watermark` 和 `code_link`（未解析时是 `null`）。详情另带来自验证结果的 `completeness`。`next_cursor` 绑定 stream 与当前筛选，筛选变化是 400 `invalid_cursor`。
 
 **MTR-89 真实 HTTP 能力 DTO 连通性：** 真实 `mega2` 进程的 `GET /api/v1/traces/capabilities` 响应的 `limits` 与公开的 `TracesProtocolLimits` 固定常量逐字段一致，共 22 项；运行时 `GET /api/openapi.json` 的 capabilities 响应 schema 引用 `TracesCapabilities` 组件，其 `limits` 再引用唯一 `TracesCapabilityLimits` 组件，二者的 properties 与 required 都覆盖同样的 22 个字段。
 
@@ -946,8 +980,8 @@ HTTP命令段与解压后的upload请求解析上限各64KiB、单ref receive；
 | `/streams/{stream_id}/sessions` | agent/time/code OID/session 筛选，列表不带正文 |
 | `/streams/{stream_id}/sessions/{session_id}` | session 元数据、捕获与提取完整性 |
 | `/streams/{stream_id}/sessions/{session_id}/checkpoints` | checkpoint 列表、schema/索引状态和资源大小 |
-| `/streams/{stream_id}/checkpoints/{checkpoint_id}` | 原始 metadata/manifest 的经过验证投影、资源定位和 code link |
-| `/streams/{stream_id}/checkpoints/{checkpoint_id}/transcript` | `cursor`、`max_bytes` 有界读取逻辑 transcript，可起始指定字节 offset；不读取 reasoning 密文正文 |
+| `/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}` | 原始 metadata/manifest 的经过验证投影、资源定位和 code link |
+| `/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript` | `cursor`、`max_bytes` 有界读取逻辑 transcript，首页从 0 开始，后页使用 next_cursor，可调整 max_bytes。摘要覆盖完整正文，区间为本页 [byte_start,byte_end)，不读取 reasoning 密文正文 |
 | `/search` | 必填 `target_id`、`q`，可选 source/stream/session/agent/time/code OID；返回原文命中及来源 |
 
 `/capabilities` 的搜索能力字段固定为 `search_ready: boolean`、`cjk_index_supported: boolean`、`bounded_scan_supported: boolean`。`search_ready=true` 表示当前部署的查询服务、所需扩展及索引版本通过 readiness 检查，能够按预算执行查询；false 时同时返回稳定 `search_unavailable_reason` 字符串。`cjk_index_supported=false` 不使搜索整体不可用。`/search` 挂载后，CJK 查询才走 `bounded_scan_supported=true` 的预算扫描；FIX-MTR-31 的挂载前 false 限制已由 MTR-20 移除，进程 `IndexState` Ready 时两个搜索标志为 true，否则为 false 并给出稳定原因。它们不替代每个 stream 的索引水位，也不代表全部历史已有索引。
@@ -979,17 +1013,17 @@ HTTP命令段与解压后的upload请求解析上限各64KiB、单ref receive；
 | `scan_bytes_max` | 8388608 | `TracesProtocolLimits::SCAN_BYTES_MAX` | 固定协议值，不支持 operator override |
 | `query_timeout_ms` | 2000 | `TracesProtocolLimits::QUERY_TIMEOUT_MS` | 固定协议值，不支持 operator override |
 
-筛选的 wire query 名固定为 `source`（完整 source_repo_id 字面值）、`owner`（principal UUID）、`epoch`（epoch UUID）、`stream`（stream UUID）、`session`（完整 session_id 字面值）、`agent`（metadata.agent_kind 原值，例如 `claude_code`，不猜测另一套 provider slug）、`code_commit`（完整 40/64 位十六进制 code OID）、`since`、`until`；各路由仅接受表中列出的适用项。`since/until` 接受 RFC3339 带时区时间并正规化到 UTC，区间为 `[since, until)`，未指定边界即无该边界；since 晚于 until 返回 400，等值为空区间。`capture_time` 来自已知 metadata 的 `created_at` Unix **秒**（现行 writer 使用 `timestamp()`；history.rs 的验证明确拒绝误传毫秒值），不使用 Git author 时间或服务器接收时间补造；无效值标 invalid。sessions 按满足筛选的 checkpoint 关联入选，并按其中最大 capture_time 排序；search 按其证据 checkpoint 的 capture_time 筛选。客户端网络前检查与服务端检查采用相同定义，未命中不自动扩大区间。
+筛选的 wire query 名固定为 `source`（完整 source_repo_id 字面值）、`owner`（principal UUID）、`epoch`（epoch UUID）、`stream`（stream UUID）、`session`（源 session_key 精确匹配）、`agent`（metadata.agent_kind 原值，例如 `claude_code`，不猜测另一套 provider slug）、`code_commit`（完整 40/64 位十六进制 code OID）、`since`、`until`；各路由仅接受表中列出的适用项。`since/until` 接受 RFC3339 带时区时间并正规化到 UTC，区间为 `[since, until)`，未指定边界即无该边界；since 晚于 until 返回 400，等值为空区间。`capture_time` 来自已知 metadata 的 `created_at` Unix **秒**（现行 writer 使用 `timestamp()`；history.rs 的验证明确拒绝误传毫秒值），不使用 Git author 时间或服务器接收时间补造；无效值标 invalid。sessions 要求同一 checkpoint 同时满足所有筛选条件，计数涵盖水位内该会话的全部成员，时间与代码取其中最新成员（相同时间按 checkpoint_key 取最大值）；search 按其证据 checkpoint 的 capture_time 筛选。客户端网络前检查与服务端检查采用相同定义，未命中不自动扩大区间。
 
-列表响应 `{schema_version, items, next_cursor}`，固定协议默认 50、最多 200。search 固定协议默认 20、最多 100 条命中；所有搜索/读取文本预算固定协议默认 16 KiB、最大 128 KiB UTF-8 bytes，整个 JSON 响应最大 1 MiB（包括 metadata/引用），超长单条 JSONL 可返回明确标记的 `partial_record`，不能突破预算。预算是 bytes，不承诺未指定 tokenizer 的 token 数。search 单次至多扫描 8 MiB 原文候选、2000 个片段；DB statement timeout 2s。预算耗尽返回实际结果、`partial=true`、继续 cursor；DB timeout 返回 503 `query_timeout`，不伪装成无命中。
+列表响应 `{schema_version, items, next_cursor}`，固定协议默认 50、最多 200。search 固定协议默认 20、最多 100 条命中；所有搜索/读取文本预算固定协议默认 16 KiB、最大 128 KiB UTF-8 bytes，整个 JSON 响应最大 1 MiB（包括 metadata/引用），超长单条 JSONL 可返回明确标记的 `partial_record`，不能突破预算。预算是 bytes，不承诺未指定 tokenizer 的 token 数。search 单次至多扫描 8 MiB 原文候选、2000 个片段；DB statement timeout 2s。预算耗尽返回实际结果、`coverage.scan_complete=false` 和继续 cursor；DB timeout 返回 503 `query_timeout`，不伪装成无命中。
 
 片段响应包含 `stream_id`、`session_id`、`checkpoint_id`、`checkpoint_tree_oid`、`traces_commit_oid`、`manifest_oid`、资源 logical path/byte range，以及必要的 part OID/range；正文、是否截断与 `next_cursor` 同时返回。片段身份完全由已授权 checkpoint 的 manifest 派生，禁止接受任意对象 OID作为读取权限。
 
 查询响应额外带 scope 内 accepted/indexed watermarks、`index_state`、`unsupported/invalid` 数量、`coverage_complete`。仅当快照中全部相关资源已索引且本次查询扫描完整时才能标 complete；没有匹配但 index_pending/partial 仍是未完全搜索。原始记录无任务摘要、成功结论或决策理由的统一字段，接口不伪造这些事实。
 
-缺认证 401；无权限/未知 scope 404；非法参数/cursor 400；读取已归档但不可解析 schema 409 `unsupported_schema`/`invalid_capture`；完整性损坏 409 `object_integrity`；单个投影连同 envelope 无法装入响应上限时 413 `response_budget`（返回完整错误 JSON，不能截断 JSON bytes）；部署 `search_ready=false` 时 `/search` 返回 503 `search_unavailable` 与同一稳定 reason。单 stream 的 index_pending 在服务可用时返回 200 并如实给出水位/coverage，不混同部署搜索不可用；临时索引未就绪在 metadata 正文中体现，不把 redacted-only 当 `missing_raw`。错误 DTO 不带内部 key、凭据、绝对工作目录或正文。运行时 OpenAPI 是 schema 证据，所有路径与状态注册在同一类型契约中。
+缺认证 401；无权限/未知 scope 404；非法参数/cursor 400；读取已归档但不可解析 schema 409 `unsupported_schema`/`invalid_capture`；完整性损坏 409 `object_integrity`；单个投影连同 envelope 无法装入响应上限时 413 `response_budget`（返回完整错误 JSON，不能截断 JSON bytes）；部署 `search_ready=false` 时 `/search` 返回 503 `search_unavailable` 与同一稳定 reason。streams 目录中的单 stream 状态 index_pending 在服务可用时返回 200 并如实给出水位/coverage，不混同部署搜索不可用；临时索引未就绪在 metadata 正文中体现，不把 redacted-only 当 `missing_raw`。错误 DTO 不带内部 key、凭据、绝对工作目录或正文。运行时 OpenAPI 是 schema 证据，所有路径与状态注册在同一类型契约中。
 
-当前 `TracesError` 登记这些稳定码：`unauthenticated` 401、`unknown_scope` 404、`invalid_parameter` 400、`invalid_cursor` 400、`unsupported_schema` 409、`invalid_capture` 409、`object_integrity` 409、`response_budget` 413、`query_timeout` 503、`search_unavailable` 503、`trace_history_in_code` 409。HTTP `ApiError` 与 Git `ProtocolError::Traces` 读取同一张映射，Git 侧保留该分类，不把这些码收成普通 invalid input。公开文本只有稳定码；`search_unavailable` 另带经过校验的 reason token。对象 key、凭据、绝对路径和正文不会进入错误文本。
+当前 `TracesError` 登记这些稳定码：`unauthenticated` 401、`unknown_scope` 404、`invalid_parameter` 400、`invalid_cursor` 400、`unsupported_schema` 409、`invalid_capture` 409、`object_integrity` 409、`response_budget` 413、`query_timeout` 503、`index_pending` 503、`search_unavailable` 503、`trace_history_in_code` 409。HTTP `ApiError` 与 Git `ProtocolError::Traces` 读取同一张映射，Git 侧保留该分类，不把这些码收成普通 invalid input。公开文本只有稳定码；`search_unavailable` 另带经过校验的 reason token。对象 key、凭据、绝对路径和正文不会进入错误文本。
 
 Libra 提供：
 

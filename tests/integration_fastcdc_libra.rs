@@ -15,6 +15,8 @@ mod fastcdc_gate;
 )]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -32,7 +34,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 const REPO_PREFIX: &str = "/acme/app.git";
 // Boot + Libra child + shutdown + port close stay under the 10-minute card budget.
 const GATE_TIMEOUT: Duration = Duration::from_secs(420);
@@ -675,7 +676,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn isolated_redis_url() -> String {

@@ -25,6 +25,27 @@ git-cli = { max-threads = 1 }
 it-serial = { max-threads = 1 }
 
 [[profile.default.overrides]]
+# These tests measure real time across durable writes, a container restart or
+# a multi-request snapshot lease. Run them without other tests in this invocation.
+filter = """
+kind(lib) & (
+    test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_reserved_window_sequence_overflow)
+    | test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_invalid_hwm_refused)
+    | test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit)
+    | test(=api::router::snapshot_router::content::tests::schedule_http::scheduling_off_preserves_protocol_output_on_fixed_storage)
+)
+"""
+test-group = '@global'
+threads-required = "num-cpus"
+
+[[profile.default.overrides]]
+# This worker starts a private Redis server and races two PostgreSQL databases.
+# Reserve both database slots while keeping the concurrent admissions intact.
+filter = 'kind(lib) & test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_cross_db_single_worker)'
+test-group = 'pg'
+threads-required = 2
+
+[[profile.default.overrides]]
 # Every `tests/*.rs` binary with a test that runs Git inside the git-cli
 # container (`docker exec` beyond the `git --version` probe), measured with a
 # `docker` shim. Add a binary here when its tests start cloning or pushing
@@ -59,8 +80,9 @@ threads-required = 4
 # library tests connect). Only subtrees of 20 or more such tests are listed.
 # Move a subtree out of this list when one of its tests starts using
 # `test_db_connection`, `test_db_config`, `test_storage*` or another fixture
-# from `src/jupiter/tests.rs`.
+# from `src/jupiter/tests.rs`. Redis tests use both `migrated_trace_test_db`
+# and `test_db_config`, so the module shares the database limit.
 filter = '''
-kind(lib) & !test(/^(api::router::lfs_router|ceres::api_service::mono_api_service::test|ceres::view|commands::config|common|config::(reload|test|validate)|contract::policy::guard::cedar_guard|jupiter::redis|jupiter::service::buck_service|orbit|orbit_api)::/)
+kind(lib) & !test(/^(api::router::lfs_router|ceres::api_service::mono_api_service::test|ceres::view|commands::config|common|config::(reload|test|validate)|contract::policy::guard::cedar_guard|jupiter::service::buck_service|orbit|orbit_api)::/)
 '''
 test-group = 'pg'

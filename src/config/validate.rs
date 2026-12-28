@@ -35,6 +35,10 @@ const RESERVED_MEGA_ENV_VARS: &[&str] = &[
     "MEGA_PROFILE",
     "MEGA_BASE_DIR",
     "MEGA_CACHE_DIR",
+    "MEGA_SHUTDOWN_READINESS_DELAY_SECS",
+    "MEGA_SNOWFLAKE_DOMAIN",
+    "MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER",
+    crate::jupiter::utils::id_generator::ENV_WORKER_ID,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,24 +389,72 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
 }
 
 fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
+    if !(1..Mst2Config::DATA_STREAMS).contains(&config.hydrate_reserved_streams) {
+        return Err(MegaError::Other(
+            "mst2.hydrate_reserved_streams must reserve 1..7 of the eight data streams".into(),
+        ));
+    }
+    if config.prefetch_streams > Mst2Config::MAX_PREFETCH_STREAMS {
+        return Err(MegaError::Other(
+            "mst2.prefetch_streams must be 0..4".into(),
+        ));
+    }
+    if config.authorization_epoch.trim().is_empty() {
+        return Err(MegaError::Other(
+            "mst2.authorization_epoch must not be empty".into(),
+        ));
+    }
+    if config
+        .frame_cache_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        return Err(MegaError::Other(
+            "mst2.frame_cache_dir must not be empty".into(),
+        ));
+    }
+    if config.writer_epoch == 0 || i64::try_from(config.writer_epoch).is_err() {
+        return Err(MegaError::Other(
+            "mst2.writer_epoch must be a positive 64-bit signed integer (>= 1)".into(),
+        ));
+    }
+    if config.max_retention_bytes == Some(0) {
+        return Err(MegaError::Other(
+            "mst2.max_retention_bytes must be positive when set; omit it for no limit".into(),
+        ));
+    }
+    if config.reclamation_mode == crate::config::Mst2ReclamationMode::DerivedAndSharedGit
+        && (!config.enabled || !config.publication_enabled)
+    {
+        return Err(MegaError::Other(
+            "mst2.reclamation_mode = \"derived_and_shared_git\" requires mst2.enabled and \
+             mst2.publication_enabled: shared Git reclamation only consults durable leases and prepares"
+                .into(),
+        ));
+    }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
         ));
     }
+    if config.enabled || config.publication_enabled {
+        let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
+            MegaError::Other(
+                "mst2.instance_uuid is required when mst2.enabled or mst2.publication_enabled is true"
+                    .to_string(),
+            )
+        })?;
+        let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
+            MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
+        })?;
+        if instance_uuid.is_nil() {
+            return Err(MegaError::Other(
+                "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
+            ));
+        }
+    }
     if !config.enabled {
         return Ok(());
-    }
-    let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
-        MegaError::Other("mst2.instance_uuid is required when mst2.enabled is true".to_string())
-    })?;
-    let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
-        MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
-    })?;
-    if instance_uuid.is_nil() {
-        return Err(MegaError::Other(
-            "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
-        ));
     }
     if *push_policy == PushPolicy::Review && config.auth_token.is_none() {
         return Err(MegaError::Other(
@@ -411,8 +463,8 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
     }
     if config
         .auth_token
-        .as_deref()
-        .is_some_and(|token| token.trim().is_empty())
+        .as_ref()
+        .is_some_and(|token| token.expose_secret().trim().is_empty())
     {
         return Err(MegaError::Other(
             "mst2.auth_token must not be empty when configured and mst2.enabled is true"
@@ -607,9 +659,18 @@ fn validate_cors_origin(origin: &str) -> Result<(), MegaError> {
     Ok(())
 }
 
+pub(super) fn validate_core_key_path(path: Option<&std::path::Path>) -> Result<(), &'static str> {
+    if path.is_some_and(|p| p.as_os_str().to_string_lossy().trim().is_empty()) {
+        return Err("vault.core_key_path must not be blank");
+    }
+    Ok(())
+}
+
 /// Validate `[vault]` settings (docs/vault.md stage H): the audit sink must be a
 /// supported value, and a `file` sink requires a non-empty `file_path`.
 pub(crate) fn validate_vault_config(config: &VaultConfig) -> Result<(), MegaError> {
+    validate_core_key_path(config.core_key_path.as_deref())
+        .map_err(|message| MegaError::Other(message.to_owned()))?;
     let audit = &config.audit;
     if !VAULT_AUDIT_SINKS.contains(&audit.sink.as_str()) {
         return Err(MegaError::Other(format!(
@@ -686,7 +747,17 @@ fn is_config_secret_under(secret_name: &str, suffix: &str) -> bool {
     !profile.is_empty() && !profile.contains('/')
 }
 
+pub(crate) fn validate_log_format(format: &str) -> Result<(), MegaError> {
+    match format {
+        "text" | "json" => Ok(()),
+        _ => Err(MegaError::Other(
+            "log.format must be text or json".to_owned(),
+        )),
+    }
+}
+
 pub(crate) fn validate_log_config(log_config: &LogConfig) -> Result<(), MegaError> {
+    validate_log_format(&log_config.format)?;
     match log_config.level.to_ascii_lowercase().as_str() {
         "trace" | "debug" | "info" | "warn" | "error" => Ok(()),
         level => Err(MegaError::Other(format!(
@@ -2486,7 +2557,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "webhook_delivery",
             "bot_auth",
         ]),
-        "log" => Some(&["level", "print_std", "with_ansi"]),
+        "log" => Some(&["level", "print_std", "with_ansi", "format"]),
         "database" => Some(&[
             "db_type",
             "db_url",
@@ -2495,6 +2566,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "acquire_timeout",
             "connect_timeout",
             "sqlx_logging",
+            "auto_migrate",
         ]),
         "monorepo" => Some(&[
             "import_dir",
@@ -2537,11 +2609,21 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
+            "authorization_epoch",
+            "writer_epoch",
             "enabled",
             "instance_uuid",
             "publication_enabled",
+            "frame_cache_bytes",
+            "frame_cache_dir",
             "projection_observation_enabled",
             "auth_token",
+            "reclamation_mode",
+            "max_retention_bytes",
         ]),
         "buck" => Some(&[
             "session_timeout",
@@ -2570,7 +2652,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "notification" => Some(&["enabled", "webhook"]),
         "notification.webhook" => Some(&["enabled", "url", "token_ref"]),
-        "vault" => Some(&["audit"]),
+        "vault" => Some(&["audit", "core_key_path"]),
         "vault.audit" => Some(&["enabled", "sink", "file_path", "fail_closed"]),
         // Strongly-typed OAuth / website session settings (OAuthConfig).
         "oauth" => Some(&[
@@ -2667,6 +2749,46 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k8s_readiness_snowflake_env_vars_recognized() {
+        for key in ["MEGA_SNOWFLAKE_DOMAIN", "MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"] {
+            assert!(unconsumed_environment_fields_from_keys([key]).is_empty());
+            let typo = format!("{key}S");
+            let warnings = unconsumed_environment_fields_from_keys([key, &typo]);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].variable, typo);
+        }
+    }
+
+    #[test]
+    fn k8s_readiness_worker_id_reserved() {
+        assert!(
+            unconsumed_environment_fields_from_keys(["MEGA_ID_GENERATOR_WORKER_ID"]).is_empty()
+        );
+        assert_eq!(
+            unconsumed_environment_fields_from_keys(["MEGA_ID_GENERATOR_WORKER__ID"]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn k8s_readiness_draining_env_recognized() {
+        let recognized = "MEGA_SHUTDOWN_READINESS_DELAY_SECS";
+        let typo = "MEGA_SHUTDOWN_READINESS_DELAY_SEC";
+        assert!(unconsumed_environment_fields_from_keys([recognized]).is_empty());
+        assert_eq!(
+            unconsumed_environment_fields_from_keys([recognized, typo]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn k8s_readiness_auto_migrate_known_field() {
+        let fields = super::known_fields("database").unwrap();
+        assert!(fields.contains(&"auto_migrate"));
+        assert!(!fields.contains(&"auto_migrat"));
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
@@ -2843,6 +2965,75 @@ mod tests {
     }
 
     #[test]
+    fn mst2_frame_cache_has_an_independent_startup_budget() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert_eq!(legacy.frame_cache_bytes, 0);
+        assert!(legacy.frame_cache_dir.is_none());
+        let mut config = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(config.clone());
+        config.mst2 =
+            toml::from_str("frame_cache_bytes = 1048576\nframe_cache_dir = '/tmp'").unwrap();
+        let report = handle.reload(config.clone()).unwrap();
+        for field in ["mst2.frame_cache_bytes", "mst2.frame_cache_dir"] {
+            assert!(is_known_field_path(field));
+            assert!(report.restart_required_fields.contains(&field));
+        }
+        assert_eq!(handle.snapshot().unwrap().mst2.frame_cache_bytes, 0);
+        config.mst2.frame_cache_dir = Some(Default::default());
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<Mst2Config>("frame_cache_bytes = -1").is_err());
+    }
+
+    #[test]
+    fn mst2_scheduling_defaults_validation_and_live_kill_switches() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert!(!legacy.scheduling_enabled && !legacy.region_hints_enabled);
+        assert_eq!(
+            (legacy.prefetch_streams, legacy.hydrate_reserved_streams),
+            (0, 1)
+        );
+        for field in [
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
+        ] {
+            assert!(is_known_field_path(&format!("mst2.{field}")));
+        }
+        let mut candidate = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(candidate.clone());
+        for (reserved, prefetch) in [(0, 0), (8, 0), (1, 5)] {
+            candidate.mst2.hydrate_reserved_streams = reserved;
+            candidate.mst2.prefetch_streams = prefetch;
+            assert!(candidate.validate().is_err());
+        }
+        candidate.mst2 = toml::from_str("scheduling_enabled=true\nregion_hints_enabled=true\nprefetch_streams=1\nhydrate_reserved_streams=2").unwrap();
+        let report = handle.reload(candidate).unwrap();
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.prefetch_streams")
+        );
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.hydrate_reserved_streams")
+        );
+        let live = handle.snapshot().unwrap();
+        assert!(live.mst2.scheduling_enabled && live.mst2.region_hints_enabled);
+        assert_eq!(
+            (
+                live.mst2.prefetch_streams,
+                live.mst2.hydrate_reserved_streams
+            ),
+            (0, 1)
+        );
+        handle.reload(valid_config()).unwrap();
+        let live = handle.snapshot().unwrap();
+        assert!(!live.mst2.scheduling_enabled && !live.mst2.region_hints_enabled);
+    }
+
+    #[test]
     fn typed_projection_writer_is_default_off_and_requires_native_publication() {
         assert!(!Mst2Config::default().projection_observation_enabled);
         let loaded: Mst2Config = toml::from_str("enabled = false").unwrap();
@@ -2850,7 +3041,7 @@ mod tests {
         let mut config = valid_config();
         config.mst2.projection_observation_enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
-        config.mst2.auth_token = Some("test-mst2-token".into());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new("test-mst2-token"));
         for (enabled, publication) in [(false, false), (false, true), (true, false)] {
             config.mst2.enabled = enabled;
             config.mst2.publication_enabled = publication;
@@ -2879,7 +3070,9 @@ mod tests {
             Some("00000000-0000-0000-0000-000000000000"),
         ] {
             config.mst2.instance_uuid = instance_uuid.map(str::to_owned);
-            config.mst2.auth_token = Some("mst2-private-token-must-not-appear".to_string());
+            config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+                "mst2-private-token-must-not-appear",
+            ));
             let message = config
                 .validate()
                 .expect_err("enabled MST/2 requires a non-nil UUID")
@@ -2892,7 +3085,7 @@ mod tests {
         }
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
         for token in ["", " \t\n"] {
-            config.mst2.auth_token = Some(token.to_string());
+            config.mst2.auth_token = Some(crate::config::secret::SecretString::new(token));
             let message = config
                 .validate()
                 .expect_err("configured MST/2 token must not be blank")
@@ -2917,7 +3110,7 @@ mod tests {
             .validate()
             .expect("trunk + push_auth=token unauthenticated lab mode remains valid");
 
-        config.mst2.auth_token = Some("mst2-test-token".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new("mst2-test-token"));
         config.mst2.publication_enabled = true;
         config
             .validate()
@@ -2945,6 +3138,32 @@ mod tests {
     }
 
     #[test]
+    fn config_validate_mst2_publication_enabled_requires_instance_uuid() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = false;
+        config.mst2.publication_enabled = true;
+        config.mst2.auth_token = None;
+        for instance_uuid in [
+            None,
+            Some(""),
+            Some("not-a-uuid"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            config.mst2.instance_uuid = instance_uuid.map(str::to_owned);
+            let message = config
+                .validate()
+                .expect_err("publication_enabled without enabled still requires valid non-nil UUID")
+                .to_string();
+            assert!(message.contains("mst2.instance_uuid"), "{message}");
+        }
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config
+            .validate()
+            .expect("publication_enabled with enabled=false does not require mst2.auth_token");
+    }
+
+    #[test]
     fn review_mst2_error_names_token() {
         let mut config = valid_config();
         assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
@@ -2964,7 +3183,9 @@ mod tests {
         assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
-        config.mst2.auth_token = Some("review-mst2-token".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "review-mst2-token",
+        ));
         config
             .validate()
             .expect("review mode enabled MST/2 with auth_token must pass validation");
@@ -3016,7 +3237,14 @@ mod tests {
             Config::load_str(&content).expect("ordinary config loader must recognize MST/2");
         assert!(loaded.mst2.enabled);
         assert!(!loaded.mst2.publication_enabled);
-        assert_eq!(loaded.mst2.auth_token.as_deref(), Some(token));
+        assert_eq!(
+            loaded
+                .mst2
+                .auth_token
+                .as_ref()
+                .map(|token| token.expose_secret()),
+            Some(token)
+        );
         loaded
             .validate()
             .expect("expanded MST/2 config must validate");
@@ -3387,9 +3615,29 @@ mod tests {
     }
 
     #[test]
+    fn k8s_readiness_core_key_path_rejects_blank() {
+        assert!(known_fields("vault").unwrap().contains(&"core_key_path"));
+        for value in ["", " ", "\t\n", "\u{3000}"] {
+            let mut config = valid_config();
+            config.vault = Some(VaultConfig {
+                core_key_path: Some(value.into()),
+                ..Default::default()
+            });
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("vault.core_key_path"));
+        }
+        let valid = VaultConfig {
+            core_key_path: Some("dir with spaces/key".into()),
+            ..Default::default()
+        };
+        validate_vault_config(&valid).unwrap();
+    }
+
+    #[test]
     fn config_validate_rejects_unsupported_vault_audit_sink() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "syslog".to_string(),
                 ..Default::default()
@@ -3406,6 +3654,7 @@ mod tests {
     fn config_validate_rejects_file_audit_sink_without_path() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "file".to_string(),
                 file_path: None,
@@ -3423,6 +3672,7 @@ mod tests {
     fn config_validate_accepts_file_audit_sink_with_path() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "file".to_string(),
                 file_path: Some(std::path::PathBuf::from("/var/log/mega2/vault-audit.jsonl")),
@@ -4063,6 +4313,23 @@ mod tests {
     }
 
     #[test]
+    fn k8s_readiness_pack_decode_absolute_unchanged() {
+        let mut config = valid_config();
+        config.pack.pack_decode_mem_size = "1G".into();
+        validate_pack_config(&config.pack).unwrap();
+        let absolute = PackConfig::get_size_from_str(&config.pack.pack_decode_mem_size, || {
+            Err("absolute sizes must not probe capacity".into())
+        });
+        assert_eq!(absolute, Ok(1 << 30));
+        for relative in ["25%", "0.25"] {
+            assert_eq!(
+                PackConfig::get_size_from_str(relative, || Ok(2048)),
+                Ok(512)
+            );
+        }
+    }
+
+    #[test]
     fn config_validate_rejects_invalid_pack_settings() {
         let mut config = valid_config();
         config.pack.pack_decode_mem_size = "definitely-not-a-size".to_string();
@@ -4122,6 +4389,21 @@ mod tests {
             .validate()
             .expect_err("zero blame commit limit should fail");
         assert!(err.to_string().contains("blame.max_commits_in_memory"));
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_unknown_rejected() {
+        let mut config = valid_config();
+        for format in ["", "JSON", "json ", "other-format"] {
+            config.log.format = format.to_owned();
+            let err = config.validate().expect_err("unknown log format");
+            assert!(err.to_string().contains("log.format"));
+            assert!(!err.to_string().contains("other-format"));
+        }
+        for format in ["text", "json"] {
+            config.log.format = format.to_owned();
+            config.validate().expect("valid log format");
+        }
     }
 
     #[test]
@@ -6200,5 +6482,29 @@ mod tests {
         valid_rotation
             .validate()
             .expect("valid 2-slot rotation must pass");
+    }
+
+    #[test]
+    fn mst2_writer_epoch_validation_and_known_field() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::testing::isolated_config(temp.path().join("cfg"));
+        assert_eq!(cfg.mst2.writer_epoch, 1);
+        cfg.validate()
+            .expect("default writer_epoch = 1 must validate");
+
+        cfg.mst2.writer_epoch = 0;
+        let err = cfg.validate().expect_err("writer_epoch = 0 must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        cfg.mst2.writer_epoch = (i64::MAX as u64) + 1;
+        let err = cfg
+            .validate()
+            .expect_err("writer_epoch > i64::MAX must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        assert!(
+            is_known_field_path("mst2.writer_epoch"),
+            "mst2.writer_epoch must be registered in known_fields"
+        );
     }
 }

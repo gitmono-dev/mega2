@@ -8,8 +8,11 @@ use sea_orm::{
 };
 
 use crate::{
-    ceres::traces::query::{LiteralQuery, like_pattern},
-    common::errors::MegaError,
+    ceres::traces::{
+        cursor::{QuerySnapshot, SnapshotBinding, decode_cursor, encode_cursor},
+        query::{LiteralQuery, like_pattern},
+    },
+    common::errors::{MegaError, TracesError},
     config::TracesProtocolLimits,
 };
 
@@ -19,11 +22,13 @@ pub struct LiteralMatch {
     pub fragment_id: String,
     pub stream_id: String,
     pub checkpoint_id: String,
+    pub session_id: String,
     pub resource_id: String,
     pub content_digest: String,
     pub body: String,
     pub byte_start: i64,
     pub byte_end: i64,
+    pub occurrence_count: u64,
 }
 
 /// How one candidate set was produced.
@@ -38,6 +43,7 @@ pub enum SearchPlan {
 /// One bounded keyword search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiteralSearchResult {
+    pub snapshot: crate::ceres::traces::cursor::QuerySnapshot,
     /// The matched fragments.
     pub matches: Vec<LiteralMatch>,
     /// Which plan produced the candidates.
@@ -46,6 +52,7 @@ pub struct LiteralSearchResult {
     pub scanned_bytes: u64,
     /// Whether the candidate cap stopped the search.
     pub truncated: bool,
+    pub next_cursor: Option<String>,
 }
 
 /// The search budget for one query, taken from the protocol limits.
@@ -70,67 +77,94 @@ impl SearchBudget {
     }
 }
 
-/// The bound statement for a literal keyword query.
-///
-/// The pattern is escaped and the query itself is passed as a bound value, so
-/// the statement text never carries caller input.
+/// The rank order doubles as a deterministic keyset. Negating nonnegative
+/// capture seconds keeps null (unknown) times last in ascending tuple order.
+type Position = (i64, String, i64, String);
+
+/// Rank only eligible memberships at W, before applying the keyset or page size.
+/// A fragment may belong to many checkpoints. Keep its newest representative
+/// and count the other owners without returning their bodies. An extra row of
+/// metadata distinguishes end of stream from a full page. Short queries run
+/// the literal comparison only on the bounded prefix, never a full-table LIKE.
+fn candidates_statement(
+    query: &LiteralQuery,
+    stream: &str,
+    watermark: i64,
+    after: Option<Position>,
+    budget: SearchBudget,
+) -> Statement {
+    let (time, checkpoint, start, fragment) =
+        after.unwrap_or((i64::MIN, String::new(), 0, String::new()));
+    let pattern = pattern_is_index_selective(query).then(|| like_pattern(query));
+    let sql = r"WITH eligible AS (
+        SELECT f.id AS fragment_id, f.stream_id, f.content_digest,
+               s.session_id, s.checkpoint_id, s.resource_id,
+               COALESCE(-s.capture_time, 9223372036854775807::bigint) AS sort_time,
+               m.byte_start, octet_length(f.body) AS size
+          FROM trace_fragment f
+          JOIN trace_fragment_membership m ON m.fragment_id=f.id AND m.stream_id=f.stream_id
+          JOIN trace_snapshot_head h ON h.stream_id=f.stream_id
+          JOIN trace_snapshot s ON s.stream_id=h.stream_id AND s.generation=h.generation
+               AND s.checkpoint_id=m.checkpoint_id AND s.resource_id=m.resource_id
+         WHERE f.stream_id=$1 AND f.index_version=1 AND s.first_seq <= LEAST(h.indexed_seq,$3)
+           AND s.status='complete' AND s.redacted
+           AND m.byte_start >= 0 AND m.byte_start <= s.byte_len - octet_length(f.body)
+           AND ($2::text IS NULL OR f.ascii_fold LIKE $2 ESCAPE E'\\')
+    ), ranked AS (
+        SELECT *, count(*) OVER (PARTITION BY fragment_id) AS occurrences,
+               row_number() OVER (PARTITION BY fragment_id ORDER BY sort_time,checkpoint_id,byte_start,resource_id) AS rank
+          FROM eligible
+    ), candidates AS (
+        SELECT * FROM ranked WHERE rank=1
+           AND (sort_time,checkpoint_id,byte_start,fragment_id) > ($4,$5,$6,$7)
+         ORDER BY sort_time,checkpoint_id,byte_start,fragment_id LIMIT $8
+    ), bounded AS (
+        SELECT *, sum(size) OVER w AS scanned, row_number() OVER w AS ordinal
+          FROM candidates WINDOW w AS (ORDER BY sort_time,checkpoint_id,byte_start,fragment_id)
+    )
+    SELECT b.*, b.byte_start+b.size AS byte_end, f.body
+      FROM bounded b LEFT JOIN trace_fragment f
+        ON f.id=b.fragment_id AND b.scanned <= $9 AND b.ordinal < $8
+     ORDER BY sort_time,checkpoint_id,byte_start,fragment_id";
+    Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        [
+            stream.into(),
+            pattern.into(),
+            watermark.into(),
+            time.into(),
+            checkpoint.into(),
+            start.into(),
+            fragment.into(),
+            (budget
+                .candidate_limit
+                .min(TracesProtocolLimits::CANDIDATE_FRAGMENTS_MAX) as i64
+                + 1)
+            .into(),
+            (budget
+                .scan_bytes_max
+                .min(TracesProtocolLimits::SCAN_BYTES_MAX) as i64)
+                .into(),
+        ],
+    )
+}
+
+/// A standalone first page, primarily used by the literal matching tests.
 pub fn literal_search_statement(
     query: &LiteralQuery,
     stream_id: &str,
     candidate_limit: u64,
 ) -> Statement {
-    let pattern = like_pattern(query);
-    let sql = "SELECT f.id AS fragment_id, f.stream_id AS stream_id, \
-               m.checkpoint_id AS checkpoint_id, m.resource_id AS resource_id, \
-               f.content_digest AS content_digest, f.body AS body, \
-               f.ascii_fold AS fold_body, \
-               r.byte_start AS byte_start, r.byte_end AS byte_end \
-               FROM trace_fragment f \
-               JOIN trace_fragment_membership m ON m.fragment_id = f.id \
-               JOIN trace_resource r ON r.id = m.resource_id \
-               WHERE f.stream_id = $1 AND f.ascii_fold LIKE $2 ESCAPE E'\\\\' \
-               ORDER BY f.content_digest, m.resource_id \
-               LIMIT $3";
-    Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        sql,
-        [stream_id.into(), pattern.into(), candidate_limit.into()],
-    )
-}
-
-/// The bound statement for the keyset bounded scan.
-///
-/// The scan reads fragments in digest order and stops at the byte budget, so
-/// it never walks the whole index for a pattern the trigram index cannot help
-/// with.
-pub fn bounded_scan_statement(
-    stream_id: &str,
-    pattern: &str,
-    after_digest: &str,
-    candidate_limit: u64,
-) -> Statement {
-    let sql = "SELECT f.id AS fragment_id, f.stream_id AS stream_id, \
-               m.checkpoint_id AS checkpoint_id, m.resource_id AS resource_id, \
-               f.content_digest AS content_digest, f.body AS body, \
-               f.ascii_fold AS fold_body, \
-               r.byte_start AS byte_start, r.byte_end AS byte_end, \
-               octet_length(f.body) AS body_bytes \
-               FROM trace_fragment f \
-               JOIN trace_fragment_membership m ON m.fragment_id = f.id \
-               JOIN trace_resource r ON r.id = m.resource_id \
-               WHERE f.stream_id = $1 AND f.ascii_fold LIKE $2 ESCAPE E'\\\\' \
-                 AND f.content_digest > $3 \
-               ORDER BY f.content_digest, m.resource_id \
-               LIMIT $4";
-    Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        sql,
-        [
-            stream_id.into(),
-            pattern.into(),
-            after_digest.into(),
-            candidate_limit.into(),
-        ],
+    candidates_statement(
+        query,
+        stream_id,
+        i64::MAX,
+        None,
+        SearchBudget {
+            candidate_limit,
+            ..SearchBudget::from_protocol_limits()
+        },
     )
 }
 
@@ -176,20 +210,13 @@ pub async fn literal_search(
 ) -> Result<Vec<LiteralMatch>, MegaError> {
     let statement = literal_search_statement(query, stream_id, candidate_limit);
     let rows = db.query_all_raw(statement).await?;
-    let mut matches = Vec::with_capacity(rows.len());
-    for row in rows {
-        matches.push(LiteralMatch {
-            fragment_id: read_text(&row, "fragment_id")?,
-            stream_id: read_text(&row, "stream_id")?,
-            checkpoint_id: read_text(&row, "checkpoint_id")?,
-            resource_id: read_text(&row, "resource_id")?,
-            content_digest: read_text(&row, "content_digest")?,
-            body: read_text(&row, "body")?,
-            byte_start: read_i64(&row, "byte_start")?,
-            byte_end: read_i64(&row, "byte_end")?,
-        });
-    }
-    Ok(matches)
+    let snapshot = QuerySnapshot::new(0, 0, 1);
+    let binding = SnapshotBinding {
+        scope: stream_id.to_owned(),
+        filters: query.raw.clone(),
+        index_version: 1,
+    };
+    Ok(collect_page(rows, query, snapshot, &binding, candidate_limit)?.matches)
 }
 
 /// Whether the error is a PostgreSQL statement timeout or lock timeout.
@@ -207,124 +234,157 @@ pub fn is_timeout_error(error: &MegaError) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "57014" | "55P03"))
 }
 
-/// Run one bounded literal keyword search inside a statement timeout.
-///
-/// The statement timeout is applied on the same transaction that runs the
-/// query, so a slow plan is cancelled by the server instead of by the
-/// caller waiting forever.
+/// Run one bounded first page with a caller-selected candidate budget.
 pub async fn bounded_literal_search(
     db: &DatabaseConnection,
     query: &LiteralQuery,
     stream_id: &str,
     budget: SearchBudget,
 ) -> Result<LiteralSearchResult, MegaError> {
-    let txn = db.begin().await?;
-    let timeout = format!("{}ms", budget.timeout_ms);
-    txn.execute_unprepared(&format!("SET LOCAL statement_timeout = '{timeout}'"))
-        .await
-        .map_err(MegaError::Db)?;
-
-    let pattern = like_pattern(query);
-    let result = if pattern_is_index_selective(query) {
-        let statement = literal_search_statement(query, stream_id, budget.candidate_limit);
-        let rows = txn.query_all_raw(statement).await?;
-        // The index answers with candidates; the literal text still decides.
-        let matches = read_matches(&rows, query)?;
-        LiteralSearchResult {
-            matches,
-            plan: SearchPlan::IndexedTrigram,
-            scanned_bytes: 0,
-            truncated: rows.len() as u64 >= budget.candidate_limit,
-        }
-    } else {
-        let (matches, scanned_bytes, truncated) =
-            bounded_scan(&txn, query, stream_id, &pattern, budget).await?;
-        LiteralSearchResult {
-            matches,
-            plan: SearchPlan::BoundedScan,
-            scanned_bytes,
-            truncated,
-        }
-    };
-    txn.commit().await?;
-    Ok(result)
+    search_page(db, query, stream_id, budget, None, budget.candidate_limit).await
 }
 
-/// The keyset bounded scan.
-///
-/// The scan walks fragments in digest order, reads one page at a time, and
-/// stops at the byte budget or the candidate cap. A pattern the trigram index
-/// cannot narrow never turns into an unbounded walk over the whole index.
-async fn bounded_scan(
-    txn: &sea_orm::DatabaseTransaction,
+pub(crate) async fn search_page(
+    db: &DatabaseConnection,
     query: &LiteralQuery,
     stream_id: &str,
-    pattern: &str,
     budget: SearchBudget,
-) -> Result<(Vec<LiteralMatch>, u64, bool), MegaError> {
-    let page_limit = budget.candidate_limit.min(256);
-    let mut after_digest = String::new();
-    let mut matches: Vec<LiteralMatch> = Vec::new();
-    let mut scanned_bytes: u64 = 0;
-    let mut truncated = false;
-
-    loop {
-        let statement = bounded_scan_statement(stream_id, pattern, &after_digest, page_limit);
-        let rows = txn.query_all_raw(statement).await?;
-        if rows.is_empty() {
-            break;
+    cursor: Option<&str>,
+    limit: u64,
+) -> Result<LiteralSearchResult, MegaError> {
+    let timeout_ms = budget
+        .timeout_ms
+        .min(TracesProtocolLimits::QUERY_TIMEOUT_MS);
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
+        let txn = db.begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None).await?;
+        txn.execute_unprepared(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'")).await?;
+        let row = txn.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COALESCE((SELECT max(ref_sequence) FROM trace_ref_update WHERE stream_id=t.id),0) AS accepted,
+                    COALESCE(h.indexed_seq,0) AS indexed, t.tip_oid IS NOT NULL AS published,
+                    COALESCE(h.generation,0) AS generation
+               FROM trace_stream t LEFT JOIN trace_snapshot_head h ON h.stream_id=t.id
+              WHERE t.id=$1", [stream_id.into()]
+        )).await?.ok_or(TracesError::UnknownScope)?;
+        let accepted: i64 = row.try_get("", "accepted")?;
+        let indexed: i64 = row.try_get("", "indexed")?;
+        let generation: i64 = row.try_get("", "generation")?;
+        if indexed == 0 && (accepted > 0 || row.try_get::<bool>("", "published")?) {
+            return Err(TracesError::IndexPending.into());
         }
-        let page = read_matches(&rows, query)?;
-        let mut last_digest = after_digest.clone();
-        for candidate in &page {
-            last_digest = candidate.content_digest.clone();
-            let body_bytes = candidate.body.len() as u64;
-            if scanned_bytes.saturating_add(body_bytes) > budget.scan_bytes_max {
-                truncated = true;
-                break;
-            }
-            scanned_bytes = scanned_bytes.saturating_add(body_bytes);
-            matches.push(candidate.clone());
-            if matches.len() as u64 >= budget.candidate_limit {
-                truncated = true;
-                break;
-            }
-        }
-        if truncated {
-            break;
-        }
-        if (rows.len() as u64) < page_limit {
-            break;
-        }
-        after_digest = last_digest;
-    }
-    Ok((matches, scanned_bytes, truncated))
+        let current = QuerySnapshot::new(accepted as u64, indexed as u64, crate::jupiter::service::trace_query_service::INDEX_VERSION);
+        let binding = SnapshotBinding {
+            scope: format!("search-v2:{stream_id}:{generation}"),
+            filters: query.raw.clone(),
+            index_version: current.index_version,
+        };
+        let (snapshot, after) = resume(cursor, &binding, current)?;
+        // A selective LIKE has already excluded nonmatches. The fallback
+        // instead budgets unique fragments inspected, including nonmatches.
+        let budget = if pattern_is_index_selective(query) {
+            SearchBudget { candidate_limit: budget.candidate_limit.min(limit), ..budget }
+        } else { budget };
+        let stmt = candidates_statement(query, stream_id, snapshot.indexed_seq as i64, after, budget);
+        let rows=txn.query_all_raw(stmt).await?;
+        let result=collect_page(rows, query, snapshot, &binding, limit)?;
+        txn.commit().await?;
+        Ok(result)
+    }).await.map_err(|_|MegaError::from(TracesError::QueryTimeout))?
 }
 
-fn read_matches(
-    rows: &[QueryResult],
-    query: &LiteralQuery,
-) -> Result<Vec<LiteralMatch>, MegaError> {
-    let mut matches = Vec::with_capacity(rows.len());
-    for row in rows {
-        let fold_body = read_text(row, "fold_body")?;
-        // The candidate must contain the literal query text. The index only
-        // narrows the search; this check decides the match.
-        if !fold_body.contains(&query.folded) {
-            continue;
-        }
-        matches.push(LiteralMatch {
-            fragment_id: read_text(row, "fragment_id")?,
-            stream_id: read_text(row, "stream_id")?,
-            checkpoint_id: read_text(row, "checkpoint_id")?,
-            resource_id: read_text(row, "resource_id")?,
-            content_digest: read_text(row, "content_digest")?,
-            body: read_text(row, "body")?,
-            byte_start: read_i64(row, "byte_start")?,
-            byte_end: read_i64(row, "byte_end")?,
-        });
+fn resume(
+    cursor: Option<&str>,
+    binding: &SnapshotBinding,
+    current: QuerySnapshot,
+) -> Result<(QuerySnapshot, Option<Position>), TracesError> {
+    let Some(cursor) = cursor else {
+        return Ok((current, None));
+    };
+    let decoded = decode_cursor(cursor, binding)?;
+    let snapshot = decoded.snapshot;
+    let after: Position = serde_json::from_slice(
+        &hex::decode(&decoded.after_key).map_err(|_| TracesError::InvalidCursor)?,
+    )
+    .map_err(|_| TracesError::InvalidCursor)?;
+    if snapshot.indexed_seq == 0
+        || snapshot.indexed_seq > snapshot.accepted_seq
+        || snapshot.indexed_seq > current.indexed_seq
+        || snapshot.accepted_seq > current.accepted_seq
+        || after.1.is_empty()
+        || after.1.contains('\0')
+        || after.2 < 0
+        || after.3.is_empty()
+        || after.3.contains('\0')
+        || encode_cursor(binding, &snapshot, &decoded.after_key) != cursor
+    {
+        return Err(TracesError::InvalidCursor);
     }
-    Ok(matches)
+    Ok((snapshot, Some(after)))
+}
+
+fn collect_page(
+    rows: Vec<QueryResult>,
+    query: &LiteralQuery,
+    snapshot: QuerySnapshot,
+    binding: &SnapshotBinding,
+    limit: u64,
+) -> Result<LiteralSearchResult, MegaError> {
+    let mut matches = Vec::new();
+    let mut scanned_bytes = 0;
+    let mut last = None;
+    let mut truncated = false;
+    for row in rows {
+        let body: Option<String> = row.try_get("", "body")?;
+        let Some(body) = body else {
+            truncated = true;
+            break;
+        };
+        let matched = crate::ceres::traces::fragments::ascii_fold(&body).contains(&query.folded);
+        scanned_bytes += body.len() as u64;
+        // Resume at the last inspected row. Never skip the next unreturned
+        // match, even when nonmatching fragments fill a bounded scan page.
+        if matched && matches.len() as u64 == limit {
+            truncated = true;
+            break;
+        }
+        let position = (
+            read_i64(&row, "sort_time")?,
+            read_text(&row, "checkpoint_id")?,
+            read_i64(&row, "byte_start")?,
+            read_text(&row, "fragment_id")?,
+        );
+        if matched {
+            matches.push(LiteralMatch {
+                fragment_id: position.3.clone(),
+                stream_id: read_text(&row, "stream_id")?,
+                session_id: read_text(&row, "session_id")?,
+                checkpoint_id: position.1.clone(),
+                resource_id: read_text(&row, "resource_id")?,
+                content_digest: read_text(&row, "content_digest")?,
+                body,
+                byte_start: position.2,
+                byte_end: read_i64(&row, "byte_end")?,
+                occurrence_count: read_i64(&row, "occurrences")? as u64,
+            });
+        }
+        last = Some(position);
+    }
+    let next_cursor = last.filter(|_| truncated).map(|position| {
+        let key = hex::encode(serde_json::json!(position).to_string());
+        encode_cursor(binding, &snapshot, &key)
+    });
+    Ok(LiteralSearchResult {
+        snapshot,
+        matches,
+        plan: if pattern_is_index_selective(query) {
+            SearchPlan::IndexedTrigram
+        } else {
+            SearchPlan::BoundedScan
+        },
+        scanned_bytes,
+        truncated,
+        next_cursor,
+    })
 }
 
 fn read_text(row: &QueryResult, column: &str) -> Result<String, MegaError> {
@@ -340,6 +400,17 @@ fn read_i64(row: &QueryResult, column: &str) -> Result<i64, MegaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn publish(db: &DatabaseConnection, stream: &str, checkpoint: &str, resource: &str) {
+        db.execute_unprepared(&format!(
+          "INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream}',1,1);
+           INSERT INTO trace_snapshot_session VALUES ('{stream}','sample','sample-id');
+           INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state,attempt_count)
+           VALUES ('{stream}','{stream}',1,'test','abc','indexed',1);
+           INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,redacted,status,resource_id,byte_len,content_digest)
+           VALUES ('{stream}',1,'{checkpoint}',1,'sample-id','sample',true,'complete','{resource}',64,repeat('a',64))"
+        )).await.expect("publish search fixture");
+    }
 
     /// A migrated test database with the reviewed `pg_trgm` extension.
     ///
@@ -362,6 +433,129 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
         db
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_search_pins_unique_evidence_and_exact_utf8_ranges() {
+        use crate::jupiter::service::{
+            trace_query_service::{SearchRequest, read_search_page},
+            trace_search_index_service::IndexState,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = search_test_db(dir.path()).await;
+        let stream = uuid::Uuid::new_v4().to_string();
+        let [early, latest, added, a, b, c, d] =
+            std::array::from_fn(|_| uuid::Uuid::new_v4().to_string());
+        db.execute_unprepared(&format!("
+            INSERT INTO trace_principal(id) VALUES ('{stream}');
+            INSERT INTO trace_target(id,target_kind,project_path,active) VALUES ('{stream}','native','/search',true);
+            INSERT INTO trace_stream(id,principal_id,target_id,source_repo_id,epoch_id,hash_kind,tip_oid)
+                VALUES ('{stream}','{stream}','{stream}','test','{stream}','sha1','abc');
+            INSERT INTO trace_checkpoint(id,stream_id,checkpoint_key,original_tree)
+                SELECT c,'{stream}',c,'tree' FROM unnest(ARRAY['{early}','{latest}','{added}']) AS keys(c);
+            INSERT INTO trace_resource(id,stream_id,checkpoint_id,ordinal,byte_start,byte_end)
+                SELECT id,stream_id,id,0,0,120 FROM trace_checkpoint WHERE stream_id='{stream}';
+        ")).await.unwrap();
+        publish(&db, &stream, &early, &early).await;
+        db.execute_unprepared(&format!("
+            INSERT INTO trace_snapshot_session VALUES ('{stream}','libra:later','later');
+            INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,capture_time,
+                redacted,status,resource_id,byte_len,content_digest)
+                VALUES ('{stream}',1,'{latest}',1,'later','sample',20,true,'complete','{latest}',120,repeat('b',64));
+            INSERT INTO trace_fragment(id,stream_id,content_digest,index_version,body,ascii_fold)
+                VALUES ('{a}','{stream}','a',1,'needle中','needle中'),('{b}','{stream}','b',1,'needle tail','needle tail'),
+                       ('{c}','{stream}','c',1,'needle old','needle old'),('{d}','{stream}','d',1,'needle bad','needle bad');
+            INSERT INTO trace_fragment_membership(id,stream_id,fragment_id,checkpoint_id,resource_id,byte_start)
+                VALUES (gen_random_uuid()::text,'{stream}','{a}','{early}','{early}',0),(gen_random_uuid()::text,'{stream}','{a}','{latest}','{latest}',33),
+                       (gen_random_uuid()::text,'{stream}','{b}','{early}','{early}',22),(gen_random_uuid()::text,'{stream}','{c}','{latest}','{latest}',NULL),
+                       (gen_random_uuid()::text,'{stream}','{d}','{latest}','{latest}',119);
+        ")).await.unwrap();
+        let request = |q: &str, cursor: Option<String>| SearchRequest {
+            stream_id: stream.clone(),
+            query: LiteralQuery::new(q).unwrap(),
+            limit: 1,
+            cursor,
+        };
+        let first = read_search_page(&db, &IndexState::Ready, &request("needle", None))
+            .await
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        let hit = &first.items[0];
+        assert_eq!(hit.fragment_id, a);
+        assert_eq!(hit.occurrence_count, 2);
+        assert_eq!(hit.session_id, "later");
+        assert_eq!(hit.checkpoint_id, latest);
+        assert_eq!((hit.byte_start, hit.byte_end), (33, 42));
+        let cursor = first.next_cursor.unwrap();
+        assert!(matches!(
+            read_search_page(
+                &db,
+                &IndexState::Ready,
+                &request("other", Some(cursor.clone()))
+            )
+            .await,
+            Err(TracesError::InvalidCursor)
+        ));
+        // Catch-up adds a new representative of the second fragment. The old
+        // traversal must retain the earlier owner, range, and occurrence count.
+        db.execute_unprepared(&format!("
+            INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
+                VALUES (gen_random_uuid()::text,'{stream}',2,'two','xyz','indexed');
+            UPDATE trace_snapshot_head SET indexed_seq=2 WHERE stream_id='{stream}';
+            INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,capture_time,
+                redacted,status,resource_id,byte_len,content_digest)
+                VALUES ('{stream}',1,'{added}',2,'later','sample',30,true,'complete','{added}',120,repeat('c',64));
+            INSERT INTO trace_fragment_membership(id,stream_id,fragment_id,checkpoint_id,resource_id,byte_start)
+                VALUES (gen_random_uuid()::text,'{stream}','{b}','{added}','{added}',80);
+        ")).await.unwrap();
+        let next = request("needle", Some(cursor));
+        let last = read_search_page(&db, &IndexState::Ready, &next)
+            .await
+            .unwrap();
+        assert_eq!(last.snapshot, first.snapshot);
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].checkpoint_id, early);
+        assert_eq!(last.items[0].occurrence_count, 1);
+        assert_eq!((last.items[0].byte_start, last.items[0].byte_end), (22, 33));
+        assert!(last.next_cursor.is_none());
+        let fresh = read_search_page(&db, &IndexState::Ready, &request("needle", None))
+            .await
+            .unwrap();
+        assert_eq!(fresh.items[0].checkpoint_id, added);
+        assert_eq!(fresh.items[0].occurrence_count, 2);
+        // Short-query scans may spend a whole page on nonmatches. They still
+        // advance, without skipping the first eligible match of the next page.
+        let budget = SearchBudget {
+            scan_bytes_max: 11,
+            ..SearchBudget::from_protocol_limits()
+        };
+        let short = LiteralQuery::new("中").unwrap();
+        let empty = search_page(&db, &short, &stream, budget, None, 1)
+            .await
+            .unwrap();
+        assert!(empty.matches.is_empty());
+        assert_eq!(empty.scanned_bytes, 11);
+        let found = search_page(
+            &db,
+            &short,
+            &stream,
+            budget,
+            Some(&empty.next_cursor.unwrap()),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.matches[0].checkpoint_id, latest);
+        assert!(found.next_cursor.is_none());
+        db.execute_unprepared(&format!(
+            "UPDATE trace_snapshot_head SET generation=2 WHERE stream_id='{stream}'"
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_search_page(&db, &IndexState::Ready, &next).await,
+            Err(TracesError::InvalidCursor)
+        ));
     }
 
     #[tokio::test]
@@ -433,6 +627,7 @@ mod tests {
         .insert(&db)
         .await
         .expect("resource");
+        publish(&db, &stream, &checkpoint, &resource).await;
         for (body, folded) in [
             ("100% pure", "100% pure"),
             ("100X pure", "100x pure"),
@@ -463,6 +658,11 @@ mod tests {
             .await
             .expect("membership");
         }
+        db.execute_unprepared(&format!(
+            "UPDATE trace_fragment_membership SET byte_start=3 WHERE stream_id='{stream}'"
+        ))
+        .await
+        .unwrap();
 
         // ASCII letters compare case-insensitively, so `100X` matches `100x pure`.
         let folded_case = LiteralQuery::new("100X").expect("query");
@@ -578,6 +778,7 @@ mod tests {
         .insert(&db)
         .await
         .expect("resource");
+        publish(&db, &stream, &checkpoint, &resource).await;
         for (body, folded) in [
             ("100% pure", "100% pure"),
             ("100X pure", "100x pure"),
@@ -609,6 +810,11 @@ mod tests {
             .await
             .expect("membership");
         }
+        db.execute_unprepared(&format!(
+            "UPDATE trace_fragment_membership SET byte_start=3 WHERE stream_id='{stream}'"
+        ))
+        .await
+        .unwrap();
 
         let budget = SearchBudget::from_protocol_limits();
 
@@ -727,6 +933,7 @@ mod tests {
         .insert(&db)
         .await
         .expect("resource");
+        publish(&db, &stream, &checkpoint, &resource).await;
         for index in 0..5 {
             let fragment = Uuid::new_v4().to_string();
             crate::callisto::trace_fragment::ActiveModel {
@@ -753,6 +960,11 @@ mod tests {
             .await
             .expect("membership");
         }
+        db.execute_unprepared(&format!(
+            "UPDATE trace_fragment_membership SET byte_start=3 WHERE stream_id='{stream}'"
+        ))
+        .await
+        .unwrap();
 
         // The candidate cap stops the search at the requested number.
         let budget = SearchBudget {

@@ -26,6 +26,8 @@ mod common;
 )]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -42,7 +44,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 const SHUTDOWN_RECEIPT: &str = "storage_events_shutdown_complete";
 const DELIVERY_LOG: &str = "storage_events delivery";
 /// Distinctive seeded sentinel; never allowed in captured logs.
@@ -656,6 +657,7 @@ git_paths = ["/project/wh03"]
 fn integration_storage_events_git_trunk_push_events_enabled() {
     let case = GitCase::new(STORAGE_EVENTS_CONFIG);
     seed_storage_events_hmac(&case, HMAC_VALUE);
+    snowflake::confirm(&mut case.command());
     let port = reserve_free_port();
     let (stdout_path, stderr_path) = case.log_paths("git-trunk-events");
     let command = storage_only_service_command(&case, port);
@@ -922,6 +924,7 @@ git_paths = ["/project"]
     );
     let case = GitCase::new(&token_config);
     seed_storage_events_hmac(&case, HMAC_VALUE);
+    snowflake::confirm(&mut case.command());
     let port = reserve_free_port();
     let (stdout_path, stderr_path) = case.log_paths("git-api-write");
     let mut command = case.command();
@@ -1139,7 +1142,7 @@ fn isolated_command(base_dir: &Path, cache_dir: &Path) -> Command {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {

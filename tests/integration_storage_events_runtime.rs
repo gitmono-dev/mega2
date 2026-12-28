@@ -22,6 +22,8 @@
 // (`storage_events_startup_failure_drained`) before the error is returned.
 
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -38,7 +40,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 const SHUTDOWN_RECEIPT: &str = "storage_events_shutdown_complete";
 
 static DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -456,6 +457,7 @@ fn secret_binding() {
     seed_storage_events_hmac(&case, TARGET_ID, HMAC_VALUE);
     write_storage_events_config(&case, true, SECRET_REF);
     let port = reserve_free_port();
+    snowflake::confirm(&mut case.command());
     let (stdout_path, stderr_path) = case.log_paths("secret-binding-valid");
     let command = storage_only_service_command(&case, port);
     let mut service = ServiceProcess::spawn(command, &stdout_path, &stderr_path);
@@ -743,7 +745,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {

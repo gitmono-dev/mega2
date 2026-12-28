@@ -31,7 +31,117 @@ impl Deref for VaultStorage {
     }
 }
 
+const INITIALIZING: &str = "__vault_bootstrap_in_progress__";
+const OWNER_PREFIX: &str = "__vault_bootstrap_owner__:";
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum BootstrapState {
+    Pristine,
+    InProgress(uuid::Uuid),
+    Existing,
+}
+
+fn invalid_bootstrap() -> MegaError {
+    MegaError::Other("inconsistent vault bootstrap claims".into())
+}
+
+async fn bootstrap_state(db: &impl ConnectionTrait) -> Result<BootstrapState, MegaError> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM vault) AS data_present, count(*) AS claims,
+            count(*) FILTER (WHERE logical_name = $1) AS initializing,
+            min(logical_name) FILTER (WHERE starts_with(logical_name, $2)) AS owner
+         FROM vault_create_once",
+            [INITIALIZING.into(), OWNER_PREFIX.into()],
+        ))
+        .await?
+        .ok_or_else(invalid_bootstrap)?;
+    let count: i64 = row.try_get("", "claims")?;
+    let initializing: i64 = row.try_get("", "initializing")?;
+    let owner: Option<String> = row.try_get("", "owner")?;
+    match (initializing, owner) {
+        (0, None) if count == 0 && !row.try_get::<bool>("", "data_present")? => {
+            Ok(BootstrapState::Pristine)
+        }
+        (0, None) => Ok(BootstrapState::Existing),
+        (1, Some(name)) if count == 2 => {
+            let id = name
+                .strip_prefix(OWNER_PREFIX)
+                .ok_or_else(invalid_bootstrap)?;
+            let owner = uuid::Uuid::parse_str(id).map_err(|_| invalid_bootstrap())?;
+            if owner.get_version_num() != 4
+                || owner.get_variant() != uuid::Variant::RFC4122
+                || owner.to_string() != id
+            {
+                return Err(invalid_bootstrap());
+            }
+            Ok(BootstrapState::InProgress(owner))
+        }
+        _ => Err(invalid_bootstrap()),
+    }
+}
+
 impl VaultStorage {
+    pub(crate) async fn bootstrap_state(&self) -> Result<BootstrapState, MegaError> {
+        bootstrap_state(self.get_connection()).await
+    }
+
+    async fn checked_bootstrap(
+        &self,
+        expected: BootstrapState,
+    ) -> Result<DatabaseTransaction, MegaError> {
+        let txn = self.get_connection().begin().await?;
+        txn.execute_unprepared("LOCK TABLE vault, vault_create_once IN SHARE ROW EXCLUSIVE MODE")
+            .await?;
+        if bootstrap_state(&txn).await? != expected {
+            return Err(invalid_bootstrap());
+        }
+        Ok(txn)
+    }
+
+    pub(crate) async fn begin_bootstrap(&self, owner: uuid::Uuid) -> Result<(), MegaError> {
+        let txn = self.checked_bootstrap(BootstrapState::Pristine).await?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO vault_create_once(logical_name, created_at) VALUES ($1,NOW()), ($2,NOW())",
+            [INITIALIZING.into(), format!("{OWNER_PREFIX}{owner}").into()],
+        ))
+        .await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finish_bootstrap(
+        &self,
+        owner: uuid::Uuid,
+        marker: Option<&str>,
+    ) -> Result<(), MegaError> {
+        let txn = self
+            .checked_bootstrap(BootstrapState::InProgress(owner))
+            .await?;
+        if let Some(marker) = marker {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO vault_create_once(logical_name, created_at) VALUES ($1,NOW())",
+                [marker.into()],
+            ))
+            .await?;
+        }
+        let removed = txn
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM vault_create_once WHERE logical_name IN ($1, $2)",
+                [INITIALIZING.into(), format!("{OWNER_PREFIX}{owner}").into()],
+            ))
+            .await?;
+        if removed.rows_affected() != 2 {
+            return Err(invalid_bootstrap());
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_keys(&self, prefix: impl AsRef<str>) -> Result<Vec<String>, MegaError> {
         Entity::find()
             .select_only()
@@ -146,7 +256,21 @@ impl VaultStorage {
     /// Atomically clear both `vault` rows and `vault_create_once` fences in a
     /// single database transaction (`OX-13`).
     pub async fn reset_all_with_claims(&self) -> Result<(), MegaError> {
-        let txn = self.get_connection().begin().await?;
+        self.reset_all_with_claims_if(None).await
+    }
+
+    /// Recovery must still own the only pair of claims when deletion begins.
+    pub(crate) async fn reset_all_with_claims_if(
+        &self,
+        owner: Option<uuid::Uuid>,
+    ) -> Result<(), MegaError> {
+        let txn = match owner {
+            Some(owner) => {
+                self.checked_bootstrap(BootstrapState::InProgress(owner))
+                    .await?
+            }
+            None => self.get_connection().begin().await?,
+        };
         Entity::delete_many()
             .exec(&txn)
             .await
@@ -210,6 +334,32 @@ mod tests {
             .map(|r| r.logical_name)
             .collect();
         (vault_rows, claim_rows)
+    }
+
+    #[tokio::test]
+    async fn interrupted_bootstrap_rechecks_claims_before_reset() {
+        let (_temp, storage) = migrated_vault_storage().await;
+        let owner = uuid::Uuid::new_v4();
+        storage.begin_bootstrap(owner).await.unwrap();
+        storage.save("unfinished", vec![1]).await.unwrap();
+        let before = snapshot_tables(&storage).await;
+        assert!(
+            storage
+                .reset_all_with_claims_if(Some(uuid::Uuid::new_v4()))
+                .await
+                .is_err()
+        );
+        assert_eq!(snapshot_tables(&storage).await, before);
+        storage.claim_create_once("other").await.unwrap();
+        let changed = snapshot_tables(&storage).await;
+        assert!(storage.reset_all_with_claims_if(Some(owner)).await.is_err());
+        assert_eq!(snapshot_tables(&storage).await, changed);
+        storage.delete_create_once("other").await.unwrap();
+        storage.reset_all_with_claims_if(Some(owner)).await.unwrap();
+        assert_eq!(
+            storage.bootstrap_state().await.unwrap(),
+            BootstrapState::Pristine
+        );
     }
 
     #[tokio::test]

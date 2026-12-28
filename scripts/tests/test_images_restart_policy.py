@@ -300,8 +300,16 @@ class ImageTests(unittest.TestCase):
             for name in options_schema.ROOT_COMPOSE_NAMES:
                 (tmp_path / name).write_text((STAGE / name).read_text(encoding="utf-8"), encoding="utf-8")
             drifted = tmp_path / options_schema.ROOT_COMPOSE_NAMES[1]
+            original = drifted.read_text(encoding="utf-8")
+            for job in ("mega2-data-migrate", "mega2-snowflake-cutover"):
+                block = _block(original, job)
+                for changed in ("", block.replace("genedna/mega2:latest", "genedna/mega2:other")):
+                    with self.subTest(job=job, missing=not changed):
+                        drifted.write_text(original.replace(block, changed, 1), encoding="utf-8")
+                        with self.assertRaisesRegex(RuntimeError, job):
+                            options_schema.load_root_images(tmp_path)
             drifted.write_text(
-                drifted.read_text(encoding="utf-8").replace("postgres:18.7-alpine3.24", "postgres:18.9-alpine3.24"),
+                original.replace("postgres:18.7-alpine3.24", "postgres:18.9-alpine3.24"),
                 encoding="utf-8",
             )
             with self.assertRaises(RuntimeError):
@@ -782,7 +790,7 @@ class ImageTests(unittest.TestCase):
                         self.assertIn(f"pull_policy: {policy}", _block(override_yml, "nginx"))
                         docker_calls = docker_log.read_text(encoding="utf-8").splitlines()
                         self.assertTrue(
-                            any(f"up -d --wait --pull {policy} " in line for line in docker_calls),
+                            any(line.endswith(f" up -d --wait --no-deps --pull {policy} mega2") for line in docker_calls),
                             (policy, source_kind, docker_calls),
                         )
                         self.assertTrue(
@@ -3293,7 +3301,9 @@ class ImageTests(unittest.TestCase):
             )
             self.assertEqual(merged_proc.returncode, 0, merged_proc.stderr)
             merged_services = json.loads(merged_proc.stdout)["services"]
-            self.assertEqual(set(merged_services), set(compose_gen.SERVICES["storage-only"]))
+            self.assertEqual(set(merged_services), set(compose_gen.SERVICES["storage-only"]) | {"mega2-data-migrate"})
+            self.assertEqual(merged_services["mega2-data-migrate"]["image"], merged_services["mega2"]["image"])
+            self.assertNotIn("mega2-snowflake-cutover", merged_services)
             for ui_svc in ("megaui-next", "megaui-collab", "website-db-init"):
                 self.assertNotIn(ui_svc, merged_services)
 

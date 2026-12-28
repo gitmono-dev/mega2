@@ -806,13 +806,18 @@ pub struct StorageEventsTargetConfig {
 #[derive(Deserialize, Debug, Clone)]
 pub struct VaultBootstrapConfig {
     pub database: DbConfig,
+    #[serde(default)]
+    pub vault: VaultConfig,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LogConfig {
     pub level: String,
     pub print_std: bool,
-    /// Whether to enable ANSI colors for stdout logs (has no effect on file logs).
+    /// Output format selected at startup.
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    /// Whether to enable ANSI colors for text logs on stdout.
     #[serde(default = "default_with_ansi")]
     pub with_ansi: bool,
 }
@@ -822,9 +827,14 @@ impl Default for LogConfig {
         Self {
             level: String::from("info"),
             print_std: true,
+            format: default_log_format(),
             with_ansi: true,
         }
     }
+}
+
+fn default_log_format() -> String {
+    "text".to_owned()
 }
 
 fn default_with_ansi() -> bool {
@@ -840,6 +850,12 @@ pub struct DbConfig {
     pub acquire_timeout: u64,
     pub connect_timeout: u64,
     pub sqlx_logging: bool,
+    #[serde(default = "default_true")]
+    pub auto_migrate: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DbConfig {
@@ -852,6 +868,7 @@ impl Default for DbConfig {
             acquire_timeout: 5,
             connect_timeout: 5,
             sqlx_logging: false,
+            auto_migrate: true,
         }
     }
 }
@@ -1125,12 +1142,21 @@ impl Default for NotificationConfig {
     }
 }
 
-/// Vault runtime settings (docs/vault.md stage H). Currently scopes the
-/// secret-access audit; bootstrap material is not configured here.
+/// Vault key location and secret-access auditing.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct VaultConfig {
+    #[serde(default, deserialize_with = "deserialize_core_key_path")]
+    pub core_key_path: Option<PathBuf>,
     #[serde(default)]
     pub audit: VaultAuditConfig,
+}
+
+fn deserialize_core_key_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error> {
+    let path = Option::<PathBuf>::deserialize(deserializer)?;
+    super::validate::validate_core_key_path(path.as_deref()).map_err(serde::de::Error::custom)?;
+    Ok(path)
 }
 
 /// OAuth / browser-facing HTTP settings.
@@ -1444,8 +1470,28 @@ impl Default for LFSSshConfig {
 }
 
 /// MST/2 snapshot feature flags (default off; spec 00 §6 rollout).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
 pub struct Mst2Config {
+    /// Startup-only budget for disposable encoded frames. Zero disables caching.
+    pub frame_cache_bytes: usize,
+    /// Use an existing local directory for anonymous sealed files instead of RAM.
+    pub frame_cache_dir: Option<PathBuf>,
+    /// Admission and speculative metadata work are disabled by default.
+    #[serde(default)]
+    pub scheduling_enabled: bool,
+    #[serde(default)]
+    pub region_hints_enabled: bool,
+    #[serde(default)]
+    pub prefetch_streams: usize,
+    /// Inherits the container default of one when absent.
+    pub hydrate_reserved_streams: usize,
+    /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
+    pub authorization_epoch: String,
+    /// Monotonic writer fencing epoch for MST/2 publication writers (spec 09 §9).
+    /// Must match or exceed the stored `mst2_namespace_seq.epoch` / `mst2_native_head.writer_epoch`.
+    #[serde(default = "default_mst2_writer_epoch")]
+    pub writer_epoch: u64,
     /// Startup-only typed projection diagnostics, independent of log.level.
     #[serde(default)]
     pub projection_observation_enabled: bool,
@@ -1467,7 +1513,70 @@ pub struct Mst2Config {
     /// `storage-only` (`push_policy = "trunk"`), leaving it unset keeps the
     /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
-    pub auth_token: Option<String>,
+    pub auth_token: Option<secret::SecretString>,
+    /// Which reclamation this deployment can prove safe (spec 10 §7).
+    /// Startup-only. `derived_and_shared_git` needs a wired `GitRetentionPort`.
+    #[serde(default)]
+    pub reclamation_mode: Mst2ReclamationMode,
+    /// Startup-only ceiling on retained MST/2 bytes. When set, a new prepare
+    /// that would exceed it is refused with a space-pressure error instead of
+    /// reclaiming data an active lease still covers. Unset means unlimited.
+    #[serde(default)]
+    pub max_retention_bytes: Option<u64>,
+}
+
+/// Reclamation capability of a deployment (spec 10 §7).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mst2ReclamationMode {
+    /// Only MST/2-derived data (frames, temp files, metadata graph) is
+    /// reclaimed; shared Git raw blobs are never deleted.
+    #[default]
+    DerivedOnly,
+    /// Shared Git raw blobs may also be deleted, each only after the
+    /// bidirectional `GitRetentionPort` proves no MST/2 reference remains.
+    DerivedAndSharedGit,
+}
+
+fn default_mst2_writer_epoch() -> u64 {
+    1
+}
+
+impl Mst2Config {
+    pub(crate) const DATA_STREAMS: usize = 8;
+    pub(crate) const MAX_PREFETCH_STREAMS: usize = 4;
+}
+
+impl Default for Mst2Config {
+    fn default() -> Self {
+        Self {
+            authorization_epoch: "1".into(),
+            frame_cache_bytes: 0,
+            frame_cache_dir: None,
+            writer_epoch: default_mst2_writer_epoch(),
+            projection_observation_enabled: false,
+            scheduling_enabled: false,
+            region_hints_enabled: false,
+            prefetch_streams: 0,
+            hydrate_reserved_streams: 1,
+            enabled: false,
+            instance_uuid: None,
+            publication_enabled: false,
+            auth_token: None,
+            reclamation_mode: Mst2ReclamationMode::DerivedOnly,
+            max_retention_bytes: None,
+        }
+    }
+}
+
+impl Mst2Config {
+    /// Returns the validated signed writer epoch (`>= 1`) for PostgreSQL storage calls.
+    pub fn writer_epoch_i64(&self) -> i64 {
+        i64::try_from(self.writer_epoch)
+            .ok()
+            .filter(|epoch| *epoch > 0)
+            .unwrap_or(i64::MAX)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1806,7 +1915,128 @@ fn default_cedar_enforcement() -> String {
 mod tests {
     use git_internal::hash::HashKind;
 
-    use super::{MonoConfig, MonoObjectFormat};
+    use super::{LogConfig, MonoConfig, MonoObjectFormat};
+
+    #[test]
+    fn k8s_readiness_log_format_default_text() -> anyhow::Result<()> {
+        let legacy: LogConfig = toml::from_str("level = 'info'\nprint_std = true")?;
+        assert_eq!(legacy.format, "text");
+        assert_eq!(LogConfig::default().format, "text");
+        let structured: LogConfig =
+            toml::from_str("level = 'info'\nprint_std = true\nformat = 'json'")?;
+        assert_eq!(structured.format, "json");
+        Ok(())
+    }
+
+    #[test]
+    fn k8s_readiness_mst2_auth_token_redacted() {
+        use crate::config::{
+            Config,
+            secret::SecretString,
+            template::config_init_template,
+            testing::{EnvVarGuard, env_lock},
+        };
+        let lock = env_lock();
+        let _original = EnvVarGuard::remove(&lock, "MEGA_MST2__AUTH_TOKEN");
+        let _enabled = EnvVarGuard::remove(&lock, "MEGA_MST2__ENABLED");
+        let _identity = EnvVarGuard::remove(&lock, "MEGA_MST2__INSTANCE_UUID");
+        let _publication = EnvVarGuard::remove(&lock, "MEGA_MST2__PUBLICATION_ENABLED");
+        let _observation = EnvVarGuard::remove(&lock, "MEGA_MST2__PROJECTION_OBSERVATION_ENABLED");
+        let root = tempfile::tempdir().unwrap();
+        let file = "mst2-fixture-literal";
+        let override_value = "mst2-fixture-override";
+        let text = format!(
+            "{}\n[mst2]\nenabled = true\ninstance_uuid = \"12345678-1234-4234-9234-123456789abc\"\nauth_token = \"{file}\"\n",
+            config_init_template(root.path())
+        );
+        let check = |config: &Config, expected: &str| {
+            let token: &SecretString = config.mst2.auth_token.as_ref().unwrap();
+            assert!(token.expose_secret() == expected);
+            for diagnostic in [
+                format!("{:?}", config.mst2),
+                format!("{config:?}"),
+                toml::to_string(&config.mst2).unwrap(),
+            ] {
+                assert!(diagnostic.contains("***"));
+                assert!(!diagnostic.contains(file) && !diagnostic.contains(override_value));
+            }
+            config.validate().unwrap();
+        };
+        check(&Config::load_str(&text).unwrap(), file);
+        let _override = EnvVarGuard::set(&lock, "MEGA_MST2__AUTH_TOKEN", override_value);
+        let mut config = Config::load_str(&text).unwrap();
+        check(&config, override_value);
+        config.mst2.auth_token = Some(SecretString::new(" \t "));
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("mst2.auth_token")
+        );
+    }
+
+    #[test]
+    fn k8s_readiness_core_key_path_env_override() {
+        use std::path::Path;
+
+        use crate::{
+            config::{
+                Config,
+                testing::{EnvVarGuard, env_lock},
+            },
+            contract::vault::integration::vault_core::VaultCore,
+        };
+
+        let lock = env_lock();
+        let _clear = EnvVarGuard::remove(&lock, "MEGA_VAULT__CORE_KEY_PATH");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base.toml");
+        let profile = tmp.path().join("profile.toml");
+        let template = include_str!("../../config/config-review.toml");
+        std::fs::write(&base, template).unwrap();
+        let path = base.to_str().unwrap();
+        let defaults = Config::load_vault_bootstrap(path).unwrap();
+        assert_eq!(
+            VaultCore::resolve_key_path(None),
+            VaultCore::default_key_path()
+        );
+        assert_eq!(
+            VaultCore::resolve_key_path(Some(&defaults.vault)),
+            VaultCore::default_key_path()
+        );
+        std::fs::write(&profile, "[vault]\ncore_key_path = '/profile/key.json'\n").unwrap();
+        let loaded = Config::load_vault_bootstrap_with_profile(path, Some(&profile)).unwrap();
+        assert_eq!(
+            VaultCore::resolve_key_path(Some(&loaded.vault)),
+            Path::new("/profile/key.json")
+        );
+        let value = "/mounted/secret/core_key.json";
+        let _env = EnvVarGuard::set(&lock, "MEGA_VAULT__CORE_KEY_PATH", value);
+        let bootstrap = Config::load_vault_bootstrap_with_profile(path, Some(&profile)).unwrap();
+        let full = Config::new_with_profile(path, Some(&profile)).unwrap();
+        assert_eq!(
+            bootstrap.vault.core_key_path.as_deref(),
+            Some(Path::new(value))
+        );
+        assert_eq!(
+            VaultCore::resolve_key_path(full.vault.as_ref()),
+            Path::new(value)
+        );
+    }
+
+    #[test]
+    fn k8s_readiness_auto_migrate_defaults_true() {
+        let config = super::DbConfig::default();
+        assert!(config.auto_migrate);
+        let mut values = toml::Table::try_from(config).unwrap();
+        values.remove("auto_migrate");
+        let legacy: super::DbConfig = values.clone().try_into().unwrap();
+        assert!(legacy.auto_migrate);
+        values.insert("auto_migrate".into(), false.into());
+        let disabled: super::DbConfig = values.try_into().unwrap();
+        assert!(!disabled.auto_migrate);
+    }
 
     #[test]
     fn monorepo_object_format_defaults_and_accepts_sha_aliases() {

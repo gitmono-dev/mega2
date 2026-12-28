@@ -826,6 +826,20 @@ class TlsCustomTests(unittest.TestCase):
         model["services"].setdefault("rustfs", {}).setdefault("ports", [{"published": 9000, "target": 9000, "host_ip": "127.0.0.1"}])
         return model
 
+    def _storage_upgrade_config(self):
+        model = self._effective_storage_model()
+        services = model["services"]
+        image = services["mega2"]["image"]
+        services["mega2-data-migrate"] = {"image": image, "network_mode": "none"}
+        services["mega2-snowflake-cutover"] = {
+            "image": image, "profiles": ["upgrade"], "network_mode": "host",
+            "command": ["service", "migrate", "--confirm-snowflake-cutover"],
+        }
+        self._issue_leaf(self.key, self.cert, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        effective = self.root / "storage-upgrade.json"
+        effective.write_text(json.dumps(model), encoding="utf-8")
+        return effective
+
     def test_dl29_publish_uses_preflight_staged_bytes_after_host_overwrite(self):
         gateway_dir = self.root / "gateway-toctou"
         result = tls_gateway.custom_preflight(self.cert, self.key, "127.0.0.1", ca_file=self.ca_cert)
@@ -2457,6 +2471,82 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
             tls_gateway.recover_pending_tls_activation(gateway)
         self.assertEqual(refused.exception.code, "TLS_RECOVERY_FAILED")
         self.assertEqual([path.read_bytes() for path in evidence], before)
+
+    def test_dl29_storage_private_volumes_finalize_and_recover(self):
+        effective = self._storage_upgrade_config()
+        for mode in ("finalize", "recover"):
+            with self.subTest(mode=mode):
+                root = self.root / mode
+                durable = root / "deploy-local.compose.yml"
+                staged = self.root / f"staged-{mode}.json"
+                result = tls_gateway.custom_gateway_overlay(
+                    effective, staged, root, "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                    cert_file=self.cert, key_file=self.key, ca_file=self.ca_cert,
+                    defer_finalize=True, durable_dest=durable,
+                )
+                # The published Compose file includes base services and data mounts.
+                doc = json.loads(staged.read_text(encoding="utf-8"))
+                doc["services"]["mega2-data-migrate"] = json.loads(effective.read_text(encoding="utf-8"))["services"]["mega2-data-migrate"]
+                doc["services"]["mega2"]["volumes"].append(
+                    {"type": "volume", "source": "mega2-data", "target": "/var/lib/mega2"}
+                )
+                durable.write_text(json.dumps(doc), encoding="utf-8")
+                staged.unlink()
+                if mode == "finalize":
+                    self.assertTrue(tls_gateway.finalize_tls_activation(root, durable, tx_id=result["tx_id"])["finalized"])
+                else:
+                    self.assertEqual(tls_gateway.recover_pending_tls_activation(root)["action"], "committed")
+                self.assertFalse((root / tls_gateway._PENDING_ACTIVATION_NAME).exists())
+                self.assertEqual((root / "tls" / "server.crt").read_bytes(), self.cert.read_bytes())
+
+    def test_dl29_storage_private_volumes_reject_changed_mounts_sources_and_files(self):
+        effective = self._storage_upgrade_config()
+        root = self.root / "private-gateway"
+        durable = root / "deploy-local.compose.yml"
+        staged = self.root / "staged.json"
+        tls_gateway.custom_gateway_overlay(
+            effective, staged, root, "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+            cert_file=self.cert, key_file=self.key, ca_file=self.ca_cert,
+            defer_finalize=True, durable_dest=durable,
+        )
+        pending = root / tls_gateway._PENDING_ACTIVATION_NAME
+        for case in ("writable", "copy", "subpath", "shadow", "renamed", "redirected", "missing", "config", "token"):
+            with self.subTest(case=case):
+                doc = json.loads(staged.read_text(encoding="utf-8"))
+                mounts = doc["services"]["mega2-snowflake-cutover"]["volumes"]
+                private = doc["x-mega2-private"]
+                if case == "writable":
+                    mounts[0]["read_only"] = False
+                elif case == "copy":
+                    mounts[1]["volume"]["nocopy"] = False
+                elif case == "subpath":
+                    mounts[0]["volume"]["subpath"] = "alternate"
+                elif case == "shadow":
+                    doc["services"]["mega2"]["volumes"].append("other:/run/secrets/mega2-push-token:ro")
+                elif case == "renamed":
+                    for key in ("mega2-config", "mega2-secrets"):
+                        doc["volumes"][key]["name"] = key + "-" + "a" * 32
+                elif case == "redirected":
+                    duplicate = self.root / "duplicate"
+                    duplicate.write_bytes((root / "push-token").read_bytes())
+                    private["mega2-push-token"] = str(duplicate)
+                elif case == "missing":
+                    del private["config.gateway.toml"]
+                else:
+                    source = Path(private["config.gateway.toml" if case == "config" else "mega2-push-token"])
+                    original = source.read_bytes()
+                    source.write_bytes(b"changed")
+                durable.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(sm.Refusal) as refused:
+                    tls_gateway.finalize_tls_activation(root, durable)
+                self.assertEqual(refused.exception.code, "TLS_RECOVERY_FAILED")
+                self.assertTrue(pending.is_file())
+                if case in ("config", "token"):
+                    source.write_bytes(original)
+        durable.write_bytes(staged.read_bytes())
+        (root / "push-token").write_bytes(b"changed")
+        self.assertEqual(tls_gateway.recover_pending_tls_activation(root)["action"], "rolled_back")
+        self.assertFalse(pending.exists())
 
     def test_dl29_deferred_commit_requires_both_ro_mounts_and_missing_journal_fails_closed(self):
         model = self._effective_overlay_model()

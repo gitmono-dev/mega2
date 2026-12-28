@@ -3,7 +3,6 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::Utc;
-use idgenerator::IdInstance;
 use sea_orm::ActiveEnum;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -22,6 +21,7 @@ use crate::{
             encrypt_webhook_secret, validate_webhook_target_url_with_config,
         },
         storage::webhook_storage::WebhookWithEventTypes,
+        utils::id_generator,
     },
 };
 
@@ -116,11 +116,29 @@ async fn create_webhook(
         )));
     }
     let encrypted_secret = encrypt_webhook_secret(&payload.secret).map_err(ApiError::internal)?;
+    let (model, event_types) = webhook_model(payload, encrypted_secret)?;
+    let created = state
+        .webhook_stg()
+        .create_webhook(model, event_types)
+        .await?;
+    Ok(Json(CommonResult::success(Some(created.into()))))
+}
+
+fn webhook_model(
+    payload: CreateWebhookRequest,
+    encrypted_secret: String,
+) -> Result<
+    (
+        crate::callisto::mega_webhook::Model,
+        Vec<WebhookEventTypeEnum>,
+    ),
+    ApiError,
+> {
     let event_types = parse_event_types(payload.event_types)?;
 
     let now = Utc::now().naive_utc();
     let model = crate::callisto::mega_webhook::Model {
-        id: IdInstance::next_id(),
+        id: id_generator::next_id_fenced(),
         target_url: payload.target_url,
         secret: encrypted_secret,
         event_types: serde_json::to_string(&event_types).unwrap_or_else(|_| "[]".to_string()),
@@ -130,11 +148,7 @@ async fn create_webhook(
         updated_at: now,
     };
 
-    let created = state
-        .webhook_stg()
-        .create_webhook(model, event_types)
-        .await?;
-    Ok(Json(CommonResult::success(Some(created.into()))))
+    Ok((model, event_types))
 }
 
 /// List webhooks
@@ -252,6 +266,20 @@ mod tests {
     };
 
     static REDIS_PREFIX_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn k8s_readiness_next_id_fenced() {
+        crate::common::utils::tests::assert_expired_id_refused(|| {
+            let request = super::CreateWebhookRequest {
+                target_url: "https://hooks.example.com/events".into(),
+                secret: String::new(),
+                event_types: vec!["cl.created".into()],
+                path_filter: None,
+                active: None,
+            };
+            super::webhook_model(request, String::new()).unwrap().0.id
+        });
+    }
 
     fn login_user(name: &str) -> LoginUser {
         LoginUser {

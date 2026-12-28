@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.test_deploy_local_upgrade import template_init_command, upgrade_jobs
 STAGE = Path(__file__).resolve().parents[2]
 # Sourced wizard fixtures use a pure run_py command to unpack the verified
 # bundle before the manifest precheck, including the timed FIFO probes.
@@ -33,23 +34,15 @@ def config(extra=''):
         ('mega2_migrator', 'engine', 'a'), ('db_init_admin', 'init', 'postgres'))}
 
 
-def real_website_db_init_node_wrapper():
-    template = STAGE / 'linux-megaui-compose.yml'
-    if not template.is_file():
-        # Script-only archives still carry the stock command in the renderer.
-        # The dedicated template contract test reads both YAML files directly.
-        return '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
-    lines = template.read_text(encoding='utf-8').splitlines()
-    start = next(i for i, ln in enumerate(lines) if ln.strip() == 'node -e "')
-    end = next(i for i in range(start + 1, len(lines)) if 'drizzle-kit migrate' in lines[i])
-    return '\n'.join(line[8:] for line in lines[start:end + 1])
+def legacy_website_db_init_node_wrapper():
+    # Older image templates used the embedded Node wrapper. The stock template
+    # test below verifies the current locked migrator as well.
+    return '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
 
 
 def _storage_cwd(tmp, model='storage.json'):
     """Keep implicit source discovery in dry runs using the fixture's own model."""
     name = 'linux-storage-only-compose.yml'
-    if (STAGE / name).is_file():
-        return STAGE
     cwd = tmp / 'stock'
     cwd.mkdir(exist_ok=True)
     if model is None:
@@ -600,7 +593,7 @@ class External(unittest.TestCase):
             self.assertTrue(all('sslmode=verify-full' in d for d in seen_dsns), seen_dsns)
 
     def test_dl27_init_uses_selected_database(self):
-        wrapper = real_website_db_init_node_wrapper()
+        wrapper = legacy_website_db_init_node_wrapper()
         for target in ('megaui-prod', 'mega.ui', 'Team-Web'):
             with self.subTest(target=target), TemporaryDirectory() as temp:
                 values = config()
@@ -781,6 +774,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'depends_on': {'postgres': {}, 'redis': {}},
                               'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:mega2_local_password@postgres:5432/mega2'}},
                 },
@@ -794,6 +788,7 @@ class External(unittest.TestCase):
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
                 'if [ "$1" = "compose" ] && [ "$2" = "-p" ]; then\n'
                 '  for arg in "$@"; do\n'
+                '    if [ "$arg" = "up" ] && [ -n "$COMPOSE_PROFILES" ]; then exit 7; fi\n'
                 '    if [ "$arg" = "--format" ]; then cat "' + str(tmp / 'base.json') + '"; exit 0; fi\n'
                 '  done\n'
                 '  exit 0\n'
@@ -808,6 +803,7 @@ class External(unittest.TestCase):
             env = {
                 'PATH': f'{bindir}:/bin:/usr/bin',
                 'HOME': str(tmp),
+                'COMPOSE_PROFILES': 'upgrade',
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(tmp / 'deploy'),
             }
@@ -1030,6 +1026,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -1578,6 +1575,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'depends_on': {'postgres': {}, 'redis': {}},
                           'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:mega2_local_password@postgres:5432/mega2'}},
             },
@@ -1586,7 +1584,7 @@ class External(unittest.TestCase):
         megaui_model = {
             'services': {
                 **storage_model['services'],
-                'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                 'megaui-collab': {'image': 'collab:1'},
                 'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init', 'mega2']},
             },
@@ -1825,6 +1823,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'depends_on': {'postgres': {}, 'redis': {}},
                           'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:mega2_local_password@postgres:5432/mega2'}},
             },
@@ -1833,7 +1832,7 @@ class External(unittest.TestCase):
         megaui_model = {
             'services': {
                 **storage_model['services'],
-                'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                 'megaui-collab': {'image': 'collab:1'},
                 'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init', 'mega2']},
             },
@@ -2036,7 +2035,7 @@ class External(unittest.TestCase):
                 },
                 'megaui-collab': {'image': 'collab:1'},
                 'website-db-init': {
-                    'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()],
+                    'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()],
                     'environment': {
                         'DATABASE_URL': 'postgres://mega2:mega2_local_password@postgres:5432/megaui',
                         'DATABASE_ADMIN_URL': 'postgres://mega2:mega2_local_password@postgres:5432/postgres',
@@ -2067,6 +2066,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -2190,6 +2190,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1'},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1'},
             },
             'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
@@ -2197,7 +2198,7 @@ class External(unittest.TestCase):
         megaui_model = {
             'services': {
                 **storage_model['services'],
-                'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                 'megaui-collab': {'image': 'collab:1'},
                 'megaui-next': {'image': 'megaui:1'},
             },
@@ -2324,6 +2325,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
@@ -2331,7 +2333,7 @@ class External(unittest.TestCase):
             megaui_model = {
                 'services': {
                     **storage_model['services'],
-                    'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                    'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                     'megaui-collab': {'image': 'collab:1'},
                     'megaui-next': {'image': 'megaui:1'},
                 },
@@ -2605,6 +2607,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1'},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'environment': {'PAD': 'x' * (1536 * 1024)}},
             },
             'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
@@ -2712,8 +2715,9 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
-                    'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                    'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                     'megaui-collab': {'image': 'collab:1'},
                     'megaui-next': {'image': 'megaui:1'},
                 },
@@ -2860,6 +2864,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8', 'ports': [{'target': 6379, 'published': '16380', 'host_ip': '127.0.0.1', 'protocol': 'tcp'}]},
                     'rustfs': {'image': 'rustfs:1', 'ports': [{'target': 9000, 'published': '29000', 'host_ip': '127.0.0.1', 'protocol': 'tcp'}]},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'ports': [{'target': 9000, 'published': '9000', 'host_ip': '127.0.0.1', 'protocol': 'tcp'}]},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -2952,6 +2957,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs:1', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'network_mode': 'host',
@@ -3021,6 +3027,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -3139,6 +3146,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'mega2-migrator': {'image': 'mega2-migrator:1'},
                 },
@@ -3349,6 +3357,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -3530,6 +3539,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -3657,6 +3667,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'depends_on': {'postgres': {}, 'redis': {}},
                           'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:mega2_local_password@postgres:5432/mega2'}},
             },
@@ -3665,7 +3676,7 @@ class External(unittest.TestCase):
         megaui_model = {
             'services': {
                 **storage_model['services'],
-                'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                 'megaui-collab': {'image': 'collab:1'},
                 'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init', 'mega2']},
             },
@@ -3890,6 +3901,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'depends_on': {'postgres': {}, 'redis': {}},
                           'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:mega2_local_password@postgres:5432/mega2'}},
             },
@@ -3898,7 +3910,7 @@ class External(unittest.TestCase):
         megaui_model = {
             'services': {
                 **storage_model['services'],
-                'website-db-init': {'command': ['/bin/sh', '-ec', real_website_db_init_node_wrapper()]},
+                'website-db-init': {'command': ['/bin/sh', '-ec', legacy_website_db_init_node_wrapper()]},
                 'megaui-collab': {'image': 'collab:1'},
                 'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init', 'mega2']},
             },
@@ -4159,6 +4171,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {
                         'image': 'genedna/mega2:latest',
                         'network_mode': 'host',
@@ -4210,7 +4223,8 @@ class External(unittest.TestCase):
             lx_megaui['services']['megaui-collab'] = {
                 'image': 'genedna/megaui-collab:latest',
                 'network_mode': 'host',
-                'environment': {'MEGA_COLLAB_PORT': '7002', 'MEGA_COLLAB_BIND': '127.0.0.1', 'MEGA_COLLAB_INTERNAL_TOKEN': 'tok'},
+                'environment': {'MEGA_COLLAB_PORT': '7002', 'MEGA_COLLAB_BIND': '127.0.0.1', 'MEGA_COLLAB_INTERNAL_TOKEN': 'tok',
+                                'MEGA_COLLAB_AUTHZ_URL': 'http://127.0.0.1:7001/api/internal/collab/access'},
                 'healthcheck': {'test': ['CMD', 'wget', '-qO-', 'http://127.0.0.1:7002/health']},
             }
             lx_megaui['services']['megaui-next'] = {
@@ -4272,6 +4286,11 @@ class External(unittest.TestCase):
             self.assertEqual(ui_env['NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL'], 'ws://127.0.0.1:17002')
             self.assertEqual(ui_env['PORT'], '17001')
             self.assertEqual(cb_env['MEGA_COLLAB_PORT'], '17002')
+            self.assertEqual(cb_env['MEGA_COLLAB_AUTHZ_URL'], 'http://127.0.0.1:17001/api/internal/collab/access')
+            job = rend_m['services']['mega2-snowflake-cutover']
+            self.assertEqual(job['profiles'], ['upgrade'])
+            self.assertEqual(job['environment']['MEGA_REDIS__URL'], m2_env['MEGA_REDIS__URL'])
+            self.assertEqual(job['env_file'], rend_m['services']['mega2']['env_file'])
 
             # 2b. macOS OrbStack megaui fixture updates loopback URLs while keeping service DNS intact.
             mac_megaui = {
@@ -4280,6 +4299,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23'},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {
                         'image': 'genedna/mega2:latest',
                         'ports': ['127.0.0.1:9000:8000'],
@@ -4417,6 +4437,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'},
@@ -4625,6 +4646,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'},
@@ -4736,6 +4758,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'},
@@ -4749,6 +4772,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'}},
                     'website-db-init': {'image': 'dbinit:1', 'command': ['sh', '-ec', "node -e \"datname = 'megaui' CREATE DATABASE megaui\""]},
                     'megaui-collab': {'image': 'collab:1'},
@@ -4926,6 +4950,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'},
@@ -5174,6 +5199,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'mega2-migrator': {'image': 'mega2-migrator:1'},
                 },
@@ -5600,6 +5626,7 @@ class External(unittest.TestCase):
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1'},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {
                     'image': 'mega2:1',
                     'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'},
@@ -5793,6 +5820,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -6056,6 +6084,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -6552,6 +6581,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -6913,6 +6943,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'volumes': [{'type': 'volume', 'source': 'cache', 'target': '/cache'}]},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}, 'cache': {'name': 'dl27_cache'}},
@@ -7104,6 +7135,7 @@ class External(unittest.TestCase):
                                 'redis': {'image': 'redis:8'},
                                 'rustfs': {'image': 'rustfs:1'},
                                 'rustfs-init': {'image': 'rustfs:1'},
+                                **upgrade_jobs(),
                                 'mega2': {'image': 'mega2:1', 'volumes': [m_entry]},
                             },
                             'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7149,6 +7181,7 @@ class External(unittest.TestCase):
                             'redis': {'image': 'redis:8'},
                             'rustfs': {'image': 'rustfs:1'},
                             'rustfs-init': {'image': 'rustfs:1'},
+                            **upgrade_jobs(),
                             'mega2': {'image': 'mega2:1', 'volumes': [{'type': 'volume', 'source': 'cache', 'target': '/cache'}]},
                         },
                         'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}, 'cache': {'name': 'dl27_odd'}},
@@ -7356,6 +7389,7 @@ class External(unittest.TestCase):
                         'redis': {'image': 'redis:8', 'volumes': [{'type': 'bind', 'source': str(redis_src), 'target': '/data'}]},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                     },
                     'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7430,6 +7464,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'labels': {'com.mega2.pad': ''}},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7499,6 +7534,7 @@ class External(unittest.TestCase):
                 'services': {
                     'postgres': {'image': 'postgres:18.7-alpine3.24'},
                     'redis': {'image': 'redis:8'}, 'rustfs': {'image': 'rustfs:1'}, 'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1', 'volumes': [{'type': 'volume', 'source': 'customv', 'target': '/var/lib/mega2'}]},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}, 'customv': {'name': 'imp_sb_vol'}},
@@ -7605,6 +7641,7 @@ class External(unittest.TestCase):
                     },
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'cache': {}, 'extra': {}, 'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7672,6 +7709,7 @@ class External(unittest.TestCase):
                         'redis': {'image': 'redis:8', 'volumes': ['cache:/data', '/anon-data']},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                     },
                     'volumes': {'cache': {}, 'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7682,6 +7720,7 @@ class External(unittest.TestCase):
                         'redis': {'image': 'redis:8', 'volumes': ['cache:/data', f'{pop_ro}:/data/ro-cache:ro']},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                     },
                     'volumes': {'cache': {}, 'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -7745,13 +7784,14 @@ class External(unittest.TestCase):
             up_calls_log = tmp / 'up_calls.log'
 
             good_cfg = config()
-            node_wrapper = real_website_db_init_node_wrapper()
+            node_wrapper = legacy_website_db_init_node_wrapper()
             ext_model = {
                 'services': {
                     'postgres': {'image': 'postgres:18.7-alpine3.24'},
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                     'megaui-collab': {'image': 'collab:1'},
@@ -7857,13 +7897,14 @@ class External(unittest.TestCase):
                 up_calls_log = tmp / 'up_calls.log'
 
                 good_cfg = config()
-                node_wrapper = real_website_db_init_node_wrapper()
+                node_wrapper = legacy_website_db_init_node_wrapper()
                 ext_model = {
                     'services': {
                         'postgres': {'image': 'postgres:18.7-alpine3.24'},
                         'redis': {'image': 'redis:8'},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                         'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                         'megaui-collab': {'image': 'collab:1'},
@@ -8027,6 +8068,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                     'megaui-collab': {'image': 'collab:1'},
@@ -8106,6 +8148,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -8121,7 +8164,7 @@ class External(unittest.TestCase):
                     },
                     'website-db-init': {
                         'image': 'node:20',
-                        'command': ['sh', '-ec', real_website_db_init_node_wrapper()],
+                        'command': ['sh', '-ec', legacy_website_db_init_node_wrapper()],
                         'depends_on': {'postgres': {'condition': 'service_healthy'}},
                         'environment': {'DATABASE_URL': 'postgres://migrator:local_pg_password@postgres:5432/website'},
                     },
@@ -8228,6 +8271,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -8243,7 +8287,7 @@ class External(unittest.TestCase):
                     },
                     'website-db-init': {
                         'image': 'node:20',
-                        'command': ['sh', '-ec', real_website_db_init_node_wrapper()],
+                        'command': ['sh', '-ec', legacy_website_db_init_node_wrapper()],
                         'depends_on': {'postgres': {'condition': 'service_healthy'}},
                         'environment': {'DATABASE_URL': 'postgres://migrator:local_pg_password@postgres:5432/website'},
                     },
@@ -8394,6 +8438,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -8730,6 +8775,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -8751,7 +8797,7 @@ class External(unittest.TestCase):
                     },
                     'website-db-init': {
                         'image': 'node:20',
-                        'command': ['sh', '-ec', real_website_db_init_node_wrapper()],
+                        'command': ['sh', '-ec', legacy_website_db_init_node_wrapper()],
                         'depends_on': {'postgres': {'condition': 'service_healthy'}},
                         'environment': {'DATABASE_URL': 'postgres://migrator:local_pg_password@postgres:5432/website'},
                     },
@@ -8942,6 +8988,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -9083,6 +9130,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -9589,6 +9637,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {
                         'image': 'genedna/mega2:latest',
                         'network_mode': 'host',
@@ -9853,6 +9902,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {
                         'image': 'genedna/mega2:latest',
                         'network_mode': 'host',
@@ -9979,6 +10029,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {
                         'image': 'genedna/mega2:latest',
                         'network_mode': 'host',
@@ -10039,6 +10090,7 @@ class External(unittest.TestCase):
             resolved_shared = {
                 'services': {
                     'postgres': {'image': 'postgres', 'volumes': [{'type': 'volume', 'source': 'mega2-postgres', 'target': '/var/lib/postgresql'}]},
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2', 'volumes': [{'type': 'volume', 'source': 'mega2-postgres', 'target': '/var/lib/mega2'}]},
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
@@ -10264,6 +10316,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23', 'ports': ['127.0.0.1:16380:6379']},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7', 'ports': ['127.0.0.1:29000:9000']},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {'image': 'genedna/mega2:latest', 'network_mode': 'host'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-redis': {}, 'mega2-rustfs': {}, 'mega2-data': {}},
@@ -10391,6 +10444,26 @@ class External(unittest.TestCase):
             self.assertNotIn('UnknownPw2', out_sm2.getvalue())
             self.assertIn('fatal: container mega2 failed regex check', out_sm2.getvalue())
 
+    def test_dl27_stock_upgrade_profile_keeps_credential_check_docker_free(self):
+        for name in options_schema.ROOT_COMPOSE_NAMES:
+            template = STAGE / name
+            with self.subTest(template=name), patch.object(sm, 'quiet') as docker:
+                values = {'compose.file': str(template)}
+                self.assertFalse(sm._compose_has_mega2_migrator(values))
+                docker.assert_not_called()
+        stock = (STAGE / 'linux-storage-only-compose.yml').read_text(encoding='utf-8')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'custom.yml'
+            for changed in (
+                stock.replace('profiles: ["upgrade"]', 'profiles: ["maintenance"]'),
+                stock.replace('  mega2:\n', '  mega2:\n    profiles: ["custom"]\n', 1),
+            ):
+                path.write_text(changed, encoding='utf-8')
+                active = {'services': {'mega2-migrator': {'image': 'example/migrate'}}}
+                with patch.object(sm, 'quiet', return_value=json.dumps(active)) as docker:
+                    self.assertTrue(sm._compose_has_mega2_migrator({'compose.file': str(path)}))
+                    docker.assert_called_once()
+
     def test_dl27_r43_yaml_preview_literal_names_profiles_and_implicit_volumes(self):
         # Codex R42 P2-2 + Claude R42 P2-1 & P2-2:
         # (a) prebuilt MegaUI block YAML with website-next -> INVALID_COMPOSE_MODEL in both preview and live.
@@ -10442,6 +10515,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8.10.1-alpine3.23'},
                     'rustfs': {'image': 'rustfs/rustfs:1.0.7'},
                     'rustfs-init': {'image': 'rustfs/rc:v0.1.38'},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     'mega2': {'image': 'genedna/mega2:latest'},
                     'megaui-collab': {'image': 'genedna/megaui-collab:latest'},
                     'website-next': {'image': 'genedna/megaui:latest'},
@@ -10482,6 +10556,7 @@ class External(unittest.TestCase):
             )
             active_prof_json = json.dumps({
                 'services': {
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2', 'volumes': [{'type': 'volume', 'source': 'mega2-postgres', 'target': '/var/lib/mega2'}]},
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
@@ -10535,6 +10610,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
                     'rustfs-init': {'image': 'example/init'},
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2'},
                     'mega2-migrator': {'image': 'example/migrate', 'profiles': ['maintenance']},
                 }
@@ -10544,6 +10620,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
                     'rustfs-init': {'image': 'example/init'},
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2'},
                 }
             }
@@ -10600,6 +10677,7 @@ class External(unittest.TestCase):
             json_prof_pg_doc = {
                 'services': {
                     'postgres': {'image': 'postgres', 'profiles': ['never'], 'volumes': ['mega2-postgres:/var/lib/postgresql']},
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2', 'volumes': ['mega2-postgres:/var/lib/mega2']},
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
@@ -10714,6 +10792,7 @@ class External(unittest.TestCase):
             anon_json = json.dumps({
                 'services': {
                     'postgres': {'image': 'postgres'},
+                    **upgrade_jobs("example/mega2"),
                     'mega2': {'image': 'example/mega2', 'volumes': [{'type': 'volume', 'target': '/data'}]},
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'example/rustfs'},
@@ -10922,6 +11001,7 @@ class External(unittest.TestCase):
                             'redis': {'image': 'redis:8'},
                             'rustfs': {'image': 'rustfs:1'},
                             'rustfs-init': {'image': 'rustfs:1'},
+                            **upgrade_jobs(),
                             'mega2': {'image': 'mega2:1'},
                             'mega2-migrator': mig_spec,
                         },
@@ -11023,6 +11103,7 @@ class External(unittest.TestCase):
                     },
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'volumes': [{'type': 'bind', 'source': str(tls_dir), 'target': '/etc/mega-tls', 'read_only': True}],
@@ -11088,6 +11169,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'megaui-collab': {'image': 'collab:1'},
                     'megaui-next': {'image': 'megaui:1'},
@@ -11166,6 +11248,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'megaui-collab': {'image': 'collab:1'},
                     'megaui-next': {'image': 'megaui:1'},
@@ -11178,6 +11261,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
@@ -11379,6 +11463,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis'},
                     'rustfs': {'image': 'rustfs/rustfs'},
                     'rustfs-init': {'image': 'rustfs/rc'},
+                    **upgrade_jobs("genedna/mega2"),
                     'mega2': {
                         'image': 'genedna/mega2',
                         'network_mode': 'host',
@@ -11457,6 +11542,7 @@ class External(unittest.TestCase):
                         'redis': {'image': 'redis'},
                         'rustfs': {'image': 'rustfs/rustfs'},
                         'rustfs-init': {'image': 'rustfs/rc'},
+                        **upgrade_jobs("genedna/mega2"),
                         'mega2': {'image': 'genedna/mega2'},
                     }
                 }
@@ -11505,6 +11591,7 @@ class External(unittest.TestCase):
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                     'rustfs-init': {'image': 'rustfs:1', 'entrypoint': ['/bin/true']},
+                    **upgrade_jobs(),
                     'mega2': {
                         'image': 'mega2:1',
                         'depends_on': {'postgres': {}, 'redis': {}},
@@ -11673,7 +11760,7 @@ class External(unittest.TestCase):
         # Codex R48 P2-2: website-db-init structural validation must reject comment-stuffed no-ops,
         # `#` comments, trailing shell statements, trailing args, and unsupported executables/flags
         # with INVALID_WEBSITE_DB_INIT_COMMAND before publication in both dry-run and real install.
-        stock = real_website_db_init_node_wrapper()
+        stock = legacy_website_db_init_node_wrapper()
         bad_specs = [
             ('comment_noop', {'command': ['/bin/sh', '-ec', "true # datname = 'megaui' CREATE DATABASE megaui"]}),
             ('trailing_comment', {'command': ['/bin/sh', '-ec', stock + '\n# datname = megaui']}),
@@ -11707,6 +11794,7 @@ class External(unittest.TestCase):
                         'redis': {'image': 'redis:8'},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                         'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                         'megaui-collab': {'image': 'collab:1'},
@@ -12040,6 +12128,7 @@ die() {{ echo "$1" >&2; exit 2; }}
                         'redis': {'image': 'redis:8'},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1', **({'entrypoint': resolved_ep} if resolved_ep is not None else {})},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                     }
                 }
@@ -12159,16 +12248,20 @@ die() {{ echo "$1" >&2; exit 2; }}
         #    CREATE  DATABASE megaui (double space), and collapsed-newline script are rejected
         #    with INVALID_WEBSITE_DB_INIT_COMMAND in both dry-run and real install (even for /tenant_web),
         #    while canonical stock script with /tenant_web rewrites BOTH SELECT and CREATE DATABASE.
-        stock = real_website_db_init_node_wrapper()
+        stock = legacy_website_db_init_node_wrapper()
         for tpl_name in ('linux-megaui-compose.yml', 'macos-orbstack-megaui-compose.yml'):
-            tpl_lines = (STAGE / tpl_name).read_text(encoding='utf-8').splitlines()
-            start = next(i for i, ln in enumerate(tpl_lines) if ln.strip() == 'node -e "')
-            end = next(i for i in range(start + 1, len(tpl_lines)) if 'drizzle-kit migrate' in tpl_lines[i])
-            tpl_script = '\n'.join(line[8:] for line in tpl_lines[start:end + 1]) + '\n'
-            compose_gen.validate_website_db_init_command(
-                {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', tpl_script]}}},
+            command = template_init_command(STAGE / tpl_name)
+            self.assertEqual(command, ['node', '--import', 'tsx', '/app/packages/database/src/migrate-locked.ts'])
+            script = compose_gen.validate_website_db_init_command(
+                {'services': {'website-db-init': {'command': command}}},
                 target='tenant_web',
             )
+            self.assertTrue(script.endswith('exec ' + ' '.join(command)))
+            with self.assertRaisesRegex(sm.Refusal, 'INVALID_WEBSITE_DB_INIT_COMMAND'):
+                compose_gen.validate_website_db_init_command(
+                    {'services': {'website-db-init': {'command': command + ['--unrecognized']}}},
+                    target='tenant_web',
+                )
 
         truncated_create_only = '\n'.join(stock.splitlines()[:-1])
         double_space_create = stock.replace('CREATE DATABASE megaui', 'CREATE  DATABASE megaui')
@@ -12207,6 +12300,7 @@ die() {{ echo "$1" >&2; exit 2; }}
                         'redis': {'image': 'redis:8'},
                         'rustfs': {'image': 'rustfs:1'},
                         'rustfs-init': {'image': 'rustfs:1'},
+                        **upgrade_jobs(),
                         'mega2': {'image': 'mega2:1'},
                         'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                         'megaui-collab': {'image': 'collab:1'},
@@ -12267,6 +12361,7 @@ die() {{ echo "$1" >&2; exit 2; }}
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                     'megaui-next': {'image': 'megaui:1', 'depends_on': ['website-db-init']},
                     'megaui-collab': {'image': 'collab:1'},
@@ -12332,6 +12427,7 @@ die() {{ echo "$1" >&2; exit 2; }}
                     'redis': {'image': 'redis:8'},
                     'rustfs': {'image': 'rustfs:1'},
                     'rustfs-init': {'image': 'rustfs:1'},
+                    **upgrade_jobs(),
                     'mega2': {'image': 'mega2:1'},
                 },
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},

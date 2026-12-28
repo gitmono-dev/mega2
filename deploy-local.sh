@@ -426,6 +426,8 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
   MEGA2_COMPOSE_REF, MEGA2_COMPOSE_BASE_URL   Select the Compose download source
   MEGA2_DEPLOY_DIR     Deployment directory (default: ~/.mega2)
+  MEGA2_DEPLOY_RECOVER_THROUGH_MS   Audited recovery bound in milliseconds after stopping all writers
+  MEGA2_DEPLOY_JOIN_GENERATION      Join a recovered generation with the same bound
   MEGA2_DEPLOY_PULL_POLICY   always (default), missing, or never
   MEGA2_DATA_DIR       Host root directory for data volumes (rustfs/postgres/redis/mega2)
   MEGA2_RUSTFS_DIR     Custom host directory for the RustFS volume (/data)
@@ -473,6 +475,8 @@ EN_HELP
       MEGA2_COMPOSE_REF       官方仓库分支或标签（默认 main）
       MEGA2_COMPOSE_BASE_URL  自定义下载基地址（默认 https://raw.githubusercontent.com/gitmono-dev/mega2/<ref>）
       MEGA2_DEPLOY_DIR        自定义配置保存目录（默认 $HOME/.mega2）
+      MEGA2_DEPLOY_RECOVER_THROUGH_MS   停止全部写入后审计得到的恢复毫秒上界
+      MEGA2_DEPLOY_JOIN_GENERATION      以相同上界加入已恢复的代际
       MEGA2_DEPLOY_PULL_POLICY 镜像拉取策略 always（默认）、missing 或 never
       MEGA2_DATA_DIR          数据卷宿主机根目录（自动划分 rustfs/postgres/redis/mega2）
       MEGA2_RUSTFS_DIR        自定义 RustFS 卷宿主机目录（挂载到 /data）
@@ -833,6 +837,7 @@ import re
 import shlex
 import subprocess
 import sys
+import urllib.parse
 
 _INSTALLER_ENTRY = contextvars.ContextVar("mega2_dl15_installer_entry", default=False)
 
@@ -852,8 +857,10 @@ IMAGE_SERVICE = {
     "megaui-db-init": "website-db-init",
     "megaui-collab": "megaui-collab",
 }
+UPGRADE_SERVICES = ("mega2-data-migrate", "mega2-snowflake-cutover")
 SERVICE_ORDER = (
     "mega2",
+    *UPGRADE_SERVICES,
     "website-db-init",
     "megaui-collab",
     "megaui-next",
@@ -882,6 +889,8 @@ LOOPBACK_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
     ),
     "collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -889,13 +898,18 @@ LOOPBACK_KEYS = {
     ),
     "postgres": (
         ("mega2", "MEGA_DATABASE__DB_URL"),
+        ("mega2-snowflake-cutover", "MEGA_DATABASE__DB_URL"),
         ("megaui-next", "DATABASE_URL"),
         ("website-db-init", "DATABASE_URL"),
         ("website-db-init", "DATABASE_ADMIN_URL"),
     ),
-    "redis": (("mega2", "MEGA_REDIS__URL"),),
+    "redis": (
+        ("mega2", "MEGA_REDIS__URL"),
+        ("mega2-snowflake-cutover", "MEGA_REDIS__URL"),
+    ),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
@@ -1401,11 +1415,12 @@ class ServiceOverride(object):
         self.env = []
         self.command = None
         self.health_test = None
+        self.initdb_grace = False
         self.ports = None
         self.volumes = None
 
     def empty(self):
-        return not (self.image or self.env or self.command or self.health_test or self.ports or self.volumes is not None)
+        return not (self.image or self.env or self.command or self.health_test or self.initdb_grace or self.ports or self.volumes is not None)
 
     def setenv(self, key, value):
         self.env = [item for item in self.env if item[0] != key]
@@ -1661,6 +1676,8 @@ def patch_cedar_project_push(raw_json, username):
 
     proj_admins = str((repos.get(proj_repo_euid) or {}).get("admins") or root_admins)
     grant_sufficient = {target_group, proj_admins, root_maintainers, root_admins}
+DL07b345ad80848f27
+  cat >> "$root/deploy_local/py/app.py" <<'DLc3dc729afb6fb4a5'
     member_groups = _collect_user_groups(doc, user_euid)
 
     if not changed and (member_groups & grant_sufficient):
@@ -1675,8 +1692,6 @@ def patch_cedar_project_push(raw_json, username):
             parents = list(user_obj.get("parents") or [])
             if target_group not in parents:
                 parents.append(target_group)
-DL07b345ad80848f27
-  cat >> "$root/deploy_local/py/app.py" <<'DLc3dc729afb6fb4a5'
                 user_obj["parents"] = parents
                 changed = True
 
@@ -1947,8 +1962,12 @@ def cmd_provision_test_account():
 def cmd_parse_config(path):
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
+    services = config.get("services") or {}
+    cutover = services.get("mega2-snowflake-cutover")
+    if cutover is not None and cutover.get("profiles") != ["upgrade"]:
+        return die(ui_text("割接任务必须仅使用 upgrade 配置。", "The cutover job requires the upgrade profile exclusively."))
     print(config.get("name") or "")
-    print(",".join(sorted((config.get("services") or {}).keys())))
+    print(",".join(sorted(services)))
     return 0
 
 
@@ -2241,8 +2260,11 @@ def emit(buckets):
                 lines.append("      " + key + ": " + yq(value))
         if bucket.command is not None:
             lines.append("    command: [" + ", ".join(yq(item) for item in bucket.command) + "]")
-        if bucket.health_test is not None:
+        if bucket.health_test is not None or bucket.initdb_grace:
             lines.append("    healthcheck:")
+        if bucket.initdb_grace:
+            lines.append("      start_period: 120s")
+        if bucket.health_test is not None:
             lines.append("      test: [" + ", ".join(yq(item) for item in bucket.health_test) + "]")
         if bucket.ports is not None:
             lines.append("    ports: !override")
@@ -2358,15 +2380,7 @@ def cmd_build_override(config_path, dest):
     buckets = {}
 
     def bucket(name):
-        if name not in services and name not in (
-            "mega2",
-            "megaui-next",
-            "website-db-init",
-            "megaui-collab",
-            "postgres",
-            "redis",
-            "rustfs",
-        ):
+        if name not in services:
             return ServiceOverride()
         if name not in buckets:
             buckets[name] = ServiceOverride()
@@ -2384,9 +2398,10 @@ def cmd_build_override(config_path, dest):
             "megaui-collab": "DL_IMAGE_COLLAB",
         }[repo]
         image = spec_value(env_name).strip()
-        if image and image != services[service_name].get("image", DEFAULT_IMAGES[repo]):
-            chosen = bucket(service_name)
-            chosen.image = image
+        targets = (service_name, *UPGRADE_SERVICES) if repo == "mega2" else (service_name,)
+        for target in targets:
+            if target in services and image and image != services[target].get("image", DEFAULT_IMAGES[repo]):
+                bucket(target).image = image
 
     for feature in ("OCI", "ARTIFACTS"):
         enabled = spec_value(f"DL_{feature}_ENABLED")
@@ -2437,6 +2452,8 @@ def cmd_build_override(config_path, dest):
         if spec_value("DL_ADMIN_EMAILS"):
             web.setenv("MEGAUI_SYSTEM_ADMIN_EMAILS", spec_value("DL_ADMIN_EMAILS"))
         if spec_value("DL_AI_BASE"):
+DLc3dc729afb6fb4a5
+  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
             web.setenv("AI_BASE_URL", spec_value("DL_AI_BASE"))
             web.setenv("AI_API_KEY", spec_value("DL_AI_KEY"))
             web.setenv("AI_MODEL", spec_value("DL_AI_MODEL"))
@@ -2455,8 +2472,6 @@ def cmd_build_override(config_path, dest):
         "rustfs": spec_value("DL_PORT_RUSTFS"),
     }
     for role, old in originals.items():
-DLc3dc729afb6fb4a5
-  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
         new = chosen_ports.get(role, "")
         if not new or new == old:
             continue
@@ -2480,6 +2495,23 @@ DLc3dc729afb6fb4a5
             updated = rewrite_auto_loopback_env(key, current, old, new)
             if updated != current:
                 bucket(service_name).setenv(key, updated)
+
+    web_port = chosen_ports.get("web")
+    if (web_port and web_port != originals.get("web")
+            and "megaui-collab" in services and "megaui-next" in services):
+        collab = services["megaui-collab"]
+        authz = env_of(collab).get("MEGA_COLLAB_AUTHZ_URL")
+        if authz:
+            parsed = urllib.parse.urlsplit(authz)
+            if parsed.hostname not in ("localhost", "127.0.0.1", "megaui-next"):
+                endpoint = parsed.netloc
+            elif _effective_network_mode(services, "megaui-collab") == "host":
+                endpoint = "127.0.0.1:" + web_port
+            else:
+                endpoint = "megaui-next:" + env_of(services["megaui-next"]).get("PORT", "7001")
+            updated = parsed._replace(netloc=endpoint).geturl()
+            if updated != authz:
+                bucket("megaui-collab").setenv("MEGA_COLLAB_AUTHZ_URL", updated)
 
     collab_old = originals.get("collab") or "7002"
     collab_new = chosen_ports.get("collab") or ""
@@ -2605,6 +2637,16 @@ DLc3dc729afb6fb4a5
         seen_vol_dirs[host_dir] = service_name
         chosen_vols[service_name] = (target_path, host_dir)
 
+    if "mega2" in chosen_vols:
+        for service_name in UPGRADE_SERVICES:
+            if service_name not in services:
+                continue
+            mounts = services[service_name].get("volumes") or []
+            if service_name == "mega2-data-migrate" or any(
+                isinstance(v, dict) and v.get("target") == "/var/lib/mega2" for v in mounts
+            ):
+                chosen_vols[service_name] = chosen_vols["mega2"]
+
     for service_name, (target_path, host_dir) in chosen_vols.items():
         existing = services[service_name].get("volumes") or []
         already_same = any(
@@ -2628,6 +2670,9 @@ DLc3dc729afb6fb4a5
             updated_vols.append({"type": "bind", "source": host_dir, "target": target_path})
         bucket(service_name).volumes = updated_vols
 
+    # Keep the initdb grace in the saved override so Compose retains the same PG service hash.
+    if spec_value("DL_INITDB_GRACE") == "1":
+        bucket("postgres").initdb_grace = True
     body = emit(buckets)
     if body == "":
         print("unchanged")
@@ -2815,7 +2860,8 @@ def gateway_overlay(
                 platform=platform,
                 role_meta=role_meta,
             )
-            overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+            overlay = tls_gateway.gateway_document(base, services, root, release)
+            overlay_bytes = (json.dumps(overlay, indent=2) + "\n").encode("utf-8")
             tls_gateway._validate_auto_ca_overlay_dest(root, dest_path, install_lock=eff_install_lock)
             staged = tls_gateway._stage_sibling_file(dest_path, overlay_bytes, mode=0o600)
             try:
@@ -2895,6 +2941,10 @@ def audit_bindings(config):
                     if host_ip in ("127.0.0.1", "::1"):
                         continue
             elif name == "website-db-init":
+                continue
+            elif (name == "mega2-snowflake-cutover" and service.get("profiles") == ["upgrade"]
+                  and service.get("command") == ["service", "migrate", "--confirm-snowflake-cutover"]
+                  and not service.get("entrypoint")):
                 continue
             raise ValueError(name + ui_text(" 的 host 网络监听未限制为回环", " has a host-network listener outside loopback."))
 
@@ -3169,6 +3219,8 @@ def prompt(kind, label, default, erase, error):
         rail.out.flush()
         reply = read_line(fd, echo=kind != "secret")
         if kind == "secret":
+DL7baceaa5af7ad87c
+  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
             rail.out.write("\n")
         print("0:" + reply)
         return
@@ -3236,8 +3288,6 @@ def confirm(rail, head, end, label, tone):
                 rail.erase()
                 rail.settle(label, ui_text("已退出", "Exited"), "cancel")
                 raise SystemExit(130)
-DL7baceaa5af7ad87c
-  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
             if key in ("left", "right", "up", "down", "h", "l", "\t", " "):
                 value = not value
                 rail.erase()
@@ -3688,6 +3738,9 @@ def main(argv):
             return validate_address(*argv[1:])
         except ValueError as error:
             return die(str(error))
+    if command == "start-stack":
+        from deploy_local.py import upgrade
+        return upgrade.start_stack(*argv[1:])
     if command == "gateway":
         try:
             return gateway_overlay(*argv[1:])
@@ -3985,6 +4038,8 @@ def is_valid_legacy_http_url(raw):
         if any(ord(ch) >= 128 for ch in host_part):
             puny = host_part.encode("idna").decode("ascii")
             return bool(LEGACY_HOST_RE.fullmatch(puny))
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
         return bool(LEGACY_HOST_RE.fullmatch(host_part))
     except (UnicodeError, ValueError):
         return False
@@ -4061,8 +4116,6 @@ def _sanitize_migrate_child_argv(args):
         os.environ["MEGA2_MIGRATE_ARGV_SANITIZED"] = "1"
         rebuilt = ["cli"]
         original = list(sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "cli" else sys.argv[1:])
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
         if original and original[0] == "--non-interactive":
             rebuilt.append("--non-interactive")
         rebuilt.extend(cleaned)
@@ -4680,6 +4733,8 @@ def _parse_cli_flags(args, err, environment):
         for op, item in cli_ops:
             if op == "set" and isinstance(item, str) and "=" in item:
                 raw_k, raw_v = item.split("=", 1)
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 if schema.DEPRECATED_KEY_ALIASES.get(raw_k, raw_k) == "deployment.regenerate_secrets":
                     if not schema.coerce_value("deployment.regenerate_secrets", raw_v, environ=environment):
                         return None, _write_error(err, "CONFLICTING_ARGUMENT", "--regenerate-secrets cannot be disabled by --set or --unset.")
@@ -4734,8 +4789,6 @@ def _fold_wipe_ops(cli_ops, dry_run_flag, environment):
 
 
 def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=None, stderr=None):
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
     """Validate CLI and canonical preview containment without touching state or TMPDIR."""
     args = list(sys.argv[1:] if argv is None else argv)
     err = sys.stderr if stderr is None else stderr
@@ -5321,6 +5374,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
             )
             if (
+DLa85786a016e9f830
+  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                 state["values"].get("database.mode") == "external"
                 and (action != "config show" or is_effective_dry)
             ):
@@ -5375,8 +5430,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     cli_ops=cli_ops,
                     require_external_secrets=not bool(regenerate_flag),
                 )
-DLa85786a016e9f830
-  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
                 _require_cli_regenerate_flag(state, regenerate_flag)
@@ -5524,8 +5577,10 @@ DLa85786a016e9f830
                             secrets_mgr._validate_external_mode_scope(values)
                             if (root / "postgres.env").exists() or secrets_mgr._has_pending_wal(root):
                                 raise secrets_mgr.Refusal("EXTERNAL_PG_STATE_CONFLICT")
+                            secrets_mgr._external_upgrade_model(values)
                             return
                     _run_secrets_dry_run_probe(resolved_state)
+                    secrets_mgr._external_upgrade_model(values)
 
                 try:
                     if not _authority_session_required(authority_docker):
@@ -5629,7 +5684,7 @@ DLa85786a016e9f830
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL503dafadd41fd8d5
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "04b2c02a0f1a74e6516d7f284772857752db1c0106490a48f6889166d7718d46"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "d2ece5b34c42529cae7e726329f3053a260f735a9d2bce9a41c9b796409a50e6"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -25460,6 +25515,8 @@ def rustfs_container_name(project):
 _MACOS_S3_MANAGED_ENV = (
     ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
     ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
     ("megaui-next", "S3_ENDPOINT"),
     ("megaui-next", "S3_PUBLIC_URL"),
 )
@@ -25721,6 +25778,39 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
     return gaps
 
 
+def _installer_volume(config, key, target):
+    volumes = config.get("volumes")
+    volume = volumes.get(key) if isinstance(volumes, dict) else None
+    if not (isinstance(volume, dict) and volume.get("external") is True
+            and re.fullmatch(key + r"-[0-9a-f]{32}", str(volume.get("name", "")))):
+        return False
+    services = config.get("services") or {}
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        spec = services.get(name)
+        mounts = spec.get("volumes") if isinstance(spec, dict) else None
+        if not isinstance(mounts, list):
+            return False
+        matches = [m for m in mounts if isinstance(m, dict) and m.get("target") == target]
+        if len(matches) != 1:
+            return False
+        mount = matches[0]
+        if not (mount.get("type") == "volume" and mount.get("source") == key
+                and mount.get("read_only") is True and isinstance(mount.get("volume"), dict)
+                and mount["volume"].get("nocopy") is True):
+            return False
+    return True
+
+
+def _compose_owned_volumes(config):
+    # Compose forbids labels on external volumes. The installer checks ownership
+    # of the two private volumes at delivery and retirement instead.
+    volumes = dict(config.get("volumes") or {})
+    for key, target in (("mega2-config", "/etc/mega2"), ("mega2-secrets", "/run/secrets")):
+        if _installer_volume(config, key, target):
+            volumes.pop(key)
+    return volumes
+
+
 def verify_rendered_config(
     config,
     project,
@@ -25754,7 +25844,7 @@ def verify_rendered_config(
                     )
     expected_root = clean_root.replace("$", "$$") if compose_escaped else clean_root
     gaps = count_label_gaps(
-        {"services": services, "networks": networks, "volumes": volumes},
+        {"services": services, "networks": networks, "volumes": _compose_owned_volumes(config)},
         allow_empty_volumes=allow_empty_volumes,
         expected_project=clean_project,
         expected_authority_root=expected_root,
@@ -25954,6 +26044,8 @@ def verify_rendered_config(
                 continue
             env_val = _env_as_dict(svc_body.get("environment")).get(env_key, "")
             if not env_val or "orb.local" not in env_val.lower():
+DL19225a2bd6e01d27
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
                 continue
             try:
                 parsed = urlsplit(env_val)
@@ -25986,8 +26078,6 @@ def verify_rendered_config(
                 if scheme != "http" or port != schema.MACOS_RUSTFS_INTERNAL_PORT:
                     raise ConfigError(
                         "ORB_ISOLATION_MISMATCH",
-DL19225a2bd6e01d27
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
                         f"Service {svc_name} env {env_key} must use http://{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {env_val!r}.",
                         key="deployment.project_name",
                     )
@@ -26690,6 +26780,8 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
 
 def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None, cli_ops=()):
     """Return True if access.scope is configured via saved/config/env/cli before policy validation."""
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
     from deploy_local.py import config_loader
 
     env = os.environ if environ is None else environ
@@ -26724,8 +26816,6 @@ def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None,
     probe = schema._blank_state()
     if config_loader.saved_state_exists(saved_path, environ=env):
         config_loader.apply_mapping(
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
             probe, schema.read_saved_values(saved_path, environ=env), "saved", environ=env
         )
     if eff_config_path is not None:
@@ -27378,6 +27468,8 @@ def _mega2_http_port_from_cmd(base_cmd, *, default):
     return str(_parse_port_range(raw_http, field_name="http_port", service="mega2", allow_range=False)[0])
 
 
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
 def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
     """Resolve active container listener ports for bridge-published services."""
     if svc_name == "mega2":
@@ -27409,8 +27501,6 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
         env_map = _env_as_dict(svc_cfg.get("environment"))
         raw_port = env_map.get("MEGA_COLLAB_PORT")
         collab_port = (
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
             str(_parse_port_range(raw_port, field_name="MEGA_COLLAB_PORT", service=svc_name, allow_range=False)[0])
             if raw_port not in (None, "")
             else "7002"
@@ -28020,6 +28110,8 @@ def _parse_proc_net_tcp_lines(lines, port_int, *, is_v6=False):
             if not is_v6 and len(hex_ip) == 8:
                 norm_ip = socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
             elif is_v6 and len(hex_ip) == 32:
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 raw_bytes = b"".join(struct.pack("=I", int(hex_ip[idx_w:idx_w + 8], 16)) for idx_w in (0, 8, 16, 24))
                 v6_addr = ipaddress.IPv6Address(raw_bytes)
                 if v6_addr.is_unspecified:
@@ -28059,8 +28151,6 @@ def _proc_net_tcp_listeners(port_int):
     wanted_inodes = {inode for _, _, inode in matches if inode}
     if wanted_inodes and os.path.isdir("/proc"):
         try:
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
             proc_entries = os.listdir("/proc")
         except OSError:
             proc_entries = []
@@ -28855,6 +28945,8 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
             _reject(f"Malformed IPv6 listen address {addr_tok!r} in Nginx config {conf_path!r}.")
             return bindings
         host_part = addr_tok[1:close_idx]
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
         rest = addr_tok[close_idx + 1:]
         try:
             v6 = ipaddress.IPv6Address(host_part)
@@ -28889,8 +28981,6 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
             return bindings
         ports = _parse_nginx_port_spec(port_part)
         if ports is None:
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
             _reject(f"Malformed port in TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
             return bindings
         if host_part == "*":
@@ -29592,6 +29682,8 @@ def _parse_nginx_mounted_bindings(
 
     root_matches, _ = _resolve_nginx_include_mounts(root_conf, mounts_by_dst, strict=strict, base_dir=eff_base_dir)
     if root_matches:
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
         has_root_config = True
         root_src, root_dst = root_matches[0]
         _parse_file(root_src, root_dst, None, None, 0, [])
@@ -29630,8 +29722,6 @@ def _parse_nginx_mounted_bindings(
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                 "Unsupported or unresolved directive in host-network Nginx -g command.",
                 key="compose.nginx",
             ) from exc
@@ -30414,6 +30504,8 @@ def find_available_port(bind_ip, start_port, *, reserved_bindings=(), min_port=1
         if reason == "permission_denied":
             raise ConfigError(
                 "PORT_BIND_PERMISSION_DENIED",
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 f"Permission denied while probing {norm_ip}:{cand} ({res.get('detail') or res['errno']}).",
                 key=key,
             )
@@ -30446,8 +30538,6 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
             else env_map
         )
         kind, eff_env, overrides_listener_env = _resolve_megaui_host_invocation(
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
             svc_name, base_env, svc_cfg.get("command"), svc_cfg.get("entrypoint"), svc_cfg=svc_cfg
         )
         if kind == "non_listening":
@@ -30665,6 +30755,7 @@ _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute
 _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
     ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
 )
+_WEBSITE_DB_INIT_LOCKED = ("node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts")
 _WEBSITE_DB_INIT_STOCK_LINES = (
     'node -e "',
     "const { createRequire } = require('module');",
@@ -31160,6 +31251,8 @@ def _resolve_megaui_host_invocation(
         return _ret("unresolved")
     if len(tail) > 1 and posixpath.basename(tail[0]) == "docker-entrypoint.sh":
         used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
         tail = tail[1:]
     used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
     cmd_bin = posixpath.basename(tail[0])
@@ -31170,7 +31263,9 @@ def _resolve_megaui_host_invocation(
     is_non_listening = False
     script_rel = None
     if svc_name == "website-db-init":
-        if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
+        if tuple(tail) == _WEBSITE_DB_INIT_LOCKED and eff_wdir in _MEGAUI_SAFE_WORKDIRS:
+            is_non_listening = True
+        elif cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
             if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
                 for stock_bin in ("node", "pnpm", "drizzle-kit"):
                     used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
@@ -31196,8 +31291,6 @@ def _resolve_megaui_host_invocation(
     elif svc_name == "megaui-collab":
         if len(tail) == 1 and cmd_bin in ("megaui-collab", "collab"):
             is_server = True
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
         elif tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]:
             is_server = True
         elif len(tail) == 2 and cmd_bin in ("megaui-collab", "collab") and tail[1] in ("-v", "-V", "--version", "-h", "--help"):
@@ -31825,6 +31918,8 @@ def _collect_compose_effective_bindings(
             else:
                 if b["key"] in _GATEWAY_ROLE_KEYS and bind_ip_explicit:
                     ip_matched = [pair for pair in available_pubs if pair[0] == b["bind_ip"]]
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                     if not ip_matched:
                         raise ConfigError(
                             "PORT_CONFLICT",
@@ -31858,8 +31953,6 @@ def _collect_compose_effective_bindings(
                         if cfg_ip != b["bind_ip"]:
                             calibrated_bind_ips.add(cfg_ip)
                     elif cfg_ip != "127.0.0.1":
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                         unrepresentable_bind_ips[b["key"]] = cfg_ip
                     b["bind_ip"] = cfg_ip
                     b["host_port"] = cfg_port
@@ -32478,6 +32571,8 @@ def probe_active_ports(
             first_ui = unresolved_host_megaui[0]
             msg = (
                 f"Cannot reliably resolve network_mode container/service namespace join for {first_ui['service']!r}."
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                 if first_ui["reason"] == "unresolved_container_network_mode"
                 else f"Cannot reliably resolve host-network {first_ui['service']!r} TCP listeners from supplied Compose command/entrypoint/runtime options."
             )
@@ -32513,8 +32608,6 @@ def probe_active_ports(
                     raise ConfigError(
                         "PORT_IN_USE",
                         "Cannot apply automatic port avoidance to non-schema Compose publication: " + "; ".join(parts) + ".",
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                         key=non_schema[0]["key"],
                         details={"conflicts": non_schema, "probes": probes},
                     )
@@ -32722,7 +32815,7 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
                     )
     services = {name: {} for name in raw_services}
     networks = {name: {} for name in raw_networks}
-    volumes = {name: {} for name in raw_volumes}
+    volumes = {name: {} for name in _compose_owned_volumes(config)}
     if not networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
@@ -33271,6 +33364,8 @@ def _validate_authority_root(authority_root):
         if os.path.islink(scope_str):
             raise ConfigError("UNSAFE_PATH", "Refusing to access scope evidence through a symlink.")
         if os.path.exists(scope_str) and os.path.isdir(scope_str):
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
             raise ConfigError("INVALID_VALUE", "Scope path cannot be a directory.", key="deployment.deploy_dir")
         auth_phys = Path(_canonical_physical_path(auth_str))
         _validate_fs_path_limits(
@@ -33312,8 +33407,6 @@ def _validate_pending_compose_file(pending_compose_file):
         key="deployment.deploy_dir",
         message="expected a valid compose file destination",
     )
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     expanded = schema._expand_user_path(raw)
     schema._reject_control("deployment.deploy_dir", expanded)
     schema._validate_utf8_string("deployment.deploy_dir", expanded)
@@ -33941,7 +34034,8 @@ def _check_dir_markers(target_dir, expected_role, clean_project, authority_phys_
     # 2. Secondary (fs_id/dev, ino, birth) / samefile identity scan if parent is listable; skips unrelated unreadable files.
     if target_ident is not None:
         try:
-            entries = list(os.scandir(parent))
+            with os.scandir(parent) as scan:
+                entries = [entry for entry in scan if entry.name.startswith(".")]
         except OSError:
             entries = []
         parent_ci = None
@@ -34085,6 +34179,8 @@ def _override_has_bind(override_path, role, target_dir):
                 flush_item()
                 rest = stripped[2:].strip() if stripped.startswith("- ") else ""
                 if rest.startswith("type:"):
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                     cur_type = _decode_yaml_scalar(rest.split(":", 1)[1])
                 elif rest.startswith("source:"):
                     cur_src = _decode_yaml_scalar(rest.split(":", 1)[1])
@@ -34130,8 +34226,6 @@ def _own_scope_bind_status(validated_own_binds, role, target_dir):
             rec_real,
             rec["dev"],
             rec["ino"],
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             target_dir,
             target_ident,
             rec_fs_id=rec.get("fs_id"),
@@ -34527,6 +34621,14 @@ def _check_not_inside_foreign_authority(
             cur = nxt
 
 
+def _check_enclosing_markers(cand, role, clean_project, auth_str, checked):
+    # Enclosing markers are forbidden for every role. Share only within one validation phase.
+    while cand and cand != "/" and cand not in checked:
+        _check_dir_markers(cand, role, clean_project, auth_str, allow_same_owner=False)
+        checked.add(cand)
+        cand = os.path.dirname(cand)
+
+
 def _check_authority_not_inside_bind(
     authority_phys,
     clean_project,
@@ -34541,13 +34643,8 @@ def _check_authority_not_inside_bind(
         if (is_secrets_root if is_secrets_root is not None else _is_secrets_dir_name(str(authority_phys.parent)))
         else None
     )
-    cand = auth_str
-    while cand and cand != "/":
-        _check_dir_markers(cand, "deployment.deploy_dir", clean_project, auth_str, allow_same_owner=False)
-        nxt = os.path.dirname(cand)
-        if nxt == cand:
-            break
-        cand = nxt
+    checked = set()
+    _check_enclosing_markers(auth_str, "deployment.deploy_dir", clean_project, auth_str, checked)
     _check_not_inside_foreign_authority(
         auth_str,
         "deployment.deploy_dir",
@@ -34574,6 +34671,7 @@ def _check_authority_not_inside_bind(
         "deployment.deploy_dir",
         secrets_dir=Path(own_secrets) if own_secrets else None,
     )
+    return checked
 
 
 def _check_other_project_scopes(authority_phys, clean_project, bind_real, bind_role, marker_path=None, secrets_dir=None):
@@ -34755,7 +34853,7 @@ def validate_scope(
                     key="deployment.project_name",
                 )
 
-    _check_authority_not_inside_bind(
+    checked_ancestors = _check_authority_not_inside_bind(
         authority_phys,
         clean_project,
         validated_own_binds=validated_own_binds,
@@ -34809,6 +34907,8 @@ def validate_scope(
             if not os.access(anc, os.W_OK | os.X_OK):
                 raise ConfigError(
                     "BIND_PATH_UNCREATABLE",
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                     f"Cannot create missing bind directory {real}: ancestor {anc} is not writable.",
                     key=role,
                 )
@@ -34852,8 +34952,6 @@ def validate_scope(
         if pending_compose_phys and (_paths_overlap(pending_compose_phys, real1) or _paths_overlap(pending_compose_phys, marker1)):
             raise ConfigError(
                 "MARKER_INSIDE_BIND",
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 f"Bind or marker path for {r1} ({real1}) overlaps planned Compose file destination {pending_compose_phys}.",
                 key=r1,
             )
@@ -34881,13 +34979,7 @@ DL012a21de1f5e3b3c
         marker_owned, marker_conflict, marker_conflict_paths = _check_dir_markers(
             real, role, clean_project, authority_phys_str, allow_same_owner=True
         )
-        anc = os.path.dirname(real)
-        while anc and anc != "/":
-            _check_dir_markers(anc, role, clean_project, authority_phys_str, allow_same_owner=False)
-            next_anc = os.path.dirname(anc)
-            if next_anc == anc:
-                break
-            anc = next_anc
+        _check_enclosing_markers(os.path.dirname(real), role, clean_project, authority_phys_str, checked_ancestors)
         scope_owned, scope_conflict = _own_scope_bind_status(validated_own_binds, role, real)
         real_ident = _stat_dir_identity(real)
         real_ancestors = _collect_strict_ancestors(real)
@@ -35143,7 +35235,7 @@ def write_scope(
         realized.append((role, real_now, info, marker_now, writable))
 
     # Phase B: re-verify realized physical set for inode collisions, overlap, ancestors, descendants, and scopes.
-    _check_authority_not_inside_bind(
+    checked_ancestors = _check_authority_not_inside_bind(
         Path(authority_phys_now),
         clean_project,
         validated_own_binds=validated_own_binds,
@@ -35214,13 +35306,7 @@ def write_scope(
         marker_owned, marker_conflict, marker_conflict_paths = _check_dir_markers(
             real1, r1, clean_project, authority_phys_now, allow_same_owner=True
         )
-        anc = os.path.dirname(real1)
-        while anc and anc != "/":
-            _check_dir_markers(anc, r1, clean_project, authority_phys_now, allow_same_owner=False)
-            next_anc = os.path.dirname(anc)
-            if next_anc == anc:
-                break
-            anc = next_anc
+        _check_enclosing_markers(os.path.dirname(real1), r1, clean_project, authority_phys_now, checked_ancestors)
         scope_owned, scope_conflict = _own_scope_bind_status(validated_own_binds, r1, real1)
         real1_ident = (int(info1.st_dev), int(info1.st_ino), _fs_id(real1), _birth_ns(real1))
         realized_idents[r1] = real1_ident
@@ -35609,6 +35695,8 @@ def _parse_resolve_scope_args(argv):
     return opts
 
 
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
 def _load_port_state_document(state, state_json, *, accept_managed_sources=True, preserve_provenance=False):
     """Load saved_state (`schema_version=1`), full `state_document`, or flat key map into `state` fail-closed."""
     try:
@@ -35641,8 +35729,6 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
         return
 
     if "values" in doc:
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         values = doc.get("values")
         if not isinstance(values, dict):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON 'values' must be an object.")
@@ -36312,6 +36398,8 @@ def _cli(argv):
                         chunks.append(chunk)
                     existing_bytes = b"".join(chunks)
                 except OSError as exc:
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
                     raise ConfigError(
                         "BIND_PATH_UNCREATABLE",
                         f"Cannot read existing override destination {dest_path}: {exc}",
@@ -36350,8 +36438,6 @@ def _cli(argv):
                     f"Refusing to overwrite unrecognized existing file {dest_path}; remove it or choose a dedicated output path for ports-override.",
                 )
             write_generated(dest_arg, rendered, mode=0o600)
-DL63e72661cc15bc52
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
             sys.stdout.write("changed\n")
             return 0
         finally:
@@ -36909,9 +36995,15 @@ def secure_compose(model, root, env):
     for name, spec in result["services"].items():
         spec.pop("env_file", None)
         spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in stripped_keys}
-        if name in env:
-            env_path = str(root_path / (name + ".env")).replace("$", "$$")
+        owner = sm._compose_env_owner(result, name)
+        if owner in env:
+            env_path = str(root_path / (owner + ".env")).replace("$", "$$")
             spec["env_file"] = [{"path": env_path, "format": "raw"}]
+        if owner == "mega2" and _installer_volume(result, "mega2-secrets", "/run/secrets"):
+            # File references override the raw env_file only for the gateway.
+            for key, token in sm.GATEWAY_FILES.items():
+                if key in env.get(owner, {}) and (token != "admin-token" or "megaui-next" in env):
+                    spec["environment"][key] = "$${file:/run/secrets/" + token + "}"
         if name == "rustfs-init":
             spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
     return result
@@ -36928,6 +37020,11 @@ def validate_website_db_init_command(model, *, target=None):
     if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
         raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
     command = spec.get("command")
+    if command == list(_WEBSITE_DB_INIT_LOCKED):
+        # Keep the external role and tenant checks ahead of the image's locked
+        # migrator. The bootstrap has already finished its use of the admin DSN.
+        return "\n".join((*_WEBSITE_DB_INIT_STOCK_LINES[:-1], "unset DATABASE_ADMIN_URL",
+                          "exec " + " ".join(_WEBSITE_DB_INIT_LOCKED)))
     if (
         not isinstance(command, list)
         or len(command) != 3
@@ -37015,6 +37112,8 @@ _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
     ),
     "ports.mega2_http": (
         ("mega2", "MEGA2_PUBLIC_BASE_URL"),
+DLc16d47afa312d878
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
         ("mega2", "MEGA_LFS__SSH__HTTP_URL"),
         ("megaui-next", "MEGA2_PUBLIC_BASE_URL"),
     ),
@@ -37024,6 +37123,7 @@ _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("megaui-collab", "MEGA_COLLAB_AUTHZ_URL"),
     ),
     "ports.collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -37074,13 +37174,20 @@ def external_compose(model, root, plan, env, *, project=None):
         "deployment.mode": plan["mode"],
         "database.external_prebuilt": bool(plan.get("prebuilt")),
     })
+    # The external database may contain prior ID history even when local
+    # volumes are empty. Only the operator may confirm registration.
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        if name in result["services"]:
+            result["services"][name]["environment"]["MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"] = "true"
+    data = sm._external_data_mount(result)
+    if data and data["type"] == "bind":
+        # Never run the recursive named-volume ownership job on a host path.
+        excluded = excluded | {"mega2-data-migrate"}
     project = project or Path(root).name or "mega2"
     sm._validate_external_volume_ownership(project, result, excluded_services=excluded)
     removed_refs = set()
     surviving_refs = set()
     for svc_name, svc_spec in result["services"].items():
-DLc16d47afa312d878
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
         refs = sm._service_volume_sources(svc_spec)
         if svc_name in excluded:
             removed_refs.update(refs)
@@ -37088,9 +37195,20 @@ DLc16d47afa312d878
             surviving_refs.update(refs)
     for svc in excluded:
         result["services"].pop(svc, None)
+    if "mega2-data-migrate" in result["services"]:
+        job = result["services"]["mega2-data-migrate"]
+        for raw in job.get("volumes") or ():
+            mount = sm._normalize_compose_volume_entry(raw)
+            if not isinstance(mount, dict) or mount.get("type") != "volume":
+                raise sm.Refusal("UNSAFE_BIND")
+        if data:
+            job["volumes"] = [copy.deepcopy(data)]
+        deps = result["services"]["mega2"].setdefault("depends_on", {})
+        if not isinstance(deps, dict):
+            raise sm.Refusal("INVALID_COMPOSE_MODEL")
+        deps["mega2-data-migrate"] = {"condition": "service_completed_successfully", "required": True}
     if "website-db-init" in result["services"]:
-        # The official template hardcodes the initial DB in an embedded Node script
-        # inside a shell double-quoted `node -e "..."` argument.
+        # Render the audited external bootstrap before running the template migrator.
         target = plan["business"]["megaui"][1]
         script = validate_website_db_init_command(result, target=target)
         select_old = "datname = 'megaui'"
@@ -37473,7 +37591,11 @@ DLc16d47afa312d878
         script = script.replace(create_stmt_old, bootstrap_block, 1)
         if target != "megaui" and (select_old in script or create_old in script):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-        result["services"]["website-db-init"]["command"][-1] = script
+        command = result["services"]["website-db-init"]["command"]
+        if command == list(_WEBSITE_DB_INIT_LOCKED):
+            result["services"]["website-db-init"]["command"] = ["/bin/sh", "-ec", script]
+        else:
+            command[-1] = script
     for spec in result["services"].values():
         deps = spec.get("depends_on", {})
         if isinstance(deps, dict):
@@ -37568,6 +37690,8 @@ def _dl08_verify_locked_state_and_override(checked_target, expected_exists, expe
 
 
 def _dl08_extract_mega2_env_from_override(text):
+DL1029e83b529ebaba
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
     """Extract services.mega2.environment entries from a rendered YAML override."""
     env_map = {}
     services_indent = None
@@ -37660,8 +37784,6 @@ def _dl08_verify_override_traces_against_state(payload, committed_values):
                 )
         elif "MEGA_TRACES__SCOPE" in mega2_env:
             raise ConfigError(
-DL1029e83b529ebaba
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
                 "TRACES_OVERRIDE_MISMATCH",
                 "Staged override unexpectedly sets MEGA_TRACES__SCOPE when committed traces.scope is unset.",
                 key="traces.scope",
@@ -38366,6 +38488,8 @@ def _dl28_recover_pending_commit(private_dir):
             )
         parent = tmp_path.parent
         if parent.exists() or parent.is_symlink():
+DL4b9cb26297eac36b
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
             if parent.is_symlink():
                 raise ConfigError(
                     "UNSAFE_PATH",
@@ -38439,8 +38563,6 @@ def _dl28_recover_pending_commit(private_dir):
         else:
             b64 = record.get("prior_dest_b64")
             if not isinstance(b64, str) or not isinstance(prior_dest_sha, str):
-DL4b9cb26297eac36b
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
                 raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior override backup in pending journal.", schema.FEISHU_OTP_KEY)
             prior_dest_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
             if hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
@@ -39073,6 +39195,8 @@ def _dl28_commit_rendered(
         if key_path.exists() or key_path.is_symlink():
             existing_key = _dl28_read_existing_otp_key(key_path)
         pre_live_sha = _dl28_file_sha256(key_path) or ""
+DL1de096e3264950af
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
         if expected_pre is not None and pre_live_sha != expected_pre:
             raise ConfigError(
                 "OTP_GENERATION_MISMATCH",
@@ -39149,8 +39273,6 @@ def _dl28_commit_rendered(
                     tmp_key_name=tmp_key_name,
                     tmp_dest_name=tmp_dest_name,
                     expected_new_key_sha256=expected_new_key_sha256,
-DL1de096e3264950af
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
                     expected_new_override_sha256=expected_new_override_sha256,
                     prior_key=prior_key,
                     prior_dest_exists=prior_dest is not None,
@@ -39785,6 +39907,8 @@ def prepare(state, dest, records=None, probe=None, updates=None):
                 "suggestions": [],
                 "keys": [item["key"] for item in occupied],
             }
+DLa8b470e5c437a5ae
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1c1e205fe1446bf6'
         return _dl28_commit_rendered(state, dest)
     except ConfigError as exc:
         return 2, {"message": str(exc), "error": exc, "suggestions": [], "keys": [exc.key] if exc.key else []}
@@ -39888,8 +40012,6 @@ def effective_pull_policy(requested, *, pinned):
     if policy not in PULL_POLICIES:
         raise ValueError(f"invalid pull policy: {policy}")
     if pinned:
-DLa8b470e5c437a5ae
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1c1e205fe1446bf6'
         return "never"
     return policy
 
@@ -40264,7 +40386,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL1c1e205fe1446bf6
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "ff42351ca0d2e76a99609607e45dd26d44e3affad94b251565a4c1859848bb41"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "0750eb1ceee79b20194d58d87c0cf8c7615ef757300d2d1520d9faf9a1ed333d"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -43202,20 +43324,27 @@ def _image_matches_candidate(planned, seen, pin):
     return False
 
 
+def _service_names(value):
+    return value if isinstance(value, list) else [value]
+
+
 def _verify_execution_set(*, images, services, pinned, candidate, verify_default):
     mapping = services or {}
     image_list = list(images)
     if set(mapping) - set(image_list):
         raise ValueError("SERVICE_SET_MISMATCH")
+    verified = {}
     for image in image_list:
-        if not mapping.get(image):
+        names = _service_names(mapping.get(image))
+        if not names or not all(isinstance(name, str) and name for name in names):
             raise ValueError("SERVICE_REQUIRED:{0}".format(image))
-    if len(set(mapping[image] for image in image_list)) != len(image_list):
-        raise ValueError("SERVICE_SET_MISMATCH")
+        for name in names:
+            if name in verified:
+                raise ValueError("SERVICE_SET_MISMATCH")
+            verified[name] = image
     if not candidate and not verify_default:
         return
     candidate_services = _candidate_service_map(candidate)
-    verified = {mapping[image]: image for image in image_list}
     if set(candidate_services) != set(verified):
         raise ValueError("CANDIDATE_SERVICE_MISMATCH")
     for service, image in verified.items():
@@ -43364,7 +43493,7 @@ def plan_pull(*, images, help_text, policy, local_images, pinned, services=None,
         argv.append("pull")
         if has_policy and policy in ("missing", "always"):
             argv.extend(["--policy", policy])
-        argv.append(service)
+        argv.extend(_service_names(service))
         items.append({"image": image, "action": "pull", "argv": argv, "service": service})
     up = ["docker", "compose", "up", "-d"]
     if candidate:
@@ -43680,7 +43809,11 @@ def _parse_services(raw):
         image, sep, service = item.partition("=")
         if not sep or not image or not service:
             raise ValueError("SERVICE_REQUIRED")
-        mapping[image] = service
+        # The application and migration jobs can share one pinned image.
+        if image in mapping:
+            mapping[image] = [*_service_names(mapping[image]), service]
+        else:
+            mapping[image] = service
     return mapping
 
 
@@ -43852,6 +43985,8 @@ def repository(ref):
 def digest_reference(ref, digest_hex):
     if not HEX64_RE.match(digest_hex or ""):
         raise ValueError("digest must be 64 lowercase hex characters")
+DL692379bf758fd180
+  cat >> "$root/deploy_local/py/download_pull.py" <<'DL4cead9553501bbb4'
     return f"{repository(ref)}@sha256:{digest_hex}"
 
 
@@ -43867,8 +44002,6 @@ def normalize_pull_policy(policy):
 
 
 def effective_pull(requested, *, pinned):
-DL692379bf758fd180
-  cat >> "$root/deploy_local/py/download_pull.py" <<'DL4cead9553501bbb4'
     return _compose().effective_pull_policy(requested, pinned=pinned)
 
 
@@ -44083,7 +44216,7 @@ def pull_candidate(docker, *, repo, digest, project, service, tx_id):
 if __name__ == "__main__":
     sys.exit(main())
 DL4cead9553501bbb4
-  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "949b2d93b339fecca49598626bcfe10e3059d78c2530cfeeae01b659355df861"
+  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "7f98a890b5f6ccbfba5fd7d8dbf27d14f5282a0b6aa86de4f7492450a22b0efa"
   rm -f "$root/deploy_local/py/ed25519_stdlib.py"
   if [[ -e "$root/deploy_local/py/ed25519_stdlib.py" || -L "$root/deploy_local/py/ed25519_stdlib.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/ed25519_stdlib.py" <<'DL8acc2ec53aff4003'
@@ -48994,6 +49127,27 @@ def _live_container_fields(live):
     }
 
 
+_UPGRADE_JOBS = ("mega2-data-migrate", "mega2-snowflake-cutover")
+
+
+def _completed_upgrade_image(root, services):
+    # prepare_stack writes image.id after both upgrade phases and before starting mega2.
+    app = services.get("mega2")
+    if not root or not app or app["classification"] != "in_sync":
+        return None
+    marker = Path(root) / "image.id"
+    if not _is_regular_file(marker) or not _is_regular_file(Path(root) / "snowflake.json"):
+        return None
+    try:
+        image = marker.read_text(encoding="ascii").strip()
+        receipt = json.loads((Path(root) / "snowflake.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or not all(receipt.get(k) for k in ("identity", "db", "generation")):
+        return None
+    return image if _image_ids_equal(image, app["container_image_id"]) else None
+
+
 def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, authority_root=None):
     """Compare live container digests and project tags against the manifest."""
     validate_manifest(manifest_doc)
@@ -49038,9 +49192,10 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
             classification = "container_exited"
             state = live.get("State") or {}
             restart = (live.get("HostConfig") or {}).get("RestartPolicy") or {}
-            if (service == "website-db-init" and len(exited) == 1 and state.get("Status") == "exited"
+            if ((service == "website-db-init" or service in _UPGRADE_JOBS)
+                    and len(exited) == 1 and state.get("Status") == "exited"
                     and type(state.get("ExitCode")) is int and restart.get("Name") == "no"):
-                if state["ExitCode"] != 0:
+                if state["ExitCode"] != 0 or state.get("OOMKilled"):
                     classification = "container_exit_failed"
                 elif not _image_ids_equal(container_image_id(live), pinned_id):
                     classification = "image_id_drift"
@@ -49064,6 +49219,19 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
         }
         item.update(_live_container_fields(live))
         services[service] = item
+    # run_job removes the one-off containers. Never override a failed job or a tag mismatch.
+    if any(job in services for job in _UPGRADE_JOBS):
+        completed = _completed_upgrade_image(manifest_doc.get("authority_root"), services)
+        for job in _UPGRADE_JOBS:
+            item = services.get(job)
+            if not item or item["classification"] != "container_missing" or not completed:
+                continue
+            if not _image_ids_equal(item["pinned_image_id"], completed):
+                item["classification"] = "image_id_drift"
+            elif config_refs and job in config_refs and config_refs[job] != item["pinned_image_ref"]:
+                item["classification"] = "config_ref_drift"
+            else:
+                item["classification"] = "in_sync"
     if not pinned:
         overall = "unmanaged"
     elif all(item["classification"] == "in_sync" for item in services.values()):
@@ -49324,6 +49492,8 @@ def authority_repair(
         ensure_authority_root(root)
         repaired = []
         deployment_id = manifest_doc["deployment_id"]
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
         authority = manifest_doc["authority_root"]
         _verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name)
         volume = inspect_volume(docker, f"{AUTH_NAME_PREFIX}{project}")
@@ -49350,8 +49520,6 @@ def authority_repair(
             repaired.append("container")
         else:
             _auth_container_conforms(
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
                 container,
                 project=project,
                 deployment_id=deployment_id,
@@ -50102,6 +50270,8 @@ def _update_cli_enabled():
         updater = _load_sibling("updater")
     except Exception:
         return False
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
     return getattr(updater, "UPDATE_CLI_OPEN", False) is True
 
 
@@ -50151,8 +50321,6 @@ def validated_pin_metadata(service, entry):
     image_ref = str(entry.get("image_ref") or "")
     image_id = _normalize_image_id(entry.get("image_id"))
     digest = str(entry.get("digest") or "")
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
     digest_hex = digest.split(":", 1)[1] if digest.startswith("sha256:") else digest
     digest_ref = str(entry.get("digest_ref") or "")
     if not image_ref or not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
@@ -50879,6 +51047,8 @@ def _plan_ops_readonly(
                                 "PINNED_IMAGE_MISSING", f"local image {ref} has no repository digest"
                             )
                         resolve_remote_digest(registry, repo, resolved_platform, tag or "latest")
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
                     continue
                 if requested == "never":
                     raise AuthorityError("PINNED_IMAGE_MISSING", f"image {candidate} is missing locally")
@@ -50922,8 +51092,6 @@ def _prepare_locked_apply(session, op, project, authority_root, image_refs, file
     """Prepare the same pinned startup for direct operations and the wizard under both locks."""
     path = manifest_path(authority_root)
     doc = load_manifest(path) if path.exists() else None
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
     doc = _bind_manifest_identity(doc, project, authority_root)
     pinned = dict(doc.get("pinned_images") or {})
     prepared = None
@@ -51620,6 +51788,8 @@ def activate_generation(path, *, dir_sync=None, tx_id=None, candidate_sha256=Non
     """Roll a pending commit forward only when the on-disk generation matches."""
     path = Path(path)
     if not pending_sync(path):
+DLacf47c1a07863681
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
         return {"rolled_forward": False, "generation": current_generation(load_manifest(path))}
     marker = read_pending_marker(path)
     on_disk = load_manifest(path)
@@ -51659,8 +51829,6 @@ def services_from_pinned_images(pinned):
             text = digest.strip()
             if "@sha256:" in text:
                 text = "sha256:" + text.split("@sha256:", 1)[1]
-DLacf47c1a07863681
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
             elif len(text) == 64 and all(ch in "0123456789abcdef" for ch in text):
                 text = "sha256:" + text
             digest = text if text.startswith("sha256:") and len(text) == 71 else None
@@ -52356,6 +52524,8 @@ def target_revoke_residue(document):
         "challenge_state": int(str(state.get("challenge_state") or TARGET_CLEAN_STATE) != TARGET_CLEAN_STATE),
         "target_prepare": int(bool(state.get("target_prepare"))),
         "target_revoke": int(bool(state.get(TARGET_REVOKE_SECTION))),
+DL4edaab64f693668b
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
         "source_grant_key_sha256": int(bool(state.get("source_grant_key_sha256"))),
         "active_grant": int(state.get("active_grant") not in (None, "", {})),
     }
@@ -52402,8 +52572,6 @@ def revoke_history_entry(document, *, challenge, mode, revoke_commit="", at=None
         "seq": len(history) + 1,
         "challenge": str(challenge),
         "mode": str(mode),
-DL4edaab64f693668b
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
         "revoke_commit": str(revoke_commit),
         "at": at or utc_now(),
     }
@@ -52496,7 +52664,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
 if __name__ == "__main__":
     raise SystemExit(main())
 DL374c4b249ee66b53
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "2b6f57525f062d793de48d9fe09344ef19c46b3ee832b4ec227681d66810f6e1"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "901a4cbc6fc48f8352129f27162aaa23dc68f5fc38eaae1118199d3fd1fa01e4"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -77425,6 +77593,11 @@ def load_root_images(root=None):
     merged = {}
     for name in ROOT_COMPOSE_NAMES:
         found = parse_compose_images((base / name).read_text(encoding="utf-8"))
+        # Both jobs use images.mega2. Check each shipped template before
+        # collecting the independently configurable image defaults.
+        for job in ("mega2-data-migrate", "mega2-snowflake-cutover"):
+            if job not in found or found.pop(job) != found.get("mega2"):
+                raise RuntimeError(f"missing or mismatched image for {job} in {name}")
         for service, image in found.items():
             previous = merged.get(service)
             if previous is not None and previous != image:
@@ -78026,6 +78199,8 @@ def dl08_persist_traces_identity(
             try:
                 derive_values(blank, environ=env, require_external_secrets=False)
             finally:
+DL20a5c52fb09c47b3
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLcc778309fa2b96d5'
                 _DL28_PERSIST_ONLY_CTX.reset(persist_token)
             post_bytes = _build_saved_state_payload(blank, environ=env)
             post_exists = True
@@ -78035,8 +78210,6 @@ def dl08_persist_traces_identity(
             post_exists = file_exists
             post_sha256 = pre_sha256
 
-DL20a5c52fb09c47b3
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLcc778309fa2b96d5'
         pre_gen_exists = pre_gen_bytes is not None
         tx_meta = {
             "path": str(target_saved_path),
@@ -78753,6 +78926,8 @@ def dl44_resolve_git_policy(values, state=None):
         anon_explicit = GIT_ANONYMOUS_ACCESS in values
 
     if push_policy_explicit and values.get(PUSH_POLICY) in ("trunk", "review"):
+DLcc778309fa2b96d5
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL3188268d1c2354a5'
         effective_morphology = values[PUSH_POLICY]
     else:
         effective_morphology = "trunk" if mode == "storage-only" else "review"
@@ -78761,8 +78936,6 @@ def dl44_resolve_git_policy(values, state=None):
         scope == "external" and mode == "storage-only" and effective_morphology == "trunk"
     )
     if scope == "external":
-DLcc778309fa2b96d5
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL3188268d1c2354a5'
         effective_anon = False if not (anon_explicit and values.get(GIT_ANONYMOUS_ACCESS) is True) else True
     elif anon_explicit:
         effective_anon = bool(values.get(GIT_ANONYMOUS_ACCESS, True))
@@ -79320,7 +79493,7 @@ def hub_section(key):
         return "secrets"
     return "product"
 DL3188268d1c2354a5
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "9f0d6613f817d453c0ba5e799303d73dbdac0811b151e41d96a3214bd78625d7"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "b884ef788a40066536cab3ec514477d30e399a8320172a8d8dc8a4067b915562"
   rm -f "$root/deploy_local/py/pg_precheck.py"
   if [[ -e "$root/deploy_local/py/pg_precheck.py" || -L "$root/deploy_local/py/pg_precheck.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/pg_precheck.py" <<'DL8898d1eaa394635c'
@@ -82377,6 +82550,13 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
              for mount in svc.get("volumes", []) if mount["type"] == "bind"]
     if not binds:
         return []
+    # The one-shot ownership job is skipped for bind mounts. It may only alias
+    # the application's data directory and must never make it a shared root bind.
+    migration = [m for role, _, m in binds if role == "mega2-data-migrate"]
+    if migration:
+        app_data = [m for role, _, m in binds if role == "mega2" and m["target"] == TARGETS["mega2"]]
+        require(len(migration) == len(app_data) == 1 and migration == app_data, "migration bind mismatch")
+        binds = [row for row in binds if row[0] != "mega2-data-migrate"]
     snap = Snapshot(**request["engine"])
     engine.check(snap)
     pull_policy = _volume_pull_policy(engine, request)
@@ -82531,6 +82711,9 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                 _remove_empty_created(created)
                 if fresh and not probe_ok:
                     _remove_empty_created([path])
+    if migration:
+        data, = (row for row in result if row["role"] == "mega2" and row["target"] == TARGETS["mega2"])
+        result.append(dict(data, role="mega2-data-migrate"))
     return result
 
 
@@ -82649,6 +82832,8 @@ def parse_mount_dropin(text):
             piece = line[:-1].rstrip() if continued else line
             pending_value = (pending_value + " " + piece).strip()
             if continued:
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
                 continue
             values[pending_key] = pending_value
             pending_key = None
@@ -82670,8 +82855,6 @@ def parse_mount_dropin(text):
             continue
         values[key] = value
     if pending_key is not None:
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
         raise ValueError("unterminated Options continuation in mount drop-in")
     return values
 
@@ -82933,7 +83116,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "47faf5f28a9e6bff7c31a6c88cfb4fe684df3b139afea993f056ff3826727575"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "df6ecfeafe6656b92933bff19dd89487299807fd76fdeae07eea904ff66ba1f2"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -85711,6 +85894,24 @@ def _unquote_yaml_key(raw):
     return val
 
 
+GATEWAY_FILES = {
+    'MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY': 'rustfs-secret',
+    'MEGA_OAUTH__INTERNAL_ADMIN_TOKEN': 'admin-token',
+}
+
+
+def _compose_env_owner(doc, name):
+    if name != 'mega2-snowflake-cutover':
+        return name
+    job = doc['services'][name]
+    app = doc['services'].get('mega2')
+    if not (isinstance(app, dict) and job.get('profiles') == ['upgrade']
+            and job.get('command') == ['service', 'migrate', '--confirm-snowflake-cutover']
+            and job.get('entrypoint') is None and job.get('image') and job['image'] == app.get('image')):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    return 'mega2'
+
+
 def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_env=False,
                           reject_unpreserved_yaml=False, retire_services=(),
                           preserve_service_aliases=False):
@@ -85727,7 +85928,13 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             norm_svc = svc_name if preserve_service_aliases else ('megaui-next' if svc_name == 'website-next' else svc_name)
             if norm_svc not in declared_svcs:
                 declared_svcs.append(norm_svc)
-            if spec.get('env_file') is not None:
+            if (spec.get('env_file') is not None and not include_nonsecret_env
+                    and _compose_env_owner(doc, svc_name) != svc_name):
+                # The pinned cutover job consumes the same raw env_file. Validate
+                # this exact alias once through its owner, including the path.
+                if spec['env_file'] != doc['services']['mega2'].get('env_file'):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+            elif spec.get('env_file') is not None:
                 ef_val = spec.get('env_file')
                 ef_list = [ef_val] if isinstance(ef_val, str) else ef_val
                 if not isinstance(ef_list, list):
@@ -85751,6 +85958,12 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             for key, value in items:
                 if not include_nonsecret_env and key not in SERVICE_KEYS:
                     continue
+                if (not include_nonsecret_env and key in GATEWAY_FILES
+                        and svc_name in ('mega2', 'mega2-snowflake-cutover')
+                        and value == '$${file:/run/secrets/' + GATEWAY_FILES[key] + '}'):
+                    from .compose_gen import _installer_volume
+                    if _installer_volume(doc, 'mega2-secrets', '/run/secrets'):
+                        continue
                 if isinstance(value, str) and allow_base_defaults and '${' in value:
                     expanded, ok = _expand_base_default(value)
                     if not ok:
@@ -85777,6 +85990,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
     seen_raw_svcs = set()
     seen_svc_props = set()
     seen_env_keys = set()
+    shared_base = None
+    shared_users = set()
 
     def _flush_ef_item():
         nonlocal current_ef_item
@@ -85792,6 +86007,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
         if not clean:
             continue
         if env_indent is not None and depth <= env_indent:
+            if env_indent == 0:
+                current_svc = ''
             env_indent = None
         if env_file_indent is not None and depth <= env_file_indent:
             _flush_ef_item()
@@ -85814,6 +86031,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
         if env_indent is not None:
             stripped_line = line.strip()
             is_list_item = stripped_line.startswith('- ')
+            if env_indent == 0 and not re.match(r'^[A-Z_0-9]+:\s+', stripped_line):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             match = re.fullmatch(
                 r'(?:-\s*)?([A-Z_0-9]+|"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\')\s*[:=]\s*(.+)',
                 stripped_line,
@@ -85878,6 +86097,15 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if reject_unpreserved_yaml and depth == 0 and top_key not in ('services', 'volumes', 'name'):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if allow_base_defaults and depth == 0 and clean == 'x-mega2-env: &mega2-env':
+                    # The shipped base shares one environment with the upgrade job.
+                    # Read it once under its owner, then verify both consumers below.
+                    if text.count('&mega2-env') != 1 or text.count('*mega2-env') != 2:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    shared_base = {'mega2': {}, 'mega2-snowflake-cutover': {}}
+                    current_svc = 'mega2'
+                    env_indent = depth
+                    seen_env_keys = set()
                 if top_key == 'volumes' and depth == 0:
                     rest_vol = rest_top.strip()
                     if reject_unpreserved_yaml and rest_vol not in ('', '{}'):
@@ -85916,13 +86144,26 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             rest = rest_prop.strip()
             if prop_key in ('extends', '<<'):
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if shared_base is not None and current_svc in shared_base:
+                if prop_key in ('image', 'entrypoint'):
+                    shared_base[current_svc][prop_key] = rest
+                if current_svc == 'mega2-snowflake-cutover':
+                    if prop_key == 'env_file':
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    if prop_key in ('profiles', 'command'):
+                        try:
+                            shared_base[current_svc][prop_key] = json.loads(rest)
+                        except json.JSONDecodeError as exc:
+                            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
             if reject_unpreserved_yaml and current_svc not in retire_set:
                 if prop_key not in ('environment', 'env_file', 'image', 'entrypoint'):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if prop_key == 'entrypoint' and current_svc != 'rustfs-init':
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if prop_key == 'environment':
-                if not rest:
+                if rest == '*mega2-env' and shared_base is not None and current_svc in shared_base:
+                    shared_users.add(current_svc)
+                elif not rest:
                     env_indent = depth
                     seen_env_keys = set()
                 elif rest.startswith('{'):
@@ -85939,6 +86180,10 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                 else:
                     env_files_by_svc.setdefault(current_svc, []).append(_parse_yaml_scalar(rest, allow_base_defaults=False))
     _flush_ef_item()
+    if shared_base is not None:
+        if shared_users != set(shared_base):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        _compose_env_owner({'services': shared_base}, 'mega2-snowflake-cutover')
     return declared_svcs, env_files_by_svc, env_vars_by_svc
 
 
@@ -86040,6 +86285,8 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
         return False
     if has_complete_marker and not has_any_env_file and not (set(declared_svcs) & expected_set):
         return False
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
     matched_canonical = set()
     for svc in declared_svcs:
         raw_spec = env_files_by_svc.get(svc)
@@ -86127,8 +86374,6 @@ def _has_legacy_evidence(root, *, existing=False, ignore_files=None, raise_on_pr
                     or existing
                     or _project_has_containers(root.name, raise_on_error=raise_on_probe_error)):
                 return True
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
     if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink()) for name in LEGACY):
         return bool(existing or _project_has_containers(root.name, raise_on_error=raise_on_probe_error))
     return False
@@ -86855,6 +87100,8 @@ def _extract_yaml_rustfs_init_entrypoint(text):
                 prop_indent = depth
             if depth > prop_indent or ':' not in clean or clean.startswith('- '):
                 continue
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             raw_prop, rest_prop = clean.split(':', 1)
             if current_svc != 'rustfs-init' or _unquote_yaml_key(raw_prop) != 'entrypoint':
                 continue
@@ -86928,8 +87175,6 @@ def _extract_yaml_rustfs_init_entrypoint(text):
 
 
 def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None, values=None, explicit_pg_port=None, prior_model=None):
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
     root = Path(root)
     retire_set = set(retire or ())
     effective_model = copy.deepcopy(model)
@@ -87482,6 +87727,8 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
                 _validate_effective_compose_pg_dsn(prev_doc, env)
             elif any(
                 (urlsplit(checked(v)).hostname or '').lower() in ('127.0.0.1', 'localhost')
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
                 for svc_vals in env.values() for k, v in svc_vals.items() if k in DB_KEYS
             ) and re.search(r'(?m)^\s*(?:ports|network_mode)\s*:', prev_text):
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
@@ -87546,8 +87793,6 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     return ensure_project_secrets(root, mode, adopted_values, dry_run=dry_run, address=address, adopted=True)
 
 
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
 WAL = 'secrets-rotation.pending.json'
 EXTERNAL_BIZ_KEYS = (
     'database.external_mega2_url',
@@ -88214,6 +88459,8 @@ def external_plan(values, mode, *, needs_mega2_migration=False):
         if identity in parts and parts[identity][1] != parts[target][1]:
             raise Refusal('MIGRATOR_TARGET_MISMATCH')
     business = {name: parts[name][:2] for name in ('mega2', 'megaui', 'views') if name in urls}
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
     logins = {role for role, _ in business.values()}
     if any(parts[k][0] in logins for k in parts if k not in business) or values.get('database.external_object_owner_role') in logins:
         raise Refusal('EXTERNAL_PG_ROLE_OVERLAP')
@@ -88281,8 +88528,6 @@ DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.d
  ARRAY(SELECT DISTINCT a.grantee::bigint
        FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
        WHERE a.grantee<>0 ORDER BY 1) AS grantee_oids,
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
  ARRAY(SELECT usename FROM pg_stat_activity WHERE datid=d.oid AND usename IS NOT NULL ORDER BY usename) AS active,
  ARRAY(SELECT DISTINCT pg_get_userbyid(refobjid) FROM pg_shdepend
        WHERE dbid=d.oid AND refclassid='pg_authid'::regclass ORDER BY 1) AS dependencies
@@ -88871,6 +89116,8 @@ def pg_read(url, db, sql, params=()):
                 parts.append("SELECT COALESCE(json_agg(q),'[]') FROM (" + text + ") q")
                 select_count += 1
         result = psql(url, db, prefix + '; '.join(parts) + '; ROLLBACK;')
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         decoder = json.JSONDecoder()
         rows = []
         idx = 0
@@ -88965,8 +89212,6 @@ def verify_external(values, *, needs_mega2_migration=False):
         if connect(plan['urls']['db_init_admin'], 'SELECT current_database()') is not True:
             raise Refusal('PROBE_FAILED')
         if connect(plan['urls']['migrator'], 'SELECT current_database()') is not True:
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
             raise Refusal('PROBE_FAILED')
     migrator_probed = False
     if needs_mega2_migration:
@@ -89170,9 +89415,13 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
             doc = _parse_json_compose(text)
             has_interp = bool(re.search(r'(?<!\$)(?:\$\$)*\$(?:\{|[A-Za-z_])', text))
             has_rel_bind = bool(include_yaml_volumes and _json_model_has_relative_bind(doc))
+            # A static model with only the known manual job still permits a
+            # Docker-free credential preflight. Keep that job in the inspected
+            # model as in _external_upgrade_model. Resolve custom profiles normally.
             has_profiles = any(
                 isinstance(spec, dict) and spec.get('profiles')
-                for spec in (doc.get('services') or {}).values()
+                and not (name == 'mega2-snowflake-cutover' and spec['profiles'] == ['upgrade'])
+                for name, spec in (doc.get('services') or {}).items()
             )
             if (not doc.get('include') and not has_interp and not has_rel_bind
                     and not has_profiles and not _json_model_has_extends(doc)):
@@ -89182,7 +89431,8 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
                 return None
     else:
         ambiguous = _has_ambiguous_yaml_top_level(text)
-        has_profiles = bool(re.search(r'(?im)^\s*["\']?profiles["\']?\s*:', text))
+        profiles = re.findall(r'(?im)^\s*["\']?profiles["\']?\s*:', text)
+        has_profiles = bool(profiles)
         has_replica_keys = bool(
             re.search(r'(?im)^\s*["\']?(?:scale|deploy|replicas)["\']?\s*:', text)
         )
@@ -89203,6 +89453,11 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
             declared_svcs, _ef, _ev = _parse_compose_layers(
                 text, allow_base_defaults=True, preserve_service_aliases=True
             )
+            # For the shipped shared environment, _parse_compose_layers verifies
+            # the manual cutover's profile, command and image. No other profile
+            # may affect a Docker-free credential check.
+            if len(profiles) == 1 and re.search(r'(?m)^x-mega2-env: &mega2-env$', text):
+                has_profiles = False
             invalid_svc_key = any(
                 not isinstance(svc, str)
                 or svc.startswith(('&', '*', '!'))
@@ -89238,7 +89493,7 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
                 return out
         except Refusal:
             if (not explicit and not require_source and not ambiguous
-                    and not needs_yaml_volumes and not require_full
+                    and not has_profiles and not needs_yaml_volumes and not require_full
                     and not has_replica_keys and 'mega2-migrator' not in text):
                 return None
     project = values.get('deployment.project_name') or 'mega2'
@@ -89619,6 +89874,8 @@ def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
             if ':' in addr and ':' in netmask:
                 mask_int = int(ipaddress.IPv6Address(netmask))
                 prefix = bin(mask_int).count('1')
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
                 if mask_int != ((1 << 128) - (1 << (128 - prefix))):
                     return 'indeterminate'
                 net = ipaddress.ip_network(f'{addr}/{prefix}', strict=False)
@@ -89712,8 +89969,6 @@ def _verify_container_pg_endpoint(cid, expected_host_endpoint):
         if not isinstance(port_key, str) or not port_key.lower().endswith('/tcp'):
             continue
         target_str = port_key[:-4]
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         if not target_str.isdecimal():
             continue
         target_port = int(target_str)
@@ -90038,6 +90293,14 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                     return False
                 raise
             continue
+        if name == 'mega2':
+            for key, token in GATEWAY_FILES.items():
+                path = '/run/secrets/' + token
+                if key in fields and current.get(key) == '${file:' + path + '}':
+                    try:
+                        current[key] = quiet(['docker', 'exec', cid, 'cat', path]).removesuffix('\n')
+                    except Refusal:
+                        return False
         if any(current.get(k) != v for k, v in fields.items()):
             return False
         if name == 'mega2':
@@ -90066,7 +90329,10 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 profile_path = '/etc/mega2/config.gateway.toml'
                 token_path = '/run/secrets/mega2-push-token'
                 destinations = [m.get('Destination') for m in mounts if isinstance(m, dict)]
-                if destinations.count(profile_path) != 1 or destinations.count(token_path) != 1:
+                private_dirs = [m.get('Destination') for m in mounts if isinstance(m, dict)
+                                and m.get('Type') == 'volume' and m.get('RW') is False]
+                if not ((destinations.count(profile_path) == 1 and destinations.count(token_path) == 1)
+                        or (private_dirs.count('/etc/mega2') == 1 and private_dirs.count('/run/secrets') == 1)):
                     return False
                 try:
                     profile = quiet(['docker', 'exec', cid, 'cat', profile_path])
@@ -90351,6 +90617,8 @@ def _best_pgdata_mounts(volumes, pgdata_env):
             best_mounts = [(mtype, src, norm_target)]
         elif tlen == best_len:
             best_mounts.append((mtype, src, norm_target))
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     return best_len, best_mounts
 
 
@@ -90493,8 +90761,6 @@ def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
         and best_mounts[0][0] == 'bind'
         and best_mounts[0][2] != pgdata_env
         and retained(best_mounts[0][1])
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
         and not _retained_pgdata_subdir(
             best_mounts[0][1], best_mounts[0][2], pgdata_env, pgdata_explicit, pgdata_known=False
         )
@@ -91059,6 +91325,8 @@ def _apply_local_with_meta(root, values, existing, address, dry_run=False, wipe=
         wipe=wipe,
         rustfs=values.get('paths.rustfs_dir'),
     )
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     adopted_flag = False if (wipe or disposable_incomplete) else None
     return env, adopted_flag, bool(wipe or disposable_incomplete)
 
@@ -91126,7 +91394,8 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
         if not isinstance(svc_spec, dict):
             raise Refusal('INVALID_SERVICE_ENV')
         env_files = svc_spec.get('env_file')
-        if svc_name not in expected_set:
+        owner = _compose_env_owner(compose_doc, svc_name)
+        if owner not in expected_set:
             if env_files:
                 raise Refusal('CREDENTIAL_CONFLICT')
             continue
@@ -91136,7 +91405,7 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
         if entry.get('format') != 'raw' or not isinstance(entry.get('path'), str):
             raise Refusal('INVALID_SERVICE_ENV')
         resolved_path = _resolve_compose_string(entry['path'])
-        expected_path = str(expected_dir / (svc_name + '.env'))
+        expected_path = str(expected_dir / (owner + '.env'))
         if resolved_path != expected_path or Path(os.path.abspath(resolved_path)).parent != expected_dir:
             raise Refusal('CREDENTIAL_CONFLICT')
         if check_project_label:
@@ -91163,8 +91432,6 @@ def render(root, model, env, values, *, verified=None):
                     plan['website_controls'] = list(verified['control_and_migrator_roles'])
                 if 'website_db_oid' in verified:
                     plan['website_db_oid'] = verified['website_db_oid']
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
                 if 'website_owner_logins' in verified and verified['website_owner_logins'] is not None:
                     if not isinstance(verified['website_owner_logins'], dict):
                         raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
@@ -91808,6 +92075,8 @@ def _service_argv(svc_spec):
                 parts = raw.split()
         tokens.extend(parts)
         for idx, tok in enumerate(parts[:-1]):
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
             if tok in ('-c', '-ec', '-lc') and idx > 0 and posixpath.basename(parts[idx - 1]) in ('sh', 'bash', 'dash', 'ash'):
                 nested = parts[idx + 1]
                 try:
@@ -91940,8 +92209,6 @@ def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _see
                 inc_path, bind_mounts, working_dir=working_dir, _seen=_seen, _depth=_depth + 1
             )
             if inc_dirs:
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                 found_dirs.extend(inc_dirs)
             else:
                 found_dirs.append(posixpath.dirname(norm_conf))
@@ -92533,6 +92800,8 @@ def _snapshot_live_generation(root, compose_path):
     return snapshot
 
 
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
 def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
     root = Path(root)
     gen_path = root / GENERATION_FILE
@@ -92661,8 +92930,6 @@ def _validate_otp_rollback_record(otp_rb, *, expected_pub_id=None):
         prior_b64 = otp_rb.get('prior_b64')
         prior_sha = otp_rb.get('prior_sha256')
         if not isinstance(prior_b64, str) or not isinstance(prior_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', prior_sha):
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
             raise Refusal('INVALID_PUBLISH_RECORD')
         try:
             raw = base64.b64decode(prior_b64.encode('ascii'), validate=True)
@@ -93252,6 +93519,8 @@ def _validate_unresolved_publish_generation(root, record, saved_snap):
         prior_pub_id = prior_gen.get('publication_id')
         live_pub_id = gen_doc.get('publication_id')
         if gen_doc.get('complete') is True:
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
             matches_intended = bool(intended_pub_id and live_pub_id == intended_pub_id)
             matches_prior = (live_pub_id == prior_pub_id and gen_doc == prior_gen)
             if not (matches_intended or matches_prior):
@@ -93346,8 +93615,6 @@ def _reconcile_interrupted_publication(root, live_compose_path, *, otp_lock_held
                     _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
                     if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
                         _restore_external_otp_key(root, _record['otp_rollback'], lock_held=True)
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
                     pub_tx_path.unlink(missing_ok=True)
                     snap_path.unlink(missing_ok=True)
                     _remove_publish_snaps(root)
@@ -93861,6 +94128,8 @@ def _is_explicit_override(state, key):
 
 
 def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, plan=None, dry_run=False):
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
     from . import compose_gen, options_schema as schema
 
     values = state['values']
@@ -93948,8 +94217,6 @@ def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, pl
             if not isinstance(svc_spec, dict):
                 continue
             if body.get('ports_override') is not None:
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                 svc_spec['ports'] = copy.deepcopy(body['ports_override'])
             if isinstance(body.get('environment'), dict):
                 if isinstance(svc_spec.get('environment'), list):
@@ -93965,6 +94232,20 @@ DLe8c159d0e308d178
                 hc['test'] = copy.deepcopy(body['healthcheck_test'])
                 svc_spec['healthcheck'] = hc
         compose_gen.apply_external_port_env_updates(state, model, base_ports)
+    services = model.get('services') or {}
+    app = services.get('mega2') or {}
+    for name in ('mega2-data-migrate', 'mega2-snowflake-cutover'):
+        if name in services:
+            for key in ('image', 'pull_policy'):
+                if key in app:
+                    services[name][key] = app[key]
+    if 'mega2-snowflake-cutover' in services:
+        # The external database DSN comes from mega2.env in both services.
+        env = app.get('environment') or {}
+        job_env = services['mega2-snowflake-cutover'].setdefault('environment', {})
+        for key in ('MEGA_REDIS__URL', 'MEGA_SNOWFLAKE_DOMAIN'):
+            if key in env:
+                job_env[key] = env[key]
 
 
 def _excluded_external_container_ids(project, excluded_services):
@@ -94030,6 +94311,56 @@ def _persist_external_topology_state(state, *, saved_path=None, state_saver=None
         save_fn(persist_state, target_path, environ=env_map)
 
 
+def _external_data_mount(model):
+    app = model['services'].get('mega2') or {}
+    mounts = [_normalize_compose_volume_entry(m) for m in app.get('volumes') or ()]
+    data = [m for m in mounts if isinstance(m, dict) and _normalize_container_path(m.get('target')) == '/var/lib/mega2']
+    if not data:
+        return None
+    if (len(data) != 1 or data[0].get('type') not in ('bind', 'volume') or data[0].get('read_only')
+            or not isinstance(data[0].get('source'), str) or not data[0]['source']):
+        raise Refusal('UNSAFE_BIND')
+    return data[0]
+
+
+def _prepare_external_data(model, project, compose_path):
+    mount = _external_data_mount(model)
+    if not mount or mount['type'] != 'bind':
+        return
+    from . import upgrade
+
+    app = model['services']['mega2']
+    policy = app.get('pull_policy', 'missing')
+    if policy not in ('always', 'missing', 'never'):
+        raise Refusal('INVALID_COMPOSE_MODEL')
+    try:
+        if policy != 'never':
+            subprocess.run(['docker', 'compose', '-p', project, '-f', str(compose_path),
+                            'pull', '--policy', policy, 'mega2'], check=True, capture_output=True, timeout=600)
+        image_id = upgrade.inspect_resource('image', app['image'])['Id']
+        # Existing host data is only probed as the non-root application user.
+        # Only a directory newly created by the installer gets an initial owner.
+        upgrade.prepare_data(mount['source'], image_id)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        raise Refusal('VOLUME_DENIED', 'Could not prepare the Mega2 data directory for UID 10001.') from exc
+
+
+def _external_upgrade_model(values):
+    source = _resolve_compose_source(values)
+    project = values['deployment.project_name']
+    args = ['docker', 'compose', '-p', project, '-f', source, '--profile', 'upgrade', 'config', '--format', 'json']
+    model = _parse_json_compose(quiet(args))
+    services = model['services']
+    if not _service_is_active(model, 'mega2'):
+        raise Refusal('INVALID_COMPOSE_MODEL')
+    if (not _service_is_active(model, 'mega2-data-migrate') or services['mega2-data-migrate'].get('profiles')
+            or not _service_is_active(model, 'mega2-snowflake-cutover')
+            or services['mega2-snowflake-cutover'].get('profiles') != ['upgrade']):
+        raise Refusal('INVALID_COMPOSE_MODEL', 'Use an updated template with both upgrade jobs.')
+    _compose_env_owner(model, 'mega2-snowflake-cutover')
+    return model
+
+
 def install_external_from_state(state, *, saved_path=None, state_saver=None, environ=None, unset_keys=None):
     values = state['values']
     if values.get('database.mode') != 'external':
@@ -94045,6 +94376,7 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
     external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mig_pre)
     project = values['deployment.project_name']
     verified = _verify_external_with_migrator(values, needs_mega2_migration=needs_mig_pre)
+    model = _external_upgrade_model(values)
     with _install_lock(root, create=True, non_blocking=True):
         live_compose_path = root / 'deploy-local.compose.yml'
         _reconcile_interrupted_publication(root, live_compose_path, install_lock_held=True)
@@ -94061,8 +94393,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     'Explicit deployment.mode=storage-only is required to retire an existing MegaUI installation.',
                     'deployment.mode',
                 )
-        source = _resolve_compose_source(values)
-        model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']))
         configure_binds(model, values)
         address = 'postgres:5432'
         from . import compose_gen, options_schema as schema
@@ -94145,6 +94475,7 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             stage_compose_path = stage_path / 'deploy-local.compose.yml'
             atomic_write(stage_compose_path, stage_compose_text)
             quiet(['docker', 'compose', '-p', project, '-f', str(stage_compose_path), 'config', '--quiet'])
+            _prepare_external_data(stage_compose, project, stage_compose_path)
         finally:
             _cleanup_external_stage(root)
         if needs_otp and not need_otp_write and not (priv_dir.exists() or priv_dir.is_symlink()):
@@ -94359,6 +94690,9 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         try:
             subprocess.run(
                 ['docker', 'compose', '-p', project, '-f', str(live_compose_path), 'up', '-d', '--wait'],
+                # An external database is never proven fresh by local volume checks.
+                # Do not let a caller's enabled upgrade profile confirm cutover.
+                env=dict(os.environ, COMPOSE_PROFILES=''),
                 check=True,
                 capture_output=True,
             )
@@ -94369,6 +94703,8 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             )
             exc.stderr = tail.encode('utf-8') if isinstance(exc.stderr, (bytes, bytearray)) else tail
             if tail:
+DL465eed2087ba0dbc
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
                 exc._redacted_stderr_tail = tail
             raise
         if os.path.lexists(website_init_pending_path):
@@ -94536,8 +94872,6 @@ def _stage_digests(stage_path, services, candidate_path):
     env_sha256 = {}
     for svc in sorted(services):
         raw_bytes = read_private_bytes(stage_path / (svc + '.env'))
-DL465eed2087ba0dbc
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
         env_sha256[svc] = hashlib.sha256(raw_bytes).hexdigest()
     return (
         env_sha256,
@@ -95054,6 +95388,8 @@ def commit_staged(args):
         if not pending:
             _mark_generation_complete(root)
     if not lock_held and expected_otp_sha is not None and ((root / 'private').exists() or (root / 'private').is_symlink()):
+DL1d171c0031a4a5e7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
         with _staged_otp_lock(root):
             _assert_live_otp_sha(root, expected_otp_sha, context='commit')
 
@@ -95207,8 +95543,6 @@ def wizard(args):
     else:
         existing_volumes = (action != 'create') or inspect_volumes(root.name, model=model) or has_retained_bind
     if model is None:
-DL1d171c0031a4a5e7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
         prepare(root, values, existing_volumes, address, wipe=wipe)
         return
     env, publish_adopted, should_retire = _prepare_with_meta(
@@ -95924,6 +96258,8 @@ class StreamingRedactor:
             cut = min(cut, open_at)
         if cut <= 0:
             return self._cap_buffer()
+DLb36922e94f803802
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL49653b749a2b5bac'
         cut = self._safe_cut(cut)
         if cut <= 0:
             return self._cap_buffer()
@@ -96068,8 +96404,8 @@ if __name__ == '__main__':
         from deploy_local.py.secrets_mgr import main as _pkg_main
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
-DLb36922e94f803802
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "9a1482ccf3130de5b3b907b8096f2ed1044931c694af8209797031d2c1f518d8"
+DL49653b749a2b5bac
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "1ffd82d1de4893e79408b700120d28c684fba47b6e46b343e646179dd71ae7f4"
   rm -f "$root/deploy_local/py/test_disposable.py"
   if [[ -e "$root/deploy_local/py/test_disposable.py" || -L "$root/deploy_local/py/test_disposable.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_disposable.py" <<'DL698821531b9d14a9'
@@ -104577,6 +104913,7 @@ def _validate_pending_record(root, record):
     expected_tls = record.get("expected_tls_digests")
     expected_gateway = record.get("expected_gateway_digests")
     expected_push_token_sha256 = record.get("expected_push_token_sha256")
+    private_volume_id = record.get("private_volume_id")
     previous_raw = record.get("previous_dir")
     prior_tls_digests = record.get("prior_tls_digests")
     prior_dest_exists = record.get("prior_dest_exists")
@@ -104610,6 +104947,12 @@ def _validate_pending_record(root, record):
         if not _validate_sha256_hex(expected_push_token_sha256):
             raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
     elif expected_push_token_sha256 is not None:
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    if "private_volume_id" in record and (
+        "config.gateway.toml" not in expected_gateway
+        or not isinstance(private_volume_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", private_volume_id)
+    ):
         raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
 
     try:
@@ -104847,6 +105190,7 @@ def _validate_pending_record(root, record):
         "expected_tls": expected_tls,
         "expected_gateway_digests": expected_gateway,
         "expected_push_token_sha256": expected_push_token_sha256,
+        "private_volume_id": private_volume_id,
         "previous_dir": previous_dir,
         "prior_tls_digests": prior_tls_digests,
         "prior_dest_exists": prior_dest_exists,
@@ -105111,6 +105455,35 @@ def _overlay_tls_mounts_all_readonly(root, overlay_path, document, *, release_id
     return True
 
 
+def _private_gateway_mounts_match(document, root, release, volume_id):
+    from deploy_local.py import compose_gen
+    from deploy_local.py.upgrade import CONFIG_DIR, SECRET_DIR
+
+    if document.get("x-mega2-private") != {
+        "config.gateway.toml": str(release / "config.gateway.toml"),
+        "mega2-push-token": str(root / "push-token"),
+        "rustfs-secret": str(root / "rustfs-secret"),
+    }:
+        return False
+    for key, target in (("mega2-config", CONFIG_DIR), ("mega2-secrets", SECRET_DIR)):
+        if not compose_gen._installer_volume(document, key, target):
+            return False
+        if document["volumes"][key]["name"] != f"{key}-{volume_id}":
+            return False
+    # A nested mount would hide the file supplied by its read-only parent volume.
+    for service in ("mega2", "mega2-snowflake-cutover"):
+        for mount in document["services"][service]["volumes"]:
+            target, invalid = _extract_volume_target_norm(mount)
+            if invalid:
+                return False
+            if any(_is_target_within_prefix(target, base) for base in (CONFIG_DIR, SECRET_DIR)):
+                if not isinstance(mount, dict) or mount.get("target") not in (CONFIG_DIR, SECRET_DIR):
+                    return False
+                if mount["volume"].get("subpath"):
+                    return False
+    return True
+
+
 def _overlay_mounts_exact_release(
     root,
     overlay_path,
@@ -105119,11 +105492,14 @@ def _overlay_mounts_exact_release(
     gw_release_dir=None,
     expected_gateway_digests=None,
     expected_push_token_sha256=None,
+    private_volume_id=None,
 ):
-    """Require Nginx/gateway bind mounts (TLS + gateway configs) to exist as regular files read-only."""
+    """Check the published TLS and gateway mounts against the activation journal."""
     if overlay_path is None or not overlay_path.is_file() or overlay_path.is_symlink():
         return False
     try:
+DLa1f26657222dc4ca
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLa5da9c8eb28119af'
         overlay_dir = Path(schema._safe_abspath(str(overlay_path))).parent
         document = json.loads(overlay_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, schema.ConfigError):
@@ -105163,14 +105539,14 @@ def _overlay_mounts_exact_release(
         nginx_gw_expected = {
             "/etc/nginx/conf.d/default.conf": (gw_dir_res / "default.conf").resolve(),
         }
-DLa1f26657222dc4ca
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLa5da9c8eb28119af'
         if expected_gateway_digests and "nginx.conf" in expected_gateway_digests:
             nginx_gw_expected["/etc/nginx/nginx.conf"] = (gw_dir_res / "nginx.conf").resolve()
         if not _match_required_ro_binds(volumes, nginx_gw_expected, gw_path, overlay_dir=overlay_dir):
             return False
 
         if expected_gateway_digests and "config.gateway.toml" in expected_gateway_digests:
+            if private_volume_id is not None:
+                return _private_gateway_mounts_match(document, Path(root), gw_path, private_volume_id)
             mega2 = services.get("mega2")
             m2_vols = mega2.get("volumes") if isinstance(mega2, dict) else None
             if not isinstance(m2_vols, list):
@@ -105938,6 +106314,8 @@ def _parse_pending_auto_ca_journal(root, pending_path):
         or ".." in displaced_dir.parts
         or displaced_dir.is_symlink()
         or displaced_dir.parent.is_symlink()
+DLa5da9c8eb28119af
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL4600925d24954c5b'
         or not _is_within_dir(displaced_dir, releases_root)
         or not release_dir.is_absolute()
         or ".." in release_dir.parts
@@ -105985,8 +106363,6 @@ def _recover_pending_auto_ca_unlocked(root):
     displaced_dir = Path(record["displaced_dir"])
     release_dir = Path(record["release_dir"])
     expected_new_digests = record["expected_new_digests"]
-DLa5da9c8eb28119af
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL4600925d24954c5b'
     prior_digests = record.get("prior_digests")
     tls_dir = root / TLS_DIR_NAME
     try:
@@ -106289,6 +106665,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 gw_release_dir=gw_release_dir,
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
+                private_volume_id=v["private_volume_id"],
             )
             and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _release_files_verified(tls_dir, v["expected_tls"])
@@ -106312,6 +106689,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 gw_release_dir=gw_release_dir,
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
+                private_volume_id=v["private_volume_id"],
             )
             and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _gateway_files_verified(
@@ -106533,6 +106911,7 @@ def finalize_tls_activation(
             gw_release_dir=v["gw_release_dir"],
             expected_gateway_digests=v["expected_gateway_digests"],
             expected_push_token_sha256=v["expected_push_token_sha256"],
+            private_volume_id=v["private_volume_id"],
         ):
             raise sm.Refusal("TLS_RECOVERY_FAILED")
         if not _release_files_verified(v["release_dir"], v["expected_tls"], allow_marker=True):
@@ -106745,6 +107124,8 @@ def _legacy_committed_release_paths(root, releases_dir):
     releases_res = Path(releases_dir).resolve()
     legacy = set()
     raw_candidates = [committed.get("current"), committed.get("previous"), *(committed.get("replaced_sources") or [])]
+DL4600925d24954c5b
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL99c81d468aa54eea'
     for raw in raw_candidates:
         if not isinstance(raw, str) or not raw:
             continue
@@ -106797,8 +107178,6 @@ def _verified_release_dir_candidate(releases_dir, candidate, *, legacy_allowed=N
         if stat.S_ISLNK(cand_st.st_mode) or not _is_within_dir(
             cand_path, releases_path, raise_on_oserror=raise_on_oserror
         ):
-DL4600925d24954c5b
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL99c81d468aa54eea'
             return None
         cand_res = cand_path.resolve()
         rel = cand_res.relative_to(releases_res)
@@ -107557,6 +107936,8 @@ def _overlay_matches_expected_bytes(
         try:
             if dest_p.is_symlink() or not dest_p.is_file():
                 return False
+DL99c81d468aa54eea
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLeda14b24f52922e6'
             return hashlib.sha256(dest_p.read_bytes()).hexdigest() == expected_digest
         except OSError:
             return True
@@ -107607,8 +107988,6 @@ def _mark_disposable_staging_dir(stage_dir):
     if os.path.lexists(marker):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(marker))
     payload = (
-DL99c81d468aa54eea
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLeda14b24f52922e6'
         json.dumps({"version": 1, "managed": "tls-gateway", "kind": "disposable-staging"}, sort_keys=True) + "\n"
     ).encode("utf-8")
     fd, temporary = tempfile.mkstemp(
@@ -108359,6 +108738,8 @@ def activate_tls_release(gateway_dir, published, *, _pending_record=None, _pre_i
                 try:
                     os.replace(tls_dir, failed)
                 except OSError:
+DLeda14b24f52922e6
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL1f25b577c8ac4d51'
                     failed = None
                 try:
                     if previous is not None and previous.exists():
@@ -108414,8 +108795,6 @@ def _validate_publish_material_record(root, record):
     }
     if not isinstance(record, dict) or set(record.keys()) != required_keys:
         raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
-DLeda14b24f52922e6
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL1f25b577c8ac4d51'
     if record.get("version") != _PENDING_ACTIVATION_VERSION or isinstance(record.get("version"), bool):
         raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
     if record.get("kind") != "publish_material":
@@ -108881,6 +109260,8 @@ def build_gateway_overlay_services(
                     sm.sync_dir(root)
             finally:
                 os.unlink(tmp)
+        from deploy_local.py.upgrade import private_source
+        private_source(file)
         value = file.read_text(encoding="utf-8").strip()
         if not re.fullmatch("[a-f0-9]{64}", value):
             raise ValueError(app.ui_text("无效的部署凭据文件 ", "Invalid deployment credential file: ") + name)
@@ -109123,6 +109504,32 @@ map $http_x_mega_probe $mega_probe_result {
     return services
 
 
+def gateway_document(base, services, root, release):
+    """Deliver gateway files through private volumes on non-root templates."""
+    if "mega2-snowflake-cutover" not in base["services"]:
+        return {"services": services}
+    from deploy_local.py.upgrade import CONFIG_DIR, SECRET_DIR
+    root = Path(root)
+    inputs = {"rustfs-secret": str(root / "rustfs-secret")}
+    env = services["mega2"]["environment"]
+    env["MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY"] = "$${file:/run/secrets/rustfs-secret}"
+    if "megaui-next" in base["services"]:
+        inputs["admin-token"] = str(root / "admin-token")
+        env["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"] = "$${file:/run/secrets/admin-token}"
+    else:
+        inputs.update({"config.gateway.toml": str(release / "config.gateway.toml"),
+                       "mega2-push-token": str(root / "push-token")})
+    nonce = secrets.token_hex(16)
+    private = {key: {"external": True, "name": key + "-" + nonce}
+               for key in ("mega2-config", "mega2-secrets")}
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        services.setdefault(name, {}).update(user="10001:10001", environment=dict(env), volumes=[
+            {"type": "volume", "source": key, "target": target, "read_only": True, "volume": {"nocopy": True}}
+            for key, target in (("mega2-config", CONFIG_DIR), ("mega2-secrets", SECRET_DIR))
+        ])
+    return {"services": services, "volumes": private, "x-mega2-private": inputs}
+
+
 def custom_gateway_overlay(
     config,
     dest,
@@ -109144,6 +109551,8 @@ def custom_gateway_overlay(
     defer_finalize=False,
     durable_dest=None,
     install_lock=None,
+DL1f25b577c8ac4d51
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL50ddb30e144de421'
     in_install_lock=False,
     install_lock_fd=None,
 ):
@@ -109227,8 +109636,6 @@ def custom_gateway_overlay(
     ):
         raise ValueError("External ports must be valid and distinct.")
 
-DL1f25b577c8ac4d51
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL50ddb30e144de421'
     expected_preflight_digests = _resolve_expected_preflight_digests(
         ca_file=ca_file,
         expected_digests=expected_digests,
@@ -109338,7 +109745,8 @@ DL1f25b577c8ac4d51
                         _read_regular_file_checked(push_token_path)
                     ).hexdigest()
 
-                overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+                overlay = gateway_document(base, services, root, release)
+                overlay_bytes = (json.dumps(overlay, indent=2) + "\n").encode("utf-8")
                 overlay_tmp = _stage_sibling_file(dest_path, overlay_bytes)
 
                 incoming_stage = Path(tempfile.mkdtemp(prefix=".tls-next-", dir=root))
@@ -109407,6 +109815,9 @@ DL1f25b577c8ac4d51
                     "gateway_release_dir": str(release),
                     "install_lock": str(resolved_install_lock) if resolved_install_lock is not None else None,
                 }
+                if expected_push_token_sha256 is not None and "x-mega2-private" in overlay:
+                    volume_name = overlay["volumes"]["mega2-config"]["name"]
+                    pending_record["private_volume_id"] = volume_name.removeprefix("mega2-config-")
                 _validate_pending_record(root, pending_record)
                 _write_json_atomic(pending_path, pending_record)
                 pending_written = True
@@ -109857,6 +110268,8 @@ def _validate_ca_cert_constraints(ca_cert):
         if len(key_usage_values) != 1:
             raise sm.Refusal("TLS_CA_INVALID", "CA certificate contains duplicate Key Usage extensions.")
         ku_tokens = {tok.strip() for tok in key_usage_values[0].split(",") if tok.strip()}
+DL50ddb30e144de421
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL11a184146adeca9d'
         if "Certificate Sign" not in ku_tokens and "keyCertSign" not in ku_tokens:
             raise sm.Refusal(
                 "TLS_CA_INVALID",
@@ -109948,8 +110361,6 @@ def _open_verified_tls_releases_dir(root_path, *, create=True):
         fd = os.open(releases, dir_flags)
     except OSError as exc:
         if releases.is_symlink():
-DL50ddb30e144de421
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL11a184146adeca9d'
             raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked tls-releases directory.") from exc
         raise sm.Refusal("TLS_LEAF_CREATE_FAILED", str(exc)) from exc
     try:
@@ -110610,6 +111021,8 @@ def _issue_leaf(ca_cert, ca_key, tls_dir, bind_ip, domain, stage_parent=None):
         _write_private_text(
             ext,
             "[leaf]\nbasicConstraints=critical,CA:FALSE\n"
+DL11a184146adeca9d
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe552a7fa04aa2638'
             "keyUsage=critical,digitalSignature,keyEncipherment\n"
             "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
             "extendedKeyUsage=serverAuth\nsubjectAltName=" + ",".join(sans) + "\n",
@@ -110682,8 +111095,6 @@ def _release_matches_request(root_path, release_dir, bind_ip, domain=None):
         public = _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(leaf_cert), "-noout", "-pubkey")
         derived = _openssl("TLS_LEAF_CREATE_FAILED", "pkey", "-in", str(leaf_key), "-passin", "pass:", "-pubout")
         if not public or public != derived:
-DL11a184146adeca9d
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe552a7fa04aa2638'
             return False
         _check_not_before(leaf_cert)
         _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(leaf_cert), "-noout", "-checkend", "0")
@@ -111380,6 +111791,8 @@ def issue_target_leaf_cert(ca_dir, *, out_dir, bind, dns=None, days=None):
 # DL-150: the `ca.crt`-free system trust mode. The 398-day floor and the
 # multi-key conflict live in `target_ca_preflight()`, which
 # `issue_target_leaf_cert()` calls before the leaf directory is created.
+DLe552a7fa04aa2638
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe9203d1f46c7c79e'
 # ---------------------------------------------------------------------------
 
 
@@ -111473,8 +111886,6 @@ _COMMAND_SPECS = {
         "value_flags": {"gateway-dir", "release", "overlay", "reservation-id", "install-lock", "install-lock-fd"},
         "bool_flags": {"in-install-lock"},
     },
-DLe552a7fa04aa2638
-  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DLe9203d1f46c7c79e'
     "release-reservation": {
         "value_flags": {"gateway-dir", "reservation-id", "install-lock", "install-lock-fd"},
         "bool_flags": {"in-install-lock"},
@@ -112154,6 +112565,8 @@ def dispatch(args):
                 required.append("system_trust_control_ok")
             if "internal_404" in verdict:
                 required.append("internal_404")
+DLe9203d1f46c7c79e
+  cat >> "$root/deploy_local/py/tls_gateway.py" <<'DL0b193a0991688b61'
             return 0 if all(verdict[name] for name in required) else 1
         except ExternalProbeError as exc:
             print(json.dumps({"error": {"code": exc.code, "message": exc.message}}, sort_keys=True))
@@ -112163,8 +112576,8 @@ def dispatch(args):
 
 if __name__ == "__main__":
     raise SystemExit(dispatch(sys.argv[1:]))
-DLe9203d1f46c7c79e
-  dl_verify_sha256 "$root/deploy_local/py/tls_gateway.py" "adbc0c10f238a86c0504ae84f8ed12f857d65e6b57a34b4b8f430b6d41a31aba"
+DL0b193a0991688b61
+  dl_verify_sha256 "$root/deploy_local/py/tls_gateway.py" "1e97ee6d478145aaec3372808d79c8d0f77244a40bf80c992ed81bb047b30035"
   rm -f "$root/deploy_local/py/tui_hub.py"
   if [[ -e "$root/deploy_local/py/tui_hub.py" || -L "$root/deploy_local/py/tui_hub.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tui_hub.py" <<'DLccb4811d7191cda0'
@@ -122249,6 +122662,446 @@ if __name__ == "__main__":
     raise SystemExit(main())
 DL84b76f4caf1aeec9
   dl_verify_sha256 "$root/deploy_local/py/updater.py" "a031e99753eeb172cb90b4f1dec6a6ccb90d4e95c7d2fd945fad162766a7f254"
+  rm -f "$root/deploy_local/py/upgrade.py"
+  if [[ -e "$root/deploy_local/py/upgrade.py" || -L "$root/deploy_local/py/upgrade.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/upgrade.py" <<'DL4d437a74cf210cea'
+"""One-shot data migration and Snowflake cutover under the installer's image hold."""
+
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import urllib.parse
+
+from deploy_local.py.app import UPGRADE_SERVICES, die, env_of
+
+_DOCKER = ("docker",)
+
+
+# The gateway never mounts a host credential or the installer's state directory
+# in the application. Each deployment gets a new pair of read-only volumes.
+PRIVATE_LABEL = "ai.gitmega.deploy-local.private"
+CONFIG_DIR = "/etc/mega2"
+SECRET_DIR = "/run/secrets"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def private_source(path):
+    import stat
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) in (0o400, 0o600) and info.st_size > 0,
+            "Expected a nonempty private file owned by the installer user (0400 or 0600)")
+
+
+def engine(*args):
+    return subprocess.check_output([*_DOCKER, *args], text=True, timeout=180).strip()
+
+
+def inspect_resource(kind, ref):
+    item, = json.loads(engine(kind, "inspect", ref))
+    return item
+
+
+def private_volumes(overlay):
+    return {v["name"] for k, v in overlay.get("volumes", {}).items()
+            if k in ("mega2-config", "mega2-secrets") and v.get("external")}
+
+
+def retire_private(project, manifest):
+    # Never enumerate or remove unrelated project volumes. A live reference
+    # (including a stopped container) prevents deletion.
+    path = Path(manifest)
+    active = private_volumes(json.loads(path.read_text())) if path.is_file() else set()
+    owned = engine("volume", "ls", "-q", "--filter", "label=" + PRIVATE_LABEL + "=" + project)
+    for name in set(owned.splitlines()) - active:
+        require(re.fullmatch(r"mega2-(config|secrets)-[a-f0-9]{32}", name), "Unexpected private volume name")
+        labels = inspect_resource("volume", name).get("Labels") or {}
+        require(labels.get(PRIVATE_LABEL) == project and labels.get(PRIVATE_LABEL + ".name") == name,
+                "Unrecognized private volume")
+        if not engine("ps", "-aq", "--filter", "volume=" + name):
+            engine("volume", "rm", name)
+
+
+def bind_arg(path, target):
+    require("," not in str(path), "A bind path cannot contain commas")
+    return "type=bind,source=" + str(path) + ",target=" + target
+
+
+def prepare_data(path, image):
+    path = Path(path)
+    require(path.is_absolute() and not path.is_symlink() and path.resolve() == path,
+            "Use a dedicated data directory without symlinks")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        fresh = False
+    else:
+        fresh = True
+    identity = path.lstat()
+    require(path.is_dir() and not path.is_symlink(), "Invalid data directory")
+    mount = ["--mount", bind_arg(path, "/target")]
+    if fresh:
+        # The nonce proves that the daemon sees the very directory just created.
+        marker = ".install-" + secrets.token_hex(16)
+        with (path / marker).open("x"):
+            pass
+        if os.geteuid() == 0:
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                require(os.listdir(fd) == [marker] and os.path.samestat(identity, os.fstat(fd)),
+                        "New data directory was replaced or populated")
+                os.unlink(marker, dir_fd=fd)
+                os.fchown(fd, 10001, 10001)
+            finally:
+                os.close(fd)
+        else:
+            isolated(image, "0:0", mount, """
+                cd /target
+                test "$(ls -A)" = "$1"
+                test -f "$1"
+                test ! -L "$1"
+                rm -- "$1"
+                test -z "$(ls -A)"
+                chown -h 10001:10001 /target
+            """, marker)
+    isolated(image, "10001:10001", mount,
+             'file=$(mktemp /target/.access.XXXXXXXX); rm -- "$file"')
+    require(os.path.samestat(identity, path.lstat()), "Data directory changed during installation")
+
+
+def isolated(image, user, mounts, script, *args):
+    engine("run", "--rm", "--network", "none", "--pull", "never", "--user", user,
+           "--entrypoint", "/bin/sh", *mounts, image, "-ec", script, "installer", *args)
+
+
+def deliver_private(project, overlay, image):
+    files = overlay["x-mega2-private"]
+    config = overlay["volumes"]["mega2-config"]["name"]
+    secret = overlay["volumes"]["mega2-secrets"]["name"]
+    mounts = ["--mount", "type=volume,source=" + config + ",target=/config,volume-nocopy",
+              "--mount", "type=volume,source=" + secret + ",target=/secrets,volume-nocopy"]
+    targets = []
+    for name, source in files.items():
+        private_source(Path(source))
+        require(name in ("config.gateway.toml", "mega2-push-token", "admin-token", "rustfs-secret"),
+                "Unexpected private input")
+        mounts.extend(["--mount", bind_arg(source, "/input/" + name) + ",readonly"])
+        targets.append(("/config/" if name.endswith(".toml") else "/secrets/") + name)
+    for name in (config, secret):
+        require(name not in engine("volume", "ls", "-q").splitlines(), "Private volume collision")
+        engine("volume", "create", "--label", PRIVATE_LABEL + "=" + project,
+               "--label", PRIVATE_LABEL + ".name=" + name, name)
+        labels = inspect_resource("volume", name)["Labels"]
+        require(labels.get(PRIVATE_LABEL) == project and labels.get(PRIVATE_LABEL + ".name") == name,
+                "Volume ownership mismatch")
+    isolated(image, "0:0", mounts, """
+        umask 077
+        publish() {
+            test -f "$1"
+            test -s "$1"
+            test ! -L "$1"
+            install -o 10001 -g 10001 -m 0400 "$1" "$2.tmp"
+            mv -T "$2.tmp" "$2"
+        }
+        test -z "$(ls -A /config)"
+        test -z "$(ls -A /secrets)"
+        publish /etc/mega2/config.toml /config/config.toml
+        publish /etc/mega2/config-review.toml /config/config-review.toml
+        for target do publish "/input/${target##*/}" "$target"; done
+        chmod 0500 /config /secrets
+        chown 10001:10001 /config /secrets
+    """, *targets)
+    readonly = ["--mount", mounts[1] + ",readonly", "--mount", mounts[3] + ",readonly"]
+    isolated(image, "10001:10001", readonly, """
+        for dir in /config /secrets; do test "$(stat -c %u:%g:%a "$dir")" = 10001:10001:500; done
+        for f do
+            test "$(stat -c %u:%g:%a "$f")" = 10001:10001:400
+            test -s "$f"
+            cat "$f" >/dev/null
+        done
+    """, "/config/config.toml", "/config/config-review.toml", *targets)
+
+
+
+def project_container(project, service):
+    ids = engine("ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=" + project,
+                 "--filter", "label=com.docker.compose.service=" + service,
+                 "--filter", "label=com.docker.compose.oneoff=False").splitlines()
+    if not ids:
+        return None
+    cid, = ids
+    obj = inspect_resource("container", cid)
+    require(obj["Id"] == cid, "Container identity changed")
+    return obj
+
+
+def mounted(config, service, target):
+    mount, = (v for v in config["services"][service]["volumes"] if v["target"] == target)
+    if mount["type"] == "volume":
+        return "volume", config["volumes"][mount["source"]]["name"]
+    require(mount["type"] == "bind", "Persistent storage required")
+    return "bind", mount["source"]
+
+
+def redis_state(config):
+    project = config["name"]
+    redis = project_container(project, "redis")
+    postgres = project_container(project, "postgres")
+    result = {}
+    for service, obj, target in (("postgres", postgres, "/var/lib/postgresql"), ("redis", redis, "/data")):
+        require(obj and obj["State"]["Running"] and obj["State"]["Health"]["Status"] == "healthy",
+                "Start and verify PostgreSQL and persistent Redis before manual recovery")
+        kind, source = mounted(config, service, target)
+        mount, = (m for m in obj["Mounts"] if m["Destination"] == target)
+        require(mount["Type"] == kind and mount["Name" if kind == "volume" else "Source"] == source
+                and mount["RW"], "Persistent mount changed")
+        if kind == "volume":
+            labels = inspect_resource("volume", source)["Labels"] or {}
+            require(labels.get("com.docker.compose.project") == project, "Unexpected volume owner")
+        # Confirm that the jobs actually target this project's data plane.
+        field = "MEGA_REDIS__URL" if service == "redis" else "MEGA_DATABASE__DB_URL"
+        endpoint = env_of(config["services"]["mega2"])[field]
+        require(endpoint == env_of(config["services"]["mega2-snowflake-cutover"])[field],
+                "Application and migration endpoints differ")
+        url = urllib.parse.urlsplit(endpoint)
+        port = 6379 if service == "redis" else 5432
+        require(url.path in (("", "/0") if service == "redis" else ("/mega2",)),
+                "Check the selected database")
+        if config["services"]["mega2"].get("network_mode") == "host":
+            bindings = obj["NetworkSettings"]["Ports"][str(port) + "/tcp"]
+            require(url.hostname == "127.0.0.1" and
+                    {"HostIp": url.hostname, "HostPort": str(url.port)} in bindings,
+                    "Use the running service ports for recovery")
+        else:
+            require((url.hostname, url.port) == (service, port), "Use project-local service addresses")
+        result[service] = [obj["Id"], kind, source]
+    cid = redis["Id"]
+    for field, value in (("appendonly", "yes"), ("appendfsync", "always"), ("maxmemory-policy", "noeviction")):
+        setting = engine("exec", cid, "redis-cli", "--raw", "CONFIG", "GET", field)
+        require(setting.splitlines() == [field, value], "Redis must use AOF, always and noeviction")
+    info = engine("exec", cid, "redis-cli", "--raw", "INFO", "server")
+    result["run_id"] = re.search(r"^run_id:([a-f0-9]{40})$", info, re.M)[1]
+    return result
+
+
+def matches_generation(state, db_id, generation):
+    cid = state["redis"][0]
+    def read(*cmd):
+        return engine("exec", cid, "redis-cli", "--raw", *cmd)
+    return (read("GET", "mega2:snowflake:allocator_version:" + db_id) == "v2"
+            and read("GET", "mega2:snowflake:generation:" + db_id) == generation
+            and int(read("HLEN", "mega2:snowflake:hwm:v2")) >= 66)
+
+
+def run_job(compose, project, service, image, *args):
+    nonce = secrets.token_hex(16)
+    label = "ai.gitmega.deploy-local.job=" + nonce
+    def jobs():
+        return engine("ps", "-aq", "--no-trunc", "--filter", "label=" + label).splitlines()
+    require(not jobs(), "One-off job label collision")
+    try:
+        cid = compose("--profile", "upgrade", "run", "-d", "--no-deps", "--pull", "never",
+                      "--label", label, service, *args)
+        require(re.fullmatch("[0-9a-f]{64}", cid) and jobs() == [cid], "Unexpected one-off job")
+        obj = inspect_resource("container", cid)
+        require(obj["Image"] == image, "Job image mismatch")
+        print(service, "image", image, flush=True)
+        # A large retained volume can take much longer than a startup probe.
+        status = subprocess.check_output([*_DOCKER, "wait", cid], text=True).strip()
+        if status != "0" or inspect_resource("container", cid)["State"]["OOMKilled"]:
+            # Only log known error codes. Never copy raw service output into the install log.
+            logs = subprocess.check_output([*_DOCKER, "logs", "--tail", "100", cid],
+                                           text=True, stderr=subprocess.STDOUT, timeout=30)
+            codes = re.findall(r"\bsnowflake_(?:recovery_(?:bound|busy|app_clock|redis_clock)|"
+                               r"history_bound_required|join_(?:generation|bound|leases|instance|rejected))\b", logs)
+            reason = codes[-1] if codes else "exit " + status
+            raise ValueError(f"{service} failed ({reason}). Verify the backup, writer shutdown and recovery bound.")
+        return engine("logs", cid)
+    finally:
+        for cid in jobs():
+            obj = inspect_resource("container", cid)
+            labels = obj["Config"]["Labels"]
+            require(obj["Id"] == cid and labels["com.docker.compose.project"] == project
+                    and labels["com.docker.compose.service"] == service, "Unexpected job owner")
+            require(not obj["State"]["Running"], "Job still active. Inspect it before retrying: " + cid)
+            engine("rm", "-v", cid)
+        require(not jobs(), "Job cleanup incomplete")
+
+
+def prepare_stack(state, gateway, action, compose):
+    root = Path(state)
+    receipt = root / "snowflake.json"
+    config = json.loads(compose("--profile", "upgrade", "config", "--format", "json"))
+    project = config["name"]
+    require(project == root.name, "Project scope changed before startup")
+    services = config["services"]
+    app = services["mega2"]
+    migration, cutover = UPGRADE_SERVICES
+    writers = [s for s in ("megaui-next", "megaui-collab", "mega2") if s in services]
+    containers = engine("ps", "-aq", "--filter", "label=com.docker.compose.project=" + project)
+    require(not engine("ps", "-q", "--filter", "label=com.docker.compose.project=" + project,
+                       "--filter", "label=ai.gitmega.deploy-local.job"), "Wait for the active upgrade job")
+    require(all(s in services for s in UPGRADE_SERVICES), "Use an updated template with upgrade jobs")
+    image = app["image"]
+    # The hold creates a distinct project-local :current tag for each service.
+    # Compare the immutable IDs before delivering credentials or stopping writers.
+    iid = inspect_resource("image", image)["Id"]
+    require(all(inspect_resource("image", services[s]["image"])["Id"] == iid for s in UPGRADE_SERVICES),
+            "Upgrade image mismatch")
+    require(not services[migration].get("profiles") and services[cutover].get("profiles") == ["upgrade"],
+            "Unexpected upgrade profile")
+    through = os.environ.get("MEGA2_DEPLOY_RECOVER_THROUGH_MS", "")
+    join = os.environ.get("MEGA2_DEPLOY_JOIN_GENERATION", "")
+    require(not join or through, "Joining a generation requires an audited upper bound")
+    fresh = action in ("create", "wipe") and not containers and not through
+    if receipt.exists() and action != "wipe":
+        fresh = False
+    volumes = set(engine("volume", "ls", "-q").splitlines())
+    for service, target in (("postgres", "/var/lib/postgresql"), ("redis", "/data"),
+                            ("mega2", "/var/lib/mega2"), ("rustfs", "/data")):
+        kind, source = mounted(config, service, target)
+        if kind == "volume" and source in volumes:
+            fresh = False
+        if kind == "bind" and fresh and os.path.lexists(source):
+            try:
+                fresh = not any(Path(source).iterdir())
+            except PermissionError:
+                # The held-inode preflight may already have assigned this new
+                # directory to the non-root writer. Verify emptiness read-only.
+                if service not in ("rustfs", "mega2"):
+                    raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
+                mount = ["--mount", bind_arg(source, "/target") + ",readonly"]
+                isolated(iid, "10001:10001", mount, 'cd /target; contents=$(ls -A); test -z "$contents"')
+    if gateway:
+        require(inspect_resource("image", iid)["Config"]["User"] in ("10001", "10001:10001"),
+                "Choose an image with non-root gateway support")
+        # The transactional credential manager may adopt an existing generation.
+        # Publish only its committed values, never preliminary wizard secrets.
+        from deploy_local.py import secrets_mgr
+        overlay = json.loads(Path(gateway).read_text())
+        require(private_volumes(overlay) == private_volumes(config), "Private volume identity changed")
+        actual = secrets_mgr.read_env(root / "mega2.env")
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            for name, key in (("rustfs-secret", "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY"),
+                              ("admin-token", "MEGA_OAUTH__INTERNAL_ADMIN_TOKEN")):
+                if name in overlay["x-mega2-private"]:
+                    source = Path(tmp) / name
+                    source.write_text(actual[key] + "\n")
+                    overlay["x-mega2-private"][name] = str(source)
+            deliver_private(project, overlay, iid)
+    kind, source = mounted(config, "mega2", "/var/lib/mega2")
+    if app.get("network_mode") == "host":
+        rustfs_kind, rustfs_source = mounted(config, "rustfs", "/data")
+        if rustfs_kind == "bind":
+            prepare_data(rustfs_source, iid)
+        if kind == "bind":
+            prepare_data(source, iid)
+    if not fresh:
+        # Check the live binding first. An unsafe or unverifiable generation
+        # must still be fenced, even when the preflight itself fails.
+        try:
+            before = redis_state(config)
+            if not through:
+                require(receipt.is_file(), "Recovery receipt missing")
+                record = json.loads(receipt.read_text())
+                require(record["identity"]["postgres"] == before["postgres"],
+                        "PostgreSQL container or data mount changed")
+                require(record["identity"] == before and matches_generation(before, record["db"], record["generation"]),
+                        "Redis identity or Snowflake generation changed")
+        finally:
+            if containers:
+                compose("stop", *writers)
+        require(redis_state(config) == before, "Backing service changed while stopping writers")
+        if not through:
+            require(matches_generation(before, record["db"], record["generation"]),
+                    "Snowflake generation changed while stopping writers")
+    if fresh:
+        compose("up", "-d", "--wait", "--pull", "never", "--no-deps", "postgres", "redis")
+        before = redis_state(config)
+    if kind == "volume":
+        if source in volumes:
+            labels = inspect_resource("volume", source).get("Labels") or {}
+            require(labels.get("com.docker.compose.project") == project, "Unexpected data volume owner")
+        require(mounted(config, migration, "/var/lib/mega2") == (kind, source), "Wrong migration volume")
+        run_job(compose, project, migration, iid)
+    if fresh or through:
+        args = ["service", "migrate", "--confirm-snowflake-cutover"]
+        if through:
+            args += ["--recover-snowflake-through", through]
+        if join:
+            args += ["--join-snowflake-generation", join]
+        output = run_job(compose, project, cutover, iid, *args)
+        match = re.search(r"^snowflake_db_id=([0-9a-f]+) snowflake_generation=([0-9a-f-]{36})$", output, re.M)
+        require(match and matches_generation(before, match[1], match[2]), "Cutover receipt mismatch")
+        record = {"identity": before, "db": match[1], "generation": match[2]}
+    require(redis_state(config) == before, "Backing service changed during cutover")
+    tmp = root / ("receipt-" + secrets.token_hex(16))
+    tmp.write_text(json.dumps(record) + "\n")
+    tmp.replace(receipt)
+    compose("up", "-d", "--wait", "--pull", "never", "--no-deps", "rustfs")
+    compose("up", "-d", "--wait", "--pull", "never", "--no-deps", "rustfs-init")
+    require(redis_state(config) == before, "Redis identity changed before application startup")
+    (root / "image.id").write_text(iid + "\n")
+    return services
+
+
+def verify_app(state, project):
+    item = project_container(project, "mega2")
+    require(item and item["Image"] == (Path(state) / "image.id").read_text().strip(),
+            "Running application image mismatch")
+    print("mega2 image", item["Image"])
+
+
+def start_stack(state, project, action, gateway, up_pull, run_pull, *args):
+    """Run the guarded Compose up in phases without reopening the image hold."""
+    global _DOCKER
+    os.umask(0o077)
+    separator = args.index("--")
+    cmd = args[:separator]
+    up = args[separator + 1:]
+    _DOCKER = cmd[:cmd.index("compose")]
+
+    def compose(*argv):
+        # Older Compose installations get pull_policy: never from the pin overlay.
+        op = argv[2] if argv[0] == "--profile" else argv[0]
+        if (op == "up" and up_pull != "1") or (op == "run" and run_pull != "1"):
+            if "--pull" in argv:
+                idx = argv.index("--pull")
+                argv = (*argv[:idx], *argv[idx + 2:])
+        return subprocess.check_output([*cmd, *argv], text=True, timeout=600).strip()
+
+    try:
+        require(Path(state).name == project and up[0] == "up" and up[-1] == "mega2",
+                "Unexpected deployment scope")
+        try:
+            services = prepare_stack(state, gateway, action, compose)
+            try:
+                compose(*up)
+                verify_app(state, project)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                compose("stop", "mega2")
+                raise
+            if "megaui-next" in services:
+                # Keep the exited service and its command as evidence for status and update.
+                compose("up", "--no-deps", "--force-recreate", "--pull", "never",
+                        "--exit-code-from", "website-db-init", "website-db-init")
+                compose("up", "-d", "--no-deps", "--wait", "--pull", "never", "megaui-collab", "megaui-next")
+        finally:
+            retire_private(project, Path(state) / "gateway.json")
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
+        return die(str(error) if type(error) is ValueError else "Deployment check failed: " + type(error).__name__)
+    return 0
+DL4d437a74cf210cea
+  dl_verify_sha256 "$root/deploy_local/py/upgrade.py" "9379713c217038eee41924e1b2a782aa319f7b492a73d8a091dab65451fe1e46"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -123931,7 +124784,22 @@ dl_resources() {
   [[ -n "${ENGINE_SNAPSHOT:-}" ]] || return 2
   run_py platform resources "$@"
 }
-dl_compose_caps() { run_py platform compose "$@"; }
+dl_compose_caps() {
+  if [[ "${1:-}" == --require-upgrade ]]; then
+    shift
+    # Validate the selected template before acquiring a lock or mutating state.
+    if ! docker_compose --profile upgrade config --format json | run_python_code 'import json, sys
+services = json.load(sys.stdin).get("services") or {}
+migration = services.get("mega2-data-migrate")
+cutover = services.get("mega2-snowflake-cutover") or {}
+if not isinstance(migration, dict) or migration.get("profiles") or cutover.get("profiles") != ["upgrade"]:
+    sys.exit(1)'; then
+      ui_text "此模板缺少升级任务，请先更新模板。" "Use an updated template with upgrade jobs." >&2
+      return 2
+    fi
+  fi
+  run_py platform compose "$@"
+}
 dl_volumes() { run_py platform volumes "$@"; }
 
 dl_json_error_summary() {
@@ -124288,7 +125156,7 @@ dl15_run_guarded() {
   local op="$1"
   shift
   local project root deploy script scratch ready fifo pid pid_release rc hold_rc
-  local pinned=0 action="" refs="" pull="" override="" saved_never="" tok arg supported saw pull_placed=0 waited
+  local dl_start_stack=0 pinned=0 action="" refs="" pull="" override="" saved_never="" tok arg supported saw pull_placed=0 waited
   local -a helper_args=() up_args=() helper_env=() src=()
   project="${PROJECT:-}"
   if [[ -z "$project" ]]; then
@@ -124455,6 +125323,8 @@ dl15_run_guarded() {
     set -- "${up_args[@]}"
     saved_never="${DL59_PULL_NEVER_FILE:-}"
     DL59_PULL_NEVER_FILE="$override"
+    # The entire upgrade and startup sequence must run under this image hold.
+    if [[ "$action" == up && "${dl_upgrade_requested:-0}" == 1 ]]; then dl_start_stack=1; fi
   fi
   rc=0
   "$@" || rc=$?
@@ -125624,7 +126494,7 @@ _dl_read_compose_caps() {
     owned=1
   fi
   platform_compose=""
-  if ! platform_compose=$(dl_compose_caps 2>"$errf"); then
+  if ! platform_compose=$(dl_compose_caps "$@" 2>"$errf"); then
     platform_compose="${platform_compose}"$'\n'"$(cat "$errf" 2>/dev/null || true)"
     [[ "$owned" == 1 ]] && rm -f "$errf"
     return 1
@@ -125635,7 +126505,7 @@ _dl_read_compose_caps() {
 
 _dl_apply_compose_and_budget() {
   local platform_compose resources_out policy
-  if ! _dl_read_compose_caps; then
+  if ! _dl_read_compose_caps "$@"; then
     printf '%s\n' "$platform_compose" >>"${TUI_LOG:-/dev/stderr}"
     die "$(ui_text "Compose 能力预检失败，已在任何变更前停止。" "Compose capability preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_compose"))"
   fi
@@ -125906,28 +126776,42 @@ platform_of_file() {
 }
 
 service_csv_of_file() {
-  awk '
+  awk -v view="${2:-all}" '
+    function flush() {
+      if (name && (view != "default" || !profile)) print name
+      name = ""; profile = 0
+    }
     /^services:[[:space:]]*$/ { ins = 1; next }
-    ins && /^[^[:space:]#]/ { ins = 0 }
+    ins && /^[^[:space:]#]/ { flush(); ins = 0 }
     ins && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      flush()
       name = $1
       sub(/:$/, "", name)
-      print name
     }
+    ins && /^    profiles:/ { profile = 1 }
+    END { flush() }
   ' "$1" | LC_ALL=C sort | paste -sd, -
 }
 
 mode_of_csv() {
-  case "$1" in
-    "mega2,megaui-collab,megaui-next,postgres,redis,rustfs,rustfs-init,website-db-init")
-      MODE=megaui
-      ;;
-    "mega2,postgres,redis,rustfs,rustfs-init")
-      MODE=storage
-      ;;
-    *)
-      MODE=invalid
-      ;;
+  local item storage=0 web=0 seen=","
+  local -a names
+  MODE=invalid
+  [[ "$1" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || return 0
+  IFS=, read -r -a names <<< "$1"
+  for item in "${names[@]}"; do
+    [[ "$seen" != *",$item,"* ]] || return 0
+    seen+="$item,"
+    case "$item" in
+      mega2|postgres|redis|rustfs|rustfs-init) storage=$((storage + 1)) ;;
+      megaui-collab|megaui-next|website-db-init) web=$((web + 1)) ;;
+      mega2-data-migrate|mega2-snowflake-cutover) ;;
+      *) return 0 ;;
+    esac
+  done
+  case "$storage,$web" in
+    5,3) MODE=megaui ;;
+    5,0) MODE=storage ;;
   esac
 }
 
@@ -127402,7 +128286,18 @@ docker_compose() {
   if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi
   if [[ -n "${dl15_authority_file:-}" ]]; then cmd+=(-f "$dl15_authority_file"); fi
   if [[ -n "${dl15_pin_file:-}" ]]; then cmd+=(-f "$dl15_pin_file"); fi
+  # Include the one-shot job in snapshots and digest pins, never in the default up.
+  if [[ "${1:-}" == config && "${2:-}" == --format ]]; then
+    case "${dl_config_profile:-}" in
+      upgrade|'*') cmd+=(--profile "$dl_config_profile") ;;
+    esac
+  fi
   if [[ "${1:-}" == "up" ]]; then
+    if [[ "${dl_start_stack:-0}" == 1 ]]; then
+      cmd=(python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" start-stack
+        "$GATEWAY_DIR" "$PROJECT" "$VOLUME_ACTION" "$dl_upgrade_gateway"
+        "${COMPOSE_UP_PULL:-1}" "${COMPOSE_RUN_PULL:-1}" "${cmd[@]}" --)
+    fi
     env \
       -u COMPOSE_PROJECT_NAME \
       -u DOCKER_HOST \
@@ -127416,7 +128311,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
-      "${cmd[@]}" "$@" </dev/null
+      COMPOSE_PROFILES= "${cmd[@]}" "$@" </dev/null
   else
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -127431,7 +128326,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
-      "${cmd[@]}" "$@"
+      COMPOSE_PROFILES= "${cmd[@]}" "$@"
   fi
 }
 
@@ -127562,6 +128457,7 @@ run_builder() {
       DL_RESEND_KEY DL_ADMIN_EMAILS DL_AI_BASE DL_AI_KEY DL_AI_MODEL \
       DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS \
       DL_VOL_RUSTFS DL_VOL_POSTGRES DL_VOL_REDIS DL_VOL_MEGA2 DL_SSH_ENABLED DL_PORT_SSH
+    export DL_INITDB_GRACE=${3:-0}
     run_py build-override "$1" "$2"
   )
 }
@@ -129788,6 +130684,18 @@ if "database_mode" in doc:
 # Before any probe can pull, compare the unpinned render to existing pins.
 _dl15_preflight_refs() {
   local root
+  # Use the operator's final application image for both jobs before pinning.
+  run_python_code 'import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as stream:
+    config = json.load(stream)
+services = config["services"]
+for job in ("mega2-data-migrate", "mega2-snowflake-cutover"):
+    if job in services:
+        services[job]["image"] = services["mega2"]["image"]
+with open(path, "w", encoding="utf-8") as stream:
+    json.dump(config, stream, indent=2)
+' "$1" || return 2
   root=$(dl_authority_root "$PROJECT") || return 2
   [[ -f "$root/deployment-manifest.json" ]] || return 0
   dl_ensure_modules || return 2
@@ -129891,7 +130799,7 @@ apply_stack() {
       "作用域或宿主机目录预检失败。未创建锁，未启动，也未删除数据卷。" \
       "Scope or host volume preflight failed. Lock was not created, services were not started and volumes were preserved."
   fi
-  _dl_apply_compose_and_budget
+  _dl_apply_compose_and_budget --require-upgrade
   DL_IN_INSTALL_LOCK=0
   local dl29_lock_json="" dl29_canon_gw=""
   dl29_lock_json=$(dl28_run_stderr_to_log dl29_run_tls_gateway init-install-lock --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock") \
@@ -129923,6 +130831,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
 ' "$GATEWAY_DIR/install.lock" 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   export DL28_INSTALL_LOCK_FD=8
+  export MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true
   DL_IN_INSTALL_LOCK=1
   chmod 700 "$GATEWAY_DIR"
   if [[ -e "$GATEWAY_DIR/.tls-activation.pending.json" || -L "$GATEWAY_DIR/.tls-activation.pending.json" || -e "$GATEWAY_DIR/.tls-auto-ca.pending.json" || -L "$GATEWAY_DIR/.tls-auto-ca.pending.json" ]]; then
@@ -130060,7 +130969,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
   [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
   tui_task_start "$label"
-  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml"); then
+  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 1); then
     die "$(ui_text "生成覆盖文件失败。未启动，也未删除数据卷。" "Could not generate the override. Services were not started and volumes were preserved.")"
   fi
   if [[ "$result" == changed ]]; then
@@ -130071,6 +130980,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   elif [[ "$result" != unchanged ]]; then
     die "$(ui_text "生成覆盖文件时返回了无法识别的结果。未启动，也未删除数据卷。" "Unexpected override result. Services were not started and volumes were preserved.")"
   fi
+  local dl_config_profile=upgrade dl_start_stack=0 dl_upgrade_gateway=""
   local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
   if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
   if [[ "${COMPOSE_FILE:-}" != "${OVERRIDE_FILE:-}" ]]; then dl_base_compose=${COMPOSE_FILE:-}; fi
@@ -130219,6 +131129,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
         break' "$TMP_DIR/gateway.json" "$GATEWAY_DIR" 2>/dev/null || true)
     fi
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
+    dl_upgrade_gateway=$ACTIVE_GATEWAY
     local gw_leg
     for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
       if [[ -e "$GATEWAY_DIR/$gw_leg" || -L "$GATEWAY_DIR/$gw_leg" ]] \
@@ -130924,7 +131835,7 @@ finally:
     if ! run_python_code 'import json,sys
 data=json.load(open(sys.argv[1]))
 labels=data.get("services",{}).get("nginx",{}).get("labels",{})
-out={"services":{"nginx":{"labels":labels}}}
+out={"services":{"nginx":{"labels":labels}}, "volumes":data.get("volumes", {})}
 open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
         || ! (umask 077; cp "$TMP_DIR/gateway-meta.json" "$GATEWAY_DIR/gateway.json.tmp.$$" && chmod 600 "$GATEWAY_DIR/gateway.json.tmp.$$") \
         || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json.tmp.$$" "$TMP_DIR/gateway-meta.json" \
@@ -131184,7 +132095,7 @@ YAML
     )
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
-  up_args=(up -d --wait)
+  up_args=(up -d --wait --no-deps)
   # The configured hold replaces this requested policy only after readiness.
   while IFS= read -r _pull_flag; do
     [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
@@ -131195,23 +132106,19 @@ YAML
     fi
     up_args+=(--force-recreate)
   fi
-  # Keep TLS ingress closed until the private services and capabilities pass.
-  # apply_stack aborts on saved database.mode=external above before reaching this block.
-  if [[ "$ACCESS" == external ]]; then
-    up_args+=(postgres redis rustfs rustfs-init mega2)
-    if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
-  fi
+  # Hold the approved image set and authority lock for all cutover and startup steps.
+  up_args+=(mega2)
   dl_assert_engine_pin
-  tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
-  if ! tui_run docker_compose "${up_args[@]}"; then
+  dl_ensure_modules || die "$(ui_text "无法加载安装程序模块。" "Could not load the installer modules.")"
+  tui_task_start "$(ui_text "核对数据卷、Redis 和割接状态，然后启动应用" "Checking volumes, Redis and cutover state before starting the application")"
+  if ! dl_upgrade_requested=1 tui_run docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
-    if [[ "$MODE" == megaui ]]; then
-      fail_with_logs "启动失败。" "Startup failed." website-db-init postgres mega2 megaui-next megaui-collab
-    fi
-    fail_with_logs "启动失败。" "Startup failed." mega2
+    fail_with_logs "安装中止。请检查数据卷、私有凭据权限和升级任务。旧库或 Redis 变化须停写、备份、转换 AOF 并按部署指南手动恢复（MEGA2_DEPLOY_RECOVER_THROUGH_MS）。" \
+      "Installation stopped. Check volumes, private file permissions and upgrade jobs. For existing data or Redis changes, stop writers, verify backups, convert AOF and follow the deployment guide for manual recovery (MEGA2_DEPLOY_RECOVER_THROUGH_MS)." postgres redis mega2
   fi
   tui_task_end ok
   tui_task_start "$(ui_text "健康检查" "Health checks")"
+  check_health "http://127.0.0.1:${PORT_MEGA2}/readyz" mega2
   if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" |
     dl28_run_stderr_to_log run_python_code 'import json, sys
 paths = json.load(sys.stdin)["paths"]
@@ -131830,7 +132737,27 @@ resolve_compose_file() {
   return 0
 }
 
+# Drop obsolete upgrade jobs from files written by emit(), keeping user settings.
+previous_override() {
+  awk -v services=",$SERVICES," '
+    /^services:$/ { pending = 1; next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      sub(/^  website-next:[[:space:]]*$/, "  megaui-next:")
+      name = $1
+      sub(/:$/, "", name)
+      drop = (name == "mega2-data-migrate" || name == "mega2-snowflake-cutover") &&
+             !index(services, "," name ",")
+    }
+    !drop {
+      if (pending && $0 !~ /^[[:space:]]*(#|$)/) { print "services:"; pending = 0 }
+      print
+    }
+    END { if (pending) print "services: {}" }
+  ' "$1"
+}
+
 load_rendered_config() {
+  local upgrade_services dl_config_profile='*'
   local parsed dl26_held_read_lock=0 dl26_lock_target="" dl26_rebound="" dl26_lpath="" dl26_pre_base_id="" dl26_post_base_id="" dl26_base_id="" dl26_src_name_rc=0
   PROJECT=""
   EXTRA_COMPOSE_FILE=""
@@ -131879,6 +132806,7 @@ load_rendered_config() {
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
+  # Parse every profile so a cutover job hidden under a different profile cannot escape validation.
   if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/config.json"; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
@@ -131897,6 +132825,13 @@ load_rendered_config() {
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "Compose 配置里没有项目名。未写入文件，也未启动。" "Compose project name is missing. No files were written or services started.")"
+  fi
+  if [[ ",$SERVICES," == *,mega2-snowflake-cutover,* ]]; then
+    if ! upgrade_services=$(dl28_run_stderr_to_log --fallback-stderr docker_compose --profile upgrade config --services | LC_ALL=C sort | paste -sd, -); then
+      DL26_VERIFIED_COMPOSE_FILE=""
+      [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+      die "$(ui_text "无法读取 upgrade 配置的服务清单。" "Could not read the upgrade service list.")"
+    fi
   fi
   source_name_of_file "${dl26_lock_target:-$COMPOSE_FILE}" || dl26_src_name_rc=$?
   DL26_VERIFIED_COMPOSE_FILE=""
@@ -131923,6 +132858,9 @@ load_rendered_config() {
     die "$(ui_text "文件里的 name 是 ${SOURCE_NAME}，Compose 解析出来的项目名是 ${RENDERED_NAME}。" "The file declares ${SOURCE_NAME} but Compose resolved ${RENDERED_NAME}.")"
   fi
   PROJECT=$RENDERED_NAME
+  if [[ ",$SERVICES," == *,mega2-snowflake-cutover,* && "$SERVICES" != "$upgrade_services" ]]; then
+    die "$(ui_text "模板与 upgrade 配置的服务清单不一致。" "Template and upgrade service lists differ.")"
+  fi
   mode_of_csv "$SERVICES"
   if [[ "$MODE" == invalid ]]; then
     die "$(ui_text "服务组合不是 MegaUI，也不是 storage-only：${SERVICES}" "Unrecognized service set for MegaUI or storage-only: ${SERVICES}")"
@@ -132002,15 +132940,29 @@ gateway_self_test() {
       settings="$TMP_DIR/base.json"; json="$TMP_DIR/nginx.json"; out="$TMP_DIR/merged.json"
       docker compose -f "$file" config --format json >"$settings"
       run_py audit-bindings "$settings"
+      docker compose -f "$file" --profile upgrade config --format json >"$settings"
       run_py gateway "$settings" "$json" "$state" "$sample_ip" workspace.mega2.internal 8443 9443 10443 2>"$TMP_DIR/ssl.err" || {
         cat "$TMP_DIR/ssl.err" >&2; fail "TLS gateway: $platform $mode";
       }
       docker compose -f "$file" -f "$json" config --format json >"$out"
       run_py audit-bindings "$out"
-      run_python_stdin "$out" "$mode" "$platform" "$sample_ip" <<'PY_GATE'
+      docker compose -f "$file" -f "$json" --profile upgrade config --format json >"$out"
+      run_python_stdin "$out" "$mode" "$platform" "$sample_ip" "$state" "$json" <<'PY_GATE'
 import json, sys
 from pathlib import Path
 services = json.load(open(sys.argv[1]))["services"]
+private = json.load(open(sys.argv[6]))
+keys = {"admin-token"} if sys.argv[2] == "megaui" else {"config.gateway.toml", "mega2-push-token"}
+assert set(private["x-mega2-private"]) == keys | {"rustfs-secret"}
+for name in ("mega2", "mega2-snowflake-cutover"):
+    if name not in services and name == "mega2-snowflake-cutover" and sys.argv[3] != "linux":
+        continue
+    assert services[name]["user"] == "10001:10001"
+    mounts = {v["target"]: v for v in services[name]["volumes"]}
+    for target, key in (("/etc/mega2", "mega2-config"), ("/run/secrets", "mega2-secrets")):
+        mount = mounts[target]
+        assert mount["type"] == "volume" and mount["source"] == key and mount["read_only"]
+        assert private["volumes"][key]["external"] and mount["volume"]["nocopy"]
 nginx = services["nginx"]
 config = Path(nginx["volumes"][0]["source"]).read_text()
 assert "ssl_certificate_key" in config and "location = /_mega_gateway_health" in config
@@ -132021,7 +132973,8 @@ if sys.argv[3] == "linux":
 else:
     assert all(p["host_ip"] == sys.argv[4] for p in nginx["ports"])
 if sys.argv[2] == "megaui":
-    admin_token = services["mega2"]["environment"]["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"]
+    admin_token = (Path(sys.argv[5]) / "admin-token").read_text().strip()
+    assert services["mega2"]["environment"]["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"].replace("$$", "$") == "${file:/run/secrets/admin-token}"
     assert len(admin_token) >= 32
     assert services["megaui-next"]["environment"]["MEGA2_INTERNAL_ADMIN_BEARER"] == admin_token
     assert services["megaui-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
@@ -132893,8 +133846,10 @@ PY_DL83
         macos-orbstack-storage-only-compose.yml
       do
         csv=$(service_csv_of_file "$root/$file")
-        rendered=$(docker compose -f "$root/$file" config --format json | run_python_code 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"])))')
-        assert_eq "$rendered" "$csv" "$file services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$(service_csv_of_file "$root/$file" default)" "$file default services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" --profile upgrade config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$csv" "$file upgrade services"
       done
       ok "rendered services match"
       (
@@ -133636,7 +134591,7 @@ prepare_deployment() {
         die "$(ui_text "无法读取已保存的部署配置或凭据文件。" "Could not read the saved deployment configuration or credential files.")"
       fi
       # Settings saved before the web service was renamed from website-next.
-      (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+      (umask 077; previous_override "$saved_settings" >"$TMP_DIR/previous-override.yml")
       saved_settings="$TMP_DIR/previous-override.yml"
       EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
       settings_json="$TMP_DIR/previous.json"
@@ -134651,6 +135606,8 @@ main() {
   check_host
   resolve_state_dir
   run_wizard "${1:-}"
+  dl15_wrap_wizard_guards
+  declare -F dl15_orig_apply_stack >/dev/null || die "$(ui_text "部署锁不可用。" "Deployment guard unavailable.")"
   apply_stack --probe-ports
 }
 
@@ -137406,6 +138363,8 @@ def parse_compose_file(path):
             lines.append(cleaned)
 
     in_services = False
+    shared_mega2_env = None
+    in_shared_env = False
     svc_indent = -1
     cur_svc = ""
     sec_indent = -1
@@ -137437,10 +138396,22 @@ def parse_compose_file(path):
         if indent == 0:
             flush_vol_obj()
             in_services = (item == "services:")
+            in_shared_env = (item == "x-mega2-env: &mega2-env")
+            if in_shared_env:
+                if raw_text.count("&mega2-env") != 1:
+                    raise ComposeInterpolationError("Ambiguous mega2 environment anchor")
+                shared_mega2_env = {}
             svc_indent = -1
             cur_svc = ""
             sec_indent = -1
             cur_sec = ""
+            i += 1
+            continue
+        if in_shared_env:
+            key, value = split_kv(item)
+            if not key or not re.fullmatch(r"[A-Z_0-9]+", key) or key in shared_mega2_env:
+                raise ComposeInterpolationError("Invalid shared mega2 environment")
+            shared_mega2_env[key] = decode_scalar(value, map_value=True)
             i += 1
             continue
         if not in_services:
@@ -137465,7 +138436,12 @@ def parse_compose_file(path):
                 key = k_raw
                 if key == "environment":
                     cur_sec = "environment"
-                    if rest:
+                    if rest == "*mega2-env":
+                        if shared_mega2_env is None or cur_svc not in ("mega2", "mega2-snowflake-cutover"):
+                            raise ComposeInterpolationError("Invalid mega2 environment alias")
+                        svc_envs[cur_svc].update(shared_mega2_env)
+                        cur_sec = ""
+                    elif rest:
                         inline_buf = rest
                         while (
                             (inline_buf.lstrip().startswith("{") and inline_buf.count("{") > inline_buf.count("}"))

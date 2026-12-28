@@ -11,6 +11,8 @@
 //    请求探活，再用 SIGINT 验证可诊断的优雅退出与 fail-closed 行为。
 
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -324,6 +326,23 @@ fn config_secret_set_check_and_validate_resolve_redis_url_secret_ref() {
         "vault core key should be created under MEGA_BASE_DIR"
     );
 
+    let key = env.core_key_path();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&key).unwrap()).unwrap();
+    assert!(saved.get("root_token").is_none() && saved["runtime_tokens"].is_object());
+    assert!(fs::read_dir(key.parent().unwrap()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        name != "core_key.json.owner" && !name.starts_with("core_key.json.tmp.")
+    }));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     // check 命令仍使用最小 bootstrap 配置，证明读取 secret 不需要完整服务上下文。
     let mut check = env.bootstrap_command();
     check.args([
@@ -529,6 +548,32 @@ fn config_secret_set_check_and_validate_resolve_object_storage_s3_secret_refs() 
             && !stderr.contains(S3_SECRET_KEY_VALUE),
         "validate leaked S3 credentials"
     );
+
+    // Read-only monorepo bootstrap must not fall back to the valid default key.
+    let missing = env.temp_dir.path().join("absent.key");
+    assert!(env.core_key_path().is_file());
+    let mut init = env.full_config_command();
+    init.env("MEGA_VAULT__CORE_KEY_PATH", &missing)
+        .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "s3compatible")
+        .env("MEGA_OBJECT_STORAGE__S3__REGION", "us-east-1")
+        .env("MEGA_OBJECT_STORAGE__S3__BUCKET", "mega2-test")
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
+            "http://127.0.0.1:1",
+        )
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID",
+            OBJECT_STORAGE_ACCESS_KEY_REF,
+        )
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
+            OBJECT_STORAGE_SECRET_KEY_REF,
+        )
+        .args(["service", "init", "--yes"]);
+    let output = run(init);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing"));
+    assert!(!missing.exists());
 }
 
 fn isolated_command(current_dir: &Path, base_dir: &Path, cache_dir: &Path) -> Command {
@@ -683,7 +728,10 @@ fn integration_service_http_smoke() {
     let stdout_path = env.temp_dir.path().join("service.out");
     let stderr_path = env.temp_dir.path().join("service.err");
 
+    let key = env.temp_dir.path().join("service-vault/key.json");
     let mut command = env.full_config_command();
+    command.env("MEGA_REDIS__URL", snowflake::redis_url());
+    command.env("MEGA_VAULT__CORE_KEY_PATH", &key);
     // 把日志输出到 stdout，便于 smoke 断言检查启动日志且不泄露 secret。
     command.env("MEGA_LOG__PRINT_STD", "true");
     command.args([
@@ -711,6 +759,9 @@ fn integration_service_http_smoke() {
         "smoke endpoint did not return 200; status line: {status_line:?}\nlogs:\n{}",
         read_log(&stdout_path),
     );
+
+    assert!(key.is_file());
+    assert!(!env.core_key_path().exists());
 
     // migrations 已在本测试专属 PostgreSQL 库执行（也证明确实连接到 PostgreSQL）。
     assert_postgres_count_at_least(
@@ -755,6 +806,7 @@ print_std = true
     let stderr_path = env.temp_dir.path().join("service.err");
 
     let mut command = env.full_config_command();
+    command.env("MEGA_REDIS__URL", snowflake::redis_url());
     command.env("MEGA_PROFILE", "it");
     command.env("MEGA_LOG__PRINT_STD", "true");
     command.args([
@@ -1382,5 +1434,468 @@ impl Drop for ServiceProcess {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+mod bootstrap_recovery {
+    use mega2_core::traces_migration_ops::apply_migrations;
+    use sea_orm::{
+        DatabaseConnection,
+        sqlx::{self, PgPool},
+    };
+
+    use super::*;
+
+    async fn migrated(env: &VaultCliEnv) -> DatabaseConnection {
+        let db = Database::connect(&env.database.db_url).await.unwrap();
+        apply_migrations(&db, true).await.unwrap();
+        db
+    }
+
+    async fn snapshot(pool: &PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_array(
+                (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)) FROM vault v),
+                (SELECT jsonb_agg(to_jsonb(c) ORDER BY logical_name) FROM vault_create_once c)
+             )::text",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn store(env: &VaultCliEnv, base: &Path) -> Output {
+        let mut cmd = env.bootstrap_command();
+        cmd.env("MEGA_BASE_DIR", base).args([
+            "config",
+            "secret",
+            "set",
+            "redis.url",
+            "--vault-path",
+            REDIS_URL_PATH,
+            "--field",
+            "value",
+            "--value-stdin",
+        ]);
+        run_with_stdin(cmd, &integration_redis_url())
+    }
+
+    async fn rejected(env: &VaultCliEnv, base: &Path, pool: &PgPool, reason: &str) {
+        let before = snapshot(pool).await;
+        let output = store(env, base);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(
+            before == snapshot(pool).await,
+            "rejected recovery changed vault tables"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k8s_readiness_service_cancels_while_waiting_for_vault() {
+        let env = VaultCliEnv::new();
+        with_runtime(async {
+            let db = migrated(&env).await;
+            let pool = db.get_postgres_connection_pool();
+            let before = snapshot(pool).await;
+            let mut holder = pool.acquire().await.unwrap();
+            sqlx::query("SELECT pg_advisory_lock(1297043025,1229867351)")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let mut cmd = env.full_config_command();
+            cmd.args([
+                "service",
+                "http",
+                "--host",
+                "127.0.0.1",
+                "-p",
+                &reserve_free_port().to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            let mut service = ServiceProcess::spawn(cmd);
+            const WAITERS: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=1297043025 AND objid=1229867351 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))";
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while sqlx::query_scalar::<_, i64>(WAITERS)
+                    .fetch_one(&mut *holder)
+                    .await
+                    .unwrap()
+                    != 1
+                {
+                    assert!(service.child.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let status = service.shutdown_via_sigint(Duration::from_secs(8));
+            assert_eq!(status.code(), Some(1));
+            assert!(!env.core_key_path().exists());
+            assert!(before == snapshot(pool).await);
+            sqlx::query("SELECT pg_advisory_unlock(1297043025,1229867351)")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    pub(super) fn kubelet_mount() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use mega2_core::github_sync::b3_it::VaultCore;
+
+        let env = VaultCliEnv::new();
+        assert_success(&store(&env, &env.base_dir));
+        let path = env.core_key_path();
+        let dir = path.parent().unwrap();
+        let version = dir.join("..2026_12_12_00_00_00.0001");
+        let target = version.join("core_key.json");
+        fs::create_dir(&version).unwrap();
+        fs::rename(&path, &target).unwrap();
+        symlink(version.file_name().unwrap(), dir.join("..data")).unwrap();
+        symlink("..data/core_key.json", &path).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        with_runtime(async {
+            let db = Database::connect(&env.database.db_url).await.unwrap();
+            for bits in [0o440, 0o444, 0o660, 0o400] {
+                fs::set_permissions(&target, fs::Permissions::from_mode(bits)).unwrap();
+                let result = VaultCore::verify_secret_mount_for_it(db.clone(), path.clone()).await;
+                if matches!(bits, 0o440 | 0o400) {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("permissions are too broad")
+                    );
+                }
+                assert_eq!(mode(dir), 0o1777);
+                assert_eq!(mode(&target), bits);
+                assert_eq!(
+                    fs::canonicalize(&path).unwrap(),
+                    fs::canonicalize(&target).unwrap()
+                );
+                assert!(fs::read(&target).unwrap() == bytes);
+                assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+            }
+        });
+    }
+
+    pub(super) fn interrupted() {
+        let env = VaultCliEnv::new();
+        with_runtime(async {
+            let db = migrated(&env).await;
+            let pool = db.get_postgres_connection_pool();
+            let key = env.core_key_path();
+            let owner = key.with_extension("json.owner");
+            let other = env.temp_dir.path().join("other");
+            sqlx::raw_sql("CREATE FUNCTION interrupt_bootstrap() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'simulated interruption'; END $$;
+                CREATE TRIGGER interrupt BEFORE INSERT ON vault FOR EACH ROW EXECUTE FUNCTION interrupt_bootstrap()")
+                .execute(pool).await.unwrap();
+            assert!(!store(&env, &env.base_dir).status.success());
+            assert!(!key.exists() && owner.is_file());
+            let original_id = fs::read(&owner).unwrap();
+            assert_eq!(claims(pool).await, (1, 1, 0));
+            let partial =
+                key.with_extension(format!("json.tmp.1.{}", uuid::Uuid::new_v4().simple()));
+            let unrelated = key.with_extension("json.tmp.notes");
+            fs::write(&partial, b"incomplete").unwrap();
+            fs::write(&unrelated, b"unrelated").unwrap();
+            rejected(&env, &other, pool, "invalid vault bootstrap owner").await;
+            let before = snapshot(pool).await;
+            let mut reset = env.bootstrap_command();
+            reset
+                .env("MEGA_BASE_DIR", &other)
+                .args(["config", "vault", "reset", "--force"]);
+            let refused = run(reset);
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("outstanding vault bootstrap owner")
+            );
+            assert!(before == snapshot(pool).await);
+            fs::write(&owner, uuid::Uuid::new_v4().to_string()).unwrap();
+            rejected(&env, &env.base_dir, pool, "vault owner changed").await;
+            fs::write(&owner, &original_id).unwrap();
+            sqlx::query(
+                "INSERT INTO vault_create_once(logical_name,created_at) VALUES ('business',NOW())",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            rejected(
+                &env,
+                &env.base_dir,
+                pool,
+                "inconsistent vault bootstrap claims",
+            )
+            .await;
+            assert!(partial.exists());
+            sqlx::raw_sql("DELETE FROM vault_create_once WHERE logical_name='business';
+                DROP TRIGGER interrupt ON vault;
+                CREATE FUNCTION interrupt_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT FROM vault_create_once WHERE logical_name='__vault_bootstrap_committed__') THEN
+                        RAISE EXCEPTION 'interrupt transaction after insert';
+                    END IF;
+                    RETURN OLD;
+                END $$;
+                CREATE TRIGGER interrupt BEFORE DELETE ON vault_create_once FOR EACH ROW EXECUTE FUNCTION interrupt_commit()")
+                .execute(pool).await.unwrap();
+            assert!(!store(&env, &env.base_dir).status.success());
+            assert!(key.is_file() && owner.is_file());
+            assert!(!partial.exists() && unrelated.is_file());
+            assert_eq!(claims(pool).await, (1, 1, 0));
+            let bytes = fs::read(&key).unwrap();
+            let modified = fs::metadata(&key).unwrap().modified().unwrap();
+            sqlx::raw_sql("DROP TRIGGER interrupt ON vault_create_once;
+                CREATE TRIGGER forbid_wipe BEFORE DELETE ON vault FOR EACH ROW EXECUTE FUNCTION interrupt_bootstrap()")
+                .execute(pool).await.unwrap();
+            rejected(&env, &other, pool, "invalid vault bootstrap owner").await;
+            assert!(!other.join("vault/core_key.json").exists());
+            assert_success(&store(&env, &env.base_dir));
+            assert!(!owner.exists());
+            assert!(fs::read(&key).unwrap() == bytes);
+            assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            assert_eq!(claims(pool).await, (0, 0, 1));
+            let mut check = env.bootstrap_command();
+            check.args([
+                "config",
+                "secret",
+                "check",
+                "redis.url",
+                "--ref",
+                REDIS_URL_REF,
+            ]);
+            assert_success(&run(check));
+            assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                fs::write(&owner, &original_id).unwrap();
+                fs::set_permissions(&owner, fs::Permissions::from_mode(0o660)).unwrap();
+                let refused = store(&env, &env.base_dir);
+                assert!(!refused.status.success());
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr)
+                        .contains("invalid vault bootstrap owner")
+                );
+                assert!(owner.is_file());
+                fs::set_permissions(&owner, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_success(&store(&env, &env.base_dir));
+                assert!(!owner.exists());
+                assert!(fs::read(&key).unwrap() == bytes);
+                assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            }
+        });
+    }
+
+    async fn claims(pool: &PgPool) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT
+          count(*) FILTER (WHERE logical_name='__vault_bootstrap_in_progress__'),
+          count(*) FILTER (WHERE starts_with(logical_name,'__vault_bootstrap_owner__:')),
+          count(*) FILTER (WHERE logical_name='__vault_bootstrap_committed__')
+          FROM vault_create_once",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) fn missing(legacy: bool) {
+        let env = VaultCliEnv::new();
+        assert_success(&store(&env, &env.base_dir));
+        with_runtime(async {
+            let db = Database::connect(&env.database.db_url).await.unwrap();
+            let pool = db.get_postgres_connection_pool();
+            assert_eq!(claims(pool).await, (0, 0, 1));
+            if legacy {
+                assert_eq!(sqlx::query("DELETE FROM vault_create_once WHERE logical_name='__vault_bootstrap_committed__'")
+                    .execute(pool).await.unwrap().rows_affected(),1);
+            }
+            let path = env.core_key_path();
+            fs::remove_file(&path).unwrap();
+            let before = snapshot(pool).await;
+            let output = store(&env, &env.base_dir);
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing")
+            );
+            assert!(before == snapshot(pool).await);
+            assert!(!path.exists());
+        });
+    }
+}
+
+#[test]
+fn k8s_readiness_crash_before_core_key_rename_two_consumers() {
+    bootstrap_recovery::interrupted();
+}
+
+#[test]
+fn k8s_readiness_committed_db_missing_core_key() {
+    bootstrap_recovery::missing(false);
+}
+
+#[test]
+fn k8s_readiness_legacy_db_missing_core_key() {
+    bootstrap_recovery::missing(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn k8s_readiness_kubelet_0440_mount() {
+    bootstrap_recovery::kubelet_mount();
+}
+
+#[test]
+fn k8s_readiness_core_key_path_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    common::write_full_config(&config);
+    for value in ["", "  ", "/test/nonexistent/core_key.json"] {
+        let mut cmd = isolated_command(dir.path(), dir.path(), dir.path());
+        cmd.arg("--config")
+            .arg(&config)
+            .args(["config", "validate", "--deny-warnings"])
+            .env("MEGA_VAULT__CORE_KEY_PATH", value);
+        let output = run(cmd);
+        if value.trim().is_empty() {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("vault.core_key_path"));
+        } else {
+            assert_success(&output);
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
+        }
+    }
+}
+
+#[test]
+fn k8s_readiness_custom_core_key_path() {
+    for cli_override in [false, true] {
+        let env = VaultCliEnv::new();
+        let fallback = env.core_key_path();
+        let decoy = b"invalid default key";
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, decoy).unwrap();
+        let root = env.temp_dir.path();
+        let key = root.join("custom path").join("test.key");
+        let backup = root.join("offline.bak");
+        let other = root.join("unused.key");
+        let config = fs::read_to_string(&env.bootstrap_config_path).unwrap();
+        fs::write(
+            &env.bootstrap_config_path,
+            format!(
+                "{config}\n[vault]\ncore_key_path = {}\n",
+                serde_json::to_string(&key).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let alternate = root.join("maintenance.toml");
+        fs::write(
+            &alternate,
+            format!(
+                "{config}\n[vault]\ncore_key_path = {}\n",
+                serde_json::to_string(&fallback).unwrap()
+            ),
+        )
+        .unwrap();
+        let store = || {
+            let mut cmd = env.bootstrap_command();
+            cmd.args([
+                "config",
+                "secret",
+                "set",
+                "redis.url",
+                "--vault-path",
+                REDIS_URL_PATH,
+                "--field",
+                "value",
+                "--value-stdin",
+            ]);
+            assert_success(&run_with_stdin(cmd, &integration_redis_url()));
+        };
+        store();
+        let check = || {
+            let mut cmd = env.bootstrap_command();
+            cmd.args([
+                "config",
+                "secret",
+                "check",
+                "redis.url",
+                "--ref",
+                REDIS_URL_REF,
+            ]);
+            run(cmd)
+        };
+        let validate = || {
+            let mut cmd = env.full_config_command();
+            cmd.env("MEGA_VAULT__CORE_KEY_PATH", &key)
+                .env("MEGA_REDIS__URL", REDIS_URL_REF)
+                .args(["config", "validate", "--resolve-secrets"]);
+            run(cmd)
+        };
+        let maintain = |action: &str| {
+            let mut cmd = if cli_override {
+                env.command_with_config(&alternate)
+            } else {
+                env.bootstrap_command()
+            };
+            cmd.args(["config", "vault", action]);
+            if matches!(action, "backup" | "restore") {
+                cmd.arg(&backup);
+            }
+            if action != "backup" {
+                cmd.arg("--force");
+            }
+            if cli_override {
+                cmd.env("MEGA_VAULT__CORE_KEY_PATH", &other)
+                    .arg("--key-path")
+                    .arg(&key);
+            }
+            assert_success(&run(cmd));
+            assert!(fs::read(&fallback).unwrap() == decoy);
+            assert!(!other.exists());
+        };
+
+        assert_success(&check());
+        assert_success(&validate());
+        let original = fs::read(&key).unwrap();
+        maintain("backup");
+        assert!(fs::read(&backup).unwrap() == original);
+        fs::remove_file(&key).unwrap();
+        for output in [check(), validate()] {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing")
+            );
+            assert!(!key.exists());
+            assert!(fs::read(&fallback).unwrap() == decoy);
+        }
+        maintain("restore");
+        assert!(fs::read(&key).unwrap() == original);
+        assert_success(&check());
+        maintain("rekey");
+        let refreshed = fs::read(&key).unwrap();
+        assert!(refreshed != original);
+        assert_success(&check());
+        maintain("reset");
+        assert!(fs::read(&key).unwrap() != refreshed);
+        assert!(!check().status.success());
+        store();
+        assert_success(&check());
+        assert!(fs::read(&fallback).unwrap() == decoy);
     }
 }

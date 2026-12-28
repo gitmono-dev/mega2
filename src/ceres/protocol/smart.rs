@@ -2688,6 +2688,84 @@ pub mod test {
     }
 
     #[test]
+    fn import_refs_reparse_preserves_branch_cas_and_tag_classification() {
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let branch = RefCommand::new(old.clone(), new.clone(), "refs/heads/main".into());
+        assert_eq!(branch.command_type, CommandType::Update);
+        assert_eq!(branch.ref_type, RefTypeEnum::Branch);
+        assert!(!branch.default_branch);
+        let persisted: crate::callisto::import_refs::Model = branch.clone().into();
+        assert_eq!(persisted.ref_git_id, new);
+        assert_eq!(branch.old_id, old);
+        let tag = tag_create("refs/tags/scratch", &new);
+        assert_eq!(tag.ref_type, RefTypeEnum::Tag);
+        assert!(!SmartSession::has_successful_branch_work(&[tag]));
+    }
+
+    #[tokio::test]
+    async fn first_import_retry_replays_cleanly() {
+        use sea_orm::{EntityTrait, PaginatorTrait};
+
+        use crate::{
+            callisto::push_queue,
+            jupiter::{
+                service::push_queue_service::tests::{
+                    publication_counts, publication_import_fixture,
+                },
+                storage::base_storage::StorageConnector,
+            },
+        };
+
+        let path = "/third-party/first-lost-ack";
+        let (_temp, storage, repo, commit) = publication_import_fixture(path).await;
+        let state = ProtocolApiState {
+            storage: storage.clone(),
+            git_object_cache: test_cache().await,
+            entity_store: storage.entity_store(),
+        };
+        let git = storage.git_db_storage();
+        let tip = commit.id.to_string();
+        assert!(!git.default_branch_exist(repo.repo_id).await.unwrap());
+        assert_eq!(publication_counts(&storage, path).await, (1, 1, 1));
+        // Both sessions start from the same wire command. Only the first
+        // derives default_branch=true. The target object is already present.
+        for _ in 0..2 {
+            let mut session = SmartSession::from_state(
+                path.into(),
+                ServiceType::ReceivePack,
+                TransportProtocol::Http,
+                &state,
+            )
+            .unwrap();
+            let report = session
+                .git_receive_pack_stream(
+                    &state,
+                    vec![branch_create("refs/heads/main", &tip)],
+                    Bytes::new(),
+                )
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&report);
+            assert!(
+                text.contains("ok refs/heads/main") && !text.contains("ng refs/heads/main"),
+                "{text}"
+            );
+            let selected = git.get_default_ref(repo.repo_id).await.unwrap().unwrap();
+            assert_eq!(selected.ref_name, "refs/heads/main");
+            assert_eq!(selected.ref_git_id, tip);
+            assert_eq!(publication_counts(&storage, path).await, (2, 2, 2));
+            assert_eq!(
+                push_queue::Entity::find()
+                    .count(git.get_connection())
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
     pub fn tag_only_has_no_branch_work_to_finalize() {
         let mut commands = vec![tag_create(
             "refs/tags/v1",

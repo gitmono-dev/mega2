@@ -14,7 +14,14 @@ pub fn cli() -> Command {
         .subcommand(
             Command::new("bootstrap-admin")
                 .about("Bootstrap the first Feishu root administrator")
-                .arg(Arg::new("username").required(true)),
+                .arg(Arg::new("username").required(true))
+                .arg(
+                    Arg::new("maintenance-epoch")
+                        .long("maintenance-epoch")
+                        .value_name("EPOCH")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Explicit MST/2 maintenance writer epoch when mst2.publication_enabled is true"),
+                ),
         )
 }
 
@@ -27,6 +34,7 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     let username = args
         .get_one::<String>("username")
         .ok_or_else(|| MegaError::Other("username required".into()))?;
+    let maintenance_epoch = args.get_one::<u64>("maintenance-epoch").copied();
     let app = AppContext::new(config).await?;
     let service = MonoApiService {
         storage: app.storage.clone(),
@@ -37,7 +45,7 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         }),
     };
     let result = service
-        .bootstrap_root_admin(username)
+        .bootstrap_root_admin_with_maintenance(username, maintenance_epoch)
         .await
         .map_err(|error| MegaError::Other(error.to_string()))?;
     println!(

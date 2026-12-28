@@ -776,6 +776,7 @@ async fn build_subtree_inner<T: ApiHandler + ?Sized>(
     })?;
     work.directory_root_pages_built += 1;
     work.directory_root_page_bytes_built += page_bytes.len() as u64;
+    super::metrics::record_rebuild(page_bytes.len() as u64);
     let pid = page_id(&page_bytes);
     let built = Arc::new(BuiltDirectory {
         page_bytes,
@@ -799,6 +800,18 @@ pub async fn proof_pages<T: ApiHandler + ?Sized>(
     root_tree: &git_internal::internal::object::tree::Tree,
     rel_path: &str,
 ) -> Result<Vec<(String, [u8; 32], Vec<u8>)>, SnapshotError> {
+    scoped_proof_pages(handler, root_tree, "/", rel_path).await
+}
+
+/// Only the descriptor scope and its descendants belong in a scoped proof.
+/// Directory construction still walks the immutable global tree.
+pub(crate) async fn scoped_proof_pages<T: ApiHandler + ?Sized>(
+    handler: &T,
+    root_tree: &Tree,
+    scope: &str,
+    rel_path: &str,
+) -> Result<Vec<(String, [u8; 32], Vec<u8>)>, SnapshotError> {
+    super::view::validate_scope_relative_path(rel_path)?;
     let mut chain = vec!["/".to_string()];
     if rel_path != "/" {
         let comps: Vec<&str> = rel_path[1..].split('/').collect();
@@ -808,7 +821,8 @@ pub async fn proof_pages<T: ApiHandler + ?Sized>(
     }
     let mut out = Vec::with_capacity(chain.len());
     for p in chain {
-        let built = Box::pin(build_directory_page(handler, root_tree, &p)).await?;
+        let absolute = super::view::abs_view_path(scope, &p);
+        let built = Box::pin(build_directory_page(handler, root_tree, &absolute)).await?;
         out.push((p, built.page_id, built.page_bytes.clone()));
     }
     Ok(out)
@@ -1074,7 +1088,9 @@ mod tests {
         let mut config = isolated_config(temp.join("config"));
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some(uuid::Uuid::new_v4().to_string());
-        config.mst2.auth_token = Some("mst2-projection-test".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "mst2-projection-test",
+        ));
         let storage = test_storage_with_config(temp, config).await;
         MonoApiServiceState {
             entity_store: storage.entity_store.clone(),
@@ -1086,6 +1102,16 @@ mod tests {
             }),
             listen_addr: "127.0.0.1:0".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_mst2_token_literal() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path()).await;
+        let config = state.storage.config();
+        let token = config.mst2.auth_token.as_ref().unwrap();
+        assert!(token.expose_secret() == "mst2-projection-test");
+        assert!(!format!("{:?}", config.mst2).contains(token.expose_secret()));
     }
 
     async fn seed(state: &MonoApiServiceState, filename: &str, raw: &[u8]) -> String {

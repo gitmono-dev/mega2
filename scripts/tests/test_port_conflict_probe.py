@@ -21,6 +21,7 @@ import unittest.mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import compose_gen
 from deploy_local.py import options_schema as schema
+from tests.test_deploy_local_upgrade import template_init_command
 
 
 STAGE = Path(__file__).resolve().parents[2]
@@ -10779,36 +10780,22 @@ class PortConflictProbeTests(unittest.TestCase):
 
                     # Codex R51 P1 + Claude R52 N2/P2-1/P2-2/P2-3 + Codex R52 P1: host-network website-db-init stock migration vs overridden listener, service:/container: namespace sharing, workdir enforcement, mutant killers, scale 0, unrecognized host service, wizard pre-teardown gate, and run_builder browser URL preservation.
                     stock_path = STAGE / "linux-megaui-compose.yml"
-                    if stock_path.is_file():
-                        stock_compose_text = stock_path.read_text(encoding="utf-8")
-                        stock_lines = stock_compose_text.splitlines()
-                        dbi_hdr_idx = stock_lines.index("  website-db-init:")
-                        dbi_pipe_idx = stock_lines.index("      - |", dbi_hdr_idx) + 1
-                        dbi_end_idx = dbi_pipe_idx
-                        while dbi_end_idx < len(stock_lines) and (
-                            stock_lines[dbi_end_idx] == "" or stock_lines[dbi_end_idx].startswith("        ")
-                        ):
-                            dbi_end_idx += 1
-                        stock_db_init_script = "\n".join(
-                            line[8:] if len(line) >= 8 else "" for line in stock_lines[dbi_pipe_idx:dbi_end_idx]
-                        )
-                    else:
-                        # Keep an independent stock fixture for source-only shards.
-                        stock_db_init_script = "\n".join((
-                            'node -e "',
-                            "const { createRequire } = require('module');",
-                            "const requireFromDb = createRequire('/app/packages/database/package.json');",
-                            "const { Client } = requireFromDb('pg');",
-                            '(async () => {',
-                            'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
-                            'await admin.connect();',
-                            'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
-                            "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
-                            'await admin.end();',
-                            '})().catch((error) => { console.error(error); process.exit(1); });',
-                            '"',
-                            'cd /app/packages/database && pnpm exec drizzle-kit migrate',
-                        ))
+                    # Retain the legacy shell command as an independent compatibility fixture.
+                    stock_db_init_script = "\n".join((
+                        'node -e "',
+                        "const { createRequire } = require('module');",
+                        "const requireFromDb = createRequire('/app/packages/database/package.json');",
+                        "const { Client } = requireFromDb('pg');",
+                        '(async () => {',
+                        'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
+                        'await admin.connect();',
+                        'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
+                        "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
+                        'await admin.end();',
+                        '})().catch((error) => { console.error(error); process.exit(1); });',
+                        '"',
+                        'cd /app/packages/database && pnpm exec drizzle-kit migrate',
+                    ))
                     stock_dbi_svcs = json.loads(json.dumps(env_base))
                     stock_dbi_svcs["website-db-init"] = {
                         "network_mode": "host",
@@ -10817,6 +10804,12 @@ class PortConflictProbeTests(unittest.TestCase):
                     }
                     stock_dbi_cli = _run_probe_cli(stock_dbi_svcs, platform="linux", mode="megaui", scope="local")
                     self.assertEqual(stock_dbi_cli.returncode, 0, (stock_dbi_cli.stdout, stock_dbi_cli.stderr))
+
+                    if stock_path.is_file():
+                        locked_dbi_svcs = json.loads(json.dumps(stock_dbi_svcs))
+                        locked_dbi_svcs["website-db-init"]["command"] = template_init_command(stock_path)
+                        locked_dbi_cli = _run_probe_cli(locked_dbi_svcs, platform="linux", mode="megaui", scope="local")
+                        self.assertEqual(locked_dbi_cli.returncode, 0, (locked_dbi_cli.stdout, locked_dbi_cli.stderr))
 
                     omitted_dbi_svcs = json.loads(json.dumps(env_base))
                     omitted_dbi_svcs["website-db-init"] = {"network_mode": "host"}

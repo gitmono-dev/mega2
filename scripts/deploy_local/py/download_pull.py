@@ -260,20 +260,27 @@ def _image_matches_candidate(planned, seen, pin):
     return False
 
 
+def _service_names(value):
+    return value if isinstance(value, list) else [value]
+
+
 def _verify_execution_set(*, images, services, pinned, candidate, verify_default):
     mapping = services or {}
     image_list = list(images)
     if set(mapping) - set(image_list):
         raise ValueError("SERVICE_SET_MISMATCH")
+    verified = {}
     for image in image_list:
-        if not mapping.get(image):
+        names = _service_names(mapping.get(image))
+        if not names or not all(isinstance(name, str) and name for name in names):
             raise ValueError("SERVICE_REQUIRED:{0}".format(image))
-    if len(set(mapping[image] for image in image_list)) != len(image_list):
-        raise ValueError("SERVICE_SET_MISMATCH")
+        for name in names:
+            if name in verified:
+                raise ValueError("SERVICE_SET_MISMATCH")
+            verified[name] = image
     if not candidate and not verify_default:
         return
     candidate_services = _candidate_service_map(candidate)
-    verified = {mapping[image]: image for image in image_list}
     if set(candidate_services) != set(verified):
         raise ValueError("CANDIDATE_SERVICE_MISMATCH")
     for service, image in verified.items():
@@ -422,7 +429,7 @@ def plan_pull(*, images, help_text, policy, local_images, pinned, services=None,
         argv.append("pull")
         if has_policy and policy in ("missing", "always"):
             argv.extend(["--policy", policy])
-        argv.append(service)
+        argv.extend(_service_names(service))
         items.append({"image": image, "action": "pull", "argv": argv, "service": service})
     up = ["docker", "compose", "up", "-d"]
     if candidate:
@@ -738,7 +745,11 @@ def _parse_services(raw):
         image, sep, service = item.partition("=")
         if not sep or not image or not service:
             raise ValueError("SERVICE_REQUIRED")
-        mapping[image] = service
+        # The application and migration jobs can share one pinned image.
+        if image in mapping:
+            mapping[image] = [*_service_names(mapping[image]), service]
+        else:
+            mapping[image] = service
     return mapping
 
 

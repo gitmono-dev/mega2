@@ -80,6 +80,12 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 5. 不要在 API/router、Vault 工具、contract 或 storage 模块中新增局部 `thiserror::Error` 枚举；局部解析错误也应放入 `common::errors`。
 6. 字符串型 fallback（如 `MegaError::Other` 和 `[code:xxx]`）只能用于兼容或过渡，新逻辑优先使用结构化变体。
 
+## Vault 只读密钥挂载
+
+- `VaultError::CoreKeyRead` 表示打不开真实目标或无法检查挂载状态。核对 `..data` 链接、进程 UID 和组权限。可写盘上属主无法读取文件时也会拒绝启动。核实文件归属后手动恢复 `0600`。
+- `VaultError::InitializationState` 中的 `read-only vault key permissions are too broad` 表示组可写或其他用户有权限。使用仅本用户可读的 `0400` 或受控组可读的 `0440`。
+- `read-only vault key requires a writable mount for updates` 表示首次初始化尚未完成、仍有根令牌、缺少运行令牌或操作需要更新密钥。按[部署指南](deployment.zh.md)在受控可写目录中处理，切勿输出密钥内容。
+
 ## 授权拒绝的状态码（UN-23）
 
 受 guard 保护的 `/api/v1/cl` 操作在授权被拒绝时返回 **403**，并在 OpenAPI 中显式声明该响应。
@@ -199,6 +205,12 @@ protocol message。两个变体原样映射为相应的 `ProtocolError` 变体�
 ## Review 形态 MST/2 配置校验错误（BRH-21）
 
 在 `push_policy=review` 形态下启用 `[mst2]`（`mst2.enabled = true`）时，`Config::validate`（作用于 `config validate` CLI 与 `AppContext::new` 启动路径）要求必须配置非空 `mst2.auth_token`；缺失时返回既有 `MegaError::Other`（`"mst2.auth_token is required when mst2.enabled is true in review mode"`），错误输出仅含字段名、不含任何凭据明文。`storage-only`（`push_policy=trunk`）形态继续保留无 token 实验模式。
+
+令牌应从受限文件（`${file:/run/secrets/mega2_mst2_token}`）或 `MEGA_MST2__AUTH_TOKEN` 注入。仅限隔离的 `storage-only` 实验环境可省略令牌并允许匿名读取。轮换时替换令牌、设置全新的非空 `mst2.authorization_epoch`、重启所有副本并更新客户端。默认 epoch 为 `"1"`，空白值会导致配置校验失败。
+
+- `401 UNAUTHENTICATED` 表示凭据无效或缺少 `X-Mega-Snapshot-Lease`。检查 Bearer 令牌或网站会话。
+- `403 SCOPE_FORBIDDEN` 表示作用域、路径或授权版本不再允许读取。检查 Cedar 权限，epoch 变更后须重新 resolve。
+- `410 LEASE_EXPIRED` 表示租约已释放、已过期或不匹配。重新 resolve 获取租约。排查时可用响应的 `X-Request-Id` 与 `error.request_id` 对照。
 
 ## 响应安全
 

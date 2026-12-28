@@ -2728,6 +2728,7 @@ def _validate_pending_record(root, record):
     expected_tls = record.get("expected_tls_digests")
     expected_gateway = record.get("expected_gateway_digests")
     expected_push_token_sha256 = record.get("expected_push_token_sha256")
+    private_volume_id = record.get("private_volume_id")
     previous_raw = record.get("previous_dir")
     prior_tls_digests = record.get("prior_tls_digests")
     prior_dest_exists = record.get("prior_dest_exists")
@@ -2761,6 +2762,12 @@ def _validate_pending_record(root, record):
         if not _validate_sha256_hex(expected_push_token_sha256):
             raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
     elif expected_push_token_sha256 is not None:
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    if "private_volume_id" in record and (
+        "config.gateway.toml" not in expected_gateway
+        or not isinstance(private_volume_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", private_volume_id)
+    ):
         raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
 
     try:
@@ -2998,6 +3005,7 @@ def _validate_pending_record(root, record):
         "expected_tls": expected_tls,
         "expected_gateway_digests": expected_gateway,
         "expected_push_token_sha256": expected_push_token_sha256,
+        "private_volume_id": private_volume_id,
         "previous_dir": previous_dir,
         "prior_tls_digests": prior_tls_digests,
         "prior_dest_exists": prior_dest_exists,
@@ -3262,6 +3270,35 @@ def _overlay_tls_mounts_all_readonly(root, overlay_path, document, *, release_id
     return True
 
 
+def _private_gateway_mounts_match(document, root, release, volume_id):
+    from deploy_local.py import compose_gen
+    from deploy_local.py.upgrade import CONFIG_DIR, SECRET_DIR
+
+    if document.get("x-mega2-private") != {
+        "config.gateway.toml": str(release / "config.gateway.toml"),
+        "mega2-push-token": str(root / "push-token"),
+        "rustfs-secret": str(root / "rustfs-secret"),
+    }:
+        return False
+    for key, target in (("mega2-config", CONFIG_DIR), ("mega2-secrets", SECRET_DIR)):
+        if not compose_gen._installer_volume(document, key, target):
+            return False
+        if document["volumes"][key]["name"] != f"{key}-{volume_id}":
+            return False
+    # A nested mount would hide the file supplied by its read-only parent volume.
+    for service in ("mega2", "mega2-snowflake-cutover"):
+        for mount in document["services"][service]["volumes"]:
+            target, invalid = _extract_volume_target_norm(mount)
+            if invalid:
+                return False
+            if any(_is_target_within_prefix(target, base) for base in (CONFIG_DIR, SECRET_DIR)):
+                if not isinstance(mount, dict) or mount.get("target") not in (CONFIG_DIR, SECRET_DIR):
+                    return False
+                if mount["volume"].get("subpath"):
+                    return False
+    return True
+
+
 def _overlay_mounts_exact_release(
     root,
     overlay_path,
@@ -3270,8 +3307,9 @@ def _overlay_mounts_exact_release(
     gw_release_dir=None,
     expected_gateway_digests=None,
     expected_push_token_sha256=None,
+    private_volume_id=None,
 ):
-    """Require Nginx/gateway bind mounts (TLS + gateway configs) to exist as regular files read-only."""
+    """Check the published TLS and gateway mounts against the activation journal."""
     if overlay_path is None or not overlay_path.is_file() or overlay_path.is_symlink():
         return False
     try:
@@ -3320,6 +3358,8 @@ def _overlay_mounts_exact_release(
             return False
 
         if expected_gateway_digests and "config.gateway.toml" in expected_gateway_digests:
+            if private_volume_id is not None:
+                return _private_gateway_mounts_match(document, Path(root), gw_path, private_volume_id)
             mega2 = services.get("mega2")
             m2_vols = mega2.get("volumes") if isinstance(mega2, dict) else None
             if not isinstance(m2_vols, list):
@@ -4436,6 +4476,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 gw_release_dir=gw_release_dir,
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
+                private_volume_id=v["private_volume_id"],
             )
             and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _release_files_verified(tls_dir, v["expected_tls"])
@@ -4459,6 +4500,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 gw_release_dir=gw_release_dir,
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
+                private_volume_id=v["private_volume_id"],
             )
             and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _gateway_files_verified(
@@ -4680,6 +4722,7 @@ def finalize_tls_activation(
             gw_release_dir=v["gw_release_dir"],
             expected_gateway_digests=v["expected_gateway_digests"],
             expected_push_token_sha256=v["expected_push_token_sha256"],
+            private_volume_id=v["private_volume_id"],
         ):
             raise sm.Refusal("TLS_RECOVERY_FAILED")
         if not _release_files_verified(v["release_dir"], v["expected_tls"], allow_marker=True):
@@ -7022,6 +7065,8 @@ def build_gateway_overlay_services(
                     sm.sync_dir(root)
             finally:
                 os.unlink(tmp)
+        from deploy_local.py.upgrade import private_source
+        private_source(file)
         value = file.read_text(encoding="utf-8").strip()
         if not re.fullmatch("[a-f0-9]{64}", value):
             raise ValueError(app.ui_text("无效的部署凭据文件 ", "Invalid deployment credential file: ") + name)
@@ -7264,6 +7309,32 @@ map $http_x_mega_probe $mega_probe_result {
     return services
 
 
+def gateway_document(base, services, root, release):
+    """Deliver gateway files through private volumes on non-root templates."""
+    if "mega2-snowflake-cutover" not in base["services"]:
+        return {"services": services}
+    from deploy_local.py.upgrade import CONFIG_DIR, SECRET_DIR
+    root = Path(root)
+    inputs = {"rustfs-secret": str(root / "rustfs-secret")}
+    env = services["mega2"]["environment"]
+    env["MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY"] = "$${file:/run/secrets/rustfs-secret}"
+    if "megaui-next" in base["services"]:
+        inputs["admin-token"] = str(root / "admin-token")
+        env["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"] = "$${file:/run/secrets/admin-token}"
+    else:
+        inputs.update({"config.gateway.toml": str(release / "config.gateway.toml"),
+                       "mega2-push-token": str(root / "push-token")})
+    nonce = secrets.token_hex(16)
+    private = {key: {"external": True, "name": key + "-" + nonce}
+               for key in ("mega2-config", "mega2-secrets")}
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        services.setdefault(name, {}).update(user="10001:10001", environment=dict(env), volumes=[
+            {"type": "volume", "source": key, "target": target, "read_only": True, "volume": {"nocopy": True}}
+            for key, target in (("mega2-config", CONFIG_DIR), ("mega2-secrets", SECRET_DIR))
+        ])
+    return {"services": services, "volumes": private, "x-mega2-private": inputs}
+
+
 def custom_gateway_overlay(
     config,
     dest,
@@ -7477,7 +7548,8 @@ def custom_gateway_overlay(
                         _read_regular_file_checked(push_token_path)
                     ).hexdigest()
 
-                overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+                overlay = gateway_document(base, services, root, release)
+                overlay_bytes = (json.dumps(overlay, indent=2) + "\n").encode("utf-8")
                 overlay_tmp = _stage_sibling_file(dest_path, overlay_bytes)
 
                 incoming_stage = Path(tempfile.mkdtemp(prefix=".tls-next-", dir=root))
@@ -7546,6 +7618,9 @@ def custom_gateway_overlay(
                     "gateway_release_dir": str(release),
                     "install_lock": str(resolved_install_lock) if resolved_install_lock is not None else None,
                 }
+                if expected_push_token_sha256 is not None and "x-mega2-private" in overlay:
+                    volume_name = overlay["volumes"]["mega2-config"]["name"]
+                    pending_record["private_volume_id"] = volume_name.removeprefix("mega2-config-")
                 _validate_pending_record(root, pending_record)
                 _write_json_atomic(pending_path, pending_record)
                 pending_written = True

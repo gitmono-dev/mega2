@@ -3,19 +3,15 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Once, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 use clap::{Arg, ArgMatches, Command};
 use tokio::sync::watch;
 use tracing_subscriber::{
     filter::LevelFilter,
-    fmt::{
-        Layer as FmtLayer,
-        format::{DefaultFields, Format},
-        writer::BoxMakeWriter,
-    },
-    layer::SubscriberExt,
+    fmt::writer::BoxMakeWriter,
+    layer::{Layer, SubscriberExt},
     util::SubscriberInitExt,
 };
 
@@ -31,13 +27,12 @@ use crate::{
         mega_cache,
         reload::{ConfigReloadReport, ConfigReloadSubscriber},
     },
+    jupiter::redis::snowflake_worker::close_command_worker,
 };
 
-static CTRLC_HANDLER: Once = Once::new();
-/// For long-running services the Ctrl+C handler only records the signal on
-/// this watch channel (installed before config load, so the signal can never
-/// default-terminate the process after CLI dispatch); the async service layer
-/// observes it and drives graceful shutdown plus the cleanup tail (WH-13).
+static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+/// Service shutdown and import-repo interrupt requests are sticky even
+/// during synchronous config loading, before the async command subscribes.
 static SERVICE_SIGINT: OnceLock<watch::Sender<bool>> = OnceLock::new();
 type LogReloadFn = dyn Fn(&LogConfig) -> Result<(), MegaError> + Send + Sync + 'static;
 static LOG_RELOAD: OnceLock<Arc<LogReloadFn>> = OnceLock::new();
@@ -69,6 +64,7 @@ pub fn parse(args: Option<Vec<&str>>) -> MegaResult {
     let (cmd, subcommand_args) = match matches.subcommand() {
         Some((cmd, args)) => (cmd, args),
         _ => {
+            install_signal_handler(SignalMode::OneShot)?;
             let (config, loaded) = load_config(&matches)?;
             init_log(&config.log);
             tracing::info!(
@@ -76,28 +72,17 @@ pub fn parse(args: Option<Vec<&str>>) -> MegaResult {
                 path = %loaded.path.display(),
                 "config loaded"
             );
-            install_ctrlc_handler(false);
             return Ok(());
         }
     };
 
     let mode = load_mode(cmd, subcommand_args).ok_or_else(|| unknown_subcommand(cmd))?;
-    // Long-running services receive Ctrl+C in the async layer so graceful
-    // shutdown and the storage-events cleanup tail can run (WH-13). Install
-    // the recording handler before any config I/O so a signal arriving during
-    // startup is captured, never default-terminating the process. One-shot
-    // commands keep the process-exit handler installed at the old point.
-    // The ImportRepo cleanup CLI records it the same way so it can report
-    // where it stopped and exit 130 (plan-20260923 FU-21).
-    let async_signal_service = (cmd == "service"
-        && matches!(
-            subcommand_args.subcommand_name(),
-            Some("http" | "ssh" | "multi")
-        ))
-        || cmd == "import-repo";
-    if async_signal_service {
-        install_ctrlc_handler(true);
-    }
+    let signals = match (cmd, subcommand_args.subcommand_name()) {
+        ("service", Some("http" | "ssh" | "multi")) => SignalMode::Service,
+        ("import-repo", _) => SignalMode::ImportRepo,
+        _ => SignalMode::OneShot,
+    };
+    install_signal_handler(signals)?;
     let ctx = match mode {
         LoadMode::None => CommandContext {
             config: None,
@@ -144,13 +129,26 @@ pub fn parse(args: Option<Vec<&str>>) -> MegaResult {
         }
     };
 
-    // One-shot commands keep the old process-exit handler (AC7); long-running
-    // services already installed the recording handler above.
-    if !async_signal_service {
-        install_ctrlc_handler(false);
+    // The command's runtime and producers are gone before we return its slot.
+    let result = exec_subcommand(ctx, cmd, subcommand_args);
+    let code = result
+        .as_ref()
+        .err()
+        .map_or(0, MegaError::process_exit_code);
+    let actual = close_command_worker(code);
+    if actual != code {
+        let reason = if actual == 1 {
+            "Snowflake worker lease lost"
+        } else {
+            "command interrupted during worker shutdown"
+        };
+        let message = match result {
+            Ok(()) => reason.to_owned(),
+            Err(error) => format!("{error}\n{reason}"),
+        };
+        return Err(MegaError::cli_exit(actual, message));
     }
-
-    exec_subcommand(ctx, cmd, subcommand_args)
+    result
 }
 
 /// Carry the loader's own answer forward instead of re-deriving it.
@@ -205,6 +203,7 @@ fn parse_loaded_config(loaded: LoadedConfig) -> Result<(Config, LoadedConfig), M
             .map(|profile| profile.path.as_path()),
     )?;
 
+    crate::config::validate::validate_log_format(&config.log.format)?;
     Ok((config, loaded))
 }
 
@@ -227,53 +226,118 @@ fn load_config_existing(matches: &ArgMatches) -> Result<(Config, LoadedConfig), 
     parse_loaded_config(ConfigLoader::new(input).load_existing()?)
 }
 
-fn install_ctrlc_handler(async_signal_service: bool) {
-    CTRLC_HANDLER.call_once(|| {
-        if async_signal_service {
-            let (tx, _) = watch::channel(false);
-            let _ = SERVICE_SIGINT.set(tx);
-            ctrlc::set_handler(move || {
-                tracing::info!("Received Ctrl-C signal, starting graceful shutdown...");
-                record_service_sigint();
-            })
-            .unwrap();
-        } else {
-            ctrlc::set_handler(move || {
-                tracing::info!("Received Ctrl-C signal, exiting...");
-                std::process::exit(0);
-            })
-            .unwrap();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalMode {
+    OneShot,
+    ImportRepo,
+    Service,
+}
+
+impl SignalMode {
+    fn exit_code(self, terminate: bool) -> Option<i32> {
+        match (self, terminate) {
+            (Self::Service, _) | (Self::ImportRepo, false) => None,
+            (_, true) => Some(143),
+            (_, false) => Some(130),
         }
-    });
+    }
+
+    fn handle(self, terminate: bool) {
+        if let Some(code) = self.exit_code(terminate) {
+            std::process::exit(close_command_worker(code));
+        }
+        record_service_sigint();
+    }
+}
+
+fn install_signal_handler(mode: SignalMode) -> MegaResult {
+    SIGNAL_HANDLER
+        .get_or_init(|| {
+            if mode != SignalMode::OneShot {
+                SERVICE_SIGINT.get_or_init(|| watch::channel(false).0);
+            }
+            start_signal_listener(mode).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|message| MegaError::Other(format!("signal setup failed: {message}")))
+}
+
+#[cfg(unix)]
+fn start_signal_listener(mode: SignalMode) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Commands create their own runtimes after config I/O. Register both
+    // streams synchronously and keep their driver alive across that boundary.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut interrupt, mut terminate) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    std::thread::Builder::new()
+        .name("mega2-signals".into())
+        .spawn(move || {
+            while let Some(terminate) = runtime.block_on(async {
+                tokio::select! {
+                    Some(()) = interrupt.recv() => Some(false),
+                    Some(()) = terminate.recv() => Some(true),
+                    else => None,
+                }
+            }) {
+                mode.handle(terminate);
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start_signal_listener(mode: SignalMode) -> Result<(), ctrlc::Error> {
+    ctrlc::set_handler(move || mode.handle(false))
 }
 
 pub(crate) fn init_log(config: &LogConfig) {
-    let (filter_layer, filter_reload_handle) =
-        tracing_subscriber::reload::Layer::new(log_level_filter(config));
-    let (format_layer, format_reload_handle) =
-        tracing_subscriber::reload::Layer::new(log_format_layer(config));
-    let init_result = tracing_subscriber::registry()
-        .with(format_layer)
-        .with(filter_layer)
-        .try_init();
-
-    if init_result.is_ok() {
-        let reload = Arc::new(move |config: &LogConfig| {
-            filter_reload_handle
-                .reload(log_level_filter(config))
-                .map_err(|error| {
-                    MegaError::Other(format!("failed to reload log level filter: {error}"))
-                })?;
-            format_reload_handle
-                .reload(log_format_layer(config))
-                .map_err(|error| {
-                    MegaError::Other(format!("failed to reload log format layer: {error}"))
-                })
-        });
+    let (subscriber, reload) = reloadable_log(config, log_writer);
+    if subscriber.try_init().is_ok() {
         let _ = LOG_RELOAD.set(reload);
     } else {
         tracing::debug!("tracing subscriber was already initialized");
     }
+}
+
+fn reloadable_log(
+    config: &LogConfig,
+    writer: impl Fn(&LogConfig) -> BoxMakeWriter + Send + Sync + 'static,
+) -> (
+    impl tracing::Subscriber + Send + Sync + 'static,
+    Arc<LogReloadFn>,
+) {
+    // Live spans retain fields encoded by the formatter selected at startup.
+    let json = config.format == "json";
+    let format_layer = move |log: &LogConfig| log_format_layer(log, json, writer(log));
+    let (filter_layer, filter_reload_handle) =
+        tracing_subscriber::reload::Layer::new(log_level_filter(config));
+    let (layer, format_reload_handle) =
+        tracing_subscriber::reload::Layer::new(format_layer(config));
+    let subscriber = tracing_subscriber::registry()
+        .with(layer)
+        .with(filter_layer);
+    let reload = Arc::new(move |config: &LogConfig| {
+        filter_reload_handle
+            .reload(log_level_filter(config))
+            .map_err(|error| {
+                MegaError::Other(format!("failed to reload log level filter: {error}"))
+            })?;
+        format_reload_handle
+            .reload(format_layer(config))
+            .map_err(|error| {
+                MegaError::Other(format!("failed to reload log format layer: {error}"))
+            })
+    });
+    (subscriber, reload)
 }
 
 pub(crate) fn config_reload_log_subscriber() -> ConfigReloadSubscriber {
@@ -309,10 +373,15 @@ fn reload_log(config: &LogConfig) -> Result<(), MegaError> {
 
 fn log_format_layer(
     config: &LogConfig,
-) -> FmtLayer<tracing_subscriber::Registry, DefaultFields, Format, BoxMakeWriter> {
-    tracing_subscriber::fmt::layer()
-        .with_writer(log_writer(config))
-        .with_ansi(ansi_enabled(config))
+    json: bool,
+    writer: BoxMakeWriter,
+) -> Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> {
+    let layer = tracing_subscriber::fmt::layer().with_writer(writer);
+    if json {
+        layer.json().with_ansi(false).boxed()
+    } else {
+        layer.with_ansi(ansi_enabled(config)).boxed()
+    }
 }
 
 /// ANSI colors belong on a terminal and nowhere else.
@@ -384,6 +453,16 @@ mod tests {
         template::config_init_template,
         testing::{EnvVarGuard, env_lock},
     };
+
+    #[test]
+    fn k8s_readiness_oneshot_sigterm_exit_143() {
+        assert_eq!(SignalMode::OneShot.exit_code(true), Some(143));
+        assert_eq!(SignalMode::OneShot.exit_code(false), Some(130));
+        assert_eq!(SignalMode::ImportRepo.exit_code(true), Some(143));
+        assert_eq!(SignalMode::ImportRepo.exit_code(false), None);
+        assert_eq!(SignalMode::Service.exit_code(true), None);
+        assert_eq!(SignalMode::Service.exit_code(false), None);
+    }
 
     #[test]
     fn service_sigint_recorded_before_subscription_is_visible() {
@@ -674,6 +753,55 @@ mod tests {
         assert!(message.contains("value is redacted"));
         assert!(message.contains("remove the override"));
         assert!(!message.contains("not_bool_secret"));
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_reload_keeps_format() -> anyhow::Result<()> {
+        for (initial, requested) in [("text", "json"), ("json", "text")] {
+            let dir = tempfile::tempdir()?;
+            let first = dir.path().join("stdout");
+            let second = dir.path().join("file");
+            let stdout = Arc::new(std::fs::File::create(&first)?);
+            let file = Arc::new(std::fs::File::create(&second)?);
+            let mut config = LogConfig {
+                format: initial.to_owned(),
+                with_ansi: false,
+                ..LogConfig::default()
+            };
+            let (subscriber, reload) = reloadable_log(&config, move |log| {
+                BoxMakeWriter::new(if log.print_std {
+                    stdout.clone()
+                } else {
+                    file.clone()
+                })
+            });
+            tracing::subscriber::with_default(subscriber, || -> MegaResult {
+                let _span = tracing::info_span!("request", id = 7).entered();
+                tracing::info!("before");
+                tracing::debug!("filtered");
+                config.format = requested.to_owned();
+                config.level = "debug".to_owned();
+                config.print_std = false;
+                config.with_ansi = true;
+                reload(&config)?;
+                tracing::debug!("after");
+                Ok(())
+            })?;
+            for (path, message) in [(first, "before"), (second, "after")] {
+                let output = std::fs::read_to_string(path)?;
+                assert_eq!(output.lines().count(), 1);
+                assert!(!output.contains('\x1b'));
+                if initial == "json" {
+                    let event: serde_json::Value = serde_json::from_str(&output)?;
+                    assert_eq!(event["fields"]["message"], message);
+                    assert_eq!(event["span"]["id"], 7);
+                } else {
+                    assert!(output.contains("request") && output.contains(message));
+                    assert!(!output.starts_with('{'));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// FIX-03: file logs must never carry ANSI escapes — they break grep-based

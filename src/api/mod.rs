@@ -4,7 +4,6 @@ use std::{
 };
 
 use axum::extract::FromRef;
-use tower_sessions::MemoryStore;
 
 use crate::{
     api::oauth::api_store::BrowserSessionStore,
@@ -40,12 +39,6 @@ pub struct MonoApiServiceState {
     pub git_object_cache: Arc<GitObjectCache>,
     pub listen_addr: String,
     pub entity_store: Arc<SharedEntityStore>,
-}
-
-impl FromRef<MonoApiServiceState> for MemoryStore {
-    fn from_ref(_: &MonoApiServiceState) -> Self {
-        MemoryStore::default()
-    }
 }
 
 impl FromRef<MonoApiServiceState> for BrowserSessionStore {
@@ -155,5 +148,35 @@ impl MonoApiServiceState {
         // Use `.into()` to workaround this issue.
         #[allow(clippy::useless_conversion)]
         Ok(ret.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::oauth::api_store::CountingSessionStore,
+        jupiter::tests::{test_redis_manager, test_storage},
+    };
+
+    #[tokio::test]
+    async fn k8s_readiness_no_memory_store() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = CountingSessionStore::new(vec![Ok(None)]);
+        let state = MonoApiServiceState {
+            storage: test_storage(dir.path()).await,
+            session_store: BrowserSessionStore::Counting(store.clone()),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: test_redis_manager().await,
+                prefix: String::new(),
+            }),
+            listen_addr: "127.0.0.1".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+        };
+
+        let extracted = BrowserSessionStore::from_ref(&state);
+        assert!(extracted.load_user(None).await?.is_none());
+        assert_eq!(store.call_count(), 1);
+        Ok(())
     }
 }

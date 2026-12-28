@@ -13,6 +13,7 @@ from deploy_local.py import app
 from deploy_local.py import compose_gen
 from deploy_local.py import config_loader
 from deploy_local.py import options_schema as schema
+from tests._compose_template import load_compose_mega2_env as _load_compose_mega2_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,39 +39,6 @@ class _Stream:
 
     def flush(self):
         return None
-
-
-def _load_compose_mega2_env(path):
-    """Parse services.mega2.environment from a root Compose YAML template."""
-    lines = path.read_text(encoding="utf-8").splitlines()
-    in_services = False
-    in_mega2 = False
-    in_env = False
-    env = {}
-    for raw in lines:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        if indent == 0:
-            in_services = stripped == "services:"
-            in_mega2 = False
-            in_env = False
-            continue
-        if in_services and indent == 2 and stripped.endswith(":"):
-            in_mega2 = stripped == "mega2:"
-            in_env = False
-            continue
-        if in_mega2 and indent == 4:
-            in_env = stripped == "environment:"
-            continue
-        if in_env and indent >= 6 and ":" in stripped:
-            key, val = stripped.split(":", 1)
-            val = val.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                val = val[1:-1]
-            env[key.strip()] = val
-    return env
 
 
 def _load_override_mega2_env(text):
@@ -1374,7 +1342,7 @@ class OciGitFlagTests(unittest.TestCase):
             raw_megaui = (ROOT / "linux-megaui-compose.yml").read_text(encoding="utf-8")
             patched_megaui = raw_megaui.replace(
                 'MEGA_GIT__ANONYMOUS_ACCESS: "true"',
-                'MEGA_GIT__ANONYMOUS_ACCESS: "false"\n      MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
+                'MEGA_GIT__ANONYMOUS_ACCESS: "false"\n  MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
             )
             self.assertIn('MEGA_GIT__ANONYMOUS_ACCESS: "false"', patched_megaui)
             self.assertIn('MEGA_OCI__ACCEPT_USER_TOKENS: "true"', patched_megaui)
@@ -1386,7 +1354,7 @@ class OciGitFlagTests(unittest.TestCase):
             raw_storage = (ROOT / "linux-storage-only-compose.yml").read_text(encoding="utf-8")
             patched_storage_ok = raw_storage.replace(
                 'MEGA_GIT__ANONYMOUS_ACCESS: "true"',
-                'MEGA_GIT__ANONYMOUS_ACCESS: "true"\n      MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
+                'MEGA_GIT__ANONYMOUS_ACCESS: "true"\n  MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
             )
             self.assertIn('MEGA_OCI__ACCEPT_USER_TOKENS: "true"', patched_storage_ok)
             private_storage_ok.write_text(patched_storage_ok, encoding="utf-8")
@@ -1496,7 +1464,7 @@ class OciGitFlagTests(unittest.TestCase):
             raw_storage = (ROOT / "linux-storage-only-compose.yml").read_text(encoding="utf-8")
             patched_chunk = raw_storage.replace(
                 'MEGA_OCI__ENABLED: "true"',
-                'MEGA_OCI__ENABLED: "true"\n      MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES: "4294967296"',
+                'MEGA_OCI__ENABLED: "true"\n  MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES: "4294967296"',
             )
             self.assertIn('MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES: "4294967296"', patched_chunk)
             private_custom_chunk.write_text(patched_chunk, encoding="utf-8")
@@ -1626,7 +1594,7 @@ class OciGitFlagTests(unittest.TestCase):
             raw_storage = (ROOT / "linux-storage-only-compose.yml").read_text(encoding="utf-8")
             patched_storage_ok = raw_storage.replace(
                 'MEGA_GIT__ANONYMOUS_ACCESS: "true"',
-                'MEGA_GIT__ANONYMOUS_ACCESS: "true"\n      MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
+                'MEGA_GIT__ANONYMOUS_ACCESS: "true"\n  MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
             )
             self.assertIn('MEGA_OCI__ACCEPT_USER_TOKENS: "true"', patched_storage_ok)
             private_storage_ok.write_text(patched_storage_ok, encoding="utf-8")
@@ -1780,7 +1748,7 @@ class OciGitFlagTests(unittest.TestCase):
             literal_conflict.write_text(
                 raw_storage.replace(
                     'MEGA_GIT__ANONYMOUS_ACCESS: "true"',
-                    'MEGA_GIT__ANONYMOUS_ACCESS: "false"\n      MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
+                    'MEGA_GIT__ANONYMOUS_ACCESS: "false"\n  MEGA_OCI__ACCEPT_USER_TOKENS: "true"',
                 ),
                 encoding="utf-8",
             )
@@ -1800,7 +1768,7 @@ class OciGitFlagTests(unittest.TestCase):
                 raw_storage.replace(
                     'MEGA_GIT__ANONYMOUS_ACCESS: "true"',
                     'MEGA_GIT__ANONYMOUS_ACCESS: "false"',
-                ).replace("      MEGA_GIT__PUSH_AUTH: none\n", ""),
+                ).replace("  MEGA_GIT__PUSH_AUTH: none\n", ""),
                 encoding="utf-8",
             )
 
@@ -1963,7 +1931,7 @@ class OciGitFlagTests(unittest.TestCase):
             priv_megaui.write_text(
                 raw_megaui.replace(
                     "MEGA_MONOREPO__PUSH_POLICY: review",
-                    "MEGA_MONOREPO__PUSH_POLICY: review\n      MEGA_GIT__PUSH_AUTH: token",
+                    "MEGA_MONOREPO__PUSH_POLICY: review\n  MEGA_GIT__PUSH_AUTH: token",
                 ),
                 encoding="utf-8",
             )

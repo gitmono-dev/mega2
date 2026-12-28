@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import platform_probe as p
+from tests.test_deploy_local_upgrade import upgrade_jobs
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -660,7 +661,10 @@ elif "compose" in args and "config" in args and "--format" in args:
     if "--no-env-resolution" in args or "-" in args:
         print(json.dumps({{"services": {{"probe": {{"pull_policy": "never"}}}}}}))
     else:
-        print(json.dumps({{"services": {{"mega2": {{"image": "genedna/mega2:latest", "environment": {{}}}}}}}}))
+        services = {{"mega2": {{"image": "genedna/mega2:latest", "environment": {{}}}}}}
+        if "upgrade" in args:
+            services.update({upgrade_jobs("genedna/mega2:latest")!r})
+        print(json.dumps({{"services": services}}))
 elif "compose" in args and "--help" in args:
     print("--pull string always missing never --policy --no-deps --no-start")
 elif "ps" in args:
@@ -745,6 +749,7 @@ apply_stack
                     line for line in log_file.read_text(encoding="utf-8").splitlines()
                     if "--help" not in line and "--dry-run" not in line
                 )
+                self.assertIn("--profile upgrade config --format json", recorded)
                 self.assertNotIn("rm -f", recorded)
                 self.assertNotIn("down -v", recorded)
                 self.assertNotIn(" up ", recorded)

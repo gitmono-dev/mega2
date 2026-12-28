@@ -12,6 +12,8 @@ mod common;
 )]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -29,7 +31,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, Value};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
 static DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static CASE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -3145,7 +3146,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {
@@ -3491,6 +3492,7 @@ fn boot_view_multi(
         ("MEGA_VIEWS__WORKER_INTERVAL_SECS", "3600"),
         ("MEGA_VIEWS__MAX_CONCURRENT_COLD_STARTS", "1"),
     ];
+    snowflake::confirm(&mut env.full_config_command());
     let mut init = env.full_config_command();
     for (key, value) in extra {
         init.env(key, value);

@@ -24,7 +24,6 @@ use git_internal::{
         pack::{Pack, entry::Entry},
     },
 };
-use sysinfo::System;
 use tokio::sync::{Semaphore, mpsc::UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +38,8 @@ use crate::orbit_api::{error::IoOrbitError, object_storage::MultiObjectByteStrea
 
 pub mod api_tip_lander;
 pub mod bounded_encoder;
+#[cfg(any(target_os = "linux", test))]
+mod cgroup_mem;
 pub mod import_repo;
 pub mod materialize;
 pub mod monorepo;
@@ -613,8 +614,14 @@ pub trait RepoHandler: Send + Sync + 'static {
             ));
         }
         let total_mem = || {
-            let sys = System::new_all();
-            Ok(sys.total_memory() as usize)
+            #[cfg(target_os = "linux")]
+            let memory = {
+                static MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                cgroup_mem::decode_memory(&MEMORY, std::path::Path::new("/"))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let memory = sysinfo::System::new_all().total_memory();
+            Ok(memory as usize)
         };
 
         let cache_mem =
@@ -914,6 +921,41 @@ mod tests {
         },
     };
     use tokio::sync::mpsc;
+
+    /// GM-X-03: git-internal 0.10.4 must not set CE_VALID on new index entries
+    /// and must recompute the blob object id (not the raw file hash) on refresh.
+    #[test]
+    fn git_internal_0104_index_flags_and_refresh_blob_id() {
+        use std::path::Path;
+
+        use git_internal::internal::index::{Flags, Index, IndexEntry};
+
+        let hash = ObjectHash::from_bytes(&[0x44u8; 20]).unwrap();
+        assert!(!Flags::new(8).assume_valid);
+        assert!(
+            !IndexEntry::new_from_blob("a.txt".to_string(), hash, 3)
+                .flags
+                .assume_valid
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        std::fs::write(work.join("a.txt"), b"hello, git-internal\n").unwrap();
+        let blob =
+            Blob::from_content_bytes_with_kind(HashKind::Sha1, b"hello, git-internal\n".to_vec())
+                .unwrap();
+        let mut index = Index::new();
+        let entry = IndexEntry::new_from_file(Path::new("a.txt"), blob.id, work).unwrap();
+        assert!(!entry.flags.assume_valid);
+        index.add(entry);
+        assert!(!index.get("a.txt", 0).unwrap().flags.assume_valid);
+
+        let changed = index
+            .refresh_with_hash_kind(HashKind::Sha1, "a.txt", work)
+            .unwrap();
+        assert!(!changed, "unchanged file must not be reported as changed");
+        assert_eq!(index.get("a.txt", 0).unwrap().hash, blob.id);
+    }
 
     #[tokio::test]
     async fn b3_04_cross_kind_pack_rejected() {

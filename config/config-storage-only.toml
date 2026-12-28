@@ -421,3 +421,26 @@ enabled = false
 # oci_repositories = []  # canonical lowercase distribution remoteName, same rule as inbound /v2
 # lfs_paths = ["/team/a.git"]  # media scope keeps the HTTP `.git` suffix; `/team/a` will not match
 # include_unscoped_lfs = false
+
+# MST/2 snapshot API. Generate a stable, non-nil UUID per deployment.
+# Only isolated labs may omit auth_token. Doing so allows anonymous reads.
+# Replace the secret and bump the epoch together when rotating credentials.
+# [mst2]
+# Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
+# frame_cache_bytes = 0
+# Optional existing directory for sealed temporary segments instead of RAM.
+# frame_cache_dir = "/var/cache/mega2/frames"
+# scheduling_enabled = false
+# region_hints_enabled = false
+# prefetch_streams = 0
+# hydrate_reserved_streams = 1
+# enabled = true
+# instance_uuid = "<deployment-uuid>"
+# auth_token = "${file:/run/secrets/mega2_mst2_token}"
+# authorization_epoch = "1"
+# Reclamation capability (restart to apply). "derived_only" never deletes shared
+# Git raw blobs; "derived_and_shared_git" needs mst2.enabled,
+# mst2.publication_enabled, PostgreSQL and the GitRetentionPort.
+# reclamation_mode = "derived_only"
+# Optional retained-bytes ceiling for new prepares; unset means unlimited.
+# max_retention_bytes = 107374182400

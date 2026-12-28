@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import urllib.parse
 
 _INSTALLER_ENTRY = contextvars.ContextVar("mega2_dl15_installer_entry", default=False)
 
@@ -27,8 +28,10 @@ IMAGE_SERVICE = {
     "megaui-db-init": "website-db-init",
     "megaui-collab": "megaui-collab",
 }
+UPGRADE_SERVICES = ("mega2-data-migrate", "mega2-snowflake-cutover")
 SERVICE_ORDER = (
     "mega2",
+    *UPGRADE_SERVICES,
     "website-db-init",
     "megaui-collab",
     "megaui-next",
@@ -57,6 +60,8 @@ LOOPBACK_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
     ),
     "collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -64,13 +69,18 @@ LOOPBACK_KEYS = {
     ),
     "postgres": (
         ("mega2", "MEGA_DATABASE__DB_URL"),
+        ("mega2-snowflake-cutover", "MEGA_DATABASE__DB_URL"),
         ("megaui-next", "DATABASE_URL"),
         ("website-db-init", "DATABASE_URL"),
         ("website-db-init", "DATABASE_ADMIN_URL"),
     ),
-    "redis": (("mega2", "MEGA_REDIS__URL"),),
+    "redis": (
+        ("mega2", "MEGA_REDIS__URL"),
+        ("mega2-snowflake-cutover", "MEGA_REDIS__URL"),
+    ),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
@@ -576,11 +586,12 @@ class ServiceOverride(object):
         self.env = []
         self.command = None
         self.health_test = None
+        self.initdb_grace = False
         self.ports = None
         self.volumes = None
 
     def empty(self):
-        return not (self.image or self.env or self.command or self.health_test or self.ports or self.volumes is not None)
+        return not (self.image or self.env or self.command or self.health_test or self.initdb_grace or self.ports or self.volumes is not None)
 
     def setenv(self, key, value):
         self.env = [item for item in self.env if item[0] != key]
@@ -1120,8 +1131,12 @@ def cmd_provision_test_account():
 def cmd_parse_config(path):
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
+    services = config.get("services") or {}
+    cutover = services.get("mega2-snowflake-cutover")
+    if cutover is not None and cutover.get("profiles") != ["upgrade"]:
+        return die(ui_text("割接任务必须仅使用 upgrade 配置。", "The cutover job requires the upgrade profile exclusively."))
     print(config.get("name") or "")
-    print(",".join(sorted((config.get("services") or {}).keys())))
+    print(",".join(sorted(services)))
     return 0
 
 
@@ -1414,8 +1429,11 @@ def emit(buckets):
                 lines.append("      " + key + ": " + yq(value))
         if bucket.command is not None:
             lines.append("    command: [" + ", ".join(yq(item) for item in bucket.command) + "]")
-        if bucket.health_test is not None:
+        if bucket.health_test is not None or bucket.initdb_grace:
             lines.append("    healthcheck:")
+        if bucket.initdb_grace:
+            lines.append("      start_period: 120s")
+        if bucket.health_test is not None:
             lines.append("      test: [" + ", ".join(yq(item) for item in bucket.health_test) + "]")
         if bucket.ports is not None:
             lines.append("    ports: !override")
@@ -1531,15 +1549,7 @@ def cmd_build_override(config_path, dest):
     buckets = {}
 
     def bucket(name):
-        if name not in services and name not in (
-            "mega2",
-            "megaui-next",
-            "website-db-init",
-            "megaui-collab",
-            "postgres",
-            "redis",
-            "rustfs",
-        ):
+        if name not in services:
             return ServiceOverride()
         if name not in buckets:
             buckets[name] = ServiceOverride()
@@ -1557,9 +1567,10 @@ def cmd_build_override(config_path, dest):
             "megaui-collab": "DL_IMAGE_COLLAB",
         }[repo]
         image = spec_value(env_name).strip()
-        if image and image != services[service_name].get("image", DEFAULT_IMAGES[repo]):
-            chosen = bucket(service_name)
-            chosen.image = image
+        targets = (service_name, *UPGRADE_SERVICES) if repo == "mega2" else (service_name,)
+        for target in targets:
+            if target in services and image and image != services[target].get("image", DEFAULT_IMAGES[repo]):
+                bucket(target).image = image
 
     for feature in ("OCI", "ARTIFACTS"):
         enabled = spec_value(f"DL_{feature}_ENABLED")
@@ -1651,6 +1662,23 @@ def cmd_build_override(config_path, dest):
             updated = rewrite_auto_loopback_env(key, current, old, new)
             if updated != current:
                 bucket(service_name).setenv(key, updated)
+
+    web_port = chosen_ports.get("web")
+    if (web_port and web_port != originals.get("web")
+            and "megaui-collab" in services and "megaui-next" in services):
+        collab = services["megaui-collab"]
+        authz = env_of(collab).get("MEGA_COLLAB_AUTHZ_URL")
+        if authz:
+            parsed = urllib.parse.urlsplit(authz)
+            if parsed.hostname not in ("localhost", "127.0.0.1", "megaui-next"):
+                endpoint = parsed.netloc
+            elif _effective_network_mode(services, "megaui-collab") == "host":
+                endpoint = "127.0.0.1:" + web_port
+            else:
+                endpoint = "megaui-next:" + env_of(services["megaui-next"]).get("PORT", "7001")
+            updated = parsed._replace(netloc=endpoint).geturl()
+            if updated != authz:
+                bucket("megaui-collab").setenv("MEGA_COLLAB_AUTHZ_URL", updated)
 
     collab_old = originals.get("collab") or "7002"
     collab_new = chosen_ports.get("collab") or ""
@@ -1776,6 +1804,16 @@ def cmd_build_override(config_path, dest):
         seen_vol_dirs[host_dir] = service_name
         chosen_vols[service_name] = (target_path, host_dir)
 
+    if "mega2" in chosen_vols:
+        for service_name in UPGRADE_SERVICES:
+            if service_name not in services:
+                continue
+            mounts = services[service_name].get("volumes") or []
+            if service_name == "mega2-data-migrate" or any(
+                isinstance(v, dict) and v.get("target") == "/var/lib/mega2" for v in mounts
+            ):
+                chosen_vols[service_name] = chosen_vols["mega2"]
+
     for service_name, (target_path, host_dir) in chosen_vols.items():
         existing = services[service_name].get("volumes") or []
         already_same = any(
@@ -1799,6 +1837,9 @@ def cmd_build_override(config_path, dest):
             updated_vols.append({"type": "bind", "source": host_dir, "target": target_path})
         bucket(service_name).volumes = updated_vols
 
+    # Keep the initdb grace in the saved override so Compose retains the same PG service hash.
+    if spec_value("DL_INITDB_GRACE") == "1":
+        bucket("postgres").initdb_grace = True
     body = emit(buckets)
     if body == "":
         print("unchanged")
@@ -1986,7 +2027,8 @@ def gateway_overlay(
                 platform=platform,
                 role_meta=role_meta,
             )
-            overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+            overlay = tls_gateway.gateway_document(base, services, root, release)
+            overlay_bytes = (json.dumps(overlay, indent=2) + "\n").encode("utf-8")
             tls_gateway._validate_auto_ca_overlay_dest(root, dest_path, install_lock=eff_install_lock)
             staged = tls_gateway._stage_sibling_file(dest_path, overlay_bytes, mode=0o600)
             try:
@@ -2066,6 +2108,10 @@ def audit_bindings(config):
                     if host_ip in ("127.0.0.1", "::1"):
                         continue
             elif name == "website-db-init":
+                continue
+            elif (name == "mega2-snowflake-cutover" and service.get("profiles") == ["upgrade"]
+                  and service.get("command") == ["service", "migrate", "--confirm-snowflake-cutover"]
+                  and not service.get("entrypoint")):
                 continue
             raise ValueError(name + ui_text(" 的 host 网络监听未限制为回环", " has a host-network listener outside loopback."))
 
@@ -2857,6 +2903,9 @@ def main(argv):
             return validate_address(*argv[1:])
         except ValueError as error:
             return die(str(error))
+    if command == "start-stack":
+        from deploy_local.py import upgrade
+        return upgrade.start_stack(*argv[1:])
     if command == "gateway":
         try:
             return gateway_overlay(*argv[1:])
@@ -4687,8 +4736,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                             secrets_mgr._validate_external_mode_scope(values)
                             if (root / "postgres.env").exists() or secrets_mgr._has_pending_wal(root):
                                 raise secrets_mgr.Refusal("EXTERNAL_PG_STATE_CONFLICT")
+                            secrets_mgr._external_upgrade_model(values)
                             return
                     _run_secrets_dry_run_probe(resolved_state)
+                    secrets_mgr._external_upgrade_model(values)
 
                 try:
                     if not _authority_session_required(authority_docker):

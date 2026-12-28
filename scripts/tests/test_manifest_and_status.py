@@ -1874,7 +1874,7 @@ manifest.sync_manifest_durable(path, doc)
         mega2.chmod(0o600)
         saved = {
             key: os.environ.get(key)
-            for key in ("HOME", "MEGA2_DEPLOY_DIR", "MEGA2_LOCAL_AUTHORITY_DIR", "PATH")
+            for key in ("HOME", "MEGA2_DEPLOY_DIR", "MEGA2_LOCAL_AUTHORITY_DIR", "PATH", "DOCKER_CONFIG")
         }
 
         def restore_env():
@@ -1885,6 +1885,7 @@ manifest.sync_manifest_durable(path, doc)
                     os.environ[key] = value
 
         self.addCleanup(restore_env)
+        os.environ.setdefault("DOCKER_CONFIG", str(Path.home() / ".docker"))
         os.environ["HOME"] = str(self.base)
         os.environ["MEGA2_DEPLOY_DIR"] = str(deploy)
         os.environ["MEGA2_LOCAL_AUTHORITY_DIR"] = str(self.local_auth)

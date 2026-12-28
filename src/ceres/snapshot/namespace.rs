@@ -2,23 +2,20 @@
 //!
 //! `S` is a caller-owned fixed source handle, not a registry path or ref selector.
 //! This module neither encodes NamespaceView identity nor grants authorization,
-//! retention or release-write permission. It is not wired into serving/publication.
+//! retention or release-write permission.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use mst2_codec::namespace::BindingPolicy;
 use thiserror::Error;
+pub(crate) mod manifest;
+pub(crate) mod projection;
 
 use super::{
     error::{SnapshotError, SnapshotErrorCode},
     resolver::FsKind,
     view::validate_scope_relative_path,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindingPolicy {
-    Mutable,
-    ImmutableRelease,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -36,7 +33,8 @@ pub struct FixedBinding<S> {
     pub policy: BindingPolicy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeClass {
     NativeTree,
     NativeCheckoutRoot,
@@ -106,6 +104,8 @@ pub enum NamespaceError {
     Snapshot(#[from] SnapshotError),
     #[error("NAMESPACE_CONFLICT at {0}")]
     Conflict(String),
+    #[error("immutable release would change at {0}")]
+    ImmutableRelease(String),
     #[error("duplicate mount path {0}")]
     DuplicateMount(String),
     #[error("binding source subpath is not a directory at {0}")]
@@ -137,6 +137,16 @@ impl<S> FixedNamespaceIndex<S> {
         native_checkouts: BTreeSet<String>,
         reader: &mut R,
     ) -> Result<Self, NamespaceError> {
+        let index = Self::prefixes(native, bindings, native_checkouts)?;
+        index.validate_sources(reader)?;
+        Ok(index)
+    }
+
+    fn prefixes(
+        native: S,
+        bindings: Vec<FixedBinding<S>>,
+        native_checkouts: BTreeSet<String>,
+    ) -> Result<Self, NamespaceError> {
         let mut root = PrefixNode::default();
         for (id, binding) in bindings.iter().enumerate() {
             validate_scope_relative_path(&binding.mount_path)?;
@@ -152,14 +162,12 @@ impl<S> FixedNamespaceIndex<S> {
         for checkout in &native_checkouts {
             validate_scope_relative_path(checkout)?;
         }
-        let index = Self {
+        Ok(Self {
             native,
             bindings,
             root,
             native_checkouts,
-        };
-        index.validate_sources(reader)?;
-        Ok(index)
+        })
     }
 
     pub fn route(&self, path: &str) -> Result<SourceRoute<'_, S>, NamespaceError> {

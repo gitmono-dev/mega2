@@ -6,7 +6,6 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use idgenerator::IdInstance;
 use reqwest::redirect::Policy;
 use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -35,7 +34,10 @@ use crate::{
         WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT, WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS,
         WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS, WebhookDeliveryConfig,
     },
-    jupiter::storage::{base_storage::StorageConnector, webhook_storage::WebhookStorage},
+    jupiter::{
+        storage::{base_storage::StorageConnector, webhook_storage::WebhookStorage},
+        utils::id_generator,
+    },
 };
 
 const WEBHOOK_SECRET_ENC_PREFIX: &str = "enc:v1:";
@@ -174,6 +176,14 @@ pub fn validate_delivery_config(
         parsed_cidrs.push(parsed);
     }
     Ok(parsed_cidrs)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DeliveryFailure {
+    #[error("Snowflake worker unavailable")]
+    Fenced,
+    #[error("{0}")]
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -875,7 +885,7 @@ impl WebhookService {
         // Fan out to all matching subscribers concurrently under the shared
         // `round_deadline` so one slow/failing endpoint can never starve
         // healthy subscribers.
-        let mut sub_tasks: JoinSet<Result<(), String>> = JoinSet::new();
+        let mut sub_tasks: JoinSet<Result<(), DeliveryFailure>> = JoinSet::new();
         for webhook in webhooks {
             let svc = self.clone();
             let ev_type = event_type.clone();
@@ -908,7 +918,12 @@ impl WebhookService {
                 next = sub_tasks.join_next() => {
                     match next {
                         Some(Ok(Ok(()))) => {}
-                        Some(Ok(Err(err_msg))) => {
+                        Some(Ok(Err(DeliveryFailure::Fenced))) => {
+                            // Leave the row leased for takeover without charging an endpoint failure.
+                            tracing::warn!(outbox_id = row.id, "worker fenced during webhook delivery");
+                            return;
+                        }
+                        Some(Ok(Err(DeliveryFailure::Failed(err_msg)))) => {
                             all_succeeded = false;
                             last_error = Some(err_msg);
                         }
@@ -1019,27 +1034,31 @@ impl WebhookService {
         payload_json: String,
         round_deadline: Instant,
         shutdown: CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliveryFailure> {
         let mut last_error: Option<String> = None;
 
         for attempt in 1..=WEBHOOK_DELIVERY_MAX_ATTEMPTS {
             if shutdown.is_cancelled() {
-                return Err("cancelled during shutdown".to_owned());
+                return Err(DeliveryFailure::Failed(
+                    "cancelled during shutdown".to_owned(),
+                ));
             }
+            // Fence each attempt before the external side effect, including retries.
+            let delivery_id = id_generator::try_next_id().map_err(|_| DeliveryFailure::Fenced)?;
             let remaining = round_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(last_error.unwrap_or_else(|| {
+                return Err(DeliveryFailure::Failed(last_error.unwrap_or_else(|| {
                     format!(
                         "webhook delivery round exceeded total_deadline_secs ({}s)",
                         self.delivery_config.total_deadline_secs
                     )
-                }));
+                })));
             }
             let req_timeout =
                 remaining.min(Duration::from_secs(WEBHOOK_SINGLE_REQUEST_MAX_TIMEOUT_SECS));
 
             let delivery_step = tokio::select! {
-                _ = shutdown.cancelled() => return Err("cancelled during shutdown".to_owned()),
+                _ = shutdown.cancelled() => return Err(DeliveryFailure::Failed("cancelled during shutdown".to_owned())),
                 res = timeout(
                     req_timeout,
                     self.deliver_signed_v2(
@@ -1066,7 +1085,7 @@ impl WebhookService {
                     }
                     (
                         crate::callisto::mega_webhook_delivery::Model {
-                            id: IdInstance::next_id(),
+                            id: delivery_id,
                             webhook_id: webhook.id,
                             event_type: event_type.clone(),
                             payload: payload_json.clone(),
@@ -1085,7 +1104,7 @@ impl WebhookService {
                     last_error = Some(error_message.clone());
                     (
                         crate::callisto::mega_webhook_delivery::Model {
-                            id: IdInstance::next_id(),
+                            id: delivery_id,
                             webhook_id: webhook.id,
                             event_type: event_type.clone(),
                             payload: payload_json.clone(),
@@ -1107,7 +1126,7 @@ impl WebhookService {
                     last_error = Some(error_message.clone());
                     (
                         crate::callisto::mega_webhook_delivery::Model {
-                            id: IdInstance::next_id(),
+                            id: delivery_id,
                             webhook_id: webhook.id,
                             event_type: event_type.clone(),
                             payload: payload_json.clone(),
@@ -1145,13 +1164,15 @@ impl WebhookService {
                 let backoff =
                     Duration::from_secs(WEBHOOK_DELIVERY_BACKOFF_BASE_SECS.pow(attempt as u32));
                 tokio::select! {
-                    _ = shutdown.cancelled() => return Err("cancelled during shutdown".to_owned()),
+                    _ = shutdown.cancelled() => return Err(DeliveryFailure::Failed("cancelled during shutdown".to_owned())),
                     _ = tokio::time::sleep(backoff.min(remaining_after)) => {}
                 }
             }
         }
 
-        Err(last_error.unwrap_or_else(|| "webhook delivery failed".to_owned()))
+        Err(DeliveryFailure::Failed(
+            last_error.unwrap_or_else(|| "webhook delivery failed".to_owned()),
+        ))
     }
 
     async fn handle_outbox_failure(
@@ -1255,10 +1276,7 @@ impl WebhookService {
         while let Some(res) = tasks.join_next().await {
             if let Ok((webhook_id, Err(error_message))) = res {
                 tracing::warn!(
-                    "webhook delivery failed after {} attempts for webhook_id={}: {}",
-                    WEBHOOK_DELIVERY_MAX_ATTEMPTS,
-                    webhook_id,
-                    error_message
+                    webhook_id, error = %error_message, "webhook delivery stopped"
                 );
             }
         }
@@ -1715,6 +1733,92 @@ mod tests {
         },
     };
 
+    #[tokio::test]
+    async fn k8s_readiness_fenced_ids() {
+        if !crate::jupiter::storage::audit_storage::isolated_expired_worker().await {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = test_db_connection(temp.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let storage = WebhookStorage {
+            base: BaseStorage::new(Arc::new(db)),
+        };
+        let service = WebhookService::new(
+            storage,
+            WebhookDeliveryConfig {
+                allow_http: true,
+                allow_loopback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let now = Utc::now().naive_utc();
+        let hook = mega_webhook::Model {
+            id: 1,
+            target_url: format!("http://{}/events", listener.local_addr().unwrap()),
+            secret: "fenced-test-webhook-signature-key".into(),
+            event_types: "[]".into(),
+            path_filter: None,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let result = service
+            .deliver_to_single_subscriber(
+                hook.clone(),
+                WebhookEventTypeEnum::ClCreated,
+                "event".into(),
+                "cl.created".into(),
+                "{}".into(),
+                Instant::now() + Duration::from_secs(2),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(DeliveryFailure::Fenced)));
+        service
+            .storage
+            .create_webhook(hook, vec![WebhookEventTypeEnum::ClCreated])
+            .await
+            .unwrap();
+        let conn = service.storage.get_connection();
+        seed_outbox_row(
+            conn,
+            7001,
+            "fenced",
+            "pending",
+            now,
+            now - TimeDelta::seconds(5),
+            "{}",
+        )
+        .await;
+        assert_eq!(
+            service.process_outbox_once("fenced-worker").await.unwrap(),
+            1
+        );
+        let row = cl_webhook_outbox::Entity::find_by_id(7001)
+            .one(conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "leased");
+        assert_eq!(row.attempt_count, 0);
+        assert!(row.last_error.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(
+            crate::callisto::mega_webhook_delivery::Entity::find()
+                .one(service.storage.get_connection())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn test_validate_webhook_target_url_accepts_public_https_domain() {
         let result = validate_webhook_target_url("https://example.com/webhook");
@@ -2027,7 +2131,7 @@ mod tests {
         webhook_storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url,
                     secret: secret.to_owned(),
                     event_types: "[]".to_owned(),
@@ -2408,7 +2512,7 @@ mod tests {
         webhook_storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url: format!("http://{addr}/v1/integrations/mega2/cl-webhooks"),
                     secret: secret.to_owned(),
                     event_types: "[]".to_owned(),

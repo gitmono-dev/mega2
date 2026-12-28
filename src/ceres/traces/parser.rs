@@ -71,6 +71,8 @@ pub(crate) enum InvalidCheckpoint {
     PartLength,
     /// The logical resource length is not the manifest total.
     TotalLength,
+    OverBudget,
+    InvalidText,
     /// `content_hash.txt` does not match the covered bytes.
     ContentHash,
 }
@@ -90,6 +92,8 @@ impl InvalidCheckpoint {
             Self::PartOid => "part_oid",
             Self::PartType => "part_type",
             Self::PartLength => "part_length",
+            Self::InvalidText => "invalid_text",
+            Self::OverBudget => "over_budget",
             Self::TotalLength => "total_length",
             Self::ContentHash => "content_hash",
         }
@@ -100,6 +104,10 @@ impl InvalidCheckpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedCheckpoint {
     pub(crate) location: CheckpointLocation,
+    pub(crate) session_key: Option<String>,
+    pub(crate) capture_partial: bool,
+    pub(crate) source_code_oid: Option<String>,
+    pub(crate) transcript: Option<super::manifest::VerifiedTranscript>,
     pub(crate) metadata_oid: String,
     pub(crate) manifest_oid: String,
 }
@@ -251,6 +259,31 @@ pub(crate) fn parse_checkpoint(
         }
     }
     CheckpointParse::Parsed(ParsedCheckpoint {
+        session_key: metadata_value
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| {
+                (1..=256).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                    && *id != "."
+                    && *id != ".."
+            })
+            .map(str::to_owned),
+        // Legacy archives predate the safe projection. An explicit projection
+        // with an unknown completeness must not claim a full capture.
+        capture_partial: metadata_value
+            .get("transcript_snapshot")
+            .is_some_and(|snapshot| {
+                snapshot
+                    .get("completeness")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("complete")
+                    || snapshot.get("partial_reason").is_some_and(|v| !v.is_null())
+            }),
+        source_code_oid: None,
+        transcript: None,
         metadata_oid: metadata_oid.clone(),
         manifest_oid: manifest_oid.clone(),
         location,
@@ -310,7 +343,7 @@ pub(crate) fn classify_capture(metadata: &[u8], manifest: &[u8]) -> CaptureSchem
     }
     let agent_kind = match metadata.get("agent_kind") {
         None => String::new(),
-        Some(serde_json::Value::String(kind)) => kind.clone(),
+        Some(serde_json::Value::String(kind)) if !kind.contains('\0') => kind.clone(),
         Some(_) => {
             return CaptureSchema::Invalid {
                 reason: "agent_kind",
@@ -379,6 +412,26 @@ pub(crate) fn code_commit_trailer(commit: &[u8]) -> Option<String> {
         return Some(value);
     }
     None
+}
+
+/// Both trailers must occur exactly once in the final message paragraph.
+pub(crate) fn source_pair(commit: &[u8]) -> Option<(&str, String)> {
+    let (_, message) = std::str::from_utf8(commit).ok()?.split_once("\n\n")?;
+    let trailers = message.trim_end().rsplit("\n\n").next()?;
+    let unique = |prefix: &str| {
+        let mut values = trailers
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(str::trim);
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    };
+    let key = unique("Libra-Checkpoint-ID:")?;
+    let oid = unique("Libra-Parent-Commit:")?;
+    (matches!(oid.len(), 40 | 64)
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && !oid.bytes().all(|b| b == b'0'))
+    .then(|| (key, oid.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -501,6 +554,10 @@ mod tests {
             parsed,
             CheckpointParse::Parsed(ParsedCheckpoint {
                 location: location.clone(),
+                session_key: None,
+                capture_partial: false,
+                source_code_oid: None,
+                transcript: None,
                 metadata_oid: B.to_owned(),
                 manifest_oid: C.to_owned(),
             })
@@ -657,5 +714,22 @@ mod tests {
             "tree cccccccccccccccccccccccccccccccccccccccc\nparent {parent}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nno trailer\n"
         );
         assert_eq!(code_commit_trailer(header_only.as_bytes()), None);
+    }
+    #[test]
+    fn snapshot_source_pair_requires_unique_trailers() {
+        let code = "a".repeat(64);
+        let raw = format!(
+            "tree x\n\nmessage\n\nLibra-Checkpoint-ID: aa01\nLibra-Parent-Commit: {code}\n"
+        );
+        assert_eq!(source_pair(raw.as_bytes()), Some(("aa01", code.clone())));
+        assert_eq!(
+            source_pair(format!("{raw}Libra-Checkpoint-ID: aa02\n").as_bytes()),
+            None
+        );
+        assert_eq!(
+            source_pair(format!("{raw}Libra-Parent-Commit: {code}\n").as_bytes()),
+            None
+        );
+        assert_eq!(source_pair(raw.replace(&code, "xx").as_bytes()), None);
     }
 }

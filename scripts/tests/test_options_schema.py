@@ -433,7 +433,9 @@ class OptionsSchemaTests(unittest.TestCase):
         self.assertIn(f"image: {schema.OPTIONS['images.postgres']['default']}", linux_megaui_txt)
         self.assertIn(f"image: {schema.OPTIONS['images.redis']['default']}", linux_megaui_txt)
         self.assertIn(f"image: {schema.OPTIONS['images.rustfs']['default']}", linux_megaui_txt)
-        self.assertIn(f"image: {schema.OPTIONS['images.mega2']['default']}", linux_storage_txt)
+        storage_images = schema.parse_compose_images(linux_storage_txt)
+        for service in ("mega2", *app.UPGRADE_SERVICES):
+            self.assertEqual(storage_images[service], schema.OPTIONS["images.mega2"]["default"])
         self.assertIn(schema.OPTIONS["images.megaui"]["default"], linux_megaui_txt)
         self.assertIn(schema.OPTIONS["images.megaui_db_init"]["default"], linux_megaui_txt)
         self.assertIn(schema.OPTIONS["images.megaui_collab"]["default"], linux_megaui_txt)

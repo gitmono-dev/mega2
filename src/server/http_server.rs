@@ -17,16 +17,14 @@ use axum::{
     routing::any,
 };
 use http::{HeaderName, HeaderValue, Method};
-use time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tower::{Layer, Service, ServiceBuilder};
+use tower::{Layer, Service};
 use tower_http::{
     cors::CorsLayer,
     decompression::{RequestDecompression, RequestDecompressionLayer},
     trace::TraceLayer,
 };
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 use url::form_urlencoded;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -68,7 +66,7 @@ use crate::{
         },
         storage::Storage,
     },
-    server::{CommonHttpOptions, trace_context},
+    server::{CommonHttpOptions, health, trace_context},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +415,34 @@ fn spawn_chunk_map_retention_task(
     }))
 }
 
+/// Periodic MST/2 mark audit and GC replay (spec 10 §6) for the durable
+/// retention graph. The default `NoopReaper` keeps DELETING nodes in place,
+/// so the replay only finishes work a physical reaper started.
+fn spawn_retention_maintenance_task(
+    storage: &Storage,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let config = storage.config();
+    if !config.mst2.enabled
+        || !config.mst2.publication_enabled
+        || config.database.db_type != "postgres"
+    {
+        return None;
+    }
+    use crate::jupiter::storage::base_storage::StorageConnector;
+    let repository = crate::jupiter::storage::mst2_retention::PostgresRetentionRepository::new(
+        storage.mono_storage().get_connection().clone(),
+    );
+    let reaper: std::sync::Arc<dyn crate::ceres::snapshot::retention::Reaper> =
+        std::sync::Arc::new(crate::ceres::snapshot::retention::NoopReaper);
+    Some(
+        crate::jupiter::storage::mst2_retention_maintenance::RetentionGcReplayer::new(
+            repository, reaper,
+        )
+        .spawn(std::time::Duration::from_secs(600), token),
+    )
+}
+
 /// Spawn the outbound GitHub sync worker task at the HTTP service startup
 /// boundary (`OX-47` AC-1). `AppContext::new` only injects the passive
 /// `GithubSyncWorker` holder; background execution starts exclusively here.
@@ -468,6 +494,25 @@ pub fn spawn_github_sync_poller_task(
 /// Returns a future that completes when the cancellation token is triggered.
 async fn shutdown_signal(token: CancellationToken) {
     token.cancelled().await;
+}
+
+#[cfg(unix)]
+fn termination_signal(
+    kind: tokio::signal::unix::SignalKind,
+) -> Result<impl Future<Output = ()>, MegaError> {
+    let mut stream = tokio::signal::unix::signal(kind)
+        .map_err(|e| MegaError::Other(format!("HTTP signal registration failed: {e}")))?;
+    Ok(async move {
+        stream.recv().await;
+    })
+}
+
+async fn service_shutdown(token: &CancellationToken, terminate: impl Future<Output = ()>) {
+    tokio::select! {
+        _ = token.cancelled() => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
 }
 
 fn broadcast_shutdown(
@@ -585,13 +630,36 @@ fn spawn_authz_sync_task(
 /// server. Matches the cleanup-task timeout idiom.
 const SERVER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResult {
+const AUTHZ_SYNC_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SHUTDOWN_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Worker joins run concurrently, but follow authz sync and connection draining.
+pub(crate) fn http_shutdown_grace_budget(
+    config: &Config,
+    readiness_delay: std::time::Duration,
+) -> std::time::Duration {
+    readiness_delay
+        .saturating_add(AUTHZ_SYNC_SHUTDOWN_TIMEOUT)
+        .saturating_add(SERVER_DRAIN_TIMEOUT)
+        .saturating_add(WORKER_JOIN_TIMEOUT)
+        .saturating_add(std::time::Duration::from_secs(
+            config.storage_events.shutdown_grace_seconds,
+        ))
+        .saturating_add(SHUTDOWN_SLACK)
+}
+
+async fn prepare_http(
+    ctx: AppContext,
+    options: CommonHttpOptions,
+) -> Result<(tokio::net::TcpListener, Router, Enforcement, bool), MegaError> {
     crate::config::validate::require_oauth_for_http_service(ctx.storage.config().as_ref())?;
     warn_if_unauthenticated_push(ctx.storage.config().as_ref());
 
     // TP-15 / 4.1 ②③⑥: open CLs, last_policy vs non-terminal rows, watermark reset.
     ctx.storage.prepare_push_policy_startup().await?;
     ctx.storage.check_view_reserved_startup().await?;
+    ctx.storage.check_mst2_reclamation_startup()?;
     let chunk_map_retention_available = if ctx.storage.config().mst2.enabled {
         // Detect the actual backend capability. Unsupported CHUNK retention
         // must not disable other snapshot objects or generic HTTP serving.
@@ -639,7 +707,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         .ok_or_else(|| MegaError::Other("invalid cedar.enforcement".to_string()))?;
     ensure_authz_first_build(&ctx.entity_store, &ctx.storage, enforcement).await?;
 
-    let CommonHttpOptions { host, port } = options.clone();
+    let CommonHttpOptions { host, port } = options;
     let server_url = format!("{host}:{port}");
     let addr = SocketAddr::from_str(&server_url).map_err(|e| {
         MegaError::Other(format!("invalid HTTP listen address `{server_url}`: {e}"))
@@ -650,9 +718,51 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         ))
     })?;
 
-    let middleware = tower::util::MapRequestLayer::new(rewrite_lfs_request_uri::<Body>);
+    let router = app(ctx, host, port).await?;
+    Ok((listener, router, enforcement, chunk_map_retention_available))
+}
+
+pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResult {
+    start_http_with_readiness_delay(ctx, options, std::time::Duration::ZERO).await
+}
+
+// Keep polling Serve until the readiness delay expires. Sleeping without
+// polling it would leave the port bound but unable to answer new probes.
+pub(super) async fn begin_drain(
+    server: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    shutdown: &CancellationToken,
+    delay: std::time::Duration,
+) -> Option<std::io::Result<()>> {
+    shutdown.cancel();
+    if delay.is_zero() {
+        return None;
+    }
+    tokio::select! {
+        result = server => Some(result),
+        _ = tokio::time::sleep(delay) => None,
+    }
+}
+
+pub async fn start_http_with_readiness_delay(
+    ctx: AppContext,
+    options: CommonHttpOptions,
+    readiness_delay: std::time::Duration,
+) -> MegaResult {
+    #[cfg(unix)]
+    let terminate = termination_signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
     let shutdown_context = ctx.clone();
-    let app = app(ctx, host.clone(), port).await?;
+    let (listener, app, enforcement, chunk_map_retention_available) =
+        crate::context::startup_stage(
+            &shutdown_context.service_shutdown,
+            prepare_http(ctx, options),
+        )
+        .await?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| MegaError::Other(format!("HTTP listen address: {e}")))?;
+    let middleware = tower::util::MapRequestLayer::new(rewrite_lfs_request_uri::<Body>);
     let app_with_middleware = middleware.layer(app);
 
     let shutdown_token = CancellationToken::new();
@@ -671,6 +781,8 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         shutdown_token.clone(),
         chunk_map_retention_available,
     );
+    let retention_maintenance_handle =
+        spawn_retention_maintenance_task(&shutdown_context.storage, shutdown_token.clone());
     let github_sync_worker_handle =
         spawn_github_sync_worker_task(&shutdown_context, shutdown_token.clone());
     let github_sync_poller_handle =
@@ -692,14 +804,12 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     // The select arm below can complete the Serve future when the server
     // stops on its own; polling a completed future again would panic, so the
     // bounded finish reuses the stored result.
-    let mut server_stopped: Option<std::io::Result<()>> = None;
+    let server_stopped;
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received shutdown signal (Ctrl+C), starting graceful shutdown...");
-        }
-        _ = shutdown_context.service_shutdown.cancelled() => {
-            tracing::info!("Received shutdown signal (service shutdown token), starting graceful shutdown...");
+        _ = service_shutdown(&shutdown_context.service_shutdown, terminate) => {
+            tracing::info!(?readiness_delay, "Received shutdown signal, starting graceful shutdown...");
+            server_stopped = begin_drain(server.as_mut(), &shutdown_context.service_shutdown, readiness_delay).await;
         }
         result = server.as_mut() => {
             if let Err(e) = &result {
@@ -713,7 +823,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     tracing::info!("Broadcasting shutdown signal to all tasks...");
     broadcast_shutdown(&shutdown_token, &notification_shutdown);
     if let Some(mut handle) = authz_sync_handle
-        && tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
+        && tokio::time::timeout(AUTHZ_SYNC_SHUTDOWN_TIMEOUT, &mut handle)
             .await
             .is_err()
     {
@@ -750,12 +860,13 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         artifact_gc_result,
         view_worker_result,
         chunk_map_retention_result,
+        retention_maintenance_result,
         github_sync_worker_result,
         github_sync_poller_result,
     ) = tokio::join!(
         async {
             if let Some(handle) = cleanup_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("Cleanup task stopped successfully");
                         Ok(())
@@ -782,7 +893,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         },
         async {
             if let Some(handle) = artifact_gc_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("artifact_objects GC task stopped successfully");
                         Ok(())
@@ -804,7 +915,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         },
         async {
             if let Some(handle) = view_worker_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("view projection worker stopped successfully");
                         Ok(())
@@ -826,7 +937,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         },
         async {
             if let Some(mut handle) = chunk_map_retention_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), &mut handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, &mut handle).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(error)) => {
                         tracing::error!(%error,"chunk-map retention task panicked");
@@ -837,6 +948,27 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
                         let _ = handle.await;
                         tracing::error!(
                             "chunk-map retention task exceeded shutdown deadline and was aborted"
+                        );
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if let Some(mut handle) = retention_maintenance_handle {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, &mut handle).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "MST/2 retention maintenance task panicked");
+                        Err(())
+                    }
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                        tracing::error!(
+                            "MST/2 retention maintenance task exceeded shutdown deadline and was aborted"
                         );
                         Err(())
                     }
@@ -895,6 +1027,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         || artifact_gc_result.is_err()
         || view_worker_result.is_err()
         || chunk_map_retention_result.is_err()
+        || retention_maintenance_result.is_err()
         || github_sync_worker_result.is_err()
         || github_sync_poller_result.is_err();
     match (shutdown_failed, &server_result) {
@@ -1030,11 +1163,6 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
         git_object_cache,
     };
 
-    let session_store = MemoryStore::default();
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_expiry(Expiry::OnInactivity(Duration::seconds(3600)));
-
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_headers(vec![
@@ -1077,12 +1205,10 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                 "/api/v1",
                 storage_only_api_v1(config.as_ref()).with_state(api_state.clone()),
             )
+            .route("/healthz", axum::routing::get(health::live))
+            .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
-            .layer(
-                ServiceBuilder::new()
-                    .layer(session_layer.clone())
-                    .layer(cors.clone()),
-            )
+            .layer(cors)
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
             .layer(RequestDecompressionLayer::new())
             .layer(middleware::from_fn(trace_context::inject_trace_context))
@@ -1100,8 +1226,10 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                         cedar_guard,
                     )),
             )
+            .route("/healthz", axum::routing::get(health::live))
+            .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
-            .layer(ServiceBuilder::new().layer(session_layer).layer(cors))
+            .layer(cors)
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
             .layer(ReviewSelectiveDecompressionLayer)
             .layer(middleware::from_fn(trace_context::inject_trace_context))
@@ -1539,7 +1667,7 @@ fn reject_view_route(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::{
             Arc,
@@ -1563,6 +1691,33 @@ mod tests {
             tests::test_storage_with_config,
         },
     };
+
+    #[test]
+    fn k8s_readiness_grace_budget_sum() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = isolated_config(root.path());
+        assert_eq!(config.storage_events.shutdown_grace_seconds, 5);
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::ZERO),
+            Duration::from_secs(80)
+        );
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::from_secs(5)),
+            Duration::from_secs(85)
+        );
+        for grace in [0, 1, 5, 10] {
+            config.storage_events.shutdown_grace_seconds = grace;
+            let delay = Duration::from_millis(1500);
+            assert_eq!(
+                http_shutdown_grace_budget(&config, delay),
+                delay + Duration::from_secs(75 + grace)
+            );
+        }
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::MAX),
+            Duration::MAX
+        );
+    }
 
     struct RoundDropFlag(Arc<AtomicBool>);
 
@@ -2058,6 +2213,31 @@ mod tests {
                 batch_limit: 10,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_terminate_select() {
+        let token = CancellationToken::new();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::SignalKind;
+            assert!(termination_signal(SignalKind::from_raw(-1)).is_err());
+        }
+        let fresh = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service_shutdown(&fresh, std::future::ready(())),
+        )
+        .await
+        .unwrap();
+        assert!(!fresh.is_cancelled());
+        let signal = service_shutdown(&token, std::future::pending());
+        tokio::pin!(signal);
+        assert!(futures::poll!(&mut signal).is_pending());
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), signal)
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -3408,7 +3588,9 @@ mod tests {
         });
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_owned());
-        config.mst2.auth_token = Some("brh33-review-mst2-token".to_owned());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "brh33-review-mst2-token",
+        ));
 
         let mut storage = test_storage_with_config(temp.path(), config.clone()).await;
         storage.lfs_service = LfsService {
@@ -3445,6 +3627,28 @@ mod tests {
             .await
             .expect("build review http_server::app");
         (temp, router)
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_no_session_layer() -> anyhow::Result<()> {
+        let (_temp, app) = review_guard_app().await;
+        for (path, expected) in [
+            ("/healthz", StatusCode::OK),
+            ("/api/v1/user/token/list", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = Request::get(path)
+                .header(http::header::ORIGIN, "http://localhost")
+                .header(http::header::COOKIE, "id=stale")
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                "http://localhost"
+            );
+            assert!(!response.headers().contains_key(http::header::SET_COOKIE));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3670,11 +3874,46 @@ mod tests {
     // SPB-10: global outermost bot_assertion_guard & 28-route allowlist
     // ------------------------------------------------------------------
 
-    async fn bot_guard_app(
+    pub(crate) async fn probe_app(
+        policy: PushPolicy,
+    ) -> (tempfile::TempDir, Router, Storage, std::net::TcpListener) {
+        probe_app_with_shutdown(policy, CancellationToken::new()).await
+    }
+
+    pub(crate) async fn probe_app_with_shutdown(
+        policy: PushPolicy,
+        shutdown: CancellationToken,
+    ) -> (tempfile::TempDir, Router, Storage, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let (dir, app, storage) =
+            guard_app(policy, true, "enforce", false, Some((url, shutdown))).await;
+        (dir, app, storage, listener)
+    }
+
+    pub(crate) async fn bot_guard_app(
         push_policy: PushPolicy,
         bot_auth_enabled: bool,
         cedar_enforcement: &str,
         traces_enabled: bool,
+    ) -> (tempfile::TempDir, Router, Storage) {
+        guard_app(
+            push_policy,
+            bot_auth_enabled,
+            cedar_enforcement,
+            traces_enabled,
+            None,
+        )
+        .await
+    }
+
+    async fn guard_app(
+        push_policy: PushPolicy,
+        bot_auth_enabled: bool,
+        cedar_enforcement: &str,
+        traces_enabled: bool,
+        probe: Option<(String, CancellationToken)>,
     ) -> (tempfile::TempDir, Router, Storage) {
         use tokio_util::sync::CancellationToken;
 
@@ -3708,6 +3947,12 @@ mod tests {
                 ..OAuthConfig::default()
             });
         }
+        if probe.is_some() {
+            config.git.anonymous_access = false;
+            if push_policy == PushPolicy::Trunk {
+                config.git.push_auth = Some(PushAuth::Token);
+            }
+        }
         config.bot_auth = BotAuthConfig {
             enabled: bot_auth_enabled,
             issuer: "megaui".to_string(),
@@ -3726,8 +3971,14 @@ mod tests {
             storage_event_emitter: StorageEventEmitter::disabled(),
         };
 
-        let redis_url = std::env::var("MEGA_REDIS__URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let (probe_redis, service_shutdown) = match probe {
+            Some((url, token)) => (Some(url), token),
+            None => (None, CancellationToken::new()),
+        };
+        let redis_url = probe_redis.unwrap_or_else(|| {
+            std::env::var("MEGA_REDIS__URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned())
+        });
         let connection = ::redis::aio::ConnectionManager::new_lazy_with_config(
             ::redis::Client::open(redis_url).expect("open redis client"),
             ::redis::aio::ConnectionManagerConfig::new(),
@@ -3746,7 +3997,7 @@ mod tests {
             config_handle,
             connection,
             notification_shutdown: CancellationToken::new(),
-            service_shutdown: CancellationToken::new(),
+            service_shutdown,
             entity_store,
             github_sync_worker: None,
         };

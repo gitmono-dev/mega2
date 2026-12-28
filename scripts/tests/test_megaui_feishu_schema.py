@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.test_deploy_local_upgrade import upgrade_jobs
 from deploy_local.py import app
 from deploy_local.py import compose_gen
 from deploy_local.py import config_loader
@@ -4918,6 +4919,7 @@ class MegauiFeishuTests(unittest.TestCase):
                         "image": "rustfs/rc:v0.1.38",
                         "environment": {},
                     },
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -5405,6 +5407,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -5963,6 +5966,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -6238,6 +6242,7 @@ class MegauiFeishuTests(unittest.TestCase):
                         "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                         "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                         "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                        **upgrade_jobs("genedna/mega2:latest"),
                         "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                         "megaui-next": {"image": "genedna/megaui:latest", "environment": web_env},
                         "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -6369,6 +6374,7 @@ class MegauiFeishuTests(unittest.TestCase):
                         "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                         "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                         "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                        **upgrade_jobs("genedna/mega2:latest"),
                         "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                         "megaui-next": {"image": "genedna/megaui:latest", "environment": web_env},
                         "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -6696,6 +6702,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -7182,6 +7189,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {
                         "image": "genedna/megaui:latest",
@@ -8351,6 +8359,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -9089,6 +9098,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -9385,6 +9395,7 @@ class MegauiFeishuTests(unittest.TestCase):
                     "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                     "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                     "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    **upgrade_jobs("genedna/mega2:latest"),
                     "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                     "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                     "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
@@ -9511,6 +9522,7 @@ class MegauiFeishuTests(unittest.TestCase):
                 "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
                 "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
                 "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                **upgrade_jobs("genedna/mega2:latest"),
                 "mega2": {"image": "genedna/mega2:latest", "environment": {}},
                 "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
                 "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},

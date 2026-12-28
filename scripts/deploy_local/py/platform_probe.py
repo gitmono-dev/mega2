@@ -1238,6 +1238,13 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
              for mount in svc.get("volumes", []) if mount["type"] == "bind"]
     if not binds:
         return []
+    # The one-shot ownership job is skipped for bind mounts. It may only alias
+    # the application's data directory and must never make it a shared root bind.
+    migration = [m for role, _, m in binds if role == "mega2-data-migrate"]
+    if migration:
+        app_data = [m for role, _, m in binds if role == "mega2" and m["target"] == TARGETS["mega2"]]
+        require(len(migration) == len(app_data) == 1 and migration == app_data, "migration bind mismatch")
+        binds = [row for row in binds if row[0] != "mega2-data-migrate"]
     snap = Snapshot(**request["engine"])
     engine.check(snap)
     pull_policy = _volume_pull_policy(engine, request)
@@ -1392,6 +1399,9 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                 _remove_empty_created(created)
                 if fresh and not probe_ok:
                     _remove_empty_created([path])
+    if migration:
+        data, = (row for row in result if row["role"] == "mega2" and row["target"] == TARGETS["mega2"])
+        result.append(dict(data, role="mega2-data-migrate"))
     return result
 
 

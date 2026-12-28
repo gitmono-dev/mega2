@@ -392,6 +392,34 @@ fn decide_without_snapshot(
     }
 }
 
+/// Check the scope and every member against one live ACL snapshot.
+/// Other HTTP routes retain additive ancestor semantics.
+pub(crate) fn snapshot_reader_allowed(
+    state: &MonoApiServiceState,
+    username: &str,
+    scope: &RequestScope,
+    paths: &[String],
+) -> bool {
+    use crate::contract::policy::context::evaluate_nearest_path_action;
+
+    let action = ActionEnum::ViewRepo;
+    let Some((principal, action_id)) = guard_euids("User", username, &action.to_string()) else {
+        return false;
+    };
+    let Some(snapshot) = state.entity_store.snapshot() else {
+        return false;
+    };
+    !state.entity_store.is_dirty()
+        && !paths.is_empty()
+        && paths.iter().all(|path| {
+            scope.allows(action, path)
+                && matches!(
+                    evaluate_nearest_path_action(&snapshot, &principal, &action_id, path),
+                    Ok(true)
+                )
+        })
+}
+
 /// Build the Cedar principal/action ids, or `None` when either is not a valid
 /// entity id (which the caller treats as would-deny rather than as an allow).
 fn guard_euids(

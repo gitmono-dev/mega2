@@ -110,6 +110,7 @@ pub async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         acquire_timeout: 30,
         connect_timeout: 30,
         sqlx_logging: false,
+        auto_migrate: false,
     };
     let db = postgres_connection(&config).await?;
     let assessment = assess_recovery(&db).await?;

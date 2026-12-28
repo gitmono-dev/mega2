@@ -2,7 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -22,13 +22,18 @@ use libvault::{
     storage::{Backend, Storage as BarrierStorage, barrier_view::BarrierView},
     utils::deserialize_system_time,
 };
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    DatabaseConnection,
+    sqlx::{self, Connection, PgConnection},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::errors::{MegaError, VaultError, VaultResult},
-    config::{DbConfig, VaultAuditConfig, mega_base},
+    config::{DbConfig, VaultAuditConfig, VaultConfig, mega_base},
     contract::vault::integration::{
         jupiter_backend::JupiterBackend, readonly_backend::ReadonlyBackend,
     },
@@ -36,11 +41,12 @@ use crate::{
         Storage,
         base_storage::{BaseStorage, StorageConnector},
         init::database_connection,
-        vault_storage::{CreateOnceFence, VaultStorage},
+        vault_storage::{BootstrapState, CreateOnceFence, VaultStorage},
     },
 };
 
 const CORE_KEY_FILE: &str = "core_key.json";
+const BOOTSTRAP_COMMITTED: &str = "__vault_bootstrap_committed__";
 const SECRET_MOUNT: &str = "secret";
 
 tokio::task_local! {
@@ -563,9 +569,100 @@ pub trait VaultCoreInterface {
     async fn delete_secret(&self, name: &str) -> Result<(), MegaError>;
 }
 
+const BOOTSTRAP_LOCK: (i32, i32) = (1297043025, 1229867351);
+const LOCK_IO: Duration = Duration::from_secs(2);
+
+fn storage_error(error: MegaError) -> VaultError {
+    VaultError::DatabaseStorage(error.to_string())
+}
+
+async fn bootstrap_lock(storage: &VaultStorage) -> VaultResult<PgConnection> {
+    let pool = storage.get_connection().get_postgres_connection_pool();
+    let budget = pool.options().get_acquire_timeout();
+    let mut session = timeout(budget, PgConnection::connect_with(&pool.connect_options()))
+        .await
+        .map_err(|_| VaultError::DatabaseStorage("vault lock connection timed out".into()))?
+        .map_err(|_| VaultError::DatabaseStorage("vault lock connection failed".into()))?;
+    let acquire = async {
+        sqlx::query(
+            "SELECT pg_catalog.set_config('lock_timeout', $1, false),
+                    pg_catalog.set_config('client_connection_check_interval','100ms',false)",
+        )
+        .bind(format!("{}ms", budget.as_millis()))
+        .execute(&mut session)
+        .await?;
+        sqlx::query("SELECT pg_catalog.pg_advisory_lock($1, $2)")
+            .bind(BOOTSTRAP_LOCK.0)
+            .bind(BOOTSTRAP_LOCK.1)
+            .execute(&mut session)
+            .await
+    };
+    match timeout(budget + LOCK_IO, acquire).await {
+        Ok(Ok(_)) => Ok(session),
+        Ok(Err(e)) if e.as_database_error().and_then(|d| d.code()).as_deref() != Some("55P03") => {
+            Err(VaultError::DatabaseStorage(
+                "vault lock acquisition failed".into(),
+            ))
+        }
+        _ => Err(VaultError::DatabaseStorage(
+            "vault lock wait timed out".into(),
+        )),
+    }
+}
+
+async fn with_bootstrap_lock<T>(
+    storage: &VaultStorage,
+    shutdown: &CancellationToken,
+    work: impl Future<Output = VaultResult<T>>,
+) -> VaultResult<T> {
+    let cancelled = || VaultError::DatabaseStorage("vault startup cancelled".into());
+    let lost = || VaultError::DatabaseStorage("vault bootstrap lock lost".into());
+    let mut session = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return Err(cancelled()),
+        session = bootstrap_lock(storage) => session?,
+    };
+    let result = {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break Err(cancelled()),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if !matches!(timeout(LOCK_IO, session.ping()).await, Ok(Ok(()))) {
+                        return Err(lost());
+                    }
+                }
+                result = &mut work => break result,
+            }
+        }
+    };
+    let released = timeout(
+        LOCK_IO,
+        sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+            .bind(BOOTSTRAP_LOCK.0)
+            .bind(BOOTSTRAP_LOCK.1)
+            .fetch_one(&mut session),
+    )
+    .await;
+    if !matches!(timeout(LOCK_IO, session.close()).await, Ok(Ok(()))) {
+        tracing::warn!("vault lock connection close failed");
+    }
+    if !matches!(released, Ok(Ok(true))) && result.is_ok() {
+        return Err(lost());
+    }
+    result
+}
+
 impl VaultCore {
     pub fn default_key_path() -> PathBuf {
         mega_base().join("vault").join(CORE_KEY_FILE)
+    }
+
+    pub fn resolve_key_path(vault: Option<&VaultConfig>) -> PathBuf {
+        vault
+            .and_then(|v| v.core_key_path.clone())
+            .unwrap_or_else(Self::default_key_path)
     }
 
     pub async fn new(ctx: Storage) -> VaultResult<Self> {
@@ -599,6 +696,14 @@ impl VaultCore {
         db_config: &DbConfig,
         key_path: PathBuf,
     ) -> VaultResult<(Self, Option<PathBuf>)> {
+        Self::reset_with_probe(db_config, key_path, mount_readonly).await
+    }
+
+    async fn reset_with_probe(
+        db_config: &DbConfig,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<(Self, Option<PathBuf>)> {
         let connection = database_connection(db_config)
             .await
             .map_err(|e| VaultError::DatabaseStorage(e.to_string()))?;
@@ -610,32 +715,178 @@ impl VaultCore {
         let vault_storage = VaultStorage {
             base: BaseStorage::new(connection.clone()),
         };
-        vault_storage
-            .reset_all_with_claims()
-            .await
-            .map_err(|e| VaultError::Reset(e.to_string()))?;
+        with_bootstrap_lock(&vault_storage, &CancellationToken::new(), async {
+            let has_key = key_present(&key_path)?;
+            if has_key
+                && !fs::symlink_metadata(&key_path)
+                    .map_err(|e| key_io(&key_path, e))?
+                    .is_file()
+            {
+                return Err(VaultError::Reset(
+                    "expected a regular vault key file".into(),
+                ));
+            }
+            if key_present(&sibling(&key_path, ".owner"))?
+                || matches!(
+                    vault_storage
+                        .bootstrap_state()
+                        .await
+                        .map_err(storage_error)?,
+                    BootstrapState::InProgress(_)
+                )
+            {
+                return Err(VaultError::Reset(
+                    "resolve the outstanding vault bootstrap owner before reset".into(),
+                ));
+            }
+            if has_key && KeyFile::open(&key_path, probe)?.readonly {
+                return Err(readonly_update());
+            }
+            #[cfg(unix)]
+            if !has_key {
+                // With no key to inspect, check the nearest existing directory before deleting data.
+                let base = key_path.parent().unwrap_or(Path::new("."));
+                for parent in base.ancestors() {
+                    let dir = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    match fs::File::open(dir) {
+                        Ok(file) => {
+                            if probe(&file).map_err(|e| key_io(dir, e))? {
+                                return Err(readonly_update());
+                            }
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(key_io(dir, e)),
+                    }
+                }
+            }
+            vault_storage
+                .reset_all_with_claims()
+                .await
+                .map_err(|e| VaultError::Reset(e.to_string()))?;
 
-        // Backup the old core key material rather than destroying it outright,
-        // picking a non-colliding backup path so repeated resets never overwrite
-        // an existing backup.
-        let backup_path = if key_path.exists() {
-            let backup_path = unique_core_key_backup_path(&key_path);
-            fs::rename(&key_path, &backup_path).map_err(|source| VaultError::CoreKeyWrite {
-                path: backup_path.clone(),
-                source,
-            })?;
-            Some(backup_path)
-        } else {
-            None
-        };
+            // Backup the old core key material rather than destroying it outright,
+            // picking a non-colliding backup path so repeated resets never overwrite
+            // an existing backup.
+            let backup_path = if has_key {
+                let backup_path = unique_core_key_backup_path(&key_path);
+                fs::rename(&key_path, &backup_path).map_err(|source| VaultError::CoreKeyWrite {
+                    path: backup_path.clone(),
+                    source,
+                })?;
+                Some(backup_path)
+            } else {
+                None
+            };
 
-        let vault = Self::from_database_connection(connection, key_path).await?;
-        Ok((vault, backup_path))
+            let vault =
+                Self::config_locked(vault_storage.clone(), key_path, mount_readonly).await?;
+            Ok((vault, backup_path))
+        })
+        .await
     }
 
     pub async fn config(vault_storage: VaultStorage, key_path: PathBuf) -> VaultResult<Self> {
-        if let Some(dir) = key_path.parent() {
+        Self::config_with_shutdown(vault_storage, key_path, &CancellationToken::new()).await
+    }
+
+    pub(crate) async fn config_with_shutdown(
+        vault_storage: VaultStorage,
+        key_path: PathBuf,
+        shutdown: &CancellationToken,
+    ) -> VaultResult<Self> {
+        with_bootstrap_lock(
+            &vault_storage,
+            shutdown,
+            Self::config_locked(vault_storage.clone(), key_path, mount_readonly),
+        )
+        .await
+    }
+
+    /// Exercise the projected Secret path without requiring mount privileges.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn verify_secret_mount_for_it(
+        connection: DatabaseConnection,
+        key_path: PathBuf,
+    ) -> VaultResult<()> {
+        let storage = VaultStorage {
+            base: BaseStorage::new(Arc::new(connection)),
+        };
+        with_bootstrap_lock(&storage, &CancellationToken::new(), async {
+            if !key_present(&key_path)? {
+                return Err(VaultError::CoreKeyMissing { path: key_path });
+            }
+            Self::config_locked(storage.clone(), key_path, |_| Ok(true))
+                .await
+                .map(drop)
+        })
+        .await
+    }
+
+    async fn config_locked(
+        vault_storage: VaultStorage,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<Self> {
+        let state = vault_storage
+            .bootstrap_state()
+            .await
+            .map_err(storage_error)?;
+        let key_file_exists = key_present(&key_path)?;
+        let owner_path = sibling(&key_path, ".owner");
+        let mut bootstrap_owner = match state {
+            BootstrapState::InProgress(owner) => {
+                verify_owner(&owner_path, owner)?;
+                Some(owner)
+            }
+            BootstrapState::Existing if !key_file_exists => {
+                return Err(VaultError::CoreKeyMissing { path: key_path });
+            }
+            _ => None,
+        };
+        let key_file = if key_file_exists {
+            Some(KeyFile::open(&key_path, probe)?)
+        } else {
+            None
+        };
+        let mut readonly = key_file.as_ref().is_some_and(|key| key.readonly);
+        if readonly && bootstrap_owner.is_some() {
+            return Err(readonly_update());
+        }
+        if !readonly && let Some(dir) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             prepare_key_dir(dir)?;
+        }
+        if let Some(owner) = bootstrap_owner {
+            if key_file_exists {
+                if !fs::symlink_metadata(&key_path)
+                    .map_err(|e| key_io(&key_path, e))?
+                    .is_file()
+                {
+                    return Err(VaultError::InitializationState(
+                        "invalid pending vault key".into(),
+                    ));
+                }
+                // A crash may have interrupted the directory sync after rename.
+                sync_parent(&key_path)?;
+            } else {
+                clear_bootstrap_temps(&key_path)?;
+                verify_owner(&owner_path, owner)?;
+                if key_present(&key_path)? {
+                    return Err(VaultError::InitializationState(
+                        "vault key appeared during recovery".into(),
+                    ));
+                }
+                tracing::warn!("retrying interrupted vault bootstrap before key publication");
+                vault_storage
+                    .reset_all_with_claims_if(Some(owner))
+                    .await
+                    .map_err(storage_error)?;
+            }
         }
 
         let backend: Arc<dyn Backend> = Arc::new(JupiterBackend::new(vault_storage.clone()));
@@ -651,15 +902,38 @@ impl VaultCore {
             .await
             .map_err(|e| VaultError::InitializationState(e.to_string()))?;
 
-        let key_file_exists = key_path.exists();
-        let mut core_key = if key_file_exists {
+        let mut core_key = if let Some(mut file) = key_file {
             if !storage_initialized {
                 return Err(VaultError::CoreKeyExistsWithoutInitializedStorage { path: key_path });
             }
-            read_core_key(&key_path)?
+            let key = file.read_core_key(&key_path)?;
+            readonly = file.readonly;
+            let needs_update = key.root_token.is_some() || !key.runtime_tokens.is_complete();
+            if readonly && (bootstrap_owner.is_some() || needs_update) {
+                return Err(readonly_update());
+            }
+            if bootstrap_owner.is_some() && needs_update {
+                return Err(VaultError::InitializationState(
+                    "incomplete pending vault key".into(),
+                ));
+            }
+            key
         } else if storage_initialized {
             return Err(VaultError::CoreKeyMissing { path: key_path });
         } else {
+            let owner = prepare_owner(&owner_path)?;
+            if let Some(expected) = bootstrap_owner
+                && owner != expected
+            {
+                return Err(VaultError::InitializationState(
+                    "vault owner changed".into(),
+                ));
+            }
+            vault_storage
+                .begin_bootstrap(owner)
+                .await
+                .map_err(storage_error)?;
+            bootstrap_owner = Some(owner);
             let result = rvault
                 .init(&seal_config)
                 .await
@@ -698,15 +972,45 @@ impl VaultCore {
         }
 
         let root_token_to_revoke = ensure_runtime_credentials(&rvault, &mut core_key).await?;
-        core_key.root_token = None;
-        if key_file_exists {
-            replace_core_key(&key_path, &core_key)?;
+        if let Some(owner) = bootstrap_owner {
+            if let Some(root_token) = root_token_to_revoke {
+                revoke_root_token(&rvault, &root_token).await?;
+            }
+            core_key.root_token = None;
+            verify_owner(&owner_path, owner)?;
+            if !key_file_exists {
+                write_core_key(&key_path, &core_key)?;
+            }
+            vault_storage
+                .finish_bootstrap(owner, Some(BOOTSTRAP_COMMITTED))
+                .await
+                .map_err(storage_error)?;
+            remove_owner(&owner_path, owner)?;
+            tracing::info!(path = %key_path.display(), "vault bootstrap committed");
         } else {
-            write_core_key(&key_path, &core_key)?;
-            tracing::info!(path = %key_path.display(), "vault core key file created");
-        }
-        if let Some(root_token) = root_token_to_revoke {
-            revoke_root_token(&rvault, &root_token).await?;
+            if let Some(root_token) = root_token_to_revoke {
+                core_key.root_token = None;
+                replace_core_key(&key_path, &core_key)?;
+                revoke_root_token(&rvault, &root_token).await?;
+            }
+            // The database may have committed just before the owner exited.
+            if !readonly && key_present(&owner_path)? {
+                let owner = owner_id(&owner_path)?;
+                let committed = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM vault_create_once WHERE logical_name = $1)",
+                )
+                .bind(BOOTSTRAP_COMMITTED)
+                .fetch_one(
+                    vault_storage
+                        .get_connection()
+                        .get_postgres_connection_pool(),
+                )
+                .await
+                .map_err(|_| VaultError::DatabaseStorage("vault commit check failed".into()))?;
+                if committed {
+                    remove_owner(&owner_path, owner)?;
+                }
+            }
         }
 
         let runtime_tokens = Arc::new(core_key.runtime_tokens.clone());
@@ -745,6 +1049,14 @@ impl VaultCore {
         vault_storage: VaultStorage,
         key_path: PathBuf,
     ) -> VaultResult<Self> {
+        Self::open_readonly_with_probe(vault_storage, key_path, mount_readonly).await
+    }
+
+    async fn open_readonly_with_probe(
+        vault_storage: VaultStorage,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<Self> {
         let backend = Arc::new(ReadonlyBackend::new(Arc::new(JupiterBackend::new(
             vault_storage.clone(),
         ))));
@@ -766,7 +1078,7 @@ impl VaultCore {
             return Err(VaultError::CoreKeyMissing { path: key_path });
         }
 
-        let core_key = read_core_key(&key_path)?;
+        let core_key = KeyFile::open(&key_path, probe)?.read_core_key(&key_path)?;
         let expected_shares = seal_config.secret_threshold as usize;
         if core_key.secret_shares.len() < expected_shares {
             return Err(VaultError::CoreKeyTooFewShares {
@@ -1640,6 +1952,10 @@ async fn revoke_root_token(rvault: &RustyVault, root_token: &str) -> VaultResult
 }
 
 fn prepare_key_dir(dir: &Path) -> VaultResult<()> {
+    let new_dirs: Vec<_> = dir
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+        .collect();
     fs::create_dir_all(dir).map_err(|source| VaultError::DirectoryCreate {
         path: dir.to_path_buf(),
         source,
@@ -1657,48 +1973,313 @@ fn prepare_key_dir(dir: &Path) -> VaultResult<()> {
         })?;
     }
 
+    for new_dir in new_dirs {
+        sync_parent(new_dir)?;
+    }
     Ok(())
 }
 
-fn read_core_key(path: &Path) -> VaultResult<CoreKey> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+type MountProbe = fn(&fs::File) -> std::io::Result<bool>;
 
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            VaultError::CoreKeyWrite {
+#[cfg(unix)]
+fn mount_readonly(file: &fs::File) -> std::io::Result<bool> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the file owns a live descriptor and the output is used only on success.
+    let result = unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fstatvfs initialized the structure on success.
+    Ok(unsafe { stat.assume_init() }.f_flag & libc::ST_RDONLY != 0)
+}
+
+#[cfg(not(unix))]
+fn mount_readonly(_: &fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+fn readonly_update() -> VaultError {
+    VaultError::InitializationState(
+        "read-only vault key requires a writable mount for updates".into(),
+    )
+}
+
+struct KeyFile {
+    file: fs::File,
+    readonly: bool,
+}
+
+impl KeyFile {
+    fn open(path: &Path, probe: MountProbe) -> VaultResult<Self> {
+        let read_error = |source| VaultError::CoreKeyRead {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        // Follow ..data once. Inspect permissions and read bytes on that same descriptor.
+        let file = options.open(path).map_err(read_error)?;
+        if !file.metadata().map_err(read_error)?.is_file() {
+            return Err(read_error(std::io::ErrorKind::InvalidInput.into()));
+        }
+        let readonly = match probe(&file) {
+            Ok(value) => value,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => true,
+            Err(e) => return Err(read_error(e)),
+        };
+        Ok(Self { file, readonly })
+    }
+
+    fn read_core_key(&mut self, path: &Path) -> VaultResult<CoreKey> {
+        use std::io::Read;
+
+        let read_error = |source| VaultError::CoreKeyRead {
+            path: path.to_path_buf(),
+            source,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !self.readonly {
+                match self.file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => self.readonly = true,
+                    Err(e) => return Err(key_io(path, e)),
+                }
+            }
+            if self.readonly
+                && self
+                    .file
+                    .metadata()
+                    .map_err(read_error)?
+                    .permissions()
+                    .mode()
+                    & 0o027
+                    != 0
+            {
+                return Err(VaultError::InitializationState(
+                    "read-only vault key permissions are too broad".into(),
+                ));
+            }
+        }
+        let mut key_data = Vec::new();
+        self.file.read_to_end(&mut key_data).map_err(read_error)?;
+        let key = serde_json::from_slice::<CoreKey>(&key_data).map_err(|source| {
+            VaultError::CoreKeyDeserialize {
                 path: path.to_path_buf(),
                 source,
             }
         })?;
+        Ok(key)
     }
+}
 
-    let key_data = fs::read(path).map_err(|source| VaultError::CoreKeyRead {
-        path: path.to_path_buf(),
+fn key_io(path: &Path, source: std::io::Error) -> VaultError {
+    VaultError::CoreKeyWrite {
+        path: path.into(),
         source,
-    })?;
-    serde_json::from_slice::<CoreKey>(&key_data).map_err(|source| VaultError::CoreKeyDeserialize {
-        path: path.to_path_buf(),
-        source,
-    })
+    }
+}
+
+fn key_present(path: &Path) -> VaultResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(VaultError::CoreKeyRead {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sync_parent(path: &Path) -> VaultResult<()> {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| key_io(dir, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn owner_id(path: &Path) -> VaultResult<uuid::Uuid> {
+    use std::io::Read;
+    let invalid = || VaultError::InitializationState("invalid vault bootstrap owner".into());
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !fs::symlink_metadata(path).map_err(|_| invalid())?.is_file() {
+        return Err(invalid());
+    }
+    let mut file = opts.open(path).map_err(|_| invalid())?;
+    let meta = file.metadata().map_err(|_| invalid())?;
+    if !meta.is_file() || meta.len() != 36 {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+            return Err(invalid());
+        }
+    }
+    let mut bytes = [0u8; 36];
+    file.read_exact(&mut bytes).map_err(|_| invalid())?;
+    let id = uuid::Uuid::try_parse_ascii(&bytes).map_err(|_| invalid())?;
+    if id.get_version_num() != 4
+        || id.get_variant() != uuid::Variant::RFC4122
+        || id.to_string().as_bytes() != bytes
+    {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    file.sync_all().map_err(|e| key_io(path, e))?;
+    Ok(id)
+}
+
+fn verify_owner(path: &Path, owner: uuid::Uuid) -> VaultResult<()> {
+    if owner_id(path)? != owner {
+        return Err(VaultError::InitializationState(
+            "vault owner changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_owner(path: &Path, owner: uuid::Uuid) -> VaultResult<()> {
+    verify_owner(path, owner)?;
+    fs::remove_file(path).map_err(|e| key_io(path, e))?;
+    sync_parent(path)
+}
+
+fn clear_bootstrap_temps(path: &Path) -> VaultResult<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let prefix = sibling(path, ".tmp.");
+    let prefix = prefix
+        .file_name()
+        .ok_or_else(|| key_io(path, std::io::ErrorKind::InvalidInput.into()))?;
+    for entry in fs::read_dir(dir).map_err(|e| key_io(dir, e))? {
+        let entry = entry.map_err(|e| key_io(dir, e))?;
+        let name = entry.file_name();
+        let Some(suffix) = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+        else {
+            continue;
+        };
+        let Some((pid, nonce)) = std::str::from_utf8(suffix)
+            .ok()
+            .and_then(|s| s.split_once('.'))
+        else {
+            continue;
+        };
+        if pid.parse::<u32>().is_ok()
+            && nonce.len() == 32
+            && nonce.bytes().all(|c| c.is_ascii_hexdigit())
+            && entry
+                .file_type()
+                .map_err(|e| key_io(&entry.path(), e))?
+                .is_file()
+        {
+            fs::remove_file(entry.path()).map_err(|e| key_io(&entry.path(), e))?;
+        }
+    }
+    sync_parent(path)
+}
+
+fn prepare_owner(path: &Path) -> VaultResult<uuid::Uuid> {
+    let owner = match private_file(path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            let owner = uuid::Uuid::new_v4();
+            if let Err(e) = file
+                .write_all(owner.to_string().as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(key_io(path, e));
+            }
+            owner
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => owner_id(path)?,
+        Err(e) => return Err(key_io(path, e)),
+    };
+    sync_parent(path)?;
+    Ok(owner)
 }
 
 fn write_core_key(path: &Path, core_key: &CoreKey) -> VaultResult<()> {
-    persist_core_key(path, core_key, true)
+    let tmp = sibling(
+        path,
+        &format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ),
+    );
+    let mut file = private_file(&tmp).map_err(|e| key_io(&tmp, e))?;
+    let result = (|| {
+        serde_json::to_writer_pretty(&mut file, core_key).map_err(|source| {
+            VaultError::CoreKeySerialize {
+                path: tmp.clone(),
+                source,
+            }
+        })?;
+        file.sync_all().map_err(|e| key_io(&tmp, e))?;
+        drop(file);
+        if key_present(path)? {
+            return Err(key_io(path, std::io::ErrorKind::AlreadyExists.into()));
+        }
+        fs::rename(&tmp, path).map_err(|e| key_io(path, e))?;
+        sync_parent(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn replace_core_key(path: &Path, core_key: &CoreKey) -> VaultResult<()> {
-    persist_core_key(path, core_key, false)
-}
-
-fn persist_core_key(path: &Path, core_key: &CoreKey, create_new: bool) -> VaultResult<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true);
-    if create_new {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
+    options.write(true).create(true).truncate(true);
 
     #[cfg(unix)]
     {
@@ -1753,6 +2334,417 @@ mod tests {
         VaultStorage {
             base: BaseStorage::new(connection),
         }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_retry_after_interrupted_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, _guard) = test_db_config(tmp.path()).await;
+        let path = tmp.path().join(CORE_KEY_FILE);
+        let owner = sibling(&path, ".owner");
+        let db = Arc::new(database_connection(&config).await.unwrap());
+        let pool = db.get_postgres_connection_pool();
+        let storage = VaultStorage {
+            base: BaseStorage::new(db.clone()),
+        };
+        let vault = VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        vault.claim_create_once("test/fence").await.unwrap();
+        // Simulate exit after Step D but before removing the local owner.
+        prepare_owner(&owner).unwrap();
+        VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        assert!(!owner.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let bytes = fs::read(&path).unwrap();
+            let snapshot = || {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT jsonb_build_array(
+                    (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)) FROM vault v),
+                    (SELECT jsonb_agg(to_jsonb(c) ORDER BY logical_name) FROM vault_create_once c)
+                 )::text",
+                )
+                .fetch_one(pool)
+            };
+            let before = snapshot().await.unwrap();
+            for candidate in [path.clone(), tmp.path().join("absent").join(CORE_KEY_FILE)] {
+                let refused = VaultCore::reset_with_probe(&config, candidate, |_| Ok(true)).await;
+                assert!(
+                    matches!(refused, Err(VaultError::InitializationState(msg)) if msg.contains("requires a writable mount"))
+                );
+                assert!(before == snapshot().await.unwrap());
+                assert!(bytes == fs::read(&path).unwrap());
+            }
+            let broken = tmp.path().join("broken");
+            symlink(tmp.path().join("missing"), &broken).unwrap();
+            assert!(matches!(
+                VaultCore::reset(&config, broken).await,
+                Err(VaultError::Reset(_))
+            ));
+            assert_eq!(
+                vault.claim_create_once("test/fence").await.unwrap(),
+                CreateOnceFence::Conflict
+            );
+            assert!(!storage.list_keys("").await.unwrap().is_empty());
+        }
+        drop(vault);
+        sqlx::raw_sql("CREATE FUNCTION fail_rebuild() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'interrupted rebuild'; END $$;
+            CREATE TRIGGER interrupt BEFORE INSERT ON vault FOR EACH ROW EXECUTE FUNCTION fail_rebuild()")
+            .execute(pool).await.unwrap();
+        assert!(VaultCore::reset(&config, path.clone()).await.is_err());
+        assert!(
+            matches!(storage.bootstrap_state().await.unwrap(),BootstrapState::InProgress(id) if id == owner_id(&owner).unwrap())
+        );
+        assert!(!path.exists());
+        assert!(VaultCore::reset(&config, path.clone()).await.is_err());
+        sqlx::query("DROP TRIGGER interrupt ON vault")
+            .execute(pool)
+            .await
+            .unwrap();
+        let vault = VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        assert!(path.is_file() && !owner.exists());
+        assert_eq!(
+            vault.claim_create_once("test/fence").await.unwrap(),
+            CreateOnceFence::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_cancel_or_lose_lock_during_initialization() {
+        for terminate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(CORE_KEY_FILE);
+            let storage = test_vault_storage(dir.path()).await;
+            let pool = storage.get_connection().get_postgres_connection_pool();
+            let mut blocker = pool.acquire().await.unwrap();
+            sqlx::raw_sql("CREATE FUNCTION wait_in_step_b() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_advisory_xact_lock(48151623); RETURN NEW; END $$;
+                CREATE TRIGGER block_bootstrap BEFORE INSERT ON vault FOR EACH ROW EXECUTE FUNCTION wait_in_step_b();
+                SELECT pg_advisory_lock(48151623)")
+                .execute(&mut *blocker).await.unwrap();
+            let shutdown = CancellationToken::new();
+            let work = VaultCore::config_with_shutdown(storage.clone(), path.clone(), &shutdown);
+            tokio::pin!(work);
+            tokio::select! {
+                _=&mut work=>panic!("unexpected early bootstrap exit"),
+                _=tokio::time::sleep(Duration::from_secs(15))=>panic!("did not reach step B"),
+                _=async {
+                    while !sqlx::query_scalar::<_,bool>(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=48151623 AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+                        .fetch_one(&mut *blocker).await.unwrap(){
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }=>{}
+            }
+            const LOCK: &str = "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted AND classid=1297043025 AND objid=1229867351 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())";
+            let msg = if terminate {
+                let pid: i32 = sqlx::query_scalar(LOCK)
+                    .fetch_one(&mut *blocker)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+                        .bind(pid)
+                        .fetch_one(&mut *blocker)
+                        .await
+                        .unwrap()
+                );
+                "vault bootstrap lock lost"
+            } else {
+                shutdown.cancel();
+                "vault startup cancelled"
+            };
+            assert!(
+                matches!(timeout(Duration::from_secs(5),work).await.unwrap(),Err(e) if e.to_string().contains(msg))
+            );
+            assert!(
+                sqlx::query_scalar::<_, i32>(LOCK)
+                    .fetch_optional(&mut *blocker)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!path.exists());
+            sqlx::raw_sql(
+                "SELECT pg_advisory_unlock(48151623); DROP TRIGGER block_bootstrap ON vault",
+            )
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+            assert!(matches!(
+                storage.bootstrap_state().await.unwrap(),
+                BootstrapState::InProgress(_)
+            ));
+            VaultCore::config(storage.clone(), path.clone())
+                .await
+                .unwrap();
+            assert!(path.is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_bootstrap_two_phase_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CORE_KEY_FILE);
+        let storage = test_vault_storage(dir.path()).await;
+        let pool = storage.get_connection().get_postgres_connection_pool();
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1297043025,1229867351)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let task = VaultCore::config_with_shutdown(storage.clone(), path.clone(), &shutdown);
+        tokio::pin!(task);
+        const WAITERS: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=1297043025 AND objid=1229867351 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))";
+        tokio::select! {
+            _=&mut task=>panic!("vault did not wait for its lock"),
+            _=tokio::time::sleep(Duration::from_secs(10))=>panic!("no waiting session"),
+            _=async {
+                while sqlx::query_scalar::<_,i64>(WAITERS).fetch_one(&mut *holder).await.unwrap()!=1 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }=>{}
+        }
+        shutdown.cancel();
+        assert!(
+            matches!(timeout(Duration::from_secs(2),task).await.unwrap(), Err(e) if e.to_string().contains("vault startup cancelled"))
+        );
+        timeout(Duration::from_secs(3), async {
+            while sqlx::query_scalar::<_, i64>(WAITERS)
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let impatient = VaultStorage {
+            base: BaseStorage::new(Arc::new(
+                sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(limited),
+            )),
+        };
+        let started = std::time::Instant::now();
+        let result = timeout(
+            Duration::from_secs(6),
+            VaultCore::config(impatient, path.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result,Err(e) if e.to_string().contains("lock wait timed out")));
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(WAITERS)
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            storage.bootstrap_state().await.unwrap(),
+            BootstrapState::Pristine
+        );
+        let owner = sibling(&path, ".owner");
+        assert!(!owner.exists() && !path.exists());
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(1297043025,1229867351)")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap()
+        );
+        let id = prepare_owner(&owner).unwrap();
+        let name = format!("__vault_bootstrap_owner__:{id}");
+        sqlx::query("CREATE TABLE expected_bootstrap_owner (name text NOT NULL)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO expected_bootstrap_owner VALUES ($1)")
+            .bind(name)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE FUNCTION verify_bootstrap() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NOT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted AND classid=1297043025 AND objid=1229867351 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND pid<>pg_backend_pid())
+                   OR (SELECT count(*) FROM vault_create_once WHERE logical_name IN ('__vault_bootstrap_in_progress__',(SELECT name FROM expected_bootstrap_owner)))<>2 THEN
+                    RAISE EXCEPTION 'write outside bootstrap';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER check_bootstrap BEFORE INSERT OR UPDATE ON vault FOR EACH ROW EXECUTE FUNCTION verify_bootstrap()")
+            .execute(&mut *holder).await.unwrap();
+        let vault = VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        assert!(vault.key.root_token.is_none() && vault.key.runtime_tokens.is_complete());
+        assert_eq!(
+            storage.bootstrap_state().await.unwrap(),
+            BootstrapState::Existing
+        );
+        assert!(path.is_file() && !owner.exists());
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(1297043025,1229867351)")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap()
+        );
+        sqlx::query("SELECT pg_advisory_unlock(1297043025,1229867351)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k8s_readiness_readonly_0440_skip_chmod() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = test_vault_storage(tmp.path()).await;
+        let dir = tmp.path().join("vault");
+        let path = dir.join(CORE_KEY_FILE);
+        VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let target = dir.join("key");
+        fs::rename(&path, &target).unwrap();
+        symlink("key", &path).unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let target_meta = fs::metadata(&target).unwrap();
+            let opened = KeyFile::open(&path, |file| {
+                assert!(file.metadata()?.is_file());
+                Ok(true)
+            })
+            .unwrap()
+            .file
+            .metadata()
+            .unwrap();
+            assert_eq!(
+                (opened.dev(), opened.ino()),
+                (target_meta.dev(), target_meta.ino())
+            );
+        }
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let open =
+            |probe: MountProbe| VaultCore::config_locked(storage.clone(), path.clone(), probe);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        for bits in [0o400, 0o440, 0o444, 0o644, 0o660, 0o777] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(bits)).unwrap();
+            let result = open(|_| Ok(true)).await;
+            if matches!(bits, 0o400 | 0o440) {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result,Err(VaultError::InitializationState(msg)) if msg.contains("permissions are too broad"))
+                );
+            }
+            assert_eq!(mode(&target), bits);
+            assert_eq!(mode(&dir), 0o1777);
+            assert_eq!(modified, fs::metadata(&target).unwrap().modified().unwrap());
+            assert!(fs::read(&target).unwrap() == bytes);
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+        open(|_| Err(std::io::Error::from_raw_os_error(libc::EROFS)))
+            .await
+            .unwrap();
+        assert_eq!(mode(&target), 0o440);
+        assert!(matches!(
+            open(|_| Err(std::io::ErrorKind::PermissionDenied.into())).await,
+            Err(VaultError::CoreKeyRead { .. })
+        ));
+        for root in [true, false] {
+            let mut key: CoreKey = serde_json::from_slice(&bytes).unwrap();
+            if root {
+                key.root_token = Some("test".into());
+            } else {
+                key.runtime_tokens.config.clear();
+            }
+            let changed = serde_json::to_vec(&key).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&target, &changed).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+            assert!(
+                matches!(open(|_| Ok(true)).await, Err(VaultError::InitializationState(msg)) if msg.contains("requires a writable mount"))
+            );
+            let audit =
+                VaultCore::open_readonly_with_probe(storage.clone(), path.clone(), |_| Ok(true))
+                    .await;
+            if root {
+                assert!(audit.unwrap().is_readonly());
+            } else {
+                assert!(matches!(
+                    audit,
+                    Err(VaultError::ReadonlyRuntimeTokensIncomplete)
+                ));
+            }
+            assert!(fs::read(&target).unwrap() == changed);
+            assert_eq!(mode(&target), 0o440);
+            assert_eq!(mode(&dir), 0o1777);
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&target, &bytes).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        VaultCore::config(storage, path).await.unwrap();
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k8s_readiness_step_c_atomic_key_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CORE_KEY_FILE);
+        let owner = sibling(&path, ".owner");
+        let id = prepare_owner(&owner).unwrap();
+        assert_eq!(prepare_owner(&owner).unwrap(), id);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&owner), 0o600);
+        fs::set_permissions(&owner, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(prepare_owner(&owner).is_err());
+        fs::remove_file(&owner).unwrap();
+        symlink(&path, &owner).unwrap();
+        assert!(prepare_owner(&owner).is_err());
+        assert!(!path.exists());
+        fs::remove_file(&owner).unwrap();
+        let key = CoreKey {
+            secret_shares: vec![vec![0; 16]],
+            root_token: None,
+            runtime_tokens: RuntimeTokens::default(),
+        };
+        symlink(&owner, &path).unwrap();
+        assert!(write_core_key(&path, &key).is_err());
+        assert!(path.is_symlink() && !owner.exists());
+        fs::remove_file(&path).unwrap();
+        write_core_key(&path, &key).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            serde_json::from_slice::<CoreKey>(&bytes)
+                .unwrap()
+                .root_token
+                .is_none()
+        );
+        assert!(write_core_key(&path, &key).is_err());
+        assert!(bytes == fs::read(&path).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1918,7 +2910,7 @@ mod tests {
             let bytes: Vec<u8> =
                 serde_json::from_value(share.clone()).expect("share is a byte array");
             // Guard the accidental leak formats a share could take: the compact
-            // JSON array, the pretty JSON array (the form `persist_core_key` uses
+            // JSON array, the pretty JSON array (the form `write_core_key` uses
             // via `serde_json::to_writer_pretty`), and the Rust `Debug` rendering
             // of the byte slice.
             let json = serde_json::to_string(share).expect("share json");
@@ -2614,6 +3606,20 @@ mod tests {
                 .expect("duplicate claim"),
             CreateOnceFence::Conflict
         );
+
+        let marker = sibling(&key_path, ".owner");
+        fs::write(&marker, b"").unwrap();
+        let before = fs::read(&key_path).unwrap();
+        assert!(matches!(
+            VaultCore::reset(&db_config, key_path.clone()).await,
+            Err(VaultError::Reset(_))
+        ));
+        assert!(fs::read(&key_path).unwrap() == before);
+        assert_eq!(
+            vault.claim_create_once("ox13/fence").await.unwrap(),
+            CreateOnceFence::Conflict
+        );
+        fs::remove_file(marker).unwrap();
 
         // First reset clears both vault rows and claim fences and creates backup 1.
         let (vault_after_1, backup_1) = VaultCore::reset(&db_config, key_path.clone())

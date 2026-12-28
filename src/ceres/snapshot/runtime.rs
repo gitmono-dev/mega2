@@ -47,6 +47,7 @@ struct ContextData {
 #[derive(Debug, Clone)]
 struct LeaseRec {
     snapshot_id: String,
+    authorization_epoch: String,
     expires_at_unix: u64,
 }
 
@@ -111,6 +112,17 @@ impl Mst2Runtime {
         root_tree_oid: &str,
         lease_seconds: u64,
     ) -> Result<SnapshotContext, SnapshotError> {
+        self.insert_context_with_epoch(built, commit_oid, root_tree_oid, lease_seconds, "1")
+    }
+
+    pub(crate) fn insert_context_with_epoch(
+        &self,
+        built: BuiltDescriptor,
+        commit_oid: &str,
+        root_tree_oid: &str,
+        lease_seconds: u64,
+        authorization_epoch: &str,
+    ) -> Result<SnapshotContext, SnapshotError> {
         let lease_id = Uuid::new_v4().to_string();
         let expires = now_unix() + lease_seconds.clamp(1, 3600);
         let snapshot_id = built.snapshot_id.clone();
@@ -152,10 +164,50 @@ impl Mst2Runtime {
             lease_id,
             LeaseRec {
                 snapshot_id,
+                authorization_epoch: authorization_epoch.into(),
                 expires_at_unix: expires,
             },
         );
         Ok(ctx)
+    }
+
+    pub(crate) fn lease_authorization(&self, lease: &str) -> Option<(String, String)> {
+        self.leases
+            .lock()
+            .unwrap()
+            .get(lease)
+            .map(|rec| (rec.snapshot_id.clone(), rec.authorization_epoch.clone()))
+    }
+
+    // Multiple leases can share this SID. Never substitute a sibling's
+    // deadline or identity when validating the presented lease.
+    pub(crate) fn context_for_lease(
+        &self,
+        sid: &str,
+        lease: &str,
+    ) -> Result<SnapshotContext, SnapshotError> {
+        let leases = self.leases.lock().unwrap();
+        let rec = leases
+            .get(lease)
+            .filter(|r| r.snapshot_id == sid && r.expires_at_unix >= now_unix())
+            .ok_or_else(|| {
+                SnapshotError::new(
+                    SnapshotErrorCode::LeaseExpired,
+                    "lease is not active for this snapshot; re-resolve",
+                )
+            })?;
+        let contexts = self.contexts.lock().unwrap();
+        let data = contexts.get(sid).ok_or_else(|| {
+            SnapshotError::new(SnapshotErrorCode::SnapshotGone, "unknown snapshot_id")
+        })?;
+        Ok(SnapshotContext {
+            built: data.built.clone(),
+            commit_oid: data.commit_oid.clone(),
+            root_tree_oid: data.root_tree_oid.clone(),
+            lease_id: lease.into(),
+            lease_expires_at_unix: rec.expires_at_unix,
+            authorization_epoch: 1,
+        })
     }
 
     /// Look up a snapshot context by snapshot_id. It is servable while at

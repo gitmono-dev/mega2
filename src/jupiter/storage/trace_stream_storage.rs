@@ -330,6 +330,50 @@ pub(crate) async fn journal_visible_after_unknown(
     Ok(row.is_some())
 }
 
+/// Different tips can share trees and blobs. The pack verifier has already
+/// checked the type and OID and the object store has verified the blob body.
+/// Never update immutable rows or abort the transaction on an exact replay.
+async fn publish_typed_member(
+    txn: &DatabaseTransaction,
+    stream: &str,
+    kind: &str,
+    oid: &str,
+    object_type: &str,
+    raw: &[u8],
+) -> Result<(), MegaError> {
+    let size = i64::try_from(raw.len()).map_err(|_| TracesError::ObjectIntegrity)?;
+    let inline = (object_type != "blob").then_some(raw);
+    let result = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_git_object(stream_id,hash_kind,oid,object_type,size_bytes,raw_bytes)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (stream_id,hash_kind,oid) DO NOTHING",
+            [
+                stream.into(),
+                kind.into(),
+                oid.into(),
+                object_type.into(),
+                size.into(),
+                inline.map(<[u8]>::to_vec).into(),
+            ],
+        ))
+        .await?;
+    if result.rows_affected() == 0 {
+        let old =
+            crate::jupiter::storage::trace_typed_storage::read_git_object(txn, stream, kind, oid)
+                .await?
+                .ok_or(TracesError::ObjectIntegrity)?;
+        if old.object_type != object_type
+            || old.size_bytes != size
+            || old.raw_bytes.as_deref() != inline
+        {
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+    }
+    Ok(())
+}
+
 async fn publish_ref_in_txn(
     txn: &DatabaseTransaction,
     update: &PublishRef,
@@ -404,20 +448,7 @@ async fn publish_ref_in_txn(
             ))
             .await?;
         for (oid, kind, object_type, raw) in typed.objects {
-            crate::jupiter::storage::trace_typed_storage::insert_git_object(
-                txn,
-                &stream_id,
-                kind,
-                oid,
-                object_type,
-                i64::try_from(raw.len()).unwrap_or(i64::MAX),
-                if object_type == "blob" {
-                    None
-                } else {
-                    Some(raw.clone())
-                },
-            )
-            .await?;
+            publish_typed_member(txn, &stream_id, kind, oid, object_type, raw).await?;
         }
         let _ = reservations;
         let _ = typed.publish_id;
@@ -844,6 +875,31 @@ mod tests {
         let db = test_db_connection(dir.path()).await;
         apply_migrations(&db, true).await.expect("migrations");
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_storage_reuses_typed_rows_and_rejects_drift() {
+        let (_dir, db) = open_db().await;
+        let scope = stream(&db).await;
+        let tx = db.begin().await.unwrap();
+        for (object_type, oid) in [("blob", TREE_A), ("tree", TREE_B)] {
+            for _ in 0..2 {
+                publish_typed_member(&tx, &scope.stream_id, "sha1", oid, object_type, b"ok")
+                    .await
+                    .unwrap();
+            }
+            let mismatch = if object_type == "blob" {
+                b"bad".as_slice()
+            } else {
+                b"no".as_slice()
+            };
+            assert!(matches!(
+                publish_typed_member(&tx, &scope.stream_id, "sha1", oid, object_type, mismatch)
+                    .await,
+                Err(MegaError::Traces(TracesError::ObjectIntegrity))
+            ));
+        }
+        tx.commit().await.unwrap();
     }
 
     #[derive(Clone)]

@@ -13,7 +13,22 @@ dl_resources() {
   [[ -n "${ENGINE_SNAPSHOT:-}" ]] || return 2
   run_py platform resources "$@"
 }
-dl_compose_caps() { run_py platform compose "$@"; }
+dl_compose_caps() {
+  if [[ "${1:-}" == --require-upgrade ]]; then
+    shift
+    # Validate the selected template before acquiring a lock or mutating state.
+    if ! docker_compose --profile upgrade config --format json | run_python_code 'import json, sys
+services = json.load(sys.stdin).get("services") or {}
+migration = services.get("mega2-data-migrate")
+cutover = services.get("mega2-snowflake-cutover") or {}
+if not isinstance(migration, dict) or migration.get("profiles") or cutover.get("profiles") != ["upgrade"]:
+    sys.exit(1)'; then
+      ui_text "此模板缺少升级任务，请先更新模板。" "Use an updated template with upgrade jobs." >&2
+      return 2
+    fi
+  fi
+  run_py platform compose "$@"
+}
 dl_volumes() { run_py platform volumes "$@"; }
 
 dl_json_error_summary() {

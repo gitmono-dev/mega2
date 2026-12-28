@@ -19,6 +19,18 @@ is idempotent and only creates the layout for a new database. The initial
 commit, `main` ref, and tree/blob metadata are written in one Postgres
 transaction; raw blob contents go to the configured object store.
 
+Complete migration and [explicit cutover](../deployment.md#snowflake-id-allocation) for this database first. Standalone initialization checks the database marker, generation and Redis lease. It never grants admission to a new database. It resolves Redis Vault references read-only. The first run, repeat runs and `--commit-time` all check admission before generating any ID. Failure leaves the initial commit unwritten.
+
+Only the full application migrating an empty database first can [register automatically](../deployment.md#snowflake-id-allocation), and only without prior issuance. If you migrated separately, registration was interrupted or explicit cutover is required, stop writers and verify history as described in the deployment guide. Run `service migrate --confirm-snowflake-cutover` with a direct Redis URL and check the database digest and generation before running `service init`.
+
+Pause initialization if a historical binding is invalid. For an exclusive domain, follow the [recovery procedure](../deployment.md#snowflake-id-allocation), add `--recover-snowflake-through <epoch_ms>` to confirmation and verify the new generation before continuing.
+
+In shared domains, recover only the first database. Use the same bound and add `--join-snowflake-generation <uuid>` for each subsequent database. Run `service init` only after verifying all bindings to the same generation. The first lease closes the join window.
+
+With Redis configured, `service init` issues IDs. Before first initialization or startup following standalone migration, stop and drain writers and complete explicit cutover with the same configuration. Verify the receipt before running `mega2 service init --yes`. Disable automatic recovery retries.
+
+Migration never opens Vault. If you stored the Redis secret first, follow the [same-endpoint override procedure](../deployment.md#snowflake-id-allocation) for explicit confirmation. Inject `MEGA_REDIS__URL` into the migration process alone, then remove the override so initialization uses the original reference.
+
 For a one-time bootstrap without starting listeners, run:
 
 ```bash

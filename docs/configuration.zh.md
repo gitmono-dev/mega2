@@ -20,6 +20,8 @@
 
 **Profile**：`--profile prod`（或 `MEGA_PROFILE=prod`）选取基础配置旁边的兄弟文件 `config.prod.toml`（由基础文件名派生：`<stem>.<profile>.<ext>`）。profile 名只允许 ASCII 字母 / 数字 / `-` / `_`；文件不存在即报错。CLI 的 `--profile` 优先于 `MEGA_PROFILE`。合并顺序：**基础文件 → profile 文件 → 环境变量**（profile 在 env 之前合并，env 永远最后胜出）。
 
+**容器配置。** 镜像以 UID/GID `10001:10001` 运行，默认 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。配置文件须可读，数据与缓存目录须可写。默认命令不传 `--config`。将 `MEGA_CONFIG` 设为 `/etc/mega2/config.toml`（默认 trunk）或 `/etc/mega2/config-review.toml`（review），只读挂载相应文件。确认没有环境变量覆盖推送策略，再按[部署指南](deployment.zh.md)检查 `/api/openapi.json` 中的 `/api/v1/cl/list`，仅 review 提供此路由。
+
 **环境变量覆盖**：模式为 `MEGA_<SECTION>__<KEY>`，双下划线是层级分隔符（`src/config/source.rs`）。示例：
 
 ```bash
@@ -58,7 +60,9 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 
 `rotate` 之后需重启消费该密钥的服务；新发生的解析与 `config validate --resolve-secrets` 立即用新值。
 
-**Vault 运维**（`config vault *`，均走 VaultBootstrap 加载，不启动服务）：`reset`（重建，破坏性，需 `--force`，旧 core key 自动备份）、`rekey`（重切 unseal shares，需 `--force`；注意只重切当前 KEK 的份额，旧份额集仍可解封，要使旧份额失效需完整 KEK rotation）、`backup <destination>`（导出 core key + `.meta.json`）、`restore <source>`（覆盖 core_key.json，需 `--force`，恢复后立即验证可解锁）。`--key-path` 缺省为标准 vault 数据目录下的 `core_key.json`。
+**Vault 运维**（`config vault *`，均走 VaultBootstrap 加载，不启动服务）：`reset`（重建，破坏性，需 `--force`，旧 core key 自动备份）、`rekey`（重切 unseal shares，需 `--force`；注意只重切当前 KEK 的份额，旧份额集仍可解封，要使旧份额失效需完整 KEK rotation）、`backup <destination>`（导出 core key + `.meta.json`）、`restore <source>`（覆盖 core_key.json，需 `--force`，恢复后立即验证可解锁）。
+
+**Vault 密钥路径**。完整配置与 Vault 最小引导配置都读取 `[vault]` 中的 `core_key_path`。建议使用绝对路径，避免服务和运维命令因工作目录不同而访问不同的密钥文件。空字符串或纯空白会被拒绝。支持 `--key-path` 的运维命令优先使用该参数，其次为 `MEGA_VAULT__CORE_KEY_PATH`、配置文件中的 `vault.core_key_path`，最后才是 `MEGA_BASE_DIR` 下的 `vault/core_key.json`。更改路径需要重启，不会自动迁移密钥。切换前核实密钥对应当前数据库，并同步更新所有副本。见[只读挂载示例](deployment.zh.md)。
 
 **[vault.audit]**：密钥读写审计，默认开启。`sink = "tracing"`（默认，`vault_audit` target，不可失败）或 `"file"`（追加式 JSONL、逐条 fsync，需配 `file_path`）；`fail_closed = true` 时审计落盘失败会使密钥操作本身失败（默认 false，fail-open）。审计记录只含操作、逻辑名、结果与调用方，**永不含密值**。
 
@@ -74,15 +78,21 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - `notification.enabled`（notification 段快照整体热替换；enabled 翻转计入 applied）
 - `views.worker_interval_secs` / `batch_size` / `max_append_walk` / `sync_catch_up_commits` / `max_filters` / `max_concurrent_cold_starts` / `register_rate_per_token`
 
-**其余全部字段**（`database.*`、`redis.url`、`base_dir`、`monorepo.*`、`git.*`、`pack.*`、`lfs.*`、`blame.*`、`object_storage.*`、`oauth.*`、`storage_events.*`、`github_sync.*`、`views.enabled`、`views.allow_anonymous_register`、`buck` 上传限额、`vault.audit`、`cedar.enforcement`、`bot_auth.*` 等）变更只记入 `restart_required_fields`，日志可见，快照不更新——需重启进程生效。热加载不会把新密值写回快照，也不会在混合热字段重载中降级或改写运行态的 `cedar.enforcement` 与 `bot_auth` 快照，报告里也不出现密值。
+**其余全部字段**（`database.*`、`vault.core_key_path`、`redis.url`、`base_dir`、`monorepo.*`、`git.*`、`pack.*`、`lfs.*`、`blame.*`、`object_storage.*`、`oauth.*`、`storage_events.*`、`github_sync.*`、`views.enabled`、`views.allow_anonymous_register`、`buck` 上传限额、`vault.audit`、`cedar.enforcement`、`bot_auth.*` 等）变更只记入 `restart_required_fields`，日志可见，快照不更新——需重启进程生效。热加载不会把新密值写回快照，也不会在混合热字段重载中降级或改写运行态的 `cedar.enforcement` 与 `bot_auth` 快照，报告里也不出现密值。
 
 ## 4. 分区指南
 
 每节给出一行用途与关键条目；完整注释与默认值以 [`config/config.toml`](../config/config.toml) 为准。除第 3 节列出的白名单外均为 restart-required。
 
 - **`base_dir`**（顶层）：数据根目录（日志、本地对象、LFS、缓存），可用 `MEGA_BASE_DIR` 覆盖；样例中 `${base_dir}` 占位符在各路径字段展开。
-- **`[log]`**：tracing 日志。`level`（trace..error）、`print_std`（生产关）、`with_ansi`（仅 stdout）。全部热加载。
+- **`[log]`** 控制 tracing 日志。`level`（trace 到 error）、`print_std` 和 `with_ansi` 可热加载。`format` 默认 `"text"`，只接受 `"text"` 和 `"json"`，变更后需重启。集群采集容器日志时设置 `MEGA_LOG__FORMAT=json` 和 `MEGA_LOG__PRINT_STD=true`。若 `print_std = false`，日志写入缓存目录下的 `logs/`，按小时滚动。JSON 模式下，每条日志占一行，两种输出都禁用 ANSI 颜色。`with_ansi` 只影响标准输出上的文本日志。使用 Rust 结构体字面量构造 `LogConfig` 时需指定 `format`，也可用 `..LogConfig::default()` 补齐。
 - **`[database]`**：仅支持 PostgreSQL（`db_type = "postgres"`）。`db_url`、连接池 `max_connection` / `min_connection`、`acquire_timeout` / `connect_timeout`、`sqlx_logging`。凭据用 `MEGA_DATABASE__DB_URL` 注入，不走 Vault SecretRef。
+  - `auto_migrate` 默认为 `true`，可用 `MEGA_DATABASE__AUTO_MIGRATE=false` 关闭，变更需重启。关闭后启动只读核验迁移历史、队列控制行和元数据表族。应用运行期间仍需要正常的读写权限。详见[部署指南](./deployment.zh.md)。
+  - Rust 源码迁移时，使用完整字段构造 `mega2_core::config::DbConfig` 的调用方须补上 `auto_migrate: true` 才能保持原行为。使用 `..Default::default()` 的构造和省略该字段的 TOML 文件会自动采用此值。
+  - 启用自动迁移时，`acquire_timeout` 同时限制连接池获取和启动迁移锁等待。主配置和评审样例为 3 秒，内置默认值为 5 秒。
+- 启用 **`[mst2]`** 快照时，review 模式必须配置 `auth_token`，任何模式下已配置的令牌都不能是空白值。更换令牌后必须重启服务。重载报告在 `restart_required_fields` 中列出字段名 `mst2.auth_token`，不显示令牌值。TOML `mst2.auth_token` 与环境变量 `MEGA_MST2__AUTH_TOKEN` 的输入格式不变，环境变量优先。配置调试与序列化输出会遮盖该值。Rust 调用者需将 `Mst2Config.auth_token` 从 `Option<String>` 改为 `Option<SecretString>`，用 `mega2_core::config::secret::SecretString::new` 显式构造。只在鉴权边界调用 `.expose_secret()`，禁止记录明文。`mst2.writer_epoch` 默认为 `1`，须为正有符号 64 位整数（`>= 1`），变更需重启生效（计入 `restart_required_fields`）。先停旧写入器再执行 `service advance-writer-epoch --yes` 推进数据库纪元，随后以匹配的 `mst2.writer_epoch` 启动新写入器。`mst2.publication_enabled` 默认为 `false`（保持临时按 tip 序号模式），变更需重启生效（计入 `restart_required_fields`）。
+  - `mst2.reclamation_mode` 默认为 `"derived_only"`：只回收 MST/2 派生数据（帧缓存、临时文件和受保护的元数据图），从不删除共享的 Git 原始 blob。`"derived_and_shared_git"` 还允许删除共享的 Git 原始 blob，但每个对象都必须先经 `GitRetentionPort` 证明已没有任何快照、prepare、活跃租约、LIVE 保留节点或活跃定位器代次引用它。该模式要求 `mst2.enabled` 和 `mst2.publication_enabled`；未接入端口（例如非 PostgreSQL 存储）时服务拒绝启动，而不是只发警告。变更需重启。
+  - `mst2.max_retention_bytes` 默认不设置（不限）。设置后，若新的 prepare 会让保留字节数超过该上限，服务以 `TEMPORARY_UNAVAILABLE`（消息以 `SPACE_PRESSURE` 开头）拒绝这次 prepare，不会为腾出空间而回收活跃租约仍覆盖的数据；已提交 prepare 的重放不受限制。不能设为 `0`。变更需重启。
 - **`[monorepo]`**：`import_dir`（默认 `/third-party`，ImportRepo 多分支例外）、`admin`、`root_dirs`（初始化目录）、`object_format`（默认 `sha1`；`sha256` / `blake3` 为 Libra 扩展）、`push_policy`（默认 `trunk`，需显式设置 `git.push_auth`；review 形态示例见 [`config-review.toml`](../config/config-review.toml)）和 `max_push_commits`（trunk 推送链上限）。目录生成细节见 [`manual/monorepo-init.zh.md`](./manual/monorepo-init.zh.md)；完整配置项见 [`config/config.toml`](../config/config.toml)。
   - **路径校验：**`config validate`、服务启动和热重载候选使用同一套校验，并在失败时指出字段。
     - **`root_dirs` 条目：**每项必须是唯一的单组件目录名：不得含 `/`、`\` 或 NUL；不得为空、`.` 或 `..`；不得有首尾空格；也不得与保留根条目重名（`.cedar`、`.mega_cedar.json`、`.buckroot`、`.buckconfig`、`.git`，大小写不敏感）。`.view`、`.filter` 同样不能作为 `root_dirs` 条目或 `import_dir` 首段，且按大小写精确匹配。
@@ -95,16 +105,33 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
     - **已有冲突与升级：**根树或 `mega_refs` 已有冲突没有受支持的移除入口：这类部署只能保持 `enabled = false`，本计划不提供清理 SQL。升级后 `root_dirs` 含 `.view`、`.filter` 的配置会被拒绝，须先改名或移除；已初始化根树不会随配置变更。
 - **`[monorepo.rename]`**：diff 分类的移动 / 改名检测：`similarity_threshold`（0-100）、`rename_limit`（0 = 不限制）。
 - **`[pack]`**：receive-pack 解码资源。`pack_decode_mem_size` / `pack_decode_disk_size`（支持 K/M/G、KiB/MiB 与百分比）、`pack_decode_cache_path`、`clean_cache_after_decode`、`channel_message_size`、`save_entry_concurrency`。
+  - Linux 上，`pack_decode_mem_size` 的百分比和小数比例按宿主机内存与当前 cgroup 至挂载根之间各级可见内存上限的最小值计算。v2 读取 `memory.max`，v1 读取 `memory.limit_in_bytes`。Linux 进程首次按比例初始化解码预算时读取一次，原地修改上限后请重启进程。非 Linux 或探测不到有限上限时按宿主机内存计算。TOML 可写 `"25%"` 或 `"0.25"`。使用环境变量时请写 `MEGA_PACK__PACK_DECODE_MEM_SIZE=25%`，裸小数会被解析为浮点数而无法加载。默认值 `"4G"` 是绝对值，小内存 Pod 需显式调低，参见[部署指南](deployment.zh.md)。
 - **`[lfs]`**：`[lfs.ssh].http_url`（SSH 传输的 href 底座，LFS 文件仍走 HTTP）、`[lfs.local].lfs_file_path`。trunk 下 LFS 鉴权随 `git.push_auth`，见 [`deploy-trunk.md`](./deploy-trunk.md) §6。
 - **`[object_storage]`**：Git blob / LFS / artifact 的全局后端，`storage_type = "local" | "s3" | "s3compatible" | "gcs"`，子段 `[object_storage.s3]`（region / bucket / access_key_id / secret_access_key / endpoint_url）、`[object_storage.gcs]`、`[object_storage.local]`。后端经 `build_object_storage` 构建，契约见 [`refactoring/orbit.md`](./refactoring/orbit.md)。`config validate` 拒绝 access_key_id / secret_access_key 里的 `vault://` 值——bootstrap 凭据用 env / profile / 部署密钥注入。可选的 `object_storage.s3.public_endpoint_url`（仅 `s3compatible`）指定 presigned URL 的签名主机，使访问不到 `endpoint_url`（如 compose 网内地址）的客户端也能跟随 artifacts 与 LFS 的 presigned URL；它必须是不带凭据、query、fragment 与路径的 http(s) origin，变更需重启。
 - **`[oauth]`**：website Better Auth 会话校验。`website_api_base_url`、`session_cookie_names`（省略走 Better Auth 默认 cookie 名）、`allowed_cors_origins`（空则用内置开发默认值；env 覆盖为逗号分隔列表）。信任边界见 [`refactoring/website-auth.md`](./refactoring/website-auth.md)。
 - **`[blame]`**：大文件阈值与遍历资源：`max_lines_threshold`、`max_size_threshold`、`default_chunk_size`、`max_commits_in_memory`、`enable_caching`。
 - **`[redis]`**：`url`。缓存 / 分布式锁 / snowflake worker 租约等；可作 Vault SecretRef 托管。
+- `MEGA_SNOWFLAKE_DOMAIN` 默认为空。独立或克隆集群共享 Redis 和同名 PostgreSQL 端点时，分别设置稳定的唯一值。割接与运行时必须一致。修改它会改变数据库摘要。见[数据库准入与发号](deployment.zh.md#snowflake-发号进程)。
+- 存量部署、克隆库和无法证明无签发历史的环境请在所有构建完整应用上下文的进程上设置 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`，包括服务副本和运行 `authz bootstrap-admin` 或 `debug storage-smoke` 的一次性任务，要求显式割接。仅变量未设置或值为 `false`（忽略大小写）时允许[首次迁移自动登记](deployment.zh.md#snowflake-发号进程)。其他值均关闭自动登记。
+- 自动登记要求完整应用先迁移空目录。若其他命令先触发迁移，请在独立初始化或启动前按[显式割接步骤](deployment.zh.md#snowflake-发号进程)核实历史。`service migrate --confirm-snowflake-cutover` 使用当前配置的直连 Redis 地址。普通 `service migrate` 不访问 Redis。
+- 单库[历史恢复](deployment.zh.md#snowflake-发号进程)仅在停写、排空和审计后为确认命令加 `--recover-snowflake-through <epoch_ms>`。该值为 UTC Unix 毫秒，不写入配置。
+- 共享域只在首库换代。后续库用同一上界并加 `--join-snowflake-generation <uuid>`。全部登记完成前不得发号。
+- 若 `redis.url` 是 Vault 引用，普通迁移不解析该引用。显式确认遇到未解析引用时会返回 `snowflake_redis_override_required`。仅给该迁移进程安全注入指向相同实例和逻辑库的 `MEGA_REDIS__URL`，详见[部署步骤](deployment.zh.md#snowflake-发号进程)。每次确认、恢复或加入前核对实例、端口和逻辑库，命令退出立即撤销临时覆盖，随后用原引用启动。
+- 运行 `mega2 config validate --deny-warnings --show-sources` 可检查环境变量名称。严格模式识别运行时变量 `MEGA_SNOWFLAKE_DOMAIN` 和 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`。只有以大写 `MEGA_` 开头的未知名称才会触发这项检查。前缀缺失或大小写错误时，请直接核对部署中的变量名。该命令不检查 Redis 登记状态。
+- 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
+- Kubernetes cutover Job、Compose `mega2-snowflake-cutover` 和应用 Pod 的规范化 `host:port/dbname`、当前 schema 及 `MEGA_SNOWFLAKE_DOMAIN` 必须一致。不要混用直连主库与 PgBouncer 或其他别名。`snowflake_db_id` 取决于以下七个输入，详见[割接与恢复](deployment.zh.md#snowflake-发号进程)。
+
+  | 输入 | 何时重新核对 |
+  | --- | --- |
+  | 数据库 OID、`current_database()`、`current_schema()` | 新建还原库、升级、改名或改变搜索路径。原地恢复可保留相同身份。 |
+  | `seaql_migrations` 首条记录的 `version` 和 `applied_at` | 按 `applied_at`、`version COLLATE "C"` 升序选首行。重建迁移记录可能改变身份，正常追加较晚记录不改变首行。 |
+  | 规范端点与 `MEGA_SNOWFLAKE_DOMAIN` | 主机转小写，端口取有效值，库名路径按百分号解码。迁主机、换端口、改库名或更换隔离域后重算。物理克隆可保留全部字段，独立克隆须核实隔离域。 |
+
 - **`[buck]`**：Buck 上传 API：会话与文件限额（`session_timeout` / `max_file_size` / `max_files` / `max_concurrent_uploads`）、服务端并发限流（`upload_concurrency_limit` / `large_file_concurrency_limit` / `large_file_threshold`）、会话清理任务（`enable_session_cleanup` / `cleanup_interval` / `completed_retention_days`，部分热加载，见第 3 节）。
 - **`[artifacts_gc]`**：无引用 artifact blob 的 GC（`enable` / `interval_secs` / `grace_secs` / `batch_limit`），默认关；运行中调参热加载，从关闭到开启需重启。
 - **`[views]`**：实验功能，用于确定性历史投影，默认关闭。`enabled = true` 要求 `monorepo.push_policy = "trunk"` 与 `monorepo.object_format = "sha1"`；字段与缺省值见 [`config/config.toml`](../config/config.toml)。
 - **`[notification]`**：`enabled` 全局开关（热加载）；可选 `[notification.webhook]` 出站通道（`url` 非密，`token_ref` 为 SecretRef）。行为与边界见 [`refactoring/notification.md`](./refactoring/notification.md)。
-- **`[vault.audit]`**：见第 2 节。
+- **`[vault]` / `[vault.audit]`**：见第 2 节。
 - **`[cedar]`**：`enforcement = "off" | "shadow" | "enforce"`（默认 off）。trunk 形态必须为 `off`。使用与 ACL 配置见 [Cedar 访问控制指南](./cedar-access-control.zh.md)，生产运维口径见 [`manual/authz.md`](./manual/authz.md)。
 - **`[git]`**：Git 协议与产品 API 写的认证。`push_auth`（省略 = OAuth/UserStorage 链，仅 review；`"token"` / `"none"` 要求 trunk）、`[[git.push_tokens]]`（name / token / paths，组件边界前缀授权，token 用 `${file:...}` 或 SecretRef）、`ssh_receive_pack`（storage-only 必须显式 `false`）、`anonymous_access`。完整语义见 [`deploy-trunk.md`](./deploy-trunk.md) §§2–4。
 - `[artifacts].enabled` 默认是 `true`。设置 `MEGA_ARTIFACTS__ENABLED=false` 并重启 Mega2，可关闭仓库制品 API 及其后台垃圾回收。已有对象和清单保留，已签发的对象存储 URL 按原有效期到期。

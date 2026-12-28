@@ -263,6 +263,22 @@ pub trait MegaObjectStorage: Send + Sync {
         false
     }
 
+    /// Exact bounded reads without a whole-object fallback.
+    fn supports_exact_ranges(&self) -> bool {
+        false
+    }
+
+    /// A separate admission operation so backends can account for validation
+    /// I/O independently from client delivery. It has the same exact contract.
+    async fn probe_exact_range(
+        &self,
+        key: &ObjectKey,
+        start: u64,
+        end: u64,
+    ) -> OrbitResult<Option<(ObjectByteStream, ObjectMeta)>> {
+        self.get_range_stream_exact(key, start, end).await
+    }
+
     /// Complete receipt inventory and sealed deletion are available without
     /// uncounted retained versions. This is a static backend contract, not an
     /// I/O health or quota check; cold requests still perform real admission.

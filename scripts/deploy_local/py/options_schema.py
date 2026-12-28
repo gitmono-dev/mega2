@@ -2371,6 +2371,11 @@ def load_root_images(root=None):
     merged = {}
     for name in ROOT_COMPOSE_NAMES:
         found = parse_compose_images((base / name).read_text(encoding="utf-8"))
+        # Both jobs use images.mega2. Check each shipped template before
+        # collecting the independently configurable image defaults.
+        for job in ("mega2-data-migrate", "mega2-snowflake-cutover"):
+            if job not in found or found.pop(job) != found.get("mega2"):
+                raise RuntimeError(f"missing or mismatched image for {job} in {name}")
         for service, image in found.items():
             previous = merged.get(service)
             if previous is not None and previous != image:

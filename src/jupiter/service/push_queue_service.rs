@@ -143,6 +143,33 @@ pub struct AttachCommand {
 }
 
 impl AttachPayload {
+    /// Compare wire intent without changing the persisted v1 digest input.
+    /// Only the server-derived default flag may differ within a command.
+    pub(crate) fn replay_intent(mut payload: JsonValue, tip: &str) -> Option<JsonValue> {
+        let parsed: Self = serde_json::from_value(payload.clone()).ok()?;
+        if parsed.op != AttachOp::Attach || parsed.commands.is_empty() {
+            return None;
+        }
+        let first_live = parsed
+            .commands
+            .iter()
+            .find(|cmd| !is_protocol_zero_id(&cmd.new_id))
+            .map_or(ZERO_ID, |cmd| cmd.new_id.as_str());
+        if tip != first_live {
+            return None;
+        }
+        let mut names = std::collections::HashSet::new();
+        let commands = payload.get_mut("commands")?.as_array_mut()?;
+        for (cmd, raw) in parsed.commands.iter().zip(commands.iter_mut()) {
+            if cmd.ref_type != "branch" || !names.insert(&cmd.ref_name) {
+                return None;
+            }
+            raw.as_object_mut()?.remove("default_branch");
+        }
+        commands.sort_by(|a, b| a["ref_name"].as_str().cmp(&b["ref_name"].as_str()));
+        Some(payload)
+    }
+
     pub fn normalize_fingerprint_input(&self) -> String {
         let rows: Vec<_> = self
             .commands
@@ -1728,12 +1755,17 @@ impl PushQueueService {
 
         // Receipt replay precedes baseline/ref writes: the root may already
         // have advanced since a committed operation lost its response.
-        let publication = if let Some(ctx) = push_ctx
-            && ctx.storage.config().mst2.publication_enabled
-            && row.kind != PushQueueKindEnum::Attach
-            && !(row.kind == PushQueueKindEnum::Merge && merge_ctx.is_some())
+        let mst2_config = push_ctx
+            .map(|ctx| ctx.storage.config().mst2.clone())
+            .or_else(|| merge_ctx.map(|ctx| ctx.storage.config().mst2.clone()))
+            .or_else(|| attach_ctx.map(|ctx| ctx.storage.config().mst2.clone()));
+        let publication = if let Some(ref mst2) = mst2_config
+            && mst2.publication_enabled
         {
-            let request = match PublicationRequest::from_trunk_queue(&row) {
+            let request = match PublicationRequest::from_trunk_queue_with_epoch(
+                &row,
+                mst2.writer_epoch_i64(),
+            ) {
                 Ok(request) => request,
                 Err(error) => {
                     return self
@@ -1757,8 +1789,11 @@ impl PushQueueService {
             match preparation {
                 PublicationPreparation::Prepared(prepared) => Some(prepared),
                 PublicationPreparation::AlreadyCommitted(committed) => {
+                    let landed_commit_id = self
+                        .resolve_replayed_landed_commit_id(&txn, &row, &committed)
+                        .await?;
                     return self
-                        .b3_replay_committed_operation(txn, req.id, committed.receipt.new_oid)
+                        .b3_replay_committed_operation(txn, req.id, landed_commit_id)
                         .await;
                 }
                 PublicationPreparation::AlreadyCommittedNoop(receipt) => {
@@ -1806,29 +1841,16 @@ impl PushQueueService {
             return Ok(ExecuteOutcome::BypassDetected { id: req.id });
         }
 
-        // Native publication currently has no merge projection. Refuse the
-        // real merge writer before it can mutate refs, commits, or CL state;
-        // keeping this gate ahead of dispatch makes publication fail closed
-        // while the writer matrix is still incomplete.
-        if row.kind == PushQueueKindEnum::Merge
-            && merge_ctx.is_some_and(|ctx| ctx.storage.config().mst2.publication_enabled)
-        {
-            return self
-                .b3_fail_merge(
-                    txn,
-                    req.id,
-                    "Conflict",
-                    "MST2 native publication does not cover merge writer".into(),
-                )
-                .await;
-        }
-
-        let native_publication = if publication.is_some() && row.kind == PushQueueKindEnum::Push {
-            let ctx = push_ctx.ok_or_else(|| {
-                MegaError::Other("native publication requires the real push writer".into())
+        let native_writer_active = match row.kind {
+            PushQueueKindEnum::Push => push_ctx.is_some(),
+            PushQueueKindEnum::Merge => merge_ctx.is_some(),
+            PushQueueKindEnum::Attach => attach_ctx.is_some(),
+        };
+        let native_publication = if publication.is_some() && native_writer_active {
+            let config = mst2_config.ok_or_else(|| {
+                MegaError::Other("native publication requires MST/2 configuration".into())
             })?;
-            let config = ctx.storage.config();
-            let Some(instance) = config.mst2.instance_uuid.as_deref() else {
+            let Some(instance) = config.instance_uuid.as_deref() else {
                 return self
                     .b3_fail_merge(
                         txn,
@@ -1840,7 +1862,12 @@ impl PushQueueService {
             };
             match self
                 .mono_storage
-                .reserve_native_publication_in_txn(&txn, &row, instance)
+                .reserve_native_publication_with_epoch_in_txn(
+                    &txn,
+                    &row,
+                    instance,
+                    config.writer_epoch_i64(),
+                )
                 .await
             {
                 Ok(prepared) => Some(prepared),
@@ -1891,7 +1918,16 @@ impl PushQueueService {
                     return self.terminalize_attach_failure(req.id, msg).await;
                 };
                 return self
-                    .b3_execute_attach(txn, &row, ctx, cur_commit, cur_tree, root.as_ref())
+                    .b3_execute_attach(
+                        txn,
+                        &row,
+                        ctx,
+                        cur_commit,
+                        cur_tree,
+                        root.as_ref(),
+                        publication,
+                        native_publication,
+                    )
                     .await;
             }
             PushQueueKindEnum::Push => {
@@ -1933,7 +1969,16 @@ impl PushQueueService {
             PushQueueKindEnum::Merge => {
                 if let Some(ctx) = merge_ctx {
                     return self
-                        .b3_execute_merge(txn, &row, ctx, cur_commit, cur_tree, root.as_ref())
+                        .b3_execute_merge(
+                            txn,
+                            &row,
+                            ctx,
+                            cur_commit,
+                            cur_tree,
+                            root.as_ref(),
+                            publication,
+                            native_publication,
+                        )
                         .await;
                 }
                 tracing::trace!(policy = ?self.push_policy, id = req.id, "B3 merge stub");
@@ -2050,6 +2095,35 @@ impl PushQueueService {
         })
     }
 
+    async fn resolve_replayed_landed_commit_id(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        row: &push_queue::Model,
+        committed: &crate::jupiter::storage::mst2_publication_storage::CommittedPublication,
+    ) -> Result<String, MegaError> {
+        use sea_orm::EntityTrait;
+
+        if committed.receipt.writer_kind == "trunk_merge"
+            && committed.receipt.native_certificate_version.is_some()
+        {
+            if let Some(cert) =
+                crate::callisto::mst2_native_publication::Entity::find_by_id(committed.receipt.id)
+                    .one(txn)
+                    .await?
+            {
+                return Ok(cert.root_commit);
+            }
+        } else if matches!(
+            committed.receipt.writer_kind.as_str(),
+            "trunk_attach" | "trunk_detach"
+        ) && committed.receipt.native_certificate_version.is_none()
+            && let Some(expected_root) = &row.expected_commit_hash
+        {
+            return Ok(expected_root.clone());
+        }
+        Ok(committed.receipt.new_oid.clone())
+    }
+
     async fn b3_replay_committed_operation(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -2074,6 +2148,7 @@ impl PushQueueService {
     ///
     /// Unexpected `Err` paths terminalize the claimed row as `AttachFailure` on
     /// a fresh txn so a dropped B3 txn cannot leave the queue head `Running`.
+    #[allow(clippy::too_many_arguments)]
     async fn b3_execute_attach(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -2082,10 +2157,23 @@ impl PushQueueService {
         cur_commit: Option<&str>,
         cur_tree: Option<&str>,
         root: Option<&crate::callisto::mega_refs::Model>,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         let id = row.id;
         match self
-            .b3_execute_attach_inner(txn, row, ctx, cur_commit, cur_tree, root)
+            .b3_execute_attach_inner(
+                txn,
+                row,
+                ctx,
+                cur_commit,
+                cur_tree,
+                root,
+                publication,
+                native_publication,
+            )
             .await
         {
             Ok(outcome) => Ok(outcome),
@@ -2147,6 +2235,7 @@ impl PushQueueService {
     /// repository owns it, then delete its refs and row and record the detach
     /// in the audit log and the cleanup ledger. Its objects stay for the
     /// out-of-lock sweep (FU-17).
+    #[allow(clippy::too_many_arguments)]
     async fn b3_execute_detach(
         &self,
         txn: DatabaseTransaction,
@@ -2155,6 +2244,10 @@ impl PushQueueService {
         payload: &AttachPayload,
         repo_path: &str,
         root: &crate::callisto::mega_refs::Model,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
         use sea_orm::{
@@ -2192,7 +2285,18 @@ impl PushQueueService {
             // Already detached, or the path is another import now: no writes.
             PushQueueStorage::rollback_to_savepoint(&txn, "b3_kind").await?;
             return self
-                .b3_detach_finish(txn, row, ctx, &expected_commit, None)
+                .b3_detach_finish(
+                    txn,
+                    row,
+                    ctx,
+                    &expected_commit,
+                    &expected_commit,
+                    &expected_tree,
+                    None,
+                    true,
+                    publication,
+                    native_publication,
+                )
                 .await;
         }
         if ctx
@@ -2370,20 +2474,33 @@ impl PushQueueService {
             row,
             ctx,
             &landed_commit_id,
-            new_root_tree.map(|new_tree| (expected_tree, new_tree)),
+            &expected_commit,
+            &expected_tree,
+            new_root_tree.map(|new_tree| (expected_tree.clone(), new_tree)),
+            false,
+            publication,
+            native_publication,
         )
         .await
     }
 
     /// `Done` for a detach round. `root_trees` is `(old, new)` when the round
     /// moved the root, which then gets the same post-commit steps as attach.
+    #[allow(clippy::too_many_arguments)]
     async fn b3_detach_finish(
         &self,
         txn: DatabaseTransaction,
         row: &push_queue::Model,
         ctx: &AttachExecContext,
         landed_commit_id: &str,
+        expected_commit: &str,
+        expected_tree: &str,
         root_trees: Option<(String, String)>,
+        already_detached: bool,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         use crate::contract::policy::notify::{
             after_b3_commit_authz, authz_blob_id, insert_b3_authz_outbox_if_builds,
@@ -2398,6 +2515,52 @@ impl PushQueueService {
                 "B3 detach Done update hit 0 rows after fencing"
             );
             return Ok(self.outcome_claim_lost(row.id));
+        }
+        if root_trees.is_some() {
+            if let Some(prepared) = publication {
+                let committed = self
+                    .mono_storage
+                    .record_publication_in_txn(&txn, prepared, expected_commit, landed_commit_id)
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+                if let Some(native) = native_publication {
+                    self.mono_storage
+                        .record_native_publication_in_txn(&txn, native, &committed)
+                        .await
+                        .map_err(|error| MegaError::Other(error.to_string()))?;
+                }
+            }
+        } else {
+            if let Some(native) = native_publication {
+                self.mono_storage
+                    .finish_native_noop_in_txn(&txn, native)
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+            }
+            if let Some(prepared) = publication {
+                if already_detached {
+                    self.mono_storage
+                        .record_noop_operation_in_txn(
+                            &txn,
+                            prepared,
+                            expected_commit,
+                            expected_tree,
+                            landed_commit_id,
+                        )
+                        .await
+                        .map_err(|error| MegaError::Other(error.to_string()))?;
+                } else {
+                    self.mono_storage
+                        .record_publication_in_txn(
+                            &txn,
+                            prepared,
+                            expected_commit,
+                            landed_commit_id,
+                        )
+                        .await
+                        .map_err(|error| MegaError::Other(error.to_string()))?;
+                }
+            }
         }
         PushQueueStorage::notify_mono_write_queue(&txn).await?;
         let Some((old_tree, new_tree)) = root_trees else {
@@ -2454,6 +2617,7 @@ impl PushQueueService {
     /// Update push to a mounted ImportRepo (ADR-FU-08 item 1): branch refs
     /// only, with CAS; the monorepo root does not move, so the row lands on the
     /// current root commit.
+    #[allow(clippy::too_many_arguments)]
     async fn b3_attach_update_refs(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -2461,7 +2625,17 @@ impl PushQueueService {
         payload: &AttachPayload,
         git_db: &GitDbStorage,
         root_commit: &str,
+        expected_tree: &str,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
+        let selected_before = if publication.is_some() {
+            git_db.selected_branch_in_txn(payload.repo_id, &txn).await?
+        } else {
+            None
+        };
         if let Err(stale) =
             apply_import_branch_commands_in_txn(git_db, payload.repo_id, &payload.commands, &txn)
                 .await?
@@ -2478,6 +2652,44 @@ impl PushQueueService {
                 "B3 attach update Done hit 0 rows after fencing"
             );
             return Ok(self.outcome_claim_lost(row.id));
+        }
+        if let Some(native) = native_publication {
+            self.mono_storage
+                .finish_native_noop_in_txn(&txn, native)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?;
+        }
+        if let Some(prepared) = publication {
+            let selected_after = git_db.selected_branch_in_txn(payload.repo_id, &txn).await?;
+            fn identity(r: &crate::callisto::import_refs::Model) -> (&str, &str) {
+                (&r.ref_name, &r.ref_git_id)
+            }
+            if selected_before.as_ref().map(identity) == selected_after.as_ref().map(identity) {
+                self.mono_storage
+                    .record_noop_operation_in_txn(
+                        &txn,
+                        prepared,
+                        root_commit,
+                        expected_tree,
+                        root_commit,
+                    )
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+            } else {
+                let zero = git_internal::hash::ObjectHash::zero_for_kind(
+                    self.blob_path_hash_kind.unwrap_or_else(get_hash_kind),
+                )
+                .to_string();
+                self.mono_storage
+                    .record_publication_in_txn(
+                        &txn,
+                        prepared,
+                        selected_before.as_ref().map_or(&zero, |r| &r.ref_git_id),
+                        selected_after.as_ref().map_or(&zero, |r| &r.ref_git_id),
+                    )
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+            }
         }
         PushQueueStorage::notify_mono_write_queue(&txn).await?;
         txn.commit().await?;
@@ -2517,6 +2729,7 @@ impl PushQueueService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn b3_execute_attach_inner(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -2525,6 +2738,10 @@ impl PushQueueService {
         cur_commit: Option<&str>,
         cur_tree: Option<&str>,
         root: Option<&crate::callisto::mega_refs::Model>,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         use std::path::PathBuf;
 
@@ -2581,7 +2798,16 @@ impl PushQueueService {
             .to_owned();
         if payload.op == AttachOp::Detach {
             return self
-                .b3_execute_detach(txn, row, ctx, &payload, &repo_path, root)
+                .b3_execute_detach(
+                    txn,
+                    row,
+                    ctx,
+                    &payload,
+                    &repo_path,
+                    root,
+                    publication,
+                    native_publication,
+                )
                 .await;
         }
 
@@ -2652,7 +2878,16 @@ impl PushQueueService {
         // branches (backfilled here); such a push writes refs only.
         if delete_only {
             return self
-                .b3_attach_update_refs(txn, row, &payload, &git_db, &expected_commit)
+                .b3_attach_update_refs(
+                    txn,
+                    row,
+                    &payload,
+                    &git_db,
+                    &expected_commit,
+                    &expected_tree,
+                    publication,
+                    native_publication,
+                )
                 .await;
         }
         match import_leaf_in_txn(
@@ -2681,7 +2916,16 @@ impl PushQueueService {
                         .await?;
                 }
                 return self
-                    .b3_attach_update_refs(txn, row, &payload, &git_db, &expected_commit)
+                    .b3_attach_update_refs(
+                        txn,
+                        row,
+                        &payload,
+                        &git_db,
+                        &expected_commit,
+                        &expected_tree,
+                        publication,
+                        native_publication,
+                    )
                     .await;
             }
             ImportLeaf::NotDirectory => {
@@ -2882,6 +3126,19 @@ impl PushQueueService {
                 "B3 attach Done update hit 0 rows after fencing"
             );
             return Ok(self.outcome_claim_lost(row.id));
+        }
+        if let Some(prepared) = publication {
+            let committed = self
+                .mono_storage
+                .record_publication_in_txn(&txn, prepared, &expected_commit, &landed_commit_id)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?;
+            if let Some(native) = native_publication {
+                self.mono_storage
+                    .record_native_publication_in_txn(&txn, native, &committed)
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+            }
         }
         PushQueueStorage::notify_mono_write_queue(&txn).await?;
         insert_b3_authz_outbox_if_builds(&ctx.storage, &txn, row.id).await?;
@@ -3598,6 +3855,7 @@ impl PushQueueService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn b3_execute_merge(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -3606,10 +3864,23 @@ impl PushQueueService {
         cur_commit: Option<&str>,
         cur_tree: Option<&str>,
         root: Option<&crate::callisto::mega_refs::Model>,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         let id = row.id;
         match self
-            .b3_execute_merge_inner(txn, row, ctx, cur_commit, cur_tree, root)
+            .b3_execute_merge_inner(
+                txn,
+                row,
+                ctx,
+                cur_commit,
+                cur_tree,
+                root,
+                publication,
+                native_publication,
+            )
             .await
         {
             Ok(outcome) => Ok(outcome),
@@ -3676,6 +3947,7 @@ impl PushQueueService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn b3_execute_merge_inner(
         &self,
         txn: sea_orm::DatabaseTransaction,
@@ -3684,6 +3956,10 @@ impl PushQueueService {
         cur_commit: Option<&str>,
         cur_tree: Option<&str>,
         root: Option<&crate::callisto::mega_refs::Model>,
+        publication: Option<PreparedPublication>,
+        native_publication: Option<
+            crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
+        >,
     ) -> Result<ExecuteOutcome, MegaError> {
         use std::path::PathBuf;
 
@@ -4127,6 +4403,30 @@ impl PushQueueService {
             tracing::error!(id = row.id, "B3 merge Done update hit 0 rows after fencing");
             return Ok(self.outcome_claim_lost(row.id));
         }
+        if let Some(prepared) = publication {
+            let published_path_commit = self
+                .mono_storage
+                .get_main_ref_in_txn(&normalized_path, &txn)
+                .await?
+                .map(|r| r.ref_commit_hash)
+                .unwrap_or_else(|| landed_commit_id.clone());
+            let committed = self
+                .mono_storage
+                .record_publication_in_txn(
+                    &txn,
+                    prepared,
+                    cur_commit.unwrap_or(ZERO_ID),
+                    &published_path_commit,
+                )
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?;
+            if let Some(native) = native_publication {
+                self.mono_storage
+                    .record_native_publication_in_txn(&txn, native, &committed)
+                    .await
+                    .map_err(|error| MegaError::Other(error.to_string()))?;
+            }
+        }
         PushQueueStorage::notify_mono_write_queue(&txn).await?;
         insert_b3_authz_outbox_if_builds(&ctx.storage, &txn, row.id).await?;
         txn.commit().await?;
@@ -4276,7 +4576,7 @@ fn reject_to_error(reason: EnqueueRejectReason) -> MegaError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use git_internal::internal::{
         metadata::EntryMeta,
         object::{
@@ -4289,6 +4589,7 @@ mod tests {
 
     use super::*;
     include!("native_publication_push_tests.rs");
+    include!("push_queue_publication_issue14_tests.rs");
     use crate::{
         callisto::{mega_refs, mega_tree, sea_orm_active_enums::PushQueueFailureEnum},
         jupiter::{
@@ -4320,6 +4621,42 @@ mod tests {
         let svc = PushQueueService::new(base, policy)
             .with_timeouts(Duration::from_millis(400), Duration::from_millis(20));
         (temp, svc)
+    }
+
+    #[test]
+    fn attach_replay_preserves_v1_payload_and_checks_wire_intent() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let mut original = AttachPayload {
+            repo_id: 42,
+            repo_path: "/vendor/lib".into(),
+            op: AttachOp::Attach,
+            commands: vec![
+                fu12_cmd("refs/heads/main", "Create", ZERO_ID, &a),
+                fu12_cmd("refs/heads/dev", "Create", ZERO_ID, &b),
+            ],
+        };
+        original.commands[0].default_branch = true;
+        let intent = |p: &AttachPayload, tip: &str| AttachPayload::replay_intent(json!(p), tip);
+        let expected = intent(&original, &a).unwrap();
+        let mut retry = original.clone();
+        retry.commands[0].default_branch = false;
+        assert_eq!(intent(&retry, &a).unwrap(), expected);
+        retry.commands.reverse();
+        assert_eq!(intent(&retry, &b).unwrap(), expected);
+        assert!(intent(&retry, &a).is_none());
+        assert!(original.commands[0].default_branch);
+        assert_eq!(
+            original.normalize_fingerprint_input(),
+            retry.normalize_fingerprint_input()
+        );
+        retry.commands[0].old_id = a.clone();
+        assert_ne!(intent(&retry, &b).unwrap(), expected);
+        retry.commands[0].ref_name = "refs/heads/main".into();
+        assert!(intent(&retry, &b).is_none());
+        retry.commands = vec![fu12_cmd("refs/heads/main", "Delete", &a, ZERO_ID)];
+        assert!(intent(&retry, ZERO_ID).is_some());
+        assert!(intent(&retry, &a).is_none());
     }
 
     #[test]

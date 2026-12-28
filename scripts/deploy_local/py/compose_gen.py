@@ -267,6 +267,8 @@ def rustfs_container_name(project):
 _MACOS_S3_MANAGED_ENV = (
     ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
     ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+    ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
     ("megaui-next", "S3_ENDPOINT"),
     ("megaui-next", "S3_PUBLIC_URL"),
 )
@@ -528,6 +530,39 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
     return gaps
 
 
+def _installer_volume(config, key, target):
+    volumes = config.get("volumes")
+    volume = volumes.get(key) if isinstance(volumes, dict) else None
+    if not (isinstance(volume, dict) and volume.get("external") is True
+            and re.fullmatch(key + r"-[0-9a-f]{32}", str(volume.get("name", "")))):
+        return False
+    services = config.get("services") or {}
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        spec = services.get(name)
+        mounts = spec.get("volumes") if isinstance(spec, dict) else None
+        if not isinstance(mounts, list):
+            return False
+        matches = [m for m in mounts if isinstance(m, dict) and m.get("target") == target]
+        if len(matches) != 1:
+            return False
+        mount = matches[0]
+        if not (mount.get("type") == "volume" and mount.get("source") == key
+                and mount.get("read_only") is True and isinstance(mount.get("volume"), dict)
+                and mount["volume"].get("nocopy") is True):
+            return False
+    return True
+
+
+def _compose_owned_volumes(config):
+    # Compose forbids labels on external volumes. The installer checks ownership
+    # of the two private volumes at delivery and retirement instead.
+    volumes = dict(config.get("volumes") or {})
+    for key, target in (("mega2-config", "/etc/mega2"), ("mega2-secrets", "/run/secrets")):
+        if _installer_volume(config, key, target):
+            volumes.pop(key)
+    return volumes
+
+
 def verify_rendered_config(
     config,
     project,
@@ -561,7 +596,7 @@ def verify_rendered_config(
                     )
     expected_root = clean_root.replace("$", "$$") if compose_escaped else clean_root
     gaps = count_label_gaps(
-        {"services": services, "networks": networks, "volumes": volumes},
+        {"services": services, "networks": networks, "volumes": _compose_owned_volumes(config)},
         allow_empty_volumes=allow_empty_volumes,
         expected_project=clean_project,
         expected_authority_root=expected_root,
@@ -5458,6 +5493,7 @@ _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute
 _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
     ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
 )
+_WEBSITE_DB_INIT_LOCKED = ("node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts")
 _WEBSITE_DB_INIT_STOCK_LINES = (
     'node -e "',
     "const { createRequire } = require('module');",
@@ -5963,7 +5999,9 @@ def _resolve_megaui_host_invocation(
     is_non_listening = False
     script_rel = None
     if svc_name == "website-db-init":
-        if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
+        if tuple(tail) == _WEBSITE_DB_INIT_LOCKED and eff_wdir in _MEGAUI_SAFE_WORKDIRS:
+            is_non_listening = True
+        elif cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
             if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
                 for stock_bin in ("node", "pnpm", "drizzle-kit"):
                     used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
@@ -7509,7 +7547,7 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
                     )
     services = {name: {} for name in raw_services}
     networks = {name: {} for name in raw_networks}
-    volumes = {name: {} for name in raw_volumes}
+    volumes = {name: {} for name in _compose_owned_volumes(config)}
     if not networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
@@ -8726,7 +8764,8 @@ def _check_dir_markers(target_dir, expected_role, clean_project, authority_phys_
     # 2. Secondary (fs_id/dev, ino, birth) / samefile identity scan if parent is listable; skips unrelated unreadable files.
     if target_ident is not None:
         try:
-            entries = list(os.scandir(parent))
+            with os.scandir(parent) as scan:
+                entries = [entry for entry in scan if entry.name.startswith(".")]
         except OSError:
             entries = []
         parent_ci = None
@@ -9310,6 +9349,14 @@ def _check_not_inside_foreign_authority(
             cur = nxt
 
 
+def _check_enclosing_markers(cand, role, clean_project, auth_str, checked):
+    # Enclosing markers are forbidden for every role. Share only within one validation phase.
+    while cand and cand != "/" and cand not in checked:
+        _check_dir_markers(cand, role, clean_project, auth_str, allow_same_owner=False)
+        checked.add(cand)
+        cand = os.path.dirname(cand)
+
+
 def _check_authority_not_inside_bind(
     authority_phys,
     clean_project,
@@ -9324,13 +9371,8 @@ def _check_authority_not_inside_bind(
         if (is_secrets_root if is_secrets_root is not None else _is_secrets_dir_name(str(authority_phys.parent)))
         else None
     )
-    cand = auth_str
-    while cand and cand != "/":
-        _check_dir_markers(cand, "deployment.deploy_dir", clean_project, auth_str, allow_same_owner=False)
-        nxt = os.path.dirname(cand)
-        if nxt == cand:
-            break
-        cand = nxt
+    checked = set()
+    _check_enclosing_markers(auth_str, "deployment.deploy_dir", clean_project, auth_str, checked)
     _check_not_inside_foreign_authority(
         auth_str,
         "deployment.deploy_dir",
@@ -9357,6 +9399,7 @@ def _check_authority_not_inside_bind(
         "deployment.deploy_dir",
         secrets_dir=Path(own_secrets) if own_secrets else None,
     )
+    return checked
 
 
 def _check_other_project_scopes(authority_phys, clean_project, bind_real, bind_role, marker_path=None, secrets_dir=None):
@@ -9538,7 +9581,7 @@ def validate_scope(
                     key="deployment.project_name",
                 )
 
-    _check_authority_not_inside_bind(
+    checked_ancestors = _check_authority_not_inside_bind(
         authority_phys,
         clean_project,
         validated_own_binds=validated_own_binds,
@@ -9662,13 +9705,7 @@ def validate_scope(
         marker_owned, marker_conflict, marker_conflict_paths = _check_dir_markers(
             real, role, clean_project, authority_phys_str, allow_same_owner=True
         )
-        anc = os.path.dirname(real)
-        while anc and anc != "/":
-            _check_dir_markers(anc, role, clean_project, authority_phys_str, allow_same_owner=False)
-            next_anc = os.path.dirname(anc)
-            if next_anc == anc:
-                break
-            anc = next_anc
+        _check_enclosing_markers(os.path.dirname(real), role, clean_project, authority_phys_str, checked_ancestors)
         scope_owned, scope_conflict = _own_scope_bind_status(validated_own_binds, role, real)
         real_ident = _stat_dir_identity(real)
         real_ancestors = _collect_strict_ancestors(real)
@@ -9924,7 +9961,7 @@ def write_scope(
         realized.append((role, real_now, info, marker_now, writable))
 
     # Phase B: re-verify realized physical set for inode collisions, overlap, ancestors, descendants, and scopes.
-    _check_authority_not_inside_bind(
+    checked_ancestors = _check_authority_not_inside_bind(
         Path(authority_phys_now),
         clean_project,
         validated_own_binds=validated_own_binds,
@@ -9995,13 +10032,7 @@ def write_scope(
         marker_owned, marker_conflict, marker_conflict_paths = _check_dir_markers(
             real1, r1, clean_project, authority_phys_now, allow_same_owner=True
         )
-        anc = os.path.dirname(real1)
-        while anc and anc != "/":
-            _check_dir_markers(anc, r1, clean_project, authority_phys_now, allow_same_owner=False)
-            next_anc = os.path.dirname(anc)
-            if next_anc == anc:
-                break
-            anc = next_anc
+        _check_enclosing_markers(os.path.dirname(real1), r1, clean_project, authority_phys_now, checked_ancestors)
         scope_owned, scope_conflict = _own_scope_bind_status(validated_own_binds, r1, real1)
         real1_ident = (int(info1.st_dev), int(info1.st_ino), _fs_id(real1), _birth_ns(real1))
         realized_idents[r1] = real1_ident
@@ -11686,9 +11717,15 @@ def secure_compose(model, root, env):
     for name, spec in result["services"].items():
         spec.pop("env_file", None)
         spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in stripped_keys}
-        if name in env:
-            env_path = str(root_path / (name + ".env")).replace("$", "$$")
+        owner = sm._compose_env_owner(result, name)
+        if owner in env:
+            env_path = str(root_path / (owner + ".env")).replace("$", "$$")
             spec["env_file"] = [{"path": env_path, "format": "raw"}]
+        if owner == "mega2" and _installer_volume(result, "mega2-secrets", "/run/secrets"):
+            # File references override the raw env_file only for the gateway.
+            for key, token in sm.GATEWAY_FILES.items():
+                if key in env.get(owner, {}) and (token != "admin-token" or "megaui-next" in env):
+                    spec["environment"][key] = "$${file:/run/secrets/" + token + "}"
         if name == "rustfs-init":
             spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
     return result
@@ -11705,6 +11742,11 @@ def validate_website_db_init_command(model, *, target=None):
     if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
         raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
     command = spec.get("command")
+    if command == list(_WEBSITE_DB_INIT_LOCKED):
+        # Keep the external role and tenant checks ahead of the image's locked
+        # migrator. The bootstrap has already finished its use of the admin DSN.
+        return "\n".join((*_WEBSITE_DB_INIT_STOCK_LINES[:-1], "unset DATABASE_ADMIN_URL",
+                          "exec " + " ".join(_WEBSITE_DB_INIT_LOCKED)))
     if (
         not isinstance(command, list)
         or len(command) != 3
@@ -11801,6 +11843,7 @@ _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
         ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("megaui-collab", "MEGA_COLLAB_AUTHZ_URL"),
     ),
     "ports.collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -11851,6 +11894,15 @@ def external_compose(model, root, plan, env, *, project=None):
         "deployment.mode": plan["mode"],
         "database.external_prebuilt": bool(plan.get("prebuilt")),
     })
+    # The external database may contain prior ID history even when local
+    # volumes are empty. Only the operator may confirm registration.
+    for name in ("mega2", "mega2-snowflake-cutover"):
+        if name in result["services"]:
+            result["services"][name]["environment"]["MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"] = "true"
+    data = sm._external_data_mount(result)
+    if data and data["type"] == "bind":
+        # Never run the recursive named-volume ownership job on a host path.
+        excluded = excluded | {"mega2-data-migrate"}
     project = project or Path(root).name or "mega2"
     sm._validate_external_volume_ownership(project, result, excluded_services=excluded)
     removed_refs = set()
@@ -11863,9 +11915,20 @@ def external_compose(model, root, plan, env, *, project=None):
             surviving_refs.update(refs)
     for svc in excluded:
         result["services"].pop(svc, None)
+    if "mega2-data-migrate" in result["services"]:
+        job = result["services"]["mega2-data-migrate"]
+        for raw in job.get("volumes") or ():
+            mount = sm._normalize_compose_volume_entry(raw)
+            if not isinstance(mount, dict) or mount.get("type") != "volume":
+                raise sm.Refusal("UNSAFE_BIND")
+        if data:
+            job["volumes"] = [copy.deepcopy(data)]
+        deps = result["services"]["mega2"].setdefault("depends_on", {})
+        if not isinstance(deps, dict):
+            raise sm.Refusal("INVALID_COMPOSE_MODEL")
+        deps["mega2-data-migrate"] = {"condition": "service_completed_successfully", "required": True}
     if "website-db-init" in result["services"]:
-        # The official template hardcodes the initial DB in an embedded Node script
-        # inside a shell double-quoted `node -e "..."` argument.
+        # Render the audited external bootstrap before running the template migrator.
         target = plan["business"]["megaui"][1]
         script = validate_website_db_init_command(result, target=target)
         select_old = "datname = 'megaui'"
@@ -12248,7 +12311,11 @@ def external_compose(model, root, plan, env, *, project=None):
         script = script.replace(create_stmt_old, bootstrap_block, 1)
         if target != "megaui" and (select_old in script or create_old in script):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-        result["services"]["website-db-init"]["command"][-1] = script
+        command = result["services"]["website-db-init"]["command"]
+        if command == list(_WEBSITE_DB_INIT_LOCKED):
+            result["services"]["website-db-init"]["command"] = ["/bin/sh", "-ec", script]
+        else:
+            command[-1] = script
     for spec in result["services"].values():
         deps = spec.get("depends_on", {})
         if isinstance(deps, dict):

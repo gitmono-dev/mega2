@@ -2766,6 +2766,24 @@ def _unquote_yaml_key(raw):
     return val
 
 
+GATEWAY_FILES = {
+    'MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY': 'rustfs-secret',
+    'MEGA_OAUTH__INTERNAL_ADMIN_TOKEN': 'admin-token',
+}
+
+
+def _compose_env_owner(doc, name):
+    if name != 'mega2-snowflake-cutover':
+        return name
+    job = doc['services'][name]
+    app = doc['services'].get('mega2')
+    if not (isinstance(app, dict) and job.get('profiles') == ['upgrade']
+            and job.get('command') == ['service', 'migrate', '--confirm-snowflake-cutover']
+            and job.get('entrypoint') is None and job.get('image') and job['image'] == app.get('image')):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    return 'mega2'
+
+
 def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_env=False,
                           reject_unpreserved_yaml=False, retire_services=(),
                           preserve_service_aliases=False):
@@ -2782,7 +2800,13 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             norm_svc = svc_name if preserve_service_aliases else ('megaui-next' if svc_name == 'website-next' else svc_name)
             if norm_svc not in declared_svcs:
                 declared_svcs.append(norm_svc)
-            if spec.get('env_file') is not None:
+            if (spec.get('env_file') is not None and not include_nonsecret_env
+                    and _compose_env_owner(doc, svc_name) != svc_name):
+                # The pinned cutover job consumes the same raw env_file. Validate
+                # this exact alias once through its owner, including the path.
+                if spec['env_file'] != doc['services']['mega2'].get('env_file'):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+            elif spec.get('env_file') is not None:
                 ef_val = spec.get('env_file')
                 ef_list = [ef_val] if isinstance(ef_val, str) else ef_val
                 if not isinstance(ef_list, list):
@@ -2806,6 +2830,12 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             for key, value in items:
                 if not include_nonsecret_env and key not in SERVICE_KEYS:
                     continue
+                if (not include_nonsecret_env and key in GATEWAY_FILES
+                        and svc_name in ('mega2', 'mega2-snowflake-cutover')
+                        and value == '$${file:/run/secrets/' + GATEWAY_FILES[key] + '}'):
+                    from .compose_gen import _installer_volume
+                    if _installer_volume(doc, 'mega2-secrets', '/run/secrets'):
+                        continue
                 if isinstance(value, str) and allow_base_defaults and '${' in value:
                     expanded, ok = _expand_base_default(value)
                     if not ok:
@@ -2832,6 +2862,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
     seen_raw_svcs = set()
     seen_svc_props = set()
     seen_env_keys = set()
+    shared_base = None
+    shared_users = set()
 
     def _flush_ef_item():
         nonlocal current_ef_item
@@ -2847,6 +2879,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
         if not clean:
             continue
         if env_indent is not None and depth <= env_indent:
+            if env_indent == 0:
+                current_svc = ''
             env_indent = None
         if env_file_indent is not None and depth <= env_file_indent:
             _flush_ef_item()
@@ -2869,6 +2903,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
         if env_indent is not None:
             stripped_line = line.strip()
             is_list_item = stripped_line.startswith('- ')
+            if env_indent == 0 and not re.match(r'^[A-Z_0-9]+:\s+', stripped_line):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             match = re.fullmatch(
                 r'(?:-\s*)?([A-Z_0-9]+|"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\')\s*[:=]\s*(.+)',
                 stripped_line,
@@ -2933,6 +2969,15 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if reject_unpreserved_yaml and depth == 0 and top_key not in ('services', 'volumes', 'name'):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if allow_base_defaults and depth == 0 and clean == 'x-mega2-env: &mega2-env':
+                    # The shipped base shares one environment with the upgrade job.
+                    # Read it once under its owner, then verify both consumers below.
+                    if text.count('&mega2-env') != 1 or text.count('*mega2-env') != 2:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    shared_base = {'mega2': {}, 'mega2-snowflake-cutover': {}}
+                    current_svc = 'mega2'
+                    env_indent = depth
+                    seen_env_keys = set()
                 if top_key == 'volumes' and depth == 0:
                     rest_vol = rest_top.strip()
                     if reject_unpreserved_yaml and rest_vol not in ('', '{}'):
@@ -2971,13 +3016,26 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             rest = rest_prop.strip()
             if prop_key in ('extends', '<<'):
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if shared_base is not None and current_svc in shared_base:
+                if prop_key in ('image', 'entrypoint'):
+                    shared_base[current_svc][prop_key] = rest
+                if current_svc == 'mega2-snowflake-cutover':
+                    if prop_key == 'env_file':
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    if prop_key in ('profiles', 'command'):
+                        try:
+                            shared_base[current_svc][prop_key] = json.loads(rest)
+                        except json.JSONDecodeError as exc:
+                            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
             if reject_unpreserved_yaml and current_svc not in retire_set:
                 if prop_key not in ('environment', 'env_file', 'image', 'entrypoint'):
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if prop_key == 'entrypoint' and current_svc != 'rustfs-init':
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if prop_key == 'environment':
-                if not rest:
+                if rest == '*mega2-env' and shared_base is not None and current_svc in shared_base:
+                    shared_users.add(current_svc)
+                elif not rest:
                     env_indent = depth
                     seen_env_keys = set()
                 elif rest.startswith('{'):
@@ -2994,6 +3052,10 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                 else:
                     env_files_by_svc.setdefault(current_svc, []).append(_parse_yaml_scalar(rest, allow_base_defaults=False))
     _flush_ef_item()
+    if shared_base is not None:
+        if shared_users != set(shared_base):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        _compose_env_owner({'services': shared_base}, 'mega2-snowflake-cutover')
     return declared_svcs, env_files_by_svc, env_vars_by_svc
 
 
@@ -6215,9 +6277,13 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
             doc = _parse_json_compose(text)
             has_interp = bool(re.search(r'(?<!\$)(?:\$\$)*\$(?:\{|[A-Za-z_])', text))
             has_rel_bind = bool(include_yaml_volumes and _json_model_has_relative_bind(doc))
+            # A static model with only the known manual job still permits a
+            # Docker-free credential preflight. Keep that job in the inspected
+            # model as in _external_upgrade_model. Resolve custom profiles normally.
             has_profiles = any(
                 isinstance(spec, dict) and spec.get('profiles')
-                for spec in (doc.get('services') or {}).values()
+                and not (name == 'mega2-snowflake-cutover' and spec['profiles'] == ['upgrade'])
+                for name, spec in (doc.get('services') or {}).items()
             )
             if (not doc.get('include') and not has_interp and not has_rel_bind
                     and not has_profiles and not _json_model_has_extends(doc)):
@@ -6227,7 +6293,8 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
                 return None
     else:
         ambiguous = _has_ambiguous_yaml_top_level(text)
-        has_profiles = bool(re.search(r'(?im)^\s*["\']?profiles["\']?\s*:', text))
+        profiles = re.findall(r'(?im)^\s*["\']?profiles["\']?\s*:', text)
+        has_profiles = bool(profiles)
         has_replica_keys = bool(
             re.search(r'(?im)^\s*["\']?(?:scale|deploy|replicas)["\']?\s*:', text)
         )
@@ -6248,6 +6315,11 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
             declared_svcs, _ef, _ev = _parse_compose_layers(
                 text, allow_base_defaults=True, preserve_service_aliases=True
             )
+            # For the shipped shared environment, _parse_compose_layers verifies
+            # the manual cutover's profile, command and image. No other profile
+            # may affect a Docker-free credential check.
+            if len(profiles) == 1 and re.search(r'(?m)^x-mega2-env: &mega2-env$', text):
+                has_profiles = False
             invalid_svc_key = any(
                 not isinstance(svc, str)
                 or svc.startswith(('&', '*', '!'))
@@ -6283,7 +6355,7 @@ def _inspect_external_compose_model(values, *, include_yaml_volumes=False, requi
                 return out
         except Refusal:
             if (not explicit and not require_source and not ambiguous
-                    and not needs_yaml_volumes and not require_full
+                    and not has_profiles and not needs_yaml_volumes and not require_full
                     and not has_replica_keys and 'mega2-migrator' not in text):
                 return None
     project = values.get('deployment.project_name') or 'mega2'
@@ -7081,6 +7153,14 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                     return False
                 raise
             continue
+        if name == 'mega2':
+            for key, token in GATEWAY_FILES.items():
+                path = '/run/secrets/' + token
+                if key in fields and current.get(key) == '${file:' + path + '}':
+                    try:
+                        current[key] = quiet(['docker', 'exec', cid, 'cat', path]).removesuffix('\n')
+                    except Refusal:
+                        return False
         if any(current.get(k) != v for k, v in fields.items()):
             return False
         if name == 'mega2':
@@ -7109,7 +7189,10 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 profile_path = '/etc/mega2/config.gateway.toml'
                 token_path = '/run/secrets/mega2-push-token'
                 destinations = [m.get('Destination') for m in mounts if isinstance(m, dict)]
-                if destinations.count(profile_path) != 1 or destinations.count(token_path) != 1:
+                private_dirs = [m.get('Destination') for m in mounts if isinstance(m, dict)
+                                and m.get('Type') == 'volume' and m.get('RW') is False]
+                if not ((destinations.count(profile_path) == 1 and destinations.count(token_path) == 1)
+                        or (private_dirs.count('/etc/mega2') == 1 and private_dirs.count('/run/secrets') == 1)):
                     return False
                 try:
                     profile = quiet(['docker', 'exec', cid, 'cat', profile_path])
@@ -8167,7 +8250,8 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
         if not isinstance(svc_spec, dict):
             raise Refusal('INVALID_SERVICE_ENV')
         env_files = svc_spec.get('env_file')
-        if svc_name not in expected_set:
+        owner = _compose_env_owner(compose_doc, svc_name)
+        if owner not in expected_set:
             if env_files:
                 raise Refusal('CREDENTIAL_CONFLICT')
             continue
@@ -8177,7 +8261,7 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
         if entry.get('format') != 'raw' or not isinstance(entry.get('path'), str):
             raise Refusal('INVALID_SERVICE_ENV')
         resolved_path = _resolve_compose_string(entry['path'])
-        expected_path = str(expected_dir / (svc_name + '.env'))
+        expected_path = str(expected_dir / (owner + '.env'))
         if resolved_path != expected_path or Path(os.path.abspath(resolved_path)).parent != expected_dir:
             raise Refusal('CREDENTIAL_CONFLICT')
         if check_project_label:
@@ -10996,6 +11080,20 @@ def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, pl
                 hc['test'] = copy.deepcopy(body['healthcheck_test'])
                 svc_spec['healthcheck'] = hc
         compose_gen.apply_external_port_env_updates(state, model, base_ports)
+    services = model.get('services') or {}
+    app = services.get('mega2') or {}
+    for name in ('mega2-data-migrate', 'mega2-snowflake-cutover'):
+        if name in services:
+            for key in ('image', 'pull_policy'):
+                if key in app:
+                    services[name][key] = app[key]
+    if 'mega2-snowflake-cutover' in services:
+        # The external database DSN comes from mega2.env in both services.
+        env = app.get('environment') or {}
+        job_env = services['mega2-snowflake-cutover'].setdefault('environment', {})
+        for key in ('MEGA_REDIS__URL', 'MEGA_SNOWFLAKE_DOMAIN'):
+            if key in env:
+                job_env[key] = env[key]
 
 
 def _excluded_external_container_ids(project, excluded_services):
@@ -11061,6 +11159,56 @@ def _persist_external_topology_state(state, *, saved_path=None, state_saver=None
         save_fn(persist_state, target_path, environ=env_map)
 
 
+def _external_data_mount(model):
+    app = model['services'].get('mega2') or {}
+    mounts = [_normalize_compose_volume_entry(m) for m in app.get('volumes') or ()]
+    data = [m for m in mounts if isinstance(m, dict) and _normalize_container_path(m.get('target')) == '/var/lib/mega2']
+    if not data:
+        return None
+    if (len(data) != 1 or data[0].get('type') not in ('bind', 'volume') or data[0].get('read_only')
+            or not isinstance(data[0].get('source'), str) or not data[0]['source']):
+        raise Refusal('UNSAFE_BIND')
+    return data[0]
+
+
+def _prepare_external_data(model, project, compose_path):
+    mount = _external_data_mount(model)
+    if not mount or mount['type'] != 'bind':
+        return
+    from . import upgrade
+
+    app = model['services']['mega2']
+    policy = app.get('pull_policy', 'missing')
+    if policy not in ('always', 'missing', 'never'):
+        raise Refusal('INVALID_COMPOSE_MODEL')
+    try:
+        if policy != 'never':
+            subprocess.run(['docker', 'compose', '-p', project, '-f', str(compose_path),
+                            'pull', '--policy', policy, 'mega2'], check=True, capture_output=True, timeout=600)
+        image_id = upgrade.inspect_resource('image', app['image'])['Id']
+        # Existing host data is only probed as the non-root application user.
+        # Only a directory newly created by the installer gets an initial owner.
+        upgrade.prepare_data(mount['source'], image_id)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        raise Refusal('VOLUME_DENIED', 'Could not prepare the Mega2 data directory for UID 10001.') from exc
+
+
+def _external_upgrade_model(values):
+    source = _resolve_compose_source(values)
+    project = values['deployment.project_name']
+    args = ['docker', 'compose', '-p', project, '-f', source, '--profile', 'upgrade', 'config', '--format', 'json']
+    model = _parse_json_compose(quiet(args))
+    services = model['services']
+    if not _service_is_active(model, 'mega2'):
+        raise Refusal('INVALID_COMPOSE_MODEL')
+    if (not _service_is_active(model, 'mega2-data-migrate') or services['mega2-data-migrate'].get('profiles')
+            or not _service_is_active(model, 'mega2-snowflake-cutover')
+            or services['mega2-snowflake-cutover'].get('profiles') != ['upgrade']):
+        raise Refusal('INVALID_COMPOSE_MODEL', 'Use an updated template with both upgrade jobs.')
+    _compose_env_owner(model, 'mega2-snowflake-cutover')
+    return model
+
+
 def install_external_from_state(state, *, saved_path=None, state_saver=None, environ=None, unset_keys=None):
     values = state['values']
     if values.get('database.mode') != 'external':
@@ -11076,6 +11224,7 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
     external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mig_pre)
     project = values['deployment.project_name']
     verified = _verify_external_with_migrator(values, needs_mega2_migration=needs_mig_pre)
+    model = _external_upgrade_model(values)
     with _install_lock(root, create=True, non_blocking=True):
         live_compose_path = root / 'deploy-local.compose.yml'
         _reconcile_interrupted_publication(root, live_compose_path, install_lock_held=True)
@@ -11092,8 +11241,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     'Explicit deployment.mode=storage-only is required to retire an existing MegaUI installation.',
                     'deployment.mode',
                 )
-        source = _resolve_compose_source(values)
-        model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']))
         configure_binds(model, values)
         address = 'postgres:5432'
         from . import compose_gen, options_schema as schema
@@ -11176,6 +11323,7 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             stage_compose_path = stage_path / 'deploy-local.compose.yml'
             atomic_write(stage_compose_path, stage_compose_text)
             quiet(['docker', 'compose', '-p', project, '-f', str(stage_compose_path), 'config', '--quiet'])
+            _prepare_external_data(stage_compose, project, stage_compose_path)
         finally:
             _cleanup_external_stage(root)
         if needs_otp and not need_otp_write and not (priv_dir.exists() or priv_dir.is_symlink()):
@@ -11390,6 +11538,9 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         try:
             subprocess.run(
                 ['docker', 'compose', '-p', project, '-f', str(live_compose_path), 'up', '-d', '--wait'],
+                # An external database is never proven fresh by local volume checks.
+                # Do not let a caller's enabled upgrade profile confirm cutover.
+                env=dict(os.environ, COMPOSE_PROFILES=''),
                 check=True,
                 capture_output=True,
             )

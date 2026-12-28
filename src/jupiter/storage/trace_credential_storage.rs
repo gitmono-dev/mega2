@@ -36,6 +36,7 @@ enum CredentialKey {
     Static(String),
     AccessToken(i64),
     SshKey(i64),
+    WebAccount(String),
 }
 
 impl CredentialKey {
@@ -74,6 +75,7 @@ impl CredentialKey {
 
     fn namespace(&self) -> &'static str {
         match self {
+            Self::WebAccount(_) => "web_account",
             Self::Static(_) => "static_push_token",
             Self::AccessToken(_) | Self::SshKey(_) => "mono_account",
         }
@@ -81,7 +83,7 @@ impl CredentialKey {
 
     fn identifier(&self) -> String {
         match self {
-            Self::Static(name) => name.clone(),
+            Self::Static(name) | Self::WebAccount(name) => name.clone(),
             Self::AccessToken(id) => format!("access-token:{id}"),
             Self::SshKey(id) => format!("ssh-key:{id}"),
         }
@@ -89,7 +91,7 @@ impl CredentialKey {
 
     async fn lock_source(&self, txn: &DatabaseTransaction) -> Result<(), CredentialError> {
         let (sql, id) = match self {
-            Self::Static(_) => return Ok(()),
+            Self::Static(_) | Self::WebAccount(_) => return Ok(()),
             Self::AccessToken(id) => ("SELECT id FROM access_token WHERE id = $1 FOR SHARE", *id),
             Self::SshKey(id) => ("SELECT id FROM ssh_keys WHERE id = $1 FOR SHARE", *id),
         };
@@ -108,11 +110,59 @@ impl CredentialKey {
 pub struct TraceCredentialStorage<'a> {
     connection: &'a DatabaseConnection,
     tokens: &'a [PushTokenConfig],
+    verified_web_id: Option<String>,
 }
 
 impl<'a> TraceCredentialStorage<'a> {
     pub fn new(connection: &'a DatabaseConnection, tokens: &'a [PushTokenConfig]) -> Self {
-        Self { connection, tokens }
+        Self {
+            connection,
+            tokens,
+            verified_web_id: None,
+        }
+    }
+
+    /// Resolve the source using the configured website session API. There is
+    /// no local user table, and neither a name nor a PAT proves this ID.
+    pub async fn verify_web_account(
+        mut self,
+        store: &crate::api::oauth::api_store::BrowserSessionStore,
+        cookie: &str,
+    ) -> Result<Self, CredentialError> {
+        if cookie.contains([';', '\r', '\n'])
+            || cookie
+                .split_once('=')
+                .is_none_or(|(_, v)| v.trim().is_empty())
+        {
+            return Err(CredentialError::InvalidCredential);
+        }
+        let user = store
+            .load_user(Some(cookie))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(CredentialError::SourceMissing)?;
+        let id = user.website_user_id;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(CredentialError::InvalidCredential);
+        }
+        self.verified_web_id = Some(id);
+        Ok(self)
+    }
+
+    fn key(&self, namespace: &str, credential: &str) -> Result<CredentialKey, CredentialError> {
+        if namespace == "web_account" {
+            if self.verified_web_id.as_deref() != Some(credential) {
+                return Err(CredentialError::SourceMissing);
+            }
+            return Ok(CredentialKey::WebAccount(credential.to_owned()));
+        }
+        CredentialKey::parse(namespace, credential, self.tokens)
     }
 
     pub async fn bind(
@@ -122,7 +172,7 @@ impl<'a> TraceCredentialStorage<'a> {
         credential: &str,
     ) -> Result<Binding, CredentialError> {
         let principal = canonical_uuid(principal)?;
-        let key = CredentialKey::parse(namespace, credential, self.tokens)?;
+        let key = self.key(namespace, credential)?;
         let txn = self.connection.begin().await?;
         let result = async {
             key.lock_source(&txn).await?;
@@ -132,7 +182,14 @@ impl<'a> TraceCredentialStorage<'a> {
                 [principal.clone().into()],
             ))
             .await?;
-            if let Some(row) = insert_binding(&txn, &principal, &key, true).await? {
+            if let Some(row) = insert_binding(
+                &txn,
+                &principal,
+                &key,
+                !matches!(key, CredentialKey::WebAccount(_)),
+            )
+            .await?
+            {
                 return Ok(row);
             }
             let existing = trace_credential_binding::Entity::find()
@@ -158,7 +215,7 @@ impl<'a> TraceCredentialStorage<'a> {
         credential: &str,
     ) -> Result<Binding, CredentialError> {
         let binding = canonical_uuid(binding)?;
-        let key = CredentialKey::parse(namespace, credential, self.tokens)?;
+        let key = self.key(namespace, credential)?;
         let txn = self.connection.begin().await?;
         let result = async {
             key.lock_source(&txn).await?;

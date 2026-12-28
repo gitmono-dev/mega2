@@ -105,7 +105,6 @@ def arm_commit_evidence(spec, root, pg, docker):
 
 
 CANDIDATE_DIGEST = "7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e"
-CANDIDATE_ID = "sha256:eaba47b7209fa8f27d37e1fb2dbc2da92ebc21021a84f6e218c8505f5f6bf739"
 # Both fixture images are PostgreSQL images, so their psql runs the statements
 # of the deployed services. Only the candidate (version 18) changes anything.
 MEGA2_SCRIPT = """
@@ -272,6 +271,8 @@ class EngineWorld:
         for key in ("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT"):
             if os.environ.get(key):
                 self.env[key] = os.environ[key]
+        # The isolated installer HOME must still find user-installed Compose plugins.
+        self.env.setdefault("DOCKER_CONFIG", str(Path.home() / ".docker"))
         self.env.setdefault("DOCKER_HOST", self.docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}"))
 
     def wait_for_boot(self, count):
@@ -372,16 +373,18 @@ class EngineUpdateTests(unittest.TestCase):
         for key in ("acl", "settings", "roles"):
             self.assertEqual(after[key], before[key], key)
         self.assertEqual(after["dump"]["B"], before["dump"]["B"])
+        # The local ID of a fixed digest depends on the platform and Docker image store.
+        candidate_id = world.docker("image", "inspect", "postgres@sha256:" + CANDIDATE_DIGEST, "--format", "{{.Id}}")
         for service, old in before["services"].items():
-            image = old[0] if service == "megaui-next" else CANDIDATE_ID
+            image = old[0] if service == "megaui-next" else candidate_id
             self.assertEqual(after["services"][service], (image, *old[1:]), service)
         saved = json.loads(world.manifest.read_text(encoding="utf-8"))
         self.assertEqual(saved["generation"], generation)
         self.assertEqual(saved["pg_identity_recorded"],
                          world.sql("postgres", "SELECT system_identifier FROM pg_control_system()"))
-        self.assertEqual(saved["pinned_images"]["mega2"]["image_id"], CANDIDATE_ID)
+        self.assertEqual(saved["pinned_images"]["mega2"]["image_id"], candidate_id)
         self.assertEqual(world.docker("image", "inspect", "mega2-active/%s/mega2:current" % world.project,
-                                      "--format", "{{.Id}}"), CANDIDATE_ID)
+                                      "--format", "{{.Id}}"), candidate_id)
         self.assertIn("pull_policy: never", (world.root / "pinned-images-override.yml").read_text(encoding="utf-8"))
         self.assertEqual(world.leftovers(), [])
 

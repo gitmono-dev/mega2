@@ -152,23 +152,15 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
 `secrets/` 已被 `.gitignore` 忽略，启动前需创建默认 token 文件（或通过 `MEGA2_PUSH_TOKEN_FILE` 指向其他文件）：
 
 ```bash
+umask 077
 mkdir -p secrets
 printf '%s\n' 'mega2-storage-only-local-dev-token-0001' > secrets/mega2-push-token.local
+chmod 0600 secrets/mega2-push-token.local
 ```
 
 ### 2. 构建、启动与首次初始化
 
-```bash
-# 1) 构建本地 mega2:local 镜像
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build mega2
-
-# 2) 启动（默认使用 RustFS 对象存储，无需 --env-file）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-
-# 3) 空卷首次初始化（一次性）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
-  mega2 --config /etc/mega2/config.toml service init --yes
-```
+从仓库根目录按[部署指南第 2.2 节](../docs/deployment.zh.md) 执行。使用 `docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml`，先构建 `mega2:local`、启动依赖，按顺序完成 `mega2-data-migrate`、`mega2-private-init` 和 `mega2-private-check`。仅空库使用普通 `mega2-snowflake-cutover`。已有库先停写、核对备份、按 [Redis AOF](../docs/deployment.zh.md#redis-aof) 转换旧 RDB 并审计历史上界，显式恢复成功后再启动应用。Redis 重启后同样需要显式恢复。
 
 常用地址：
 - mega2 HTTP：`http://127.0.0.1:9000/`（OpenAPI：`http://127.0.0.1:9000/api/openapi.json`）
@@ -178,17 +170,11 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T 
 
 ### 3. 常用变体与清理
 
+在基础命令后追加 `-f docker/docker-compose-storage-only.auth-none.yml` 仅切换初始化器的配置来源。仅隔离本机可用，先停应用，重新交付和读检后再以 `--no-deps --force-recreate` 重建应用。恢复时去掉第二个文件并重复上述步骤。用 `-f docker/docker-compose-storage-only.views.yml` 时先准备 `mega2_hp25_views`，割接和应用均使用此覆盖文件及 Redis 逻辑库 1。使用本地文件系统后端时各步均添加 `--env-file config/compose.env.storage-only.local`。令牌轮换及失败恢复见 [trunk 指南第 8 节](../docs/deploy-trunk.md)。
+
+使用 `export MEGA2_PRIVATE_REVISION=rev02`（示例）及 `export MEGA2_PUSH_TOKEN_FILE=/absolute/path/to/token`。把版本和源路径保存在受保护的部署环境文件中，每个新 shell 都重新导出，所有 Compose 操作包括 smoke 均使用同一组值。重建前核实当前容器挂载的卷名与预期版本。遗漏版本会回到 `initial`，可能重新启用旧令牌。
+
 ```bash
-# 切换为 push_auth=none 匿名写（仅限本机）
-docker compose -p mega2-trunk \
-  -f docker/docker-compose-storage-only.yml \
-  -f docker/docker-compose-storage-only.auth-none.yml \
-  up -d --wait --force-recreate mega2
-
-# 切换为本地文件系统对象存储（替代 RustFS）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-  --env-file config/compose.env.storage-only.local up -d --wait
-
 # 启动黑盒冒烟容器（git-smoke / interop-smoke）
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
   --profile smoke up -d --build --wait git-smoke

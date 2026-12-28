@@ -66,9 +66,13 @@ mega2 是面向 Agent 的第二代 Mega 引擎，核心能力为 Monorepo 与 Ag
 
 ## 快速开始：普通 / 基础测试
 
-无外部依赖的单测可直接跑（不必起 compose）：
+`unit` 执行 `cargo test -p mega2 --lib`，不会自动启动 Compose。只运行无外部依赖的测试时可直接用子串过滤。完整库测试需要数据面。
+
+每个测试进程首次创建测试数据库前，都会对 `MEGA_DATABASE__DB_URL`（未设置时用默认测试地址）执行一次 TCP 探测。解析和连接共用两秒预算。若 PostgreSQL 不可达，进程会缓存该错误，所有依赖数据库的测试都会立即失败，提示主机、端口和启动命令。CI 也不会跳过这些测试。启动数据面并加载对应的环境后，重新运行测试以刷新探测结果。
 
 ```bash
+./scripts/dev-test.sh up-data
+source .env.test
 ./scripts/dev-test.sh unit
 # 或按子串过滤
 ./scripts/dev-test.sh unit <substring> -- --nocapture

@@ -1,6 +1,6 @@
 [package]
 name = "mega2"
-version = "0.45.12"
+version = "0.45.16"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Monorepo engine and Git hosting server for AI agents: trunk-based storage, Git Smart HTTP, Git LFS, OCI registry, and Agent Session Capture"
@@ -25,7 +25,7 @@ doctest = false
 
 [features]
 default = []
-fastcdc = ["dep:tempfile", "dep:fastcdc"]
+fastcdc = ["dep:fastcdc"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -42,26 +42,22 @@ cedar-policy = "4.12.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.6", features = ["derive"] }
 config = "0.15.25"
-ctrlc = "3.5.2"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 envsubst = "0.2.1"
 flate2 = "1.1.10"
 futures = "0.3.34"
-git-internal = "0.10.2"
-# Shared MST/2 wire codec (specs 03/05/06/07). Registry crate 0.3.1
-# (spec-conformance wire fixes + zstd CHUNK cap).
-mst2-codec = { version = "0.3.1", features = ["zstd"] }
+git-internal = "=0.10.4"
+# Shared MST/2 wire codec (specs 03/05/06/07; composite namespace v1 + v0.4.0).
+mst2-codec = { git = "https://github.com/gitmono-dev/mst2-codec", rev = "7d679c3e26d2aba8819faa9ae184bcc797e9775a", features = ["zstd"] }
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.5.0"
+http-body = "1.1.0"
 idgenerator = "2.0.0"
-indexmap = "2.14.2"
 itertools = "0.15.0"
-lazy_static = "1.5.0"
 libc = "0.2.189"
 libvault = { version = "0.3.0", features = ["storage_pg", "crypto_adaptor_openssl"] }
-log = "0.4.34"
 once_cell = "1.21.4"
 # `object_store` (cloud/aws/gcp) is a direct dependency; orbit contract +
 # implementation live in `src/orbit_api/` and `src/orbit/`.
@@ -91,19 +87,17 @@ sha2 = "0.11.0"
 smallvec = "1.16.0"
 sysinfo = "0.39.6"
 fastcdc = { version = "=3.2.1", optional = true }
-tempfile = { version = "3.27.0", optional = true }
+tempfile = "3.27.0"
 thiserror = "2.0.20"
-time = { version = "0.3.55", features = ["serde"] }
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = "0.7.19"
 toml = "1.1.5"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["cors", "trace", "decompression-full"] }
-tower-sessions = { version = "0.15.0", features = ["memory-store"] }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["json"] }
 url = "2.5.8"
 utoipa = { version = "6.0.0", features = ["chrono", "axum_extras"] }
 utoipa-axum = "0.3.0"
@@ -116,18 +110,14 @@ uuid = { version = "1.26.1", features = ["v4"] }
 [target.'cfg(not(windows))'.dependencies]
 jemallocator = "0.5.4"
 
+[target.'cfg(not(unix))'.dependencies]
+ctrlc = "3.5.2"
+
 [target.'cfg(windows)'.dependencies]
 mimalloc = "0.1.52"
 
 [dev-dependencies]
-libc = "0.2.189"
 redis-test = { version = "1.0.4", features = ["aio"] }
-reqwest = { version = "0.13.5", features = ["json", "blocking"] }
-sea-orm = { version = "2.0.2", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-serde_json = "1.0.151"
-tempfile = "3.27.0"
-tokio = { version = "1.53.1", features = ["rt", "net", "time"] }
-url = "2.5.8"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mega2_test_seam)'] }

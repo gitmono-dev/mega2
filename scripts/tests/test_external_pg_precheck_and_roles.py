@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.test_deploy_local_upgrade import template_init_command, upgrade_jobs
 STAGE = Path(__file__).resolve().parents[2]
 from deploy_local.py import compose_gen, secrets_mgr as sm
 
@@ -1995,11 +1996,8 @@ module.exports = { Client };
         self.assertEqual(plan_run1['role_precheck']['absent_dbs'], ['web'])
         self.assertEqual(plan_run1['absent_dbs'], ['web'])
 
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        # Slice full website-db-init command[-1] including `cd /app/packages/database && pnpm exec drizzle-kit migrate`
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        # Keep the exact historical wrapper covered alongside the current locked migrator.
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         self.assertIn('/app/packages/database/package.json', full_wrapper)
         self.assertIn('cd /app/packages/database && pnpm exec drizzle-kit migrate', full_wrapper)
 
@@ -2140,10 +2138,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {
             'services': {
                 'postgres': {'image': 'postgres:18'},
@@ -2553,16 +2548,14 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         }
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {
             'services': {
                 'postgres': {'image': 'postgres:18'},
                 'redis': {'image': 'redis:8'},
                 'rustfs': {'image': 'rustfs:1', 'environment': {'RUSTFS_ACCESS_KEY': 'ak', 'RUSTFS_SECRET_KEY': 'sk'}},
                 'rustfs-init': {'image': 'rustfs:1'},
+                **upgrade_jobs(),
                 'mega2': {'image': 'mega2:1', 'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:pw@postgres:5432/mega2'}},
                 'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]},
                 'megaui-collab': {'image': 'collab:1'},
@@ -2713,10 +2706,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         plan_w = sm.external_plan(vals_web, 'megaui')
         env_w = sm.external_env(plan_w, {})
@@ -2829,10 +2819,7 @@ module.exports = { Client };
         self.assertEqual(verified['absent_dbs'], [])
 
         # Container parity with explicit database.external_object_owner_role='webowner'
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         env_w = sm.external_env(verified, {})
 
@@ -2953,10 +2940,7 @@ module.exports = { Client };
             sm.role_precheck(self.plan, c_drift)
 
     def test_dl85_explicit_owner_default_privileges_and_node_exec(self):
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
 
         for owner_login in (False, True):
@@ -3124,10 +3108,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         plan_obj = sm.external_plan(vals, 'megaui')
         env_map = sm.external_env(plan_obj, {})
@@ -3247,10 +3228,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         env_map = sm.external_env(sm.external_plan(vals, 'megaui'), {})
 
@@ -3391,10 +3369,7 @@ module.exports = { Client };
             verified = sm.verify_external(vals)
         self.assertEqual(verified['website_inferred_owners'], ['webowner'])
 
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         env_map = sm.external_env(verified, {})
 
@@ -3505,10 +3480,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         env_map = sm.external_env(sm.external_plan(vals, 'megaui'), {})
 
@@ -3544,10 +3516,7 @@ module.exports = { Client };
 
     def test_dl85_recovery_sql_matrix_for_compose_retry_and_installer_rerun(self):
         # Codex R18 P2-2 & Claude R18 P2-1: test all 3 documented DBA recovery cases end-to-end.
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
 
         base_vals = dict(external_values(), **{
@@ -3754,10 +3723,7 @@ module.exports = { Client };
         env_map = sm.external_env(verified_ok, {})
 
         # 2) Container single-privilege omissions
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         container_partials = (
             ('omit_table_select', 'INSERT, UPDATE, DELETE', 'USAGE, SELECT'),
@@ -3906,10 +3872,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {
             'services': {
                 'postgres': {'image': 'postgres:18'},
@@ -4236,10 +4199,7 @@ module.exports = { Client };
             'database.external_migrator_url': 'postgres://web_mig:test@pg.invalid/web',
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
 
         cat = Catalog()
@@ -4406,11 +4366,9 @@ module.exports = { Client };
         env_abs = sm.external_env(verified_abs, {})
 
         for tpl_name in ('linux-megaui-compose.yml', 'macos-orbstack-megaui-compose.yml'):
-            compose_lines = (STAGE / tpl_name).read_text(encoding='utf-8').splitlines()
-            start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-            end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-            full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
-            model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
+            command = template_init_command(STAGE / tpl_name)
+            self.assertEqual(command, ['node', '--import', 'tsx', '/app/packages/database/src/migrate-locked.ts'])
+            model = {'services': {'website-db-init': {'command': command}}}
             with self.subTest(template=tpl_name), TemporaryDirectory() as td:
                 root = Path(td) / 'root'
                 root.mkdir()
@@ -4418,6 +4376,18 @@ module.exports = { Client };
                     'connLimits': {'init': 1, 'web_mig': 1, 'web_app': 1},
                     'dbs': {'postgres': {'owner': 'control', 'acl': None, 'dbCreate': [], 'schemaPrivs': {}}},
                 })
+                # Execute the real role/owner bootstrap and record only the final
+                # image migration command. No PostgreSQL server is involved.
+                run_env.update(REAL_NODE=shutil.which('node'), EXPECTED_SCRIPT=str(app_db / 'src/migrate-locked.ts'),
+                               LOCKED_LOG=str(pnpm_log))
+                node = Path(td) / 'bin' / 'node'
+                node.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" != "--import" ]; then exec "$REAL_NODE" "$@"; fi\n'
+                    '[ "$#" = 3 ] && [ "$2" = tsx ] && [ "$3" = "$EXPECTED_SCRIPT" ] || exit 2\n'
+                    '[ -z "$DATABASE_ADMIN_URL" ] && [ -n "$DATABASE_URL" ] || exit 3\n'
+                    'echo "$*" >> "$LOCKED_LOG"\n', encoding='utf-8')
+                node.chmod(0o755)
                 rend = sm.render(root, model, env_abs, vals, verified=verified_abs)
                 cmd = rend['services']['website-db-init']['command']
                 self.assertIn('if (!adminEnded) await admin.end();', cmd[-1])
@@ -4427,7 +4397,7 @@ module.exports = { Client };
                 p2 = subprocess.run(run_cmd, env=run_env, text=True, capture_output=True, check=False)
                 self.assertEqual(p2.returncode, 0, p2.stderr)
                 self.assertEqual(pnpm_log.read_text(encoding='utf-8').splitlines(),
-                                 ['exec drizzle-kit migrate', 'exec drizzle-kit migrate'])
+                                 ['--import tsx ' + run_env['EXPECTED_SCRIPT']] * 2)
                 st_done = json.loads(state_file.read_text(encoding='utf-8'))
                 self.assertEqual(st_done['peakByUser'].get('init'), 1)
                 self.assertEqual(st_done['peakByUser'].get('web_mig'), 1)
@@ -4448,10 +4418,7 @@ module.exports = { Client };
                 [{'current_database': db}] if sql == 'SELECT current_database()' else cat_ex(dsn, db, sql, params))):
             verified_ex = sm.verify_external(vals)
         env_ex = sm.external_env(verified_ex, {})
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         with TemporaryDirectory() as td_ex:
             root = Path(td_ex) / 'root'
@@ -4656,10 +4623,7 @@ module.exports = { Client };
         self.assertEqual(verified_e2e['website_managed_roles'], ['app', 'web_app', 'webowner'])
         self.assertNotIn('webowner', verified_e2e['website_controls'])
 
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
         env_w = sm.external_env(verified_e2e, {})
 
@@ -4711,10 +4675,7 @@ module.exports = { Client };
             'database.external_db_init_admin_url': 'postgres://init:test@pg.invalid/postgres',
             'database.external_object_owner_role': 'webowner',
         })
-        compose_lines = (STAGE / 'linux-megaui-compose.yml').read_text(encoding='utf-8').splitlines()
-        start = next(i for i, ln in enumerate(compose_lines) if ln.strip() == 'node -e "')
-        end = next(i for i in range(start + 1, len(compose_lines)) if compose_lines[i].strip() == '"')
-        full_wrapper = '\n'.join(ln[8:] for ln in compose_lines[start:end + 2])
+        full_wrapper = '\n'.join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)
         model = {'services': {'website-db-init': {'command': ['/bin/sh', '-ec', full_wrapper]}}}
 
         ddl_prefixes = ('CREATE ', 'ALTER ', 'GRANT ', 'REVOKE ', 'COMMENT ', 'SET ', 'RESET ')

@@ -62,6 +62,8 @@ Traces 是面向 Agent 的会话历史与操作轨迹归档能力。历史会话
 
 ## 用 Compose 快速启动
 
+默认启动时会自动迁移 PostgreSQL。使用无建表权限的运行角色前，请先完成数据库初始化，再将 `MEGA_DATABASE__AUTO_MIGRATE` 设为 `false`。启动检查和授权顺序见[部署指南](docs/deployment.zh.md)。
+
 评估栈直接从 Docker Hub 拉取正式发布镜像（`genedna/mega2:latest`），不构建源码、不需要 bootstrap，也不需要克隆 mega2 源码仓库。按平台从 gitmega.ai 下载 compose 文件，在同一目录启动（两者让 artifact 预签名 URL 对宿主机可达的方式不同，见[部署指南](docs/deployment.zh.md)）：
 
 ```bash
@@ -88,6 +90,16 @@ HTTP：`http://127.0.0.1:9000/`。这是仅限本机的匿名设置（`push_auth
 ```bash
 docker compose -f macos-orbstack-storage-only-compose.yml down -v   # 或 linux-storage-only-compose.yml
 ```
+
+## 升级前迁移数据库
+
+使用迁移角色运行 `mega2 --config /etc/mega2/config.toml service migrate`。即使关闭自动迁移，该命令仍会执行迁移并退出。等命令成功后再升级应用副本。权限和 Job 配置见[部署指南](docs/deployment.zh.md)。
+
+## HTTP 健康探针
+
+`GET /healthz` 检查进程存活，`GET /readyz` 检查 PostgreSQL 是否可用。两者均可匿名访问。超时与状态码见[部署指南](docs/deployment.zh.md)。
+
+`service http` 和 `service multi` 可用 `--shutdown-readiness-delay-secs` 或 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 设置停机前的摘流窗口。默认 `0` 秒，Kubernetes 推荐 `5` 秒。窗口内 `/readyz` 返回 `503`，`/healthz` 仍返回 `200`。
 
 ## 贡献
 

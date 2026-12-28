@@ -220,7 +220,8 @@ class MacosOrbIsolationTests(unittest.TestCase):
         sto_tpl_txt = (STAGE / "macos-orbstack-storage-only-compose.yml").read_text(encoding="utf-8")
         mui_tpl_txt = (STAGE / "macos-orbstack-megaui-compose.yml").read_text(encoding="utf-8")
         self.assertIn("container_name: mega2-rustfs", sto_tpl_txt)
-        self.assertIn("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://mega2-rustfs.orb.local:9000", sto_tpl_txt)
+        self.assertIn("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://rustfs:9000", sto_tpl_txt)
+        self.assertIn("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000", sto_tpl_txt)
         self.assertIn("container_name: mega2-rustfs", mui_tpl_txt)
         self.assertIn("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://rustfs:9000", mui_tpl_txt)
         self.assertIn("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000", mui_tpl_txt)
@@ -359,7 +360,22 @@ class MacosOrbIsolationTests(unittest.TestCase):
             root = Path(tmp)
             auth = str(root / "dep" / "secrets" / "team-alpha")
 
-            # Storage-only: container_name and ENDPOINT_URL rewritten cleanly.
+            # Both current templates share the internal and public S3 URLs with the cutover job.
+            for current in (_macos_storage_fixture(), _macos_megaui_fixture()):
+                for service in ("mega2", "mega2-snowflake-cutover"):
+                    current["services"].setdefault(service, {})["environment"] = {
+                        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
+                        "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL": "http://mega2-rustfs.orb.local:9000",
+                    }
+                model = compose_gen.model_from_compose_config(current, "team-alpha", auth, platform="macos")
+                merged = _apply_override_to_config(current, model)
+                for service in ("mega2", "mega2-snowflake-cutover"):
+                    env = merged["services"][service]["environment"]
+                    self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
+                    self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"], "http://team-alpha-rustfs.orb.local:9000")
+                self.assertTrue(compose_gen.verify_rendered_config(merged, "team-alpha", auth, platform="macos", source=current))
+
+            # Legacy storage-only: container_name and ENDPOINT_URL rewritten cleanly.
             sto_base = _macos_storage_fixture()
             sto_model = compose_gen.model_from_compose_config(sto_base, "team-alpha", auth, platform="macos")
             self.assertEqual(sto_model["services"]["rustfs"]["container_name"], "team-alpha-rustfs")

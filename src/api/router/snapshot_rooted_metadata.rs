@@ -1,12 +1,23 @@
 //! JSON metadata endpoints use the same certified, protected fixed-root reader.
 
+use std::collections::BTreeMap;
+
 use mst2_codec::metapage::{Entry, EntryKind};
 
 use super::*;
 use crate::{
-    ceres::snapshot::runtime::SnapshotContext,
+    ceres::snapshot::{namespace::projection::Info, runtime::SnapshotContext},
     jupiter::storage::qualified_metadata_family::RootedLookupStatus,
 };
+
+fn classify(value: &mut serde_json::Value, info: Option<&Info>) {
+    if let Some(info) = info {
+        value["node_class"] = json!(info.class);
+        if info.release {
+            value["lifecycle"] = json!("immutable_release");
+        }
+    }
+}
 
 fn entry_json(entry: &Entry) -> Result<serde_json::Value, SnapshotError> {
     let name = std::str::from_utf8(&entry.name).map_err(internal)?;
@@ -72,19 +83,38 @@ pub(super) async fn directory_response(
 ) -> Result<Response, Response> {
     let absolute = abs_view_path(&ctx.built.descriptor.scope, &query.path);
     let last = cursor_name(sid, &absolute, query)?;
-    let repository = state
-        .storage
-        .rooted_qualified_metadata_writer()
-        .await
-        .map_err(internal)?;
-    let window = repository
-        .directory_window(ctx, &query.path, last.as_deref(), query.limit as usize)
-        .await
-        .map_err(mst2_error_response)?;
+    let (window, info) = if projected(&state.storage, ctx) {
+        let mut reader = ProjectionDb::reader(&state.storage, ctx).await?;
+        let window = reader
+            .window(&query.path, last.as_deref(), query.limit as usize)
+            .await?;
+        (window, reader.info)
+    } else {
+        let repository = state
+            .storage
+            .rooted_qualified_metadata_writer()
+            .await
+            .map_err(internal)?;
+        let window = repository
+            .directory_window(ctx, &query.path, last.as_deref(), query.limit as usize)
+            .await
+            .map_err(mst2_error_response)?;
+        (window, BTreeMap::new())
+    };
     let entries = window
         .entries
         .iter()
-        .map(entry_json)
+        .map(|entry| {
+            let mut value = entry_json(entry)?;
+            if entry.is_dir() {
+                let name = std::str::from_utf8(&entry.name).map_err(internal)?;
+                classify(
+                    &mut value,
+                    info.get(&abs_view_path(&query.path, &format!("/{name}"))),
+                );
+            }
+            Ok::<_, SnapshotError>(value)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let next = if window.has_more {
         let name = window.entries.last().ok_or_else(|| {
@@ -98,6 +128,17 @@ pub(super) async fn directory_response(
     } else {
         None
     };
+    if query.catalog {
+        return hint_response(
+            state,
+            &ctx.built.descriptor.scope,
+            &query.path,
+            &window.directory_root,
+            &window.entries,
+            next.map(serde_json::Value::String),
+        )
+        .map_err(mst2_error_response);
+    }
     let ancestors = if query.ancestors.as_deref() == Some("chain") {
         window
             .ancestors
@@ -105,7 +146,7 @@ pub(super) async fn directory_response(
             .filter(|(path, _)| path != &query.path)
             .map(|(path, root)| {
                 json!({"path":path,
-            "directory_root":format!("sha256:{}",hex_of(root)),"node_class":"native_tree"})
+            "directory_root":format!("sha256:{}",hex_of(root)),"node_class":info.get(path).map(|i|json!(i.class)).unwrap_or(json!("native_tree"))})
             })
             .collect::<Vec<_>>()
     } else {
@@ -114,11 +155,12 @@ pub(super) async fn directory_response(
     revalidate_request(state, ctx)
         .await
         .map_err(mst2_error_response)?;
-    let body = json!({"snapshot_id":sid,"path":query.path,"metadata_root":ctx.built.metadata_root,
+    let mut body = json!({"snapshot_id":sid,"path":query.path,"metadata_root":ctx.built.metadata_root,
         "directory_root":format!("sha256:{}",hex_of(&window.directory_root)),"node_class":"native_tree","lifecycle":"mutable",
         "range_start_exclusive":last,"entries":entries,"entry_count":window.entry_count.to_string(),"next_cursor":next,
         "proof_pages":window.proof_pages.iter().map(|(root,bytes)|json!({"digest":format!("sha256:{}",hex_of(root)),
             "data_base64":base64_of(bytes)})).collect::<Vec<_>>(),"ancestor_chain":ancestors});
+    classify(&mut body, info.get(&query.path));
     let mut response = Json(body).into_response();
     let tag = format!(
         "\"{}:{}:{}:{}\"",
@@ -144,15 +186,22 @@ pub(super) async fn lookup_response(
     sid: &str,
     request: &LookupRequest,
 ) -> Result<Response, Response> {
-    let repository = state
-        .storage
-        .rooted_qualified_metadata_writer()
-        .await
-        .map_err(internal)?;
-    let batch = repository
-        .lookup_metadata(ctx, &request.paths)
-        .await
-        .map_err(mst2_error_response)?;
+    let (batch, info) = if projected(&state.storage, ctx) {
+        let mut reader = ProjectionDb::reader(&state.storage, ctx).await?;
+        let batch = reader.lookup(&request.paths).await?;
+        (batch, reader.info)
+    } else {
+        let repository = state
+            .storage
+            .rooted_qualified_metadata_writer()
+            .await
+            .map_err(internal)?;
+        let batch = repository
+            .lookup_metadata(ctx, &request.paths)
+            .await
+            .map_err(mst2_error_response)?;
+        (batch, BTreeMap::new())
+    };
     let mut results = Vec::with_capacity(batch.results.len());
     for (path, status) in request.paths.iter().zip(batch.results) {
         let mut item = json!({"path":path});
@@ -160,6 +209,7 @@ pub(super) async fn lookup_response(
             RootedLookupStatus::Directory(root) => {
                 let mut node = json!({"fs_kind":"directory","directory_root":format!("sha256:{}",hex_of(&root)),
                     "node_class":"native_tree","lifecycle":"mutable"});
+                classify(&mut node, info.get(path));
                 if path != "/" {
                     node["name"] = json!(path.rsplit('/').next());
                 }

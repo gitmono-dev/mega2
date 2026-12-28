@@ -156,17 +156,50 @@ async fn maintenance_cannot_reinitialize_published_history_after_head_loss() {
 }
 
 #[tokio::test]
-async fn real_merge_fails_closed_when_native_publication_is_enabled() {
+async fn real_merge_publishes_receipt_outbox_and_native_head_when_enabled() {
     let (_temp, storage, tip, path) = native_fixture().await;
     let mono = storage.mono_storage();
-    let root_before = mono.get_main_ref("/").await.unwrap().unwrap();
     let head_before = mst2_native_head::Entity::find_by_id("/")
         .one(mono.get_connection())
         .await
         .unwrap()
         .unwrap();
 
-    let cl_link = format!("CL-NATIVE-GUARD-{}", uuid::Uuid::new_v4().simple());
+    let cl_link = format!("CL-NATIVE-MERGE-{}", uuid::Uuid::new_v4().simple());
+    let new_blob = storage
+        .git_service
+        .save_object_from_raw(Bytes::from_static(b"merged content"))
+        .await
+        .unwrap();
+    let cl_tree = git_internal::internal::object::tree::Tree::from_tree_items(vec![
+        wh03_blob_item("x.txt", &new_blob),
+    ])
+    .unwrap();
+    let cl_tip = git_internal::internal::object::commit::Commit::from_tree_id(
+        cl_tree.id,
+        vec![tip.id],
+        "cl change",
+    );
+    mono.save_mega_trees(vec![cl_tree], cl_tip.id, None)
+        .await
+        .unwrap();
+    mono.save_mega_commits(vec![cl_tip.clone()], None)
+        .await
+        .unwrap();
+    let cl = storage
+        .cl_storage()
+        .new_cl_model(
+            &path,
+            &cl_link,
+            "native merge",
+            MEGA_BRANCH_NAME,
+            &tip.id.to_string(),
+            &cl_tip.id.to_string(),
+            "native-merge-test",
+        )
+        .await
+        .unwrap();
+
     let EnqueueOutcome::Inserted { id } = storage
         .push_queue_service
         .enqueue(EnqueueRequest {
@@ -174,12 +207,13 @@ async fn real_merge_fails_closed_when_native_publication_is_enabled() {
             operation_id: merge_operation_id(&cl_link),
             path: path.clone(),
             old_id: tip.id.to_string(),
-            new_id: tip.id.to_string(),
-            requester: Some("native-guard-test".to_owned()),
+            new_id: cl_tip.id.to_string(),
+            requester: Some("native-merge-test".to_owned()),
             payload: serde_json::json!({
                 "cl_link": cl_link,
-                "authz_principal": "native-guard-test",
-                "execution_actor": "native-guard-test"
+                "authz_principal": "native-merge-test",
+                "execution_actor": "native-merge-test",
+                "expected_head_revision": cl.head_revision
             }),
             ref_name: None,
             is_delete: false,
@@ -222,40 +256,53 @@ async fn real_merge_fails_closed_when_native_publication_is_enabled() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        outcome,
-        ExecuteOutcome::Failed {
-            ref failure,
-            ref message,
-            ..
-        } if failure == "Conflict"
-            && message == "MST2 native publication does not cover merge writer"
-    ));
-    assert_eq!(wh03_row_status(&storage, id).await, PushQueueStatusEnum::Failed);
+    let ExecuteOutcome::Done {
+        landed_commit_id,
+        root_cas_writes: 1,
+        ..
+    } = outcome
+    else {
+        panic!("real merge must land Done when native publication is enabled, got {outcome:?}");
+    };
+    assert_eq!(wh03_row_status(&storage, id).await, PushQueueStatusEnum::Done);
 
     let root_after = mono.get_main_ref("/").await.unwrap().unwrap();
-    assert_eq!(root_after.ref_commit_hash, root_before.ref_commit_hash);
-    assert_eq!(root_after.ref_tree_hash, root_before.ref_tree_hash);
+    assert_eq!(root_after.ref_commit_hash, landed_commit_id);
+    let path_after = mono.get_main_ref(&path).await.unwrap().unwrap();
+    assert_ne!(path_after.ref_commit_hash, tip.id.to_string());
+
     let head_after = mst2_native_head::Entity::find_by_id("/")
         .one(mono.get_connection())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(head_after, head_before);
-    assert_eq!(mst2_publication::Entity::find().count(mono.get_connection()).await.unwrap(), 0);
+    assert_eq!(head_after.sequence, head_before.sequence + 1);
+    assert_eq!(head_after.root_commit, root_after.ref_commit_hash);
+    assert_eq!(head_after.root_tree, root_after.ref_tree_hash);
+
+    let receipts = mst2_publication::Entity::find()
+        .all(mono.get_connection())
+        .await
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].writer_kind, "trunk_merge");
+    assert_eq!(receipts[0].namespace, path);
+    assert_eq!(receipts[0].new_oid, path_after.ref_commit_hash);
+    assert_eq!(receipts[0].native_certificate_version, Some(1));
+
     assert_eq!(
         mst2_native_publication::Entity::find()
             .count(mono.get_connection())
             .await
             .unwrap(),
-        0
+        1
     );
     assert_eq!(
         mst2_publication_outbox::Entity::find()
             .count(mono.get_connection())
             .await
             .unwrap(),
-        0
+        1
     );
 }
 

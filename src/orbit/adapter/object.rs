@@ -6,6 +6,10 @@ impl MegaObjectStorage for ObjectStoreAdapter {
         matches!(&self.store, BackendStore::S3(_) | BackendStore::Gcs(_))
     }
 
+    fn supports_exact_ranges(&self) -> bool {
+        true
+    }
+
     fn supports_chunk_map_retention(&self) -> bool {
         matches!(&self.store, BackendStore::Local(_))
     }

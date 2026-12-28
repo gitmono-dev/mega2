@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import compose_gen
@@ -4487,6 +4488,26 @@ class ScopeTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(noop.returncode, 0, noop.stderr)
+
+    def test_dl06_shared_ancestors_checked_once_before_and_after_bind_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binds = [
+                {"role": role, "host_path": str(root / "binds" / role)}
+                for role in options_schema.BIND_ROLES
+            ]
+            checks = []
+            check_markers = compose_gen._check_dir_markers
+
+            def observe(target_dir, *args, **kwargs):
+                if target_dir == str(root):
+                    checks.append((root / "binds").is_dir())
+                return check_markers(target_dir, *args, **kwargs)
+
+            with patch.object(compose_gen, "_check_dir_markers", observe):
+                result = compose_gen.write_scope(root / "secrets" / "shared", "shared", binds)
+            self.assertTrue(result["written"])
+            self.assertEqual(checks, [False, True])
 
     def test_dl06_scope_and_marker_performance_under_80ms(self):
         with tempfile.TemporaryDirectory() as tmp:

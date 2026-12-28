@@ -305,6 +305,7 @@ impl TestConfigBuilder {
                 acquire_timeout: 60,
                 connect_timeout: 30,
                 sqlx_logging: false,
+                auto_migrate: true,
             },
             // Fixtures built on this config exercise the review morphology
             // (CL pipeline, OAuth push chain); trunk cases opt in explicitly.

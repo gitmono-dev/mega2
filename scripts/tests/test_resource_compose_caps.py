@@ -17,6 +17,12 @@ from deploy_local.py import app
 ROOT = Path(__file__).resolve().parents[2]
 
 
+_UPGRADE_JOBS = {
+    "mega2-data-migrate": {"image": "genedna/mega2:latest"},
+    "mega2-snowflake-cutover": {"image": "genedna/mega2:latest", "profiles": ["upgrade"]},
+}
+
+
 class Resources(unittest.TestCase):
     def refuse(self, code, fn, *args, **kwargs):
         with self.assertRaises(p.Refusal) as raised:
@@ -259,7 +265,11 @@ elif "compose" in args and "config" in args and "--format" in args:
         print(json.dumps({{"services": {{"probe": {{"pull_policy": "never"}}}}}}))
     else:
         img = os.environ.get("FAKE_IMAGE", "genedna/mega2:latest")
+        jobs = {_UPGRADE_JOBS!r} if "upgrade" in args else {{}}
+        for job in jobs.values():
+            job["image"] = img
         print(json.dumps({{"services": {{
+            **jobs,
             "postgres": {{"image": img, "environment": {{}}}},
             "redis": {{"image": img, "environment": {{}}}},
             "rustfs": {{"image": img, "environment": {{}}}},
@@ -528,6 +538,10 @@ elif args[:1] == ["version"]:
     print("27.0.0")
 elif args[:2] == ["compose", "version"]:
     print({compose_version!r})
+elif "--profile" in args and "upgrade" in args and "config" in args:
+    jobs = {_UPGRADE_JOBS!r}
+    jobs.pop(os.environ.get("FAKE_MISSING_JOB"), None)
+    print(json.dumps({{"services": jobs}}))
 elif "compose" in args and "config" in args:
     if {str(not override_ok)}:
         sys.stderr.write("unknown tag !override\\n")
@@ -598,6 +612,17 @@ apply_stack
         env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en", **extra_env)
         proc = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         return proc, gw_dir, docker_log
+
+    def test_upgrade_jobs_required_before_install_lock(self):
+        for missing in _UPGRADE_JOBS:
+            with self.subTest(missing=missing):
+                proc, gw_dir, docker_log = self._wizard_case({"FAKE_MISSING_JOB": missing})
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("upgrade jobs", proc.stderr)
+                self.assertFalse((gw_dir / "install.lock").exists())
+                log = docker_log.read_text(encoding="utf-8")
+                self.assertNotIn("down -v", log)
+                self.assertNotIn(" up -d", log)
 
     def test_dl59_insufficient_ram_zero_lock(self):
         proc, gw_dir, docker_log = self._wizard_case({"DL_WORKING_BYTES": str(10**16), "DL_GENERATION_BYTES": "30"})
@@ -852,6 +877,8 @@ elif args[:1] == ["version"]:
     print("27.0.0")
 elif args[:2] == ["compose", "version"]:
     print("2.24.4")
+elif "--profile" in args and "upgrade" in args and "config" in args:
+    print(json.dumps({{"services": {_UPGRADE_JOBS!r}}}))
 elif "compose" in args and "config" in args:
     print(json.dumps({{"services": {{"probe": {{"pull_policy": "never"}}, "mega2": {{"image": "genedna/mega2:latest"}}}}}}))
 elif "compose" in args and "--help" in args:

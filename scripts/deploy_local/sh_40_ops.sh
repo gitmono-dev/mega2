@@ -196,7 +196,7 @@ dl15_run_guarded() {
   local op="$1"
   shift
   local project root deploy script scratch ready fifo pid pid_release rc hold_rc
-  local pinned=0 action="" refs="" pull="" override="" saved_never="" tok arg supported saw pull_placed=0 waited
+  local dl_start_stack=0 pinned=0 action="" refs="" pull="" override="" saved_never="" tok arg supported saw pull_placed=0 waited
   local -a helper_args=() up_args=() helper_env=() src=()
   project="${PROJECT:-}"
   if [[ -z "$project" ]]; then
@@ -363,6 +363,8 @@ dl15_run_guarded() {
     set -- "${up_args[@]}"
     saved_never="${DL59_PULL_NEVER_FILE:-}"
     DL59_PULL_NEVER_FILE="$override"
+    # The entire upgrade and startup sequence must run under this image hold.
+    if [[ "$action" == up && "${dl_upgrade_requested:-0}" == 1 ]]; then dl_start_stack=1; fi
   fi
   rc=0
   "$@" || rc=$?

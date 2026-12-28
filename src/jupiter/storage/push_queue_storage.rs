@@ -122,7 +122,88 @@ pub struct EnqueueParams<'a> {
     pub payload: JsonValue,
 }
 
+impl EnqueueParams<'_> {
+    pub(super) fn replay_candidate(
+        &self,
+        mut stored: push_queue::Model,
+    ) -> Result<push_queue::Model, MegaError> {
+        use crate::jupiter::service::push_queue_service::AttachPayload;
+
+        if self.kind == PushQueueKindEnum::Attach {
+            let stored_is_detach =
+                stored.payload.get("op").and_then(JsonValue::as_str) == Some("detach");
+            let incoming_is_detach =
+                self.payload.get("op").and_then(JsonValue::as_str) == Some("detach");
+            if incoming_is_detach && !stored_is_detach {
+                // Pre-FU-16 / poisoned empty-attach rows carrying a detach
+                // operation_id must still replay to `detach_import_repo` so it
+                // can detect a live repository and re-enqueue under a salted id.
+                let is_empty_poison = stored.status == PushQueueStatusEnum::Done
+                    && stored
+                        .payload
+                        .get("commands")
+                        .and_then(JsonValue::as_array)
+                        .is_some_and(Vec::is_empty)
+                    && stored.payload.get("repo_id") == self.payload.get("repo_id")
+                    && stored.payload.get("repo_path") == self.payload.get("repo_path");
+                if is_empty_poison {
+                    return Ok(stored);
+                }
+                return Err(MegaError::Other(
+                    "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
+                ));
+            }
+            if !stored_is_detach {
+                let same_intent = (stored.payload == self.payload && stored.new_id == self.new_id)
+                    || AttachPayload::replay_intent(self.payload.clone(), self.new_id)
+                        .zip(AttachPayload::replay_intent(
+                            stored.payload.clone(),
+                            &stored.new_id,
+                        ))
+                        .is_some_and(|(incoming, accepted)| incoming == accepted);
+                if !same_intent || self.requester != stored.requester.as_deref() {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
+                    ));
+                }
+                // The original order, chosen default and first live tip are all
+                // covered by v1. Validate the receipt against that exact row.
+                return Ok(stored);
+            }
+            if !incoming_is_detach {
+                return Err(MegaError::Other(
+                    "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
+                ));
+            }
+        }
+        stored.old_id = self.old_id.to_owned();
+        stored.new_id = self.new_id.to_owned();
+        stored.requester = self.requester.map(str::to_owned);
+        stored.payload = self.payload.clone();
+        Ok(stored)
+    }
+}
+
 impl PushQueueStorage {
+    async fn validate_replay_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        params: &EnqueueParams<'_>,
+        stored: push_queue::Model,
+    ) -> Result<(), MegaError> {
+        let candidate = params.replay_candidate(stored)?;
+        crate::jupiter::storage::mono_storage::MonoStorage {
+            base: self.base.clone(),
+        }
+        .validate_queue_publication_replay_with_epoch_in_txn(
+            txn,
+            &candidate,
+            self.base.mst2_writer_epoch(),
+        )
+        .await
+        .map_err(|error| MegaError::Other(error.to_string()))
+    }
+
     pub fn new(base: BaseStorage) -> Self {
         Self {
             base,
@@ -141,13 +222,13 @@ impl PushQueueStorage {
         params: EnqueueParams<'_>,
     ) -> Result<EnqueueOutcome, MegaError> {
         let EnqueueParams {
-            kind,
+            ref kind,
             operation_id,
             path,
             old_id,
             new_id,
             requester,
-            payload,
+            ref payload,
         } = params;
         let conn = self.get_connection();
         let txn = conn.begin().await?;
@@ -159,7 +240,7 @@ impl PushQueueStorage {
         ))
         .await?;
 
-        let kind_db = kind_to_db(&kind);
+        let kind_db = kind_to_db(kind);
         // Bind order: $1=kind $2=operation_id $3=path $4=old $5=new $6=requester $7=payload
         // Terminal retry (Failed / Cancelled without successor) copies payload from
         // the latest predecessor (trunk-push §1.11); otherwise use caller $7.
@@ -263,19 +344,8 @@ impl PushQueueStorage {
                     .one(&replay_txn)
                     .await?
                 {
-                    if matches!(&kind, PushQueueKindEnum::Push | PushQueueKindEnum::Merge) {
-                        let mut candidate = existing.clone();
-                        candidate.old_id = old_id.to_owned();
-                        candidate.new_id = new_id.to_owned();
-                        candidate.requester = requester.map(str::to_owned);
-                        candidate.payload = payload.clone();
-                        crate::jupiter::storage::mono_storage::MonoStorage {
-                            base: self.base.clone(),
-                        }
-                        .validate_queue_publication_replay_in_txn(&replay_txn, &candidate)
-                        .await
-                        .map_err(|error| MegaError::Other(error.to_string()))?;
-                    }
+                    self.validate_replay_in_txn(&replay_txn, &params, existing.clone())
+                        .await?;
                     replay_txn.commit().await?;
                     return match existing.status {
                         PushQueueStatusEnum::Done => Ok(EnqueueOutcome::Replay {
@@ -307,30 +377,14 @@ impl PushQueueStorage {
             {
                 Some(outcome) => {
                     match &outcome {
-                        EnqueueOutcome::Adopted { .. } | EnqueueOutcome::Replay { .. } => {
-                            if matches!(&kind, PushQueueKindEnum::Push | PushQueueKindEnum::Merge) {
-                                let id = match &outcome {
-                                    EnqueueOutcome::Adopted { id }
-                                    | EnqueueOutcome::Replay { id, .. } => *id,
-                                    _ => unreachable!("adopt or replay"),
-                                };
-                                let mut candidate = push_queue::Entity::find_by_id(id)
-                                    .one(&txn)
-                                    .await?
-                                    .ok_or_else(|| {
-                                        MegaError::Other("queue replay row missing".into())
-                                    })?;
-                                candidate.old_id = old_id.to_owned();
-                                candidate.new_id = new_id.to_owned();
-                                candidate.requester = requester.map(str::to_owned);
-                                candidate.payload = payload.clone();
-                                crate::jupiter::storage::mono_storage::MonoStorage {
-                                    base: self.base.clone(),
-                                }
-                                .validate_queue_publication_replay_in_txn(&txn, &candidate)
-                                .await
-                                .map_err(|error| MegaError::Other(error.to_string()))?;
-                            }
+                        EnqueueOutcome::Adopted { id } | EnqueueOutcome::Replay { id, .. } => {
+                            let stored = push_queue::Entity::find_by_id(*id)
+                                .one(&txn)
+                                .await?
+                                .ok_or_else(|| {
+                                    MegaError::Other("queue replay row missing".into())
+                                })?;
+                            self.validate_replay_in_txn(&txn, &params, stored).await?;
                             txn.commit().await?;
                         }
                         EnqueueOutcome::Rejected { .. } => {
@@ -401,7 +455,7 @@ impl PushQueueStorage {
                         RETURNING id
                         "#,
                         [
-                            Value::from(kind_to_db(&kind)),
+                            Value::from(kind_to_db(kind)),
                             Value::from(operation_id.to_owned()),
                             Value::from(path.to_owned()),
                             Value::from(old_id.to_owned()),

@@ -655,3 +655,193 @@ test("the real clock is monotonic", async () => {
   const source = await (await import("node:fs/promises")).readFile(new URL("./release-gate.mjs", import.meta.url), "utf8");
   assert.match(source, /now: \(\) => performance\.now\(\)/);
 });
+
+// --- several partners through PARTNERS_JSON ----------------------------------
+
+const TRIO_SELF = "gitmono-dev/orion2";
+const TRIO_PARTNERS = [
+  { repository: "gitmono-dev/mega2", ciWorkflow: "repository-gates.yml" },
+  { repository: "gitmono-dev/megaui", ciWorkflow: "ci.yml" },
+];
+const TRIO = [{ repository: TRIO_SELF, ciWorkflow: "ci.yml" }, ...TRIO_PARTNERS];
+const TRIO_HEADS = { [TRIO_SELF]: "1".repeat(40), "gitmono-dev/mega2": "2".repeat(40), "gitmono-dev/megaui": "3".repeat(40) };
+
+function trioClient(overrides = {}) {
+  const calls = [];
+  const headReads = {};
+  return {
+    calls,
+    async getTagRef(repository) {
+      calls.push(`tag ${repository}`);
+      const tag = overrides.tags?.[repository];
+      if (typeof tag === "function") return tag();
+      return tag ?? { object: { type: "commit", sha: TRIO_HEADS[repository] } };
+    },
+    async getAnnotatedTag() { throw new Error("no annotated tag expected"); },
+    async getMainHead(repository) {
+      calls.push(`head ${repository}`);
+      headReads[repository] = (headReads[repository] ?? 0) + 1;
+      return headReads[repository] > 1 && overrides.movedHeads?.[repository] ? overrides.movedHeads[repository] : TRIO_HEADS[repository];
+    },
+    async getLatestMainPushRun(repository, workflow) {
+      calls.push(`run ${repository} ${workflow}`);
+      return overrides.runs?.[repository] ?? { head_sha: TRIO_HEADS[repository], status: "completed", conclusion: "success" };
+    },
+  };
+}
+
+async function trioGate(overrides, clock = fakeClock()) {
+  const client = trioClient(overrides);
+  const inputs = { refName: "v1.2.3", selfRepository: TRIO_SELF, selfCiWorkflow: "ci.yml", partners: TRIO_PARTNERS };
+  return { result: await evaluateReleaseGate({ client, inputs, clock, log: quiet }), calls: client.calls, clock };
+}
+
+test("multi-partner: passes after checking the tag, CI run and both HEAD reads of every repository", async () => {
+  const { result, calls } = await trioGate();
+  assert.equal(result.ok, true, result.reason);
+  assert.match(result.reason, /in all 3 repositories and all HEADs passed/);
+  const heads = TRIO.map(({ repository }) => `head ${repository}`);
+  assert.deepEqual(calls, [
+    ...heads,
+    ...TRIO.map(({ repository }) => `tag ${repository}`),
+    ...TRIO.map(({ repository, ciWorkflow }) => `run ${repository} ${ciWorkflow}`),
+    ...heads,
+  ]);
+});
+
+for (const { repository } of TRIO_PARTNERS) {
+  test(`multi-partner: rejects when only ${repository} never gets the tag`, async () => {
+    const { result, calls, clock } = await trioGate({ tags: { [repository]: "absent" } });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, `tag v1.2.3 did not appear in ${repository} within 120 s`);
+    assert.equal(calls.filter((call) => call === `tag ${repository}`).length, 9);
+    assert.equal(clock.elapsed(), 120_000);
+  });
+
+  test(`multi-partner: rejects when only the tag in ${repository} is not at main HEAD`, async () => {
+    const { result } = await trioGate({ tags: { [repository]: { object: { type: "commit", sha: "e".repeat(40) } } } });
+    assert.equal(result.ok, false);
+    assert.ok(result.reason.startsWith(`tag v1.2.3 in ${repository} points at ${"e".repeat(40)}`), result.reason);
+  });
+
+  test(`multi-partner: rejects when only the CI of ${repository} is red`, async () => {
+    const { result } = await trioGate({ runs: { [repository]: { head_sha: TRIO_HEADS[repository], status: "completed", conclusion: "failure" } } });
+    assert.equal(result.ok, false);
+    assert.ok(result.reason.endsWith(`main push run in ${repository} concluded failure, not success`), result.reason);
+  });
+
+  test(`multi-partner: rejects when only main HEAD of ${repository} moves during the check`, async () => {
+    const { result } = await trioGate({ movedHeads: { [repository]: "f".repeat(40) } });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, `main HEAD of ${repository} moved from ${TRIO_HEADS[repository]} to ${"f".repeat(40)} during the check`);
+  });
+}
+
+test("multi-partner: every partner gets its own full polling window", async () => {
+  const clock = fakeClock();
+  const [first, second] = TRIO_PARTNERS.map(({ repository }) => repository);
+  const appearsAt = (repository, ms) => () => (clock.elapsed() >= ms ? { object: { type: "commit", sha: TRIO_HEADS[repository] } } : "absent");
+  const { result } = await trioGate({ tags: { [first]: appearsAt(first, 120_000), [second]: appearsAt(second, 240_000) } }, clock);
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(clock.elapsed(), 240_000);
+});
+
+test("multi-partner: an empty partner list never passes", async () => {
+  const inputs = { refName: "v1.2.3", selfRepository: TRIO_SELF, selfCiWorkflow: "ci.yml", partners: [] };
+  const result = await evaluateReleaseGate({ client: trioClient(), inputs, clock: fakeClock(), log: quiet });
+  assert.deepEqual(result, { ok: false, reason: "no partner repository is configured" });
+});
+
+function trioRoutes(overrides = {}) {
+  return Object.fromEntries([
+    ...TRIO.flatMap(({ repository, ciWorkflow }) => [
+      [`repos/${repository}/git/ref/tags/v1.2.3`, { status: 200, body: { object: { type: "commit", sha: TRIO_HEADS[repository] } } }],
+      [`repos/${repository}/git/ref/heads/main`, { status: 200, body: { object: { sha: TRIO_HEADS[repository] } } }],
+      [`repos/${repository}/actions/workflows/${ciWorkflow}/runs?branch=main&event=push&per_page=1`,
+        { status: 200, body: { total_count: 1, workflow_runs: [{ head_sha: TRIO_HEADS[repository], status: "completed", conclusion: "success" }] } }],
+    ]),
+    ...Object.entries(overrides),
+  ]);
+}
+
+function trioEnv(apiUrl, partnersJson = JSON.stringify(TRIO_PARTNERS)) {
+  return {
+    PATH: process.env.PATH,
+    GH_TOKEN: TOKEN,
+    REF_NAME: "v1.2.3",
+    SELF_REPOSITORY: TRIO_SELF,
+    SELF_CI_WORKFLOW: "ci.yml",
+    PARTNERS_JSON: partnersJson,
+    GITHUB_API_URL: apiUrl,
+  };
+}
+
+test("cli gates on every PARTNERS_JSON entry", async () => {
+  await withStandIn(trioRoutes(), async (url) => {
+    const run = await runCli(trioEnv(url));
+    assert.equal(run.code, 0, run.stderr);
+    assert.match(run.stdout, /release-gate: pass: .* all 3 repositories/);
+  });
+  for (const { repository, ciWorkflow } of TRIO_PARTNERS) {
+    const red = { status: 200, body: { total_count: 1, workflow_runs: [{ head_sha: TRIO_HEADS[repository], status: "completed", conclusion: "failure" }] } };
+    const routes = trioRoutes({ [`repos/${repository}/actions/workflows/${ciWorkflow}/runs?branch=main&event=push&per_page=1`]: red });
+    await withStandIn(routes, async (url) => {
+      const run = await runCli(trioEnv(url));
+      assert.equal(run.code, 1);
+      assert.ok(run.stderr.includes(`main push run in ${repository} concluded failure`), run.stderr);
+    });
+  }
+});
+
+test("cli rejects an unusable PARTNERS_JSON before any request", async () => {
+  const mega2 = TRIO_PARTNERS[0];
+  const cases = [
+    ["not json", /is not valid JSON/],
+    ["[]", /must be a non-empty array/],
+    ["{}", /must be a non-empty array/],
+    ["null", /must be a non-empty array/],
+    ["[null]", /PARTNERS_JSON\[0\]\.repository must be/],
+    [JSON.stringify([mega2, { ciWorkflow: "ci.yml" }]), /PARTNERS_JSON\[1\]\.repository must be/],
+    ...["mega2", "a/b/c", "../..", "a/..", "a/b?x", "/b", "a/"].map((repository) =>
+      [JSON.stringify([{ repository, ciWorkflow: "ci.yml" }]), /PARTNERS_JSON\[0\]\.repository must be/]),
+    ...[undefined, "", "ci", "a/ci.yml", 7].map((ciWorkflow) =>
+      [JSON.stringify([{ repository: mega2.repository, ciWorkflow }]), /PARTNERS_JSON\[0\]\.ciWorkflow must be/]),
+    [JSON.stringify([mega2, { repository: "Gitmono-Dev/Mega2", ciWorkflow: "ci.yml" }]), /PARTNERS_JSON\[1\]\.repository repeats/],
+    [JSON.stringify([{ repository: TRIO_SELF, ciWorkflow: "ci.yml" }]), /PARTNERS_JSON\[0\]\.repository repeats/],
+  ];
+  // Port 9 refuses connections, so a request would surface as "lookup failed".
+  for (const [partnersJson, expected] of cases) {
+    const run = await runCli(trioEnv("http://127.0.0.1:9", partnersJson));
+    assert.equal(run.code, 1, partnersJson);
+    assert.match(run.stderr, expected);
+    assert.ok(run.stderr.startsWith("release-gate: reject: PARTNERS_JSON"), run.stderr);
+  }
+});
+
+test("cli rejects PARTNERS_JSON combined with a single partner", async () => {
+  for (const extra of [{ PARTNER_REPOSITORY: PARTNER }, { PARTNER_CI_WORKFLOW: "ci.yml" }]) {
+    const run = await runCli({ ...trioEnv("http://127.0.0.1:9"), ...extra });
+    assert.equal(run.code, 1);
+    assert.equal(run.stderr, "release-gate: reject: PARTNERS_JSON cannot be combined with PARTNER_REPOSITORY or PARTNER_CI_WORKFLOW\n");
+  }
+});
+
+test("cli treats an empty PARTNERS_JSON as unset", async () => {
+  await withStandIn(standInRoutes(), async (url) => {
+    const run = await runCli({ ...baseEnv(url), PARTNERS_JSON: "" });
+    assert.equal(run.code, 0, run.stderr);
+    assert.match(run.stdout, /in both repositories and both HEADs passed/);
+  });
+  const run = await runCli(trioEnv("http://127.0.0.1:9", ""));
+  assert.equal(run.stderr.trim(), "release-gate: missing environment variables: PARTNER_REPOSITORY, PARTNER_CI_WORKFLOW");
+});
+
+test("cli still names missing variables when PARTNERS_JSON is set", async () => {
+  for (const name of ["GH_TOKEN", "REF_NAME", "SELF_REPOSITORY", "SELF_CI_WORKFLOW"]) {
+    const env = trioEnv("http://127.0.0.1:9");
+    delete env[name];
+    const run = await runCli(env);
+    assert.equal(run.code, 1);
+    assert.equal(run.stderr.trim(), `release-gate: missing environment variables: ${name}`);
+  }
+});

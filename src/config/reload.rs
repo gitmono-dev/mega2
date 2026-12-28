@@ -148,6 +148,31 @@ impl ConfigHandle {
             &mut next.notification,
             &mut report,
         );
+        if current.mst2.authorization_epoch != candidate.mst2.authorization_epoch {
+            next.mst2
+                .authorization_epoch
+                .clone_from(&candidate.mst2.authorization_epoch);
+            report.applied_fields.push("mst2.authorization_epoch");
+        }
+        if current.mst2.scheduling_enabled != candidate.mst2.scheduling_enabled {
+            next.mst2.scheduling_enabled = candidate.mst2.scheduling_enabled;
+            report.applied_fields.push("mst2.scheduling_enabled");
+        }
+        if current.mst2.region_hints_enabled != candidate.mst2.region_hints_enabled {
+            next.mst2.region_hints_enabled = candidate.mst2.region_hints_enabled;
+            report.applied_fields.push("mst2.region_hints_enabled");
+        }
+        if current.mst2.prefetch_streams != candidate.mst2.prefetch_streams {
+            report.restart_required_fields.push("mst2.prefetch_streams");
+        }
+        if current.mst2.hydrate_reserved_streams != candidate.mst2.hydrate_reserved_streams {
+            report
+                .restart_required_fields
+                .push("mst2.hydrate_reserved_streams");
+        }
+        if current.mst2.auth_token != candidate.mst2.auth_token {
+            report.restart_required_fields.push("mst2.auth_token");
+        }
         collect_database_restart_fields(&current, &candidate, &mut report);
         collect_redis_restart_fields(&current, &candidate, &mut report);
         collect_static_restart_fields(&current, &candidate, &mut report);
@@ -384,6 +409,9 @@ fn apply_log_changes(
     next: &mut LogConfig,
     report: &mut ConfigReloadReport,
 ) {
+    if current.format != candidate.format {
+        report.restart_required_fields.push("log.format");
+    }
     if current.level != candidate.level {
         next.level.clone_from(&candidate.level);
         report.applied_fields.push("log.level");
@@ -650,6 +678,9 @@ fn collect_database_restart_fields(
             .restart_required_fields
             .push("database.connect_timeout");
     }
+    if current.database.auto_migrate != candidate.database.auto_migrate {
+        report.restart_required_fields.push("database.auto_migrate");
+    }
     if current.database.sqlx_logging != candidate.database.sqlx_logging {
         report.restart_required_fields.push("database.sqlx_logging");
     }
@@ -670,6 +701,31 @@ fn collect_static_restart_fields(
     candidate: &Config,
     report: &mut ConfigReloadReport,
 ) {
+    if current.mst2.frame_cache_bytes != candidate.mst2.frame_cache_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.frame_cache_bytes");
+    }
+    if current.mst2.frame_cache_dir != candidate.mst2.frame_cache_dir {
+        report.restart_required_fields.push("mst2.frame_cache_dir");
+    }
+    if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
+        report.restart_required_fields.push("mst2.writer_epoch");
+    }
+    if current.mst2.publication_enabled != candidate.mst2.publication_enabled {
+        report
+            .restart_required_fields
+            .push("mst2.publication_enabled");
+    }
+    // The startup GitRetentionPort check and the prepare budget are bound once.
+    if current.mst2.reclamation_mode != candidate.mst2.reclamation_mode {
+        report.restart_required_fields.push("mst2.reclamation_mode");
+    }
+    if current.mst2.max_retention_bytes != candidate.mst2.max_retention_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.max_retention_bytes");
+    }
     if current.mst2.projection_observation_enabled != candidate.mst2.projection_observation_enabled
     {
         report
@@ -678,6 +734,17 @@ fn collect_static_restart_fields(
     }
     if current.artifacts.enabled != candidate.artifacts.enabled {
         report.restart_required_fields.push("artifacts.enabled");
+    }
+    if current
+        .vault
+        .as_ref()
+        .and_then(|v| v.core_key_path.as_deref())
+        != candidate
+            .vault
+            .as_ref()
+            .and_then(|v| v.core_key_path.as_deref())
+    {
+        report.restart_required_fields.push("vault.core_key_path");
     }
     if current.base_dir != candidate.base_dir {
         report.restart_required_fields.push("base_dir");
@@ -1379,7 +1446,7 @@ mod tests {
         current.mst2.enabled = true;
         current.mst2.publication_enabled = true;
         current.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
-        current.mst2.auth_token = Some("test-mst2-token".into());
+        current.mst2.auth_token = Some(crate::config::secret::SecretString::new("test-mst2-token"));
         let handle = ConfigHandle::new(current);
         let before = handle.snapshot().unwrap();
         let mut candidate = before.as_ref().clone();
@@ -1398,6 +1465,56 @@ mod tests {
                 .mst2
                 .projection_observation_enabled
         );
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_restart_required() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path().join("config"));
+        config.log.format = "text".to_owned();
+        let handle = ConfigHandle::new(config);
+        let before = handle.snapshot()?;
+        let mut candidate = before.as_ref().clone();
+        candidate.log.format = "json".to_owned();
+        let report = handle.reload(candidate)?;
+        assert!(report.requires_restart());
+        assert_eq!(report.restart_required_fields, ["log.format"]);
+        assert!(!report.applied());
+        assert!(Arc::ptr_eq(&before, &handle.snapshot()?));
+        assert_eq!(before.log.format, "text");
+        Ok(())
+    }
+
+    #[test]
+    fn k8s_readiness_log_reload_preserves_format() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path().join("config"));
+        config.log = LogConfig {
+            format: "json".to_owned(),
+            ..LogConfig::default()
+        };
+        let handle = ConfigHandle::new(config);
+        let mut candidate = handle.snapshot()?.as_ref().clone();
+        candidate.log.format = "text".to_owned();
+        candidate.log.level = "debug".to_owned();
+        candidate.log.print_std = false;
+        candidate.log.with_ansi = false;
+        let report = handle.reload(candidate.clone())?;
+        assert_eq!(report.restart_required_fields, ["log.format"]);
+        assert_eq!(
+            report.applied_fields,
+            ["log.level", "log.print_std", "log.with_ansi"]
+        );
+        let after = handle.snapshot()?;
+        assert_eq!(after.log.format, "json");
+        assert_eq!(after.log.level, "debug");
+        assert!(!after.log.print_std);
+        assert!(!after.log.with_ansi);
+        let repeated = handle.reload(candidate)?;
+        assert!(repeated.requires_restart());
+        assert!(!repeated.applied());
+        assert!(Arc::ptr_eq(&after, &handle.snapshot()?));
+        Ok(())
     }
 
     #[test]
@@ -1427,6 +1544,43 @@ mod tests {
             snapshot.database.db_url,
             "postgres://localhost:5432/current"
         );
+    }
+
+    #[test]
+    fn k8s_readiness_core_key_path_restart_required() {
+        let root = tempfile::tempdir().unwrap();
+        for (old, new) in [(None, Some("a")), (Some("a"), Some("b")), (Some("a"), None)] {
+            let mut current = isolated_config(root.path());
+            current.vault = old.map(|path| crate::config::VaultConfig {
+                core_key_path: Some(path.into()),
+                ..Default::default()
+            });
+            let mut next = current.clone();
+            next.vault = new.map(|path| crate::config::VaultConfig {
+                core_key_path: Some(path.into()),
+                ..Default::default()
+            });
+            let handle = ConfigHandle::new(current.clone());
+            let report = handle.reload(next).unwrap();
+            assert_eq!(report.restart_required_fields, vec!["vault.core_key_path"]);
+            assert!(!report.applied());
+            assert_eq!(handle.snapshot().unwrap().vault, current.vault);
+        }
+    }
+
+    #[test]
+    fn k8s_readiness_auto_migrate_restart_required() {
+        let root = tempfile::tempdir().unwrap();
+        let handle = ConfigHandle::new(isolated_config(root.path()));
+        let mut next = handle.snapshot().unwrap().as_ref().clone();
+        next.database.auto_migrate = false;
+        let report = handle.reload(next).unwrap();
+        assert_eq!(
+            report.restart_required_fields,
+            vec!["database.auto_migrate"]
+        );
+        assert!(!report.applied());
+        assert!(handle.snapshot().unwrap().database.auto_migrate);
     }
 
     #[test]
@@ -2253,5 +2407,28 @@ mod tests {
         assert_eq!(after_mixed.bot_auth, initial.bot_auth);
         assert!(after_mixed.bot_auth.enabled);
         assert_eq!(after_mixed.cedar.enforcement, "enforce");
+
+        let mut bumped = handle.snapshot().unwrap().as_ref().clone();
+        bumped.mst2.writer_epoch = 2;
+        let epoch_report = handle.reload(bumped).unwrap();
+        assert_eq!(
+            epoch_report.restart_required_fields,
+            vec!["mst2.writer_epoch"]
+        );
+        assert!(!epoch_report.applied());
+        assert_eq!(handle.snapshot().unwrap().mst2.writer_epoch, 1);
+
+        let mut pub_base = handle.snapshot().unwrap().as_ref().clone();
+        pub_base.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        let pub_handle = ConfigHandle::new(pub_base);
+        let mut pub_candidate = pub_handle.snapshot().unwrap().as_ref().clone();
+        pub_candidate.mst2.publication_enabled = true;
+        let pub_report = pub_handle.reload(pub_candidate).unwrap();
+        assert_eq!(
+            pub_report.restart_required_fields,
+            vec!["mst2.publication_enabled"]
+        );
+        assert!(!pub_report.applied());
+        assert!(!pub_handle.snapshot().unwrap().mst2.publication_enabled);
     }
 }

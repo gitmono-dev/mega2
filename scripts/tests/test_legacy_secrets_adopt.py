@@ -73,7 +73,8 @@ class Adoption(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.temp_root = Path(temp.name)
+        # The wizard records physical paths, including /private/var on macOS.
+        self.temp_root = Path(temp.name).resolve()
         self.root = self.temp_root / 'project'
         self.root.mkdir(mode=0o700)
         sm.atomic_write(self.root / 'deploy-local.compose.yml',
@@ -841,6 +842,43 @@ class Adoption(unittest.TestCase):
         for bad in bad_cases:
             with self.subTest(bad=bad), self.assertRaisesRegex(sm.Refusal, '^UNSUPPORTED_LEGACY_FORMAT$'):
                 list(sm.legacy_pairs(bad))
+
+    def test_dl33_shared_base_environment_requires_the_pinned_upgrade_job(self):
+        base = """x-mega2-env: &mega2-env
+  MEGA_OAUTH__INTERNAL_ADMIN_TOKEN: "base-admin"
+services:
+  mega2-snowflake-cutover:
+    image: local/mega2
+    profiles: ["upgrade"]
+    environment: *mega2-env
+    command: ["service", "migrate", "--confirm-snowflake-cutover"]
+  mega2:
+    image: local/mega2
+    environment: *mega2-env
+"""
+        self.assertEqual(list(sm._compose_layer_items(base, allow_base_defaults=True)), [
+            ('mega2', 'MEGA_OAUTH__INTERNAL_ADMIN_TOKEN', 'base-admin', False),
+        ])
+        with self.assertRaisesRegex(sm.Refusal, '^UNSUPPORTED_LEGACY_FORMAT$'):
+            sm._parse_compose_layers(base)
+        for bad in (
+            base.replace('*mega2-env', '*other', 1),
+            base.replace('  mega2:', '  other:'),
+            base.replace('services:', 'x-extra: &mega2-env\n  KEY: value\nservices:'),
+            base.replace('services:', '  <<: *another\nservices:'),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(sm.Refusal, '^UNSUPPORTED_LEGACY_FORMAT$'):
+                sm._parse_compose_layers(bad, allow_base_defaults=True)
+        for bad in (
+            base.replace('services:', '  MEGA_OAUTH__INTERNAL_ADMIN_TOKEN: other\nservices:'),
+            base.replace('local/mega2', 'local/other', 1),
+            base.replace('["upgrade"]', '["other"]'),
+            base.replace('"migrate"', '"http"'),
+            base.replace('    command:', '    entrypoint: ["sh"]\n    command:'),
+            base.replace('    command:', '    env_file: other.env\n    command:'),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(sm.Refusal, '^CREDENTIAL_CONFLICT$'):
+                sm._parse_compose_layers(bad, allow_base_defaults=True)
 
     def test_dl33_fresh_external_create_with_gateway_file_binds_succeeds(self):
         for mode, tpl_name in (('storage-only', 'linux-storage-only-compose.yml'),
