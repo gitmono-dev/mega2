@@ -166,6 +166,19 @@ def run(peer, src, out, temp, opts, revision):
     return status
 
 
+def prepare_snapshot(src):
+    # Validate the entire private archive before preparing any bind mount.
+    expected = digest(src)
+    # Extraction inherits umask 077. The PostgreSQL entrypoint reads the
+    # read-only init script as a different uid. Keep the enclosing temporary
+    # directory private and never relax the umask for results or credentials.
+    init = src / "docker/traces_pg_trgm_init.sql"
+    if not init.is_file():
+        raise ValueError("missing PostgreSQL initialization SQL")
+    init.chmod(0o644, follow_symlinks=False)
+    return expected
+
+
 def serve(opts):
     os.umask(0o077)
     revision = sp.check_output(["git", "rev-parse", "--verify", "--end-of-options",
@@ -191,7 +204,7 @@ def serve(opts):
             sp.run(["tar", "-xf", "-", "-C", str(src)], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise RuntimeError("git archive failed")
-        expected = digest(src)
+        expected = prepare_snapshot(src)
         with socket.socket(socket.AF_UNIX) as server:
             server.bind(str(sock))
             try:

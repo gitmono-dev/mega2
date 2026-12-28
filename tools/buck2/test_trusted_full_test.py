@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from gate_report import reconcile
-from trusted_full_test import digest, supervised
+from trusted_full_test import digest, prepare_snapshot, supervised
 
 
 class GateTests(unittest.TestCase):
@@ -27,6 +27,27 @@ class GateTests(unittest.TestCase):
         (self.root / "link").symlink_to(src)
         with self.assertRaises(ValueError):
             digest(self.root)
+
+    def test_private_snapshot_exposes_only_the_read_only_init_script(self):
+        init = self.root / "docker/traces_pg_trgm_init.sql"
+        init.parent.mkdir()
+        private = self.root / "other.sql"
+        private.write_text("not mounted")
+        private.chmod(0o600)
+        with self.assertRaises(ValueError):
+            prepare_snapshot(self.root)
+        init.symlink_to(private)
+        with self.assertRaises(ValueError):
+            prepare_snapshot(self.root)
+        init.unlink()
+        init.write_text("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+        init.chmod(0o600)
+        before = digest(self.root)
+        self.assertEqual(prepare_snapshot(self.root), before)
+        self.assertEqual(digest(self.root), before)
+        self.assertEqual(init.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
 
     def test_missing_binary_fails_despite_clean_exit(self):
         data = {"rust-suites": {
