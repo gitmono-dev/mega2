@@ -17811,12 +17811,24 @@ def _reconcile_restore_retry(authority_root, manifest_path, mega2_root, tx_id, *
         return "roll_forward"
     backup = _payload_backup_path(authority_root, tx_id)
     payload = _read_json_file(_payload_progress_path(authority_root))
-    if backup.exists() or (payload and payload.get("tx_id") == tx_id and payload.get("phase") in ("promoting", "promoting_backup", "promoted")):
+    if (backup.exists() or backup.is_symlink()
+            or (payload and payload.get("tx_id") == tx_id
+                and payload.get("phase") in ("promoting", "promoting_backup", "promoted"))):
         source = None if not payload else payload.get("source_generation")
         disk = _disk_generation(manifest_path)
-        if source is None or disk == int(source):
-            _restore_payload_backup(authority_root, mega2_root, tx_id)
-            return "rolled_back"
+        failure = BackupError(
+            "RESTORE_PAYLOAD_ROLLBACK_FAILED",
+            "retry refused before database revert because payload rollback is unproven",
+        )
+        if source is not None and disk != int(source):
+            raise failure
+        try:
+            restored = bool(_restore_payload_backup(authority_root, mega2_root, tx_id))
+        except Exception as rollback_exc:
+            raise failure from rollback_exc
+        if not restored:
+            raise failure
+        return "rolled_back"
     return "clean"
 
 

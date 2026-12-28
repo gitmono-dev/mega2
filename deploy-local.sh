@@ -23492,12 +23492,24 @@ def _reconcile_restore_retry(authority_root, manifest_path, mega2_root, tx_id, *
         return "roll_forward"
     backup = _payload_backup_path(authority_root, tx_id)
     payload = _read_json_file(_payload_progress_path(authority_root))
-    if backup.exists() or (payload and payload.get("tx_id") == tx_id and payload.get("phase") in ("promoting", "promoting_backup", "promoted")):
+    if (backup.exists() or backup.is_symlink()
+            or (payload and payload.get("tx_id") == tx_id
+                and payload.get("phase") in ("promoting", "promoting_backup", "promoted"))):
         source = None if not payload else payload.get("source_generation")
         disk = _disk_generation(manifest_path)
-        if source is None or disk == int(source):
-            _restore_payload_backup(authority_root, mega2_root, tx_id)
-            return "rolled_back"
+        failure = BackupError(
+            "RESTORE_PAYLOAD_ROLLBACK_FAILED",
+            "retry refused before database revert because payload rollback is unproven",
+        )
+        if source is not None and disk != int(source):
+            raise failure
+        try:
+            restored = bool(_restore_payload_backup(authority_root, mega2_root, tx_id))
+        except Exception as rollback_exc:
+            raise failure from rollback_exc
+        if not restored:
+            raise failure
+        return "rolled_back"
     return "clean"
 
 
@@ -23914,6 +23926,8 @@ def _run_restore_locked(
             production_server_port=production_server_port,
         )
         if not committed_before or restore_fence_state_path(authority_root).exists():
+DLc604d8b38ea240ad
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL0b449b1c88ec9fda'
             _verify_resume_readback(
                 pg, identity, run_progress, pg_factory=pg_factory,
                 server_address=production_server_address, server_port=production_server_port,
@@ -23923,8 +23937,6 @@ def _run_restore_locked(
             "rollback_tags": [], "rollback_compose": False, "rollback_recovery": False, "fence_state": False,
         }
         production_started = []
-DLc604d8b38ea240ad
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL0b449b1c88ec9fda'
         acl_restored = []
         if restore_fence_state_path(authority_root).exists():
             document = load_persisted_restore_fence(authority_root, tx_id, fence_state)
@@ -24681,6 +24693,8 @@ def load_persisted_restore_fence(authority_root, tx_id, fence_state=None):
 
 
 def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, project="mega2"):
+DL0b449b1c88ec9fda
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
     path = rollback_compose_path(authority_root, tx_id)
     if path.is_symlink() or not path.is_file():
         raise BackupError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
@@ -24688,8 +24702,6 @@ def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, proje
     if ":latest" in text:
         raise BackupError("SHARED_LATEST_MUTATION", "rollback compose must not reference the shared :latest tag")
     entries = _rollback_entries(text)
-DL0b449b1c88ec9fda
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
     if any(entry.get("pull_policy") != "never" for entry in entries.values()):
         raise BackupError("ROLLBACK_COMPOSE_DRIFT", "recovery must never pull images")
     pinned = {name: entry.get("image") for name, entry in entries.items()}
@@ -25094,7 +25106,7 @@ def stage_promotable(
 if __name__ == "__main__":
     sys.exit(main())
 DLe8bfca04507d0f01
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "02975e31433007c36c4710caa144cc7248713a98600e5fbba6c10522ffc7d9a4"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "951d6baf7474c93ee992f32ae087603133183b9b20b419223f1d19b15e9371f3"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'

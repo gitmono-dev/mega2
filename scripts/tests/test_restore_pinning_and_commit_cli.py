@@ -865,6 +865,12 @@ def full_archive(path, identity=None):
     return raw_archive(path, members)
 
 
+def rollback_evidence(root):
+    paths = (br.restore_fence_state_path(root), br._run_progress_path(root),
+             br._payload_progress_path(root), root / br.DATABASE_SWAP_NAME)
+    return {path: path.read_bytes() for path in paths}
+
+
 def restore_arguments(tmp, **overrides):
     root = Path(tmp)
     resume = bool(overrides.pop("resume", False))
@@ -1206,6 +1212,26 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
             stored = br.read_restore_fence_state(root)
             self.assertEqual(stored["project"], "mega2")
             self.assertEqual(stored["authority_root"], str(root))
+            payload = json.loads(br._payload_progress_path(root).read_bytes())
+            self.assertEqual(payload["phase"], "promoted")
+            self.assertIs(payload["had_live_payload"], True)
+            self.assertEqual(payload["source_generation"], br._disk_generation(arguments["manifest_path"]))
+            backup = br._payload_backup_path(root, arguments["tx_id"])
+            unavailable = backup.rename(root / "unavailable")
+            swap = root / br.DATABASE_SWAP_NAME
+            swap.write_text(json.dumps({"tx_id": arguments["tx_id"]}))
+            evidence = rollback_evidence(root)
+            loader = mock.Mock()
+            with mock.patch.object(br, "restore_admission") as admission:
+                with self.assertRaises(br.BackupError) as retry:
+                    br.run_restore(**arguments, database_loader=loader)
+            self.assertEqual(retry.exception.code, "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+            loader.revert.assert_not_called()
+            admission.assert_not_called()
+            self.assertEqual(rollback_evidence(root), evidence)
+            self.assertEqual((root / "var-lib-mega2/db/pgdata.bin").read_bytes(), b"pgdata")
+            swap.unlink()
+            unavailable.rename(backup)
             with self.assertRaises(br.BackupError) as mismatch:
                 br.run_restore(**dict(arguments, tx_id="tx-other"))
             self.assertEqual(mismatch.exception.code, "RESTORE_FENCE_TX_MISMATCH")
@@ -1602,6 +1628,22 @@ class ShippedRestoreDriverTests(unittest.TestCase):
                             (br._payload_progress_path(self.root), "promoted")):
             journal = json.loads(path.read_text())
             self.assertEqual((journal["tx_id"], journal["phase"]), (tx_id, phase))
+
+        shutil.rmtree(backup)
+        evidence = rollback_evidence(self.root)
+        sql_start = len(host.pg.executed)
+        docker_start = len(host.docker.calls)
+        with mock.patch.multiple(br, **{name: mock.DEFAULT for name in forbidden}) as recovery:
+            code, result = self.restore(host, archive)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["error"]["code"], "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+        for operation in recovery.values():
+            operation.assert_not_called()
+        for sql in host.pg.executed[sql_start:]:
+            self.assertNotRegex(sql, r"(?i)\b(?:DROP DATABASE|ALTER DATABASE .* RENAME|GRANT CONNECT)\b")
+        self.assertFalse(any(call[0] == "start" for call in host.docker.calls[docker_start:]))
+        self.assertFalse(os.path.lexists(live))
+        self.assertEqual(rollback_evidence(self.root), evidence)
 
     def test_dl136_failed_dump_load_puts_the_original_database_back(self):
         host = ShippedDriverHost(self.root)
