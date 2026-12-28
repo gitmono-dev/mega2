@@ -1189,23 +1189,93 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
                 "unless-stopped",
             )
 
+    def interrupt_after_promotion(self, arguments):
+        real_promote = br._promote_verified_payload
+
+        def promote_then_die(*args, **kwargs):
+            real_promote(*args, **kwargs)
+            raise br.BackupError("RESTORE_FAILED", "simulated hard kill after promotion")
+
+        with mock.patch.object(br, "_promote_verified_payload", promote_then_die), \
+                mock.patch.object(br, "_restore_payload_backup", return_value=False), \
+                mock.patch.object(br, "cutover_failure_recovery", return_value={}), \
+                mock.patch.object(br, "_restore_must_roll_forward", return_value=False):
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_restore(**arguments)
+        self.assertEqual(caught.exception.code, "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+        self.assertEqual(caught.exception.__cause__.code, "RESTORE_FAILED")
+
+    def test_dl136_retry_requires_bound_payload_before_revert(self):
+        for had_live in (True, False):
+            with self.subTest(had_live=had_live), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                a, b = root / "mega2_a", root / "mega2_b"
+                arguments, _, _, _ = restore_arguments(tmp, mega2_root=a)
+                if had_live:
+                    (root / "var-lib-mega2").rename(a)
+                self.interrupt_after_promotion(arguments)
+                b.mkdir()
+                (a / "sentinel").write_bytes(b"promoted A")
+                (b / "sentinel").write_bytes(b"unrelated B")
+                tx_id = arguments["tx_id"]
+                backup = br._payload_backup_path(root, tx_id)
+                (root / br.DATABASE_SWAP_NAME).write_text(json.dumps({"tx_id": tx_id}))
+                path = br._payload_progress_path(root)
+                payload = json.loads(path.read_bytes())
+                self.assertIs(payload["had_live_payload"], had_live)
+                self.assertEqual(payload["target"], str(a.resolve()))
+                self.assertEqual(payload["backup"], str(backup.resolve()))
+                fence = br.restore_fence_state_path(root)
+                run = br._run_progress_path(root)
+                for record in (fence, run):
+                    doc = json.loads(record.read_bytes())
+                    self.assertEqual(doc["mega2_root"], payload["target"])
+                    self.assertEqual(doc["payload_backup"], payload["backup"])
+
+                def refuse(destination, absent=None):
+                    def snapshot():
+                        if absent is None:
+                            return rollback_evidence(root)
+                        self.assertFalse(os.path.lexists(absent))
+                        return {item: item.read_bytes() for item in
+                                (fence, run, path, root / br.DATABASE_SWAP_NAME) if item != absent}
+
+                    before = snapshot()
+                    loader = mock.Mock()
+                    with mock.patch.object(br, "restore_admission") as admission:
+                        with self.assertRaises(br.BackupError) as caught:
+                            br.run_restore(**dict(arguments, mega2_root=destination, database_loader=loader))
+                    self.assertEqual(caught.exception.code, "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+                    loader.revert.assert_not_called()
+                    admission.assert_not_called()
+                    self.assertEqual(snapshot(), before)
+                    self.assertEqual((a / "sentinel").read_bytes(), b"promoted A")
+                    self.assertEqual((b / "sentinel").read_bytes(), b"unrelated B")
+                    self.assertEqual(backup.exists(), had_live)
+
+                refuse(b)
+                for missing in ((fence, path) if had_live else (fence,)):
+                    original = missing.read_bytes()
+                    missing.unlink()
+                    refuse(b if missing == fence else a, absent=missing)
+                    missing.write_bytes(original)
+                for record, key in ((fence, "mega2_root"), (run, "payload_backup"),
+                                    (path, "target"), (path, "backup"), (path, "tx_id")):
+                    with self.subTest(record=record.name, key=key):
+                        original = record.read_bytes()
+                        record.write_text(json.dumps({**json.loads(original), key: str(b)}))
+                        refuse(a)
+                        record.write_bytes(original)
+                for key in ("target", "backup"):
+                    path.write_text(json.dumps({k: v for k, v in payload.items() if k != key}))
+                    refuse(a)
+                path.write_bytes(b"{")
+                refuse(a)
+
     def test_dl136_promotion_journal_retry_restores_old_payload_then_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
-            real_promote = br._promote_verified_payload
             arguments, _, _, _ = restore_arguments(tmp)
-
-            def promote_then_die(*args, **kwargs):
-                real_promote(*args, **kwargs)
-                raise br.BackupError("RESTORE_FAILED", "simulated hard kill after promotion")
-
-            with mock.patch.object(br, "_promote_verified_payload", promote_then_die), \
-                    mock.patch.object(br, "_restore_payload_backup", return_value=False), \
-                    mock.patch.object(br, "cutover_failure_recovery", return_value={}), \
-                    mock.patch.object(br, "_restore_must_roll_forward", return_value=False):
-                with self.assertRaises(br.BackupError) as caught:
-                    br.run_restore(**arguments)
-            self.assertEqual(caught.exception.code, "RESTORE_PAYLOAD_ROLLBACK_FAILED")
-            self.assertEqual(caught.exception.__cause__.code, "RESTORE_FAILED")
+            self.interrupt_after_promotion(arguments)
             root = Path(tmp)
             self.assertTrue((root / ".restore-previous-var-lib-mega2-tx-full").exists())
             self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
@@ -1590,6 +1660,44 @@ class ShippedRestoreDriverTests(unittest.TestCase):
         self.assertFalse((self.root / br.DATABASE_SWAP_NAME).exists())
         self.assertFalse(br.restore_fence_state_path(self.root).exists())
         self.assertEqual(sorted(host.docker.tags), [br.active_current_tag("mega2", name) for name in ("mega2", "rustfs")])
+
+    def test_dl136_shipped_retry_refuses_changed_or_omitted_payload_root(self):
+        host = ShippedDriverHost(self.root)
+        archive = self.archive(IDENTITY_WITHOUT_BINDING)
+        default = self.root / "var-lib-mega2"
+        a = default.rename(self.root / "mega2_a")
+        key = "MEGA2_RESTORE_MEGA2_ROOT"
+        with mock.patch.object(br, "commit_restore_cutover", side_effect=OSError("before commit")), \
+                mock.patch.object(br, "_restore_payload_backup", return_value=False):
+            code, result = self.restore(host, archive, **{key: str(a)})
+        self.assertEqual((code, result["error"]["code"]), (2, "RESTORE_PAYLOAD_ROLLBACK_FAILED"))
+        self.assertEqual((a / "db/data.bin").read_bytes(), b"new")
+        (a / "sentinel").write_bytes(b"promoted A")
+        forbidden = (
+            "restore_external_pg_lock_state", "cutover_failure_recovery", "rollback_restore_runtime",
+            "rebuild_restore_containers", "_restore_recorded_runtime", "_restore_payload_backup",
+        )
+        for b in (self.root / "mega2_b", default):
+            with self.subTest(destination=b.name), mock.patch.dict(os.environ):
+                os.environ.pop(key, None)
+                overrides = {} if b == default else {key: str(b)}
+                b.mkdir()
+                (b / "sentinel").write_bytes(b"unrelated B")
+                evidence = rollback_evidence(self.root)
+                sql_start = len(host.pg.executed)
+                docker_start = len(host.docker.calls)
+                with mock.patch.multiple(br, **{name: mock.DEFAULT for name in forbidden}) as recovery:
+                    code, result = self.restore(host, archive, **overrides)
+                self.assertEqual(code, 2, result)
+                self.assertEqual(result["error"]["code"], "RESTORE_PAYLOAD_ROLLBACK_FAILED")
+                for operation in recovery.values():
+                    operation.assert_not_called()
+                for sql in host.pg.executed[sql_start:]:
+                    self.assertNotRegex(sql, r"(?i)\b(?:DROP DATABASE|ALTER DATABASE .* RENAME|GRANT CONNECT)\b")
+                self.assertFalse(any(call[0] == "start" for call in host.docker.calls[docker_start:]))
+                self.assertEqual((a / "sentinel").read_bytes(), b"promoted A")
+                self.assertEqual((b / "sentinel").read_bytes(), b"unrelated B")
+                self.assertEqual(rollback_evidence(self.root), evidence)
 
     def test_dl136_failed_payload_rename_keeps_access_closed_and_recovery_files(self):
         host = ShippedDriverHost(self.root)

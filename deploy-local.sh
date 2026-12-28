@@ -23283,6 +23283,66 @@ def _payload_backup_path(authority_root, tx_id):
     return Path(authority_root) / (".restore-previous-var-lib-mega2-%s" % tx_id)
 
 
+def _canonical_payload_path(path):
+    """Resolve parent aliases without dereferencing the entry we rename."""
+    p = Path(os.path.expanduser(str(path))).absolute()
+    if not p.name:
+        return os.path.realpath(str(p))
+    return os.path.join(os.path.realpath(str(p.parent)), p.name)
+
+
+def _payload_binding_error():
+    return BackupError(
+        "RESTORE_PAYLOAD_ROLLBACK_FAILED",
+        "payload destination or backup does not match the bound restore transaction",
+    )
+
+
+def _read_bound_progress(path):
+    try:
+        progress = _read_json_file(path)
+    except (BackupError, OSError, ValueError, RecursionError) as exc:
+        raise _payload_binding_error() from exc
+    if progress is None and os.path.lexists(path):
+        raise _payload_binding_error()
+    return progress
+
+
+def _validate_bound_payload_paths(authority_root, mega2_root, tx_id, *, prior_fence=None,
+                                  run_progress=None, payload_progress=None, require_payload_binding=False):
+    backup = _payload_backup_path(authority_root, tx_id)
+    expected_target = _canonical_payload_path(mega2_root)
+    expected_backup = _canonical_payload_path(backup)
+
+    def check(value, expected):
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise _payload_binding_error()
+        try:
+            actual = _canonical_payload_path(value)
+        except (OSError, ValueError) as exc:
+            raise _payload_binding_error() from exc
+        if actual != expected:
+            raise _payload_binding_error()
+
+    def check_record(record):
+        # Older fences and run journals may predate these fields.
+        if "mega2_root" in record:
+            check(record["mega2_root"], expected_target)
+        if "payload_backup" in record:
+            check(record["payload_backup"], expected_backup)
+
+    if isinstance(prior_fence, dict):
+        check_record(prior_fence)
+    if isinstance(run_progress, dict) and run_progress.get("tx_id") == tx_id:
+        check_record(run_progress)
+    if (require_payload_binding or backup.exists() or backup.is_symlink()
+            or os.path.lexists(_payload_progress_path(authority_root))):
+        if not isinstance(payload_progress, dict) or payload_progress.get("tx_id") != tx_id:
+            raise _payload_binding_error()
+        check(payload_progress.get("target"), expected_target)
+        check(payload_progress.get("backup"), expected_backup)
+
+
 def _disk_generation(manifest_path):
     document = _manifest_module().load_manifest(manifest_path)
     return int(_manifest_module().current_generation(document))
@@ -23409,8 +23469,8 @@ def _promote_verified_payload(authority_root, mega2_root, tx_id, *, source_gener
         "tx_id": tx_id,
         "phase": "promoting",
         "source_generation": source_generation,
-        "target": str(target),
-        "backup": str(backup),
+        "target": _canonical_payload_path(target),
+        "backup": _canonical_payload_path(backup),
         "had_live_payload": had_live_payload,
     }
     _write_json_file(_payload_progress_path(authority_root), progress)
@@ -23432,7 +23492,10 @@ def _promote_verified_payload(authority_root, mega2_root, tx_id, *, source_gener
 def _restore_payload_backup(authority_root, mega2_root, tx_id):
     backup = _payload_backup_path(authority_root, tx_id)
     target = Path(mega2_root)
-    progress = _read_json_file(_payload_progress_path(authority_root)) or {"tx_id": tx_id}
+    progress = _read_bound_progress(_payload_progress_path(authority_root))
+    _validate_bound_payload_paths(
+        authority_root, mega2_root, tx_id, payload_progress=progress, require_payload_binding=True,
+    )
     if backup.exists():
         if target.exists() or target.is_symlink():
             if target.is_dir() and not target.is_symlink():
@@ -23484,14 +23547,22 @@ def _restore_must_roll_forward(authority_root, manifest_path, tx_id):
 
 def _reconcile_restore_retry(authority_root, manifest_path, mega2_root, tx_id, *, dir_sync=None):
     """Repair interrupted promotion or generation+1 before admission or rollback."""
+    prior_fence = (read_restore_fence_state(authority_root)
+                   if os.path.lexists(restore_fence_state_path(authority_root)) else None)
+    backup = _payload_backup_path(authority_root, tx_id)
+    payload_path = _payload_progress_path(authority_root)
+    payload = _read_bound_progress(payload_path)
+    _validate_bound_payload_paths(
+        authority_root, mega2_root, tx_id, prior_fence=prior_fence,
+        run_progress=_read_bound_progress(_run_progress_path(authority_root)), payload_progress=payload,
+        require_payload_binding=bool(backup.exists() or backup.is_symlink() or os.path.lexists(payload_path)),
+    )
     if _manifest_module().pending_sync(manifest_path):
         progress = _read_cutover_progress(authority_root)
         if progress and progress.get("tx_id") == tx_id:
             roll_forward_manifest_commit(manifest_path, dir_sync=dir_sync, tx_id=tx_id)
     if _restore_must_roll_forward(authority_root, manifest_path, tx_id):
         return "roll_forward"
-    backup = _payload_backup_path(authority_root, tx_id)
-    payload = _read_json_file(_payload_progress_path(authority_root))
     if (backup.exists() or backup.is_symlink()
             or (payload and payload.get("tx_id") == tx_id
                 and payload.get("phase") in ("promoting", "promoting_backup", "promoted"))):
@@ -23854,15 +23925,22 @@ def _run_restore_locked(
     image_ids = dict(image_ids or {})
     target = dict(target or {})
     authority_root = str(Path(authority_root).expanduser().absolute())
-    mega2_root = Path(mega2_root or (Path(authority_root) / "var-lib-mega2"))
+    mega2_root = Path(mega2_root or (Path(authority_root) / "var-lib-mega2")).expanduser()
     # A project can own more than one transaction over its lifetime. Bind
     # the retry to its durable fence before touching the promotion journal.
     if os.path.lexists(restore_fence_state_path(authority_root)):
         prior = load_persisted_restore_fence(authority_root, tx_id, fence_state)
+        _validate_bound_payload_paths(
+            authority_root, mega2_root, tx_id, prior_fence=prior,
+            run_progress=_read_bound_progress(_run_progress_path(authority_root)),
+            payload_progress=_read_bound_progress(_payload_progress_path(authority_root)),
+        )
         if prior.get("project") != project or not _same_authority_root(prior.get("authority_root"), authority_root):
             raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence belongs to another destination")
         _archive_still_admitted(archive_path, prior.get("admitted_archive") or {})
     retry = _reconcile_restore_retry(
+DLc604d8b38ea240ad
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL0b449b1c88ec9fda'
         authority_root, manifest_path, mega2_root, tx_id, dir_sync=dir_sync,
     )
     if (database_loader is not None and retry != "roll_forward"
@@ -23926,8 +24004,6 @@ def _run_restore_locked(
             production_server_port=production_server_port,
         )
         if not committed_before or restore_fence_state_path(authority_root).exists():
-DLc604d8b38ea240ad
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL0b449b1c88ec9fda'
             _verify_resume_readback(
                 pg, identity, run_progress, pg_factory=pg_factory,
                 server_address=production_server_address, server_port=production_server_port,
@@ -24017,9 +24093,14 @@ DLc604d8b38ea240ad
     _quarantine_same_tx_promotable(authority_root, tx_id)
     tag_restore_containers(docker, fence_state, tx_id, project=project, authority_root=authority_root)
     write_restore_rollback_compose(authority_root, fence_state, tx_id, project=project)
-    opened = open_restore_fence_after_preflight(admission, authority_root, fence_state)
+    binding = {
+        "mega2_root": _canonical_payload_path(mega2_root),
+        "payload_backup": _canonical_payload_path(_payload_backup_path(authority_root, tx_id)),
+    }
+    opened = open_restore_fence_after_preflight(admission, authority_root, {**fence_state, **binding})
     document = opened["document"]
     _write_json_file(_run_progress_path(authority_root), {
+        **binding,
         "tx_id": tx_id,
         "archive_sha256": admitted.get("sha256"),
         "archive_identity": admitted.get("identity"),
@@ -24626,6 +24707,8 @@ def extract_promotable(archive_path, authority_root, *, chunk=STREAM_CHUNK, admi
                         })
                     else:
                         files.append({"member": member.name, "target": str(target), "mode": mode})
+DL0b449b1c88ec9fda
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
         finished = os.fstat(fd)
         if (finished.st_dev, finished.st_ino, finished.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
             raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive changed during extraction")
@@ -24693,8 +24776,6 @@ def load_persisted_restore_fence(authority_root, tx_id, fence_state=None):
 
 
 def _require_fixed_rollback_compose(authority_root, fence_state, tx_id, *, project="mega2"):
-DL0b449b1c88ec9fda
-  cat >> "$root/deploy_local/py/backup_restore.py" <<'DLe8bfca04507d0f01'
     path = rollback_compose_path(authority_root, tx_id)
     if path.is_symlink() or not path.is_file():
         raise BackupError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
@@ -25106,7 +25187,7 @@ def stage_promotable(
 if __name__ == "__main__":
     sys.exit(main())
 DLe8bfca04507d0f01
-  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "951d6baf7474c93ee992f32ae087603133183b9b20b419223f1d19b15e9371f3"
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "07cf94e7dd913c958359364883cc78bc29b34130003ff0c0d63592034f367cd2"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
