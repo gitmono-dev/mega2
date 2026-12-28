@@ -4,7 +4,11 @@ This is the English edition of `docs/plan/plan-template.md` for contributors. Ne
 
 The Chinese file remains the in-repo operational original. If the two texts ever diverge on a gate or field, follow the Chinese file and open an Issue to sync this copy.
 
-**Template version:** `v2.6` (effective 2026-11-26). This version reconciles the template with the Libra plan template v2.16 and adopts the clauses that fit this repository: (1) plan file names may carry a suffix of 1–5 lowercase English words; (2) status changes and revision-history rows record UTC clock time; (3) `plan-status.md` is updated whenever a card advances; (4) evidence is written into the plan file, never into new evidence files or folders, with a defined landing place for the D-gate result of the final bookkeeping commit; (5) the same-card ER-06 docs gate does not count toward the G-03 caps, and `Docs and compatibility impact` is required on every card with a per-file list; (6) ER-07 reads `commit.gpgSign` first, checks the signature header and the DCO trailer on the same commit, and corrects the statement about `-S`; (7) G-10 clarifies what "no push" means for `no-release` cards; (8) the waiver whitelist gains a gate-family G-03 entry and wider `L-exception` reasons. Separately, G-12 gains a local, named megaui member-push variant. Libra clauses that were not adopted are listed under "Comparison with the Libra template".
+**Template version:** `v2.8` (revised 2026-12-27, effective on merge to `main`). Implementation order now requires scheduling parallel cards by dependency and write set, dispatching as cards become ready and preserving serial landing, review gates and release controls.
+
+**Previous version — v2.7** (effective 2026-12-26). Relative to v2.6, this revision codifies the **Multi-Agent Parallel Development and Pre-Review Orchestration Protocol** under ER-05, ER-12, and "Release groups and concurrency windows": same-session Agent-first fleet scheduling (Rex-first), out-of-repo isolated sandboxes with independent verification before staging/landing, a **10-round parallel dual pre-review ceiling** on standard cards paired with a mandatory **`P0 == 0` extension floor (`P0-EXTENSION`)**, per-card atomic signed commits combined with **Wave-batched heavy real-machine verification and final `ER-05`**, plus orchestration hygiene, dispatch liveness checks, and a strict local-commit-only / no-auto-push rule (without weakening A/B/C/D gates or plan completion gates).
+
+**Previous version — v2.6** (effective 2026-11-26). This version reconciles the template with the Libra plan template v2.16 and adopts the clauses that fit this repository: (1) plan file names may carry a suffix of 1–5 lowercase English words; (2) status changes and revision-history rows record UTC clock time; (3) `plan-status.md` is updated whenever a card advances; (4) evidence is written into the plan file, never into new evidence files or folders, with a defined landing place for the D-gate result of the final bookkeeping commit; (5) the same-card ER-06 docs gate does not count toward the G-03 caps, and `Docs and compatibility impact` is required on every card with a per-file list; (6) ER-07 reads `commit.gpgSign` first, checks the signature header and the DCO trailer on the same commit, and corrects the statement about `-S`; (7) G-10 clarifies what "no push" means for `no-release` cards; (8) the waiver whitelist gains a gate-family G-03 entry and wider `L-exception` reasons. Separately, G-12 gains a local, named megaui member-push variant. Libra clauses that were not adopted are listed under "Comparison with the Libra template".
 
 **Previous version — v2.5** (effective 2026-10-15). G-12 remains unchanged from v2.4. G-13 adds a narrowly predeclared aggregate of 2–3 independent code defects that actually blocked strict repository quality gates in one unpublished repair frontier; each child is accepted, reviewed, and committed locally, and the unique point runs full C/D on their final tree.
 
@@ -12,7 +16,7 @@ Product name is **mega2**. The Cargo package and binaries are `mega2` / `mega2_c
 
 ### Version and migration policy
 
-- Plans **created on or after** the effective date (2026-11-26 for this version) must match this version in full.
+- Plans **created on or after** the effective date must match this version in full.
 - Plans already written before that date (every plan that existed before this version took effect) migrate **incrementally**: only cards you add or normatively edit must satisfy current `G-*` and new fields. Untouched cards stay as-is.
 - Migrating an entire legacy plan is its own piece of work. Do not sneak it into another task.
 - If a legacy plan temporarily keeps a conflicting field set, record one exception row in that plan's revision history with an expected migration time.
@@ -295,7 +299,7 @@ A task is not complete if any applicable item fails. Cite IDs, not ordinals.
 
    This table records only the checked state; recompute from the live workflow event/ref/path/job conditions whenever they change. D evidence must identify the actual run for this card or its carrier release point. A PR run cannot stand in for the tag's Docker registry gate, and a branch push cannot stand in for an untriggered PR or tag run. D does not block `locally-accepted` or ER-05. D green or a named, allowlisted deferral is required for `complete`, except the G-12/G-13 unique version-tag Docker D must be green; a deferred result is never recorded as green. D failure is roll-forward only (new commit / new version), never revert of an already-pushed commit.
 
-5. **ER-05 Review loop:** After implementation and local acceptance, review. Fix findings and re-run acceptance until review says `PASS`. P0/P1 must close. "Residual risk accepted" cannot replace `PASS` except for P2 with a named owner in writing.
+5. **ER-05 Review loop:** After implementation and local acceptance, review. Fix findings and re-run acceptance until review says `PASS`. P0/P1 must close. "Residual risk accepted" cannot replace `PASS` except for P2 with a named owner in writing. Under multi-Agent parallel dual pre-review, follow the convergence rule in the "Multi-Agent Parallel Development and Pre-Review Orchestration Protocol": standard cards default to a **10-round cap** with a mandatory **`P0 == 0` floor (`P0-EXTENSION`)**—if either reviewer still reports `P0 > 0` (or lacks a parseable P0 count, fail-closed) at or after Round 10, pre-review continues automatically until `P0 == 0`; once `P0 == 0` is confirmed at Round `>= 10`, fix remaining P1/P2 findings and complete the coordinator's independent tests, static/build checks, and strict write-set verification to finalize as `R10-Final` (`R<N>-Final`), while early dual `PASS` closes immediately.
 
 6. **ER-06 Docs and compatibility:** Public-behavior cards sync user docs, developer docs, `config/config.toml` samples, the error contract, runtime OpenAPI evidence, and the test matrix.
    - **Decided on every card:** `Docs and compatibility impact` lists each affected doc and config sample per file, and those files appear in the `Implementation write set`. When nothing is affected, write `N/A` with a reason based on the current source or user surface. An internal or test-only card still makes this call, and a later "docs follow-up" card may not split one behavior axis (G-02).
@@ -311,7 +315,7 @@ A task is not complete if any applicable item fails. Cite IDs, not ordinals.
 
 11. **ER-11 Evidence hygiene:** Acceptance evidence must not store secrets, API keys, tokens, PII, unsanitized transcripts, private absolute paths, or raw tool payloads. Public test passwords (`mega2_test_password`, `smtp-test-password`, RustFS `rustfs` / `rustfs_secret`) are still redacted in records.
 
-12. **ER-12 Concurrency vs serial release:** Concurrent work is allowed only in implementation and review, and only when `Implementation write set`s are disjoint (G-10). **Release is always serial and has one publisher:** bump, build, release-point commit, push, and D tracking. Child cards can make their required precise local commits during implementation. Only one card may be in "bumped but not yet pushed" at a time. A G-12 group opens one versioned publication window after all pre-release members' local acceptance, reviews, and commits; no member may publish an intermediate branch tip, tag, or Release (the megaui `main` pushes of the G-12 megaui member-push variant are the one exception). An ER-08 terminal evidence-only branch push may follow the Docker D success without creating another versioned release. Do not invent an unverified document lease as a repo lock.
+12. **ER-12 Concurrency vs serial release:** Concurrent work is allowed only in implementation and review, and only when `Implementation write set`s are disjoint (G-10). **Release is always serial and has one publisher:** bump, build, release-point commit, push, and D tracking. Child cards can make their required precise local commits during implementation. Only one card may be in "bumped but not yet pushed" at a time. A G-12 group opens one versioned publication window after all pre-release members' local acceptance, reviews, and commits; no member may publish an intermediate branch tip, tag, or Release (the megaui `main` pushes of the G-12 megaui member-push variant are the one exception). An ER-08 terminal evidence-only branch push may follow the Docker D success without creating another versioned release. Do not invent an unverified document lease as a repo lock. Large-scale parallel implementation, dual pre-review, and Wave-batched real-machine verification follow the "Multi-Agent Parallel Development and Pre-Review Orchestration Protocol" under "Release groups and concurrency windows", while main-branch landing, commits, and releases remain strictly serial under the single publisher.
 
 13. **ER-13 Tests must not leak shared state:** When adding or changing tests, every shared side effect a case creates must be cleaned up before the case ends — above all table creation / seeding / migrations written directly into the shared test PostgreSQL **`public` schema** (i.e. anything not going through `test_db_connection`, which gives each case its own schema), as well as shared Redis, shared object-storage buckets, and fixed-path directories.
     - Background: test connections use a `search_path` that includes `public` (`src/jupiter/tests.rs::database_url_with_search_path`), so any table left in `public` is visible to other cases' unqualified lookups (e.g. `to_regclass`) and causes mass fixture failures on later runs (measured 2026-09-21: 84 stale tables in `public` broke 14 unrelated cases).
@@ -323,7 +327,21 @@ A task is not complete if any applicable item fails. Cite IDs, not ordinals.
 Edge format: `A -> B` means A before B. The graph must be acyclic. Every edge points at a card, not a whole Phase (G-06). Update this section when cards split.
 
 - `<TASK-01> -> <TASK-02>`
-- `<TASK-02> -> <TASK-03>`
+- `<TASK-01> -> <TASK-03>`
+- `<TASK-02> -> <TASK-04>`
+- `<TASK-03> -> <TASK-04>`
+
+### Schedule for parallel work first (required)
+
+1. Build the dependency graph (DAG) before ordering cards. Add an edge only for a consumed artifact, an unavoidable write conflict or a mandatory safety or acceptance gate. Freeze shared contracts early in small cards, then split by independently verifiable and recoverable behavior. Keep related tests and required docs on the same card. Give overlapping files to a single integration card or add the shortest ordering edges between conflicting cards. Where G-10 allows, assign shared bookkeeping to one owner.
+2. Assign each ready card a separate worker and maximize concurrency across Phases and Waves as soon as prerequisites are met, write sets are disjoint and capacity is available. Never wait for card numbers or a whole batch. Prioritize the critical path and cards that unlock the most downstream work. After every handoff, unblock, failure or resource release, recompute the ready set and refill implementation slots within CPU, memory, environment and review budgets. ER-12 still serializes landing, commits and releases.
+3. At handoff, verify the baseline, write set, changes and acceptance evidence. Parallel dispatch grants no additional authority to share data, push or publish. Fill one row per card, consistent with `Dependencies` and G-10 write sets. Explain every serialization constraint, including in fully serial plans.
+
+**First dispatch** `<IDs>` · **Critical path** `<ID chain>` · **Peak concurrency** `<count and IDs of compatible cards, feasible count and resource limits>`
+
+| Card ID | Prerequisite artifact or gate and readiness check | Parallel peers | Reason for serialization | Owner and isolated write set | Handoff and recipient |
+|---|---|---|---|---|---|
+| `<ID>` | `<ID / DEP-* and verifiable condition, or none>` | `<IDs>` | `<conflicting path, artifact or gate, or none>` | `<Agent / person, sandbox and paths>` | `<snapshot, verification evidence, downstream ID / integrator>` |
 
 ### Dependency register
 
@@ -343,11 +361,35 @@ Default: each card is its own release (G-07). Register an inseparable G-08 famil
 |---|---|---|---|---|---|
 | REL-01 | `<G-08 members / G-12 pre-release scope / G-13 2–3 implementation children plus separately listed no-release carriers>` | `<unique versioned release TASK-ID>` | `<children commit locally; no version bump, branch/tag push, or GitHub Release; no interleaved release slice. Under the G-12 megaui member-push variant write instead: members push megaui main per card; no version bump, tag push, or GitHub Release>` | `<before push, reverse dependencies; after push, ER-10 forward fix>` | `<G-08 inseparability / G-12 user directive and date / G-13 actual failures and source trees, admission and exit>` |
 
-**Concurrency statement:** `<groups whose I sets are disjoint / fully serial>` (G-10)
+**Concurrency statement:** `<reference the parallel schedule, name the bookkeeping owner and list serial constraints>` (G-10)
 
 **Publisher:** `<the one Agent or person who runs C and tracks D>` (ER-12)
 
 **Release window order:** `<order of REL-* / independent cards; only one card bumped-not-pushed at a time>`
+
+#### Multi-Agent Parallel Development and Pre-Review Orchestration Protocol
+
+Multi-card parallel plans may execute Agent fleets and dual pre-review pipelines under these five operational rules refining `ER-05`, `ER-12`, and `G-10` (without weakening A/B/C/D gates or plan completion gates):
+
+1. **Role Separation & Same-Session Agent-First Scheduling (Rex-First):**
+   - **Coordinator / Single Publisher:** Exclusively owns main-workspace and release-worktree serial landing, precise signed commits, status bookkeeping, and publication windows; handles batch dispatch, independent re-verification, and overlay installation without concurrent main-workspace edits.
+   - **Parallel Implementation & Fix Fleet (Fleet Agents):** Prefer same-session external Agent lanes (such as Pi / Grok / Hermes / OpenCode panes in the active session) for parallel card implementation, pre-hardening, and audit-finding fixes. When these lanes are insufficient or unavailable, the coordinator may launch multiple built-in subagents concurrently to fill open slots.
+   - **Independent Dual Pre-Review Slots:** Before landing on the main branch, each card undergoes concurrent dual pre-review by independent reviewers using distinct tools/models (e.g., parallel Codex + Claude lanes) over the same isolated payload; reserve at least one dedicated serial lane (e.g., `Slot 0`) exclusively for post-landing final `ER-05` and live real-machine audits so bulk pre-review never blocks serial landing.
+2. **Sandbox Isolation, Disjoint Write Sets & Independent Verification:**
+   - All parallel implementation, fixing, and dual pre-review run in **out-of-repo isolated sandboxes** (e.g., per-batch directories under `/tmp/<plan>-orch/`) from immutable base snapshots; parallel Agents must never share a writable directory or mutate the main checkout.
+   - Waves or card groups with disjoint `Implementation write set`s (`G-10`) advance concurrently across Agents; dependent or overlapping cards inside one Wave run sequentially inside one Agent's sandbox as a stage chain producing a clean per-card snapshot.
+   - Parallel Agents deliver only sandbox artifacts plus structured `.md` / `.done` completion markers and never commit directly to the main checkout; the coordinator must independently re-verify build/generation consistency, syntax/static checks, AST zero-skip guards, strict write-set boundaries, zero bytecode/temp residue, and isolated unit tests before staging overlays for pre-review or serial commits.
+3. **Bounded Pre-Review Cap (10 Rounds) & Mandatory `P0 == 0` Floor:**
+   - Standard cards use a baseline pre-review ceiling of **10 rounds** (specific high-risk cards may declare a higher explicit ceiling when authorized).
+   - **Mandatory `P0 == 0` Floor (`P0-EXTENSION`):** At Round 10 or any later round, if either reviewer still reports **`P0 > 0`** (or omits a parseable P0 count, treated fail-closed as non-zero), pre-review automatically continues until both confirm **`P0 == 0`**.
+   - **Convergence Close-Out:** Once **`P0 == 0`** holds at Round `>= 10`, apply fixes for any remaining P1/P2 findings, pass the coordinator's independent isolated tests, static/build checks, and strict write-set verification, and accept directly as `R10-Final` (`R<N>-Final`); dual explicit `PASS` before Round 10 closes immediately.
+4. **Per-Card Atomic Commits & Wave-Batched Real-Machine Verification:**
+   - **Per-card atomic commits:** Every card entering the main branch must still independently pass its applicable static, build/syntax, strict write-set, zero-skip, and isolated unit tests (`ER-04` A/B gates) and receive its own precise signed commit (`ER-07` / `GC-12`) to keep rollback boundaries clean.
+   - **Wave-batched heavy real-machine gates:** Long-running real-machine deployments, container/Compose end-to-end smoke checks, and post-landing final `ER-05` may be executed **once per designated Wave Tip** across the combined tree of all landed cards in that Wave. On failure or baseline invalidation, pause affected cards, their direct and transitive dependents and any landing or release requiring that result until the fix passes re-verification in the same Wave. Independent cards continue isolated development and pre-review. Full plan completion and remote D gates remain mandatory.
+5. **Orchestration Hygiene, Dispatch Liveness & Local-Commit Safety:**
+   - Run isolated verification under dedicated `0700` `HOME`/`TMPDIR` directories with bytecode/cache suppression (`PYTHONDONTWRITEBYTECODE=1`), strict warnings/errors, and zero silent skips.
+   - After dispatching to external terminal/session Agents, verify pane/process liveness (confirming active execution rather than a shell prompt or login confirmation screen), avoid busy-wait polling, and report per-lane + overall progress on a fixed cadence or reactive wakeups.
+   - Outside an explicitly authorized publication window, parallel orchestration creates **local signed commits only** and must never auto-push, tag, or trigger external releases.
 
 ### Phase 0: <baseline freeze>
 

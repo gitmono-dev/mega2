@@ -1662,6 +1662,7 @@ fn k8s_readiness_snowflake_cutover_error_redaction() {
     command.env("MEGA_REDIS__URL", "redis://:private-sentinel@127.0.0.1:0");
     let log = case.service_result(command, None);
     assert!(log.contains("Snowflake worker lease unavailable"));
+    assert_eq!(cutover_failure(&log), "Snowflake worker lease unavailable");
     assert_redacted_cutover(&log);
     let mut command = case.command(CONFIRM_ARGS, true);
     command.env(
@@ -1673,6 +1674,8 @@ fn k8s_readiness_snowflake_cutover_error_redaction() {
         .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "3");
     let log = case.service_result(command, None);
     assert!(log.contains("snowflake_migration_failed"));
+    assert_eq!(cutover_failure(&log), "snowflake_migration_failed");
+    assert_eq!(cutover_failure("private-sentinel"), "unknown");
     assert_redacted_cutover(&log);
     assert!(case.windows().is_empty() && case.slots().is_empty());
 }
@@ -1692,6 +1695,25 @@ fn k8s_readiness_snowflake_precutover_secret_init() {
 
 const CONFIRM_ARGS: &[&str] = &["service", "migrate", "--confirm-snowflake-cutover"];
 
+// Return only known diagnostics. The child may print connection details elsewhere.
+fn cutover_failure(stderr: &str) -> &'static str {
+    [
+        "snowflake_migration_failed",
+        "Snowflake database identity unavailable",
+        "Snowflake worker lease unavailable",
+        "snowflake_recovery_app_clock",
+        "snowflake_recovery_redis_clock",
+        "snowflake_recovery_busy",
+        "snowflake_recovery_bound",
+        "snowflake_join_rejected",
+        "snowflake_history_bound_required",
+        "snowflake_database_close_failed",
+    ]
+    .into_iter()
+    .find(|reason| stderr.contains(reason))
+    .unwrap_or("unknown")
+}
+
 impl AdmissionCase {
     fn confirm(&mut self) -> String {
         self.receipt(CONFIRM_ARGS)
@@ -1710,7 +1732,12 @@ impl AdmissionCase {
         for log in [&receipt[..], &error[..]] {
             assert!(!log.contains(self.redis.as_str()) && !log.contains(self.url.as_str()));
         }
-        assert!(output.status.success(), "cutover failed");
+        assert!(
+            output.status.success(),
+            "cutover failed ({}): {}",
+            output.status,
+            cutover_failure(&error)
+        );
         let digest = self.check_binding();
         let generation = self.windows()["generation"].clone();
         uuid::Uuid::parse_str(&generation).unwrap();
@@ -2141,7 +2168,11 @@ struct SharedRecovery {
 
 impl SharedRecovery {
     fn new() -> Self {
-        let server = Arc::new(snowflake::IssuerRedis::start());
+        Self::with_server(snowflake::IssuerRedis::ephemeral())
+    }
+
+    fn with_server(server: snowflake::IssuerRedis) -> Self {
+        let server = Arc::new(server);
         let mut owner = AdmissionCase::on_empty_server(true, server.clone());
         let peer = AdmissionCase::on_empty_server(true, server);
         assert_ne!(owner.digest, peer.digest);
@@ -2374,7 +2405,8 @@ fn k8s_readiness_snowflake_join_after_claim() {
 #[test]
 fn k8s_readiness_snowflake_join_malformed() {
     use redis::Commands;
-    let mut case = SharedRecovery::new();
+    // This case restarts Redis and must recover the original AOF.
+    let mut case = SharedRecovery::with_server(snowflake::IssuerRedis::start());
     let generation = case.generation.clone();
     let bound = case.bound.to_string();
     for bad in [

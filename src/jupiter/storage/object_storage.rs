@@ -36,57 +36,6 @@ pub async fn build_object_storage(
 }
 
 #[cfg(test)]
-mod exact_range_tests {
-    use super::*;
-    use crate::orbit_api::object_storage::ObjectNamespace;
-
-    #[tokio::test]
-    async fn memory_exact_range_has_no_clipped_or_empty_success() {
-        let storage = mock_object_storage();
-        let key = ObjectKey {
-            namespace: ObjectNamespace::Git,
-            key: "abcdef1234567890".to_string(),
-        };
-        storage
-            .inner
-            .put_stream(
-                &key,
-                Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"abcdef"))])),
-                ObjectMeta {
-                    size: 6,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let (mut stream, meta) = storage
-            .inner
-            .get_range_stream_exact(&key, 2, 5)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(meta.size, 6);
-        assert_eq!(stream.next().await.unwrap().unwrap(), b"cde".as_slice());
-        assert!(stream.next().await.is_none());
-        for (start, end) in [(5, 7), (6, 7), (4, 4), (u64::MAX, u64::MAX)] {
-            assert!(
-                storage
-                    .inner
-                    .get_range_stream_exact(&key, start, end)
-                    .await
-                    .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn memory_chunk_receipts_reject_all_mutation_routes() {
-        let storage = mock_object_storage();
-        super::assert_immutable_chunk_receipt_contract(storage.inner.as_ref()).await;
-    }
-}
-
-#[cfg(test)]
 pub(crate) async fn assert_immutable_chunk_receipt_contract(
     storage: &dyn crate::orbit_api::factory::MegaObjectStorageWithLog,
 ) {
@@ -516,5 +465,56 @@ impl LogStorage for InMemoryObjectStorage {
 
     async fn log_exists(&self, key: &ObjectKey) -> OrbitResult<bool> {
         self.exists(key).await
+    }
+}
+
+#[cfg(test)]
+mod exact_range_tests {
+    use super::*;
+    use crate::orbit_api::object_storage::ObjectNamespace;
+
+    #[tokio::test]
+    async fn memory_exact_range_has_no_clipped_or_empty_success() {
+        let storage = mock_object_storage();
+        let key = ObjectKey {
+            namespace: ObjectNamespace::Git,
+            key: "abcdef1234567890".to_string(),
+        };
+        storage
+            .inner
+            .put_stream(
+                &key,
+                Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"abcdef"))])),
+                ObjectMeta {
+                    size: 6,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (mut stream, meta) = storage
+            .inner
+            .get_range_stream_exact(&key, 2, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.size, 6);
+        assert_eq!(stream.next().await.unwrap().unwrap(), b"cde".as_slice());
+        assert!(stream.next().await.is_none());
+        for (start, end) in [(5, 7), (6, 7), (4, 4), (u64::MAX, u64::MAX)] {
+            assert!(
+                storage
+                    .inner
+                    .get_range_stream_exact(&key, start, end)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_chunk_receipts_reject_all_mutation_routes() {
+        let storage = mock_object_storage();
+        super::assert_immutable_chunk_receipt_contract(storage.inner.as_ref()).await;
     }
 }
