@@ -45765,8 +45765,51 @@ def pending_sync_path(manifest_file):
     return Path(manifest_file).parent / PENDING_SYNC_NAME
 
 
+def _stat_path(path, *, follow_symlinks=True):
+    """Stat path, falling back to dir_fd lookup when full path hits ENAMETOOLONG."""
+    p = Path(path)
+    try:
+        return os.stat(str(p)) if follow_symlinks else os.lstat(str(p))
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        try:
+            dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as dir_exc:
+            if dir_exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP):
+                return None
+            raise
+        try:
+            return os.stat(p.name, dir_fd=dfd, follow_symlinks=follow_symlinks)
+        except OSError as leaf_exc:
+            if leaf_exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return None
+            raise
+        finally:
+            os.close(dfd)
+
+
+def _read_text_utf8(path):
+    """Read UTF-8 text, falling back to dir_fd open when full path hits ENAMETOOLONG."""
+    p = Path(path)
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(p.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+
 def manifest_sync_pending(manifest_file):
-    return pending_sync_path(manifest_file).exists()
+    return _stat_path(pending_sync_path(manifest_file), follow_symlinks=True) is not None
 
 
 def _write_private_file(path, payload, mode=0o600):
@@ -46214,12 +46257,13 @@ def new_manifest(deployment_id, project, authority_root, *, generation=0, challe
 
 def load_manifest(manifest_file):
     path = Path(manifest_file)
-    if path.is_symlink():
-        raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
-    if not path.exists():
+    lst = _stat_path(path, follow_symlinks=False)
+    if lst is None:
         return None
+    if stat.S_ISLNK(lst.st_mode):
+        raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_utf8(path))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise AuthorityError("MANIFEST_CORRUPT", str(exc))
     return validate_manifest(data)
@@ -46295,6 +46339,8 @@ def _parse_inspect_payload(out):
         raise AuthorityError("DOCKER_OUTPUT_INVALID", "inspect payload is null")
     if isinstance(data, list):
         if not data:
+DL0fbfa81e966d3029
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
             raise AuthorityError("DOCKER_OUTPUT_INVALID", "empty inspect list is not explicit absence")
         if not isinstance(data[0], dict):
             raise AuthorityError("DOCKER_OUTPUT_INVALID", "inspect payload item must be an object")
@@ -46336,8 +46382,6 @@ def inspect_object(docker, ref):
 
 
 def inspect_volume(docker, name):
-DL0fbfa81e966d3029
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
     return _inspect_or_absent(docker, ("volume", "inspect", name), f"volume inspect {name}")
 
 
@@ -47079,6 +47123,8 @@ def detect_claim_phase(intent, docker, project, deployment_id, authority_root):
     return "0c"
 
 
+DLc5e0b67c0dd9b7c6
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
 def verify_anchors(docker, project, deployment_id, authority_root):
     auth_ctr, auth_vol, expected = _observe_anchors(docker, project, deployment_id, authority_root)
     if auth_vol is None:
@@ -47108,8 +47154,6 @@ def verify_anchors(docker, project, deployment_id, authority_root):
         for m in mounts
     )
     if not mounted:
-DLc5e0b67c0dd9b7c6
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
         raise AuthorityError("AUTHORITY_CONFLICT", "authority container does not mount its labelled volume read-only")
     return {"container": auth_ctr, "volume": auth_vol}
 
@@ -47843,6 +47887,8 @@ def authority_root_for(project, environ=None, deploy_dir=None):
 
 def ensure_authority_root(root):
     path = Path(root)
+DL9035989534dcc72e
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(str(path), 0o700)
     return path
@@ -47879,8 +47925,6 @@ def verify_pin_volume(docker, project, deployment_id, authority_root):
     if volume is None:
         raise AuthorityError("AUTHORITY_CONFLICT", "project authority volume is missing")
     if not labels_match(volume_labels(volume), expected):
-DL9035989534dcc72e
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
         raise AuthorityError("AUTHORITY_CONFLICT", "project authority volume labels do not match the claim")
     return volume
 
@@ -48193,7 +48237,11 @@ def precheck_write_entry(authority_root, project, op):
             "MANIFEST_DIR_SYNC_REQUIRED",
             "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
         )
-    if not manifest_file.is_file():
+    st = _stat_path(manifest_file, follow_symlinks=True)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        lst = _stat_path(manifest_file, follow_symlinks=False)
+        if lst is not None and stat.S_ISLNK(lst.st_mode):
+            raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
         return {"allowed": True, "state": None}
     doc = load_manifest(manifest_file)
     validate_manifest(doc)
@@ -48645,6 +48693,8 @@ def snapshot_baseline(snapshot):
         if not isinstance(restart, str) or restart not in RESTART_POLICIES:
             raise AuthorityError("MANIFEST_CORRUPT", "snapshot restart_policy is not a supported policy")
         if not isinstance(image_id, str) or not image_id:
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
             raise AuthorityError("MANIFEST_CORRUPT", "snapshot image_id must be a non-empty string")
     cid = snapshot["cid"]
     if cid is None:
@@ -48693,8 +48743,6 @@ def _validate_reentry_services(services, docker, project):
             raise AuthorityError("MANIFEST_CORRUPT", "fence service key must be a non-empty string")
         baseline = snapshot_baseline(snapshot)
         if baseline["service"] != service:
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
             raise AuthorityError("MANIFEST_CORRUPT", f"fence snapshot service key {service} does not match the record")
         update_args = None
         if not baseline["existed"]:
@@ -49321,6 +49369,8 @@ def authority_repair(
         manifest_doc = _repair_preflight(
             root, project, docker, environ=environ, deploy_dir=deploy_dir
         )
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
         ensure_authority_root(root)
         repaired = []
         deployment_id = manifest_doc["deployment_id"]
@@ -49350,8 +49400,6 @@ def authority_repair(
             repaired.append("container")
         else:
             _auth_container_conforms(
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
                 container,
                 project=project,
                 deployment_id=deployment_id,
@@ -50099,6 +50147,8 @@ DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 def _update_cli_enabled():
     try:
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         updater = _load_sibling("updater")
     except Exception:
         return False
@@ -50151,8 +50201,6 @@ def validated_pin_metadata(service, entry):
     image_ref = str(entry.get("image_ref") or "")
     image_id = _normalize_image_id(entry.get("image_id"))
     digest = str(entry.get("digest") or "")
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
     digest_hex = digest.split(":", 1)[1] if digest.startswith("sha256:") else digest
     digest_ref = str(entry.get("digest_ref") or "")
     if not image_ref or not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
@@ -50878,6 +50926,8 @@ def _plan_ops_readonly(
                             raise AuthorityError(
                                 "PINNED_IMAGE_MISSING", f"local image {ref} has no repository digest"
                             )
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
                         resolve_remote_digest(registry, repo, resolved_platform, tag or "latest")
                     continue
                 if requested == "never":
@@ -50922,8 +50972,6 @@ def _prepare_locked_apply(session, op, project, authority_root, image_refs, file
     """Prepare the same pinned startup for direct operations and the wizard under both locks."""
     path = manifest_path(authority_root)
     doc = load_manifest(path) if path.exists() else None
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
     doc = _bind_manifest_identity(doc, project, authority_root)
     pinned = dict(doc.get("pinned_images") or {})
     prepared = None
@@ -51241,10 +51289,12 @@ def cli(argv):
         return 0
     if args.command == "compose-override":
         path = authority_compose_override_path(args.authority_root)
-        if manifest_path(args.authority_root).is_file():
+        mf_st = _stat_path(manifest_path(args.authority_root), follow_symlinks=True)
+        if mf_st is not None and stat.S_ISREG(mf_st.st_mode):
             write_authority_compose_override(args.authority_root, args.project)
         print(str(path))
-        return 0 if path.is_file() else 3
+        ov_st = _stat_path(path, follow_symlinks=True)
+        return 0 if (ov_st is not None and stat.S_ISREG(ov_st.st_mode)) else 3
     if args.command == "hold-session":
         return hold_write_session(
             args.op,
@@ -51616,6 +51666,8 @@ def commit_generation(path, document, *, dir_sync=None, replace=os.replace, expe
             lock.close()
 
 
+DLacf47c1a07863681
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
 def activate_generation(path, *, dir_sync=None, tx_id=None, candidate_sha256=None):
     """Roll a pending commit forward only when the on-disk generation matches."""
     path = Path(path)
@@ -51659,8 +51711,6 @@ def services_from_pinned_images(pinned):
             text = digest.strip()
             if "@sha256:" in text:
                 text = "sha256:" + text.split("@sha256:", 1)[1]
-DLacf47c1a07863681
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
             elif len(text) == 64 and all(ch in "0123456789abcdef" for ch in text):
                 text = "sha256:" + text
             digest = text if text.startswith("sha256:") and len(text) == 71 else None
@@ -52353,6 +52403,8 @@ def target_revoke_residue(document):
     """Non-zero while the target still carries prepare, revoke, or fingerprint residue."""
     state = document or {}
     return {
+DL4edaab64f693668b
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
         "challenge_state": int(str(state.get("challenge_state") or TARGET_CLEAN_STATE) != TARGET_CLEAN_STATE),
         "target_prepare": int(bool(state.get("target_prepare"))),
         "target_revoke": int(bool(state.get(TARGET_REVOKE_SECTION))),
@@ -52402,8 +52454,6 @@ def revoke_history_entry(document, *, challenge, mode, revoke_commit="", at=None
         "seq": len(history) + 1,
         "challenge": str(challenge),
         "mode": str(mode),
-DL4edaab64f693668b
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
         "revoke_commit": str(revoke_commit),
         "at": at or utc_now(),
     }
@@ -52496,7 +52546,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
 if __name__ == "__main__":
     raise SystemExit(main())
 DL374c4b249ee66b53
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "2b6f57525f062d793de48d9fe09344ef19c46b3ee832b4ec227681d66810f6e1"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "e4b947e279aa4a91c27ec09296771dd1ac4568090606ecdf66a9b003a73edaf9"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -83411,6 +83461,41 @@ def _assert_safe_path(path):
         raise Refusal(exc.code) from exc
 
 
+def _canonical_path(path):
+    """Canonicalize directory components (e.g. macOS /var -> /private/var)."""
+    return Path(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def _canonical_file_path(path):
+    """Canonicalize parent directory while preserving the leaf without following leaf symlinks."""
+    p = Path(os.path.abspath(os.fspath(path)))
+    return _canonical_path(p.parent) / p.name
+
+
+def _filter_non_managed_env_files(ef_list, root, managed_paths):
+    non_managed = []
+    for ef_item in ef_list:
+        raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+        if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
+            unesc = raw_p.replace('$$', '$')
+            cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
+            if _canonical_file_path(cand_p) in managed_paths:
+                _assert_safe_path(root)
+                _assert_safe_path(cand_p)
+                continue
+        non_managed.append(ef_item)
+    return non_managed
+
+
+def _is_canonical_service_env_entry(entries, root_canon, svc):
+    return (
+        len(entries) == 1
+        and _canonical_file_path(entries[0][0]) == root_canon / f'{svc}.env'
+        and entries[0][1] is True
+        and entries[0][3] == 'raw'
+    )
+
+
 def private_root(root, create=False):
     root = Path(root)
     _assert_safe_path(root)
@@ -83568,7 +83653,7 @@ def _write_atomic_raw(path, text):
     stage_dir = None
     if stage_ctx is not None:
         root_abs, cand_stage = stage_ctx
-        if os.path.abspath(os.fspath(path.parent)) == root_abs:
+        if os.fspath(_canonical_path(path.parent)) == root_abs:
             private_root(cand_stage, create=True)
             stage_dir = cand_stage
     target_dir = stage_dir if stage_dir is not None else path.parent
@@ -83772,6 +83857,8 @@ def service_env(mode, values, address='postgres:5432'):
             continue
         if name == 'postgres' and PG not in values:
             continue
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
         env[name] = {key: checked(values[field]) for key, field in mapping.items() if field in values}
     if PG in values:
         env['mega2']['MEGA_DATABASE__DB_URL'] = pg_dsn(values[PG], 'mega2', address)
@@ -83809,8 +83896,6 @@ def _read_generation(root):
     return doc
 
 
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
 def _read_generation_strict(root):
     """Distinguish absent, recognized incomplete, complete, and malformed generation markers.
 
@@ -84554,6 +84639,8 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=
             try:
                 root.rmdir()
             except BaseException:
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
                 pass
         if rollback_failures:
             incomplete_files = sorted(set(prev_files) | set(final_files) | {t.name for t in backups})
@@ -84584,8 +84671,6 @@ def _mark_generation_complete(root):
     done_doc.pop('pending_compose_services', None)
     done_doc.pop('pending_env_sha256', None)
     done_doc.pop('managed_push_token_sha256', None)
-DL964c580af4890a3f
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
     done_doc.pop('managed_gateway_keys_sha256', None)
     done_doc.pop('managed_otp_key_sha256', None)
     persistent_pt_sha = _persistent_push_token_digest_for_completion(root, done_doc['files'])
@@ -85324,6 +85409,8 @@ def cli_state(args):
                     raise Refusal('CONFLICTING_ARGUMENT')
                 regen_set_explicit = rval
                 if rval is False:
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
                     regen_explicit = False
             cli_ops.append(('set', value))
         elif flag == '--secret-file':
@@ -85353,8 +85440,6 @@ def cli_state(args):
         for skey, sval in secret_file_ops:
             schema.apply_value(state, skey, sval, 'secret-file', environ=os.environ)
         schema.derive_values(state, environ=os.environ, require_external_secrets=False)
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
         is_print_cmd = '--print-config' in args
         is_dry_cmd = bool(state['values'].get('deployment.dry_run'))
         is_regen_cmd = bool(is_regen or state['values'].get('deployment.regenerate_secrets'))
@@ -85622,6 +85707,8 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
     root_abs = Path(os.path.abspath(os.fspath(root))) if root is not None else None
     base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
+    root_canon = _canonical_path(root_abs) if root_abs is not None else None
+    base_canon = _canonical_path(base_abs) if base_abs is not None else None
     resolved = []
     for item in items:
         if isinstance(item, str):
@@ -85642,10 +85729,17 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         if base_abs is not None:
             cand = Path(unescaped) if os.path.isabs(unescaped) else (base_abs / unescaped)
             cand_abs = Path(os.path.abspath(os.fspath(cand)))
-            in_base = cand_abs.parent == base_abs or base_abs in cand_abs.parents
-            in_root = root_abs is not None and (cand_abs.parent == root_abs or root_abs in cand_abs.parents)
-            if (not in_base and not in_root) or (cand_abs.suffix != '.env' and cand_abs.name != '.env'):
+            if cand_abs.suffix != '.env' and cand_abs.name != '.env':
                 raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            cand_parent_canon = _canonical_path(cand_abs.parent)
+            in_base = cand_parent_canon == base_canon or base_canon in cand_parent_canon.parents
+            in_root = root_canon is not None and (cand_parent_canon == root_canon or root_canon in cand_parent_canon.parents)
+            if not in_base and not in_root:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            if in_base:
+                _assert_safe_path(base_abs)
+            if in_root:
+                _assert_safe_path(root_abs)
             _assert_safe_path(cand_abs)
             if not os.path.lexists(cand_abs):
                 if not req:
@@ -85668,8 +85762,12 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         else:
             cand = Path(unescaped) if os.path.isabs(unescaped) else (root / unescaped)
             cand_abs = Path(os.path.abspath(os.fspath(cand)))
-            if cand_abs.parent != root_abs or cand_abs.suffix != '.env':
+            if cand_abs.suffix != '.env':
                 raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            if cand_abs.parent != root_abs:
+                if _canonical_path(cand_abs.parent) != root_canon:
+                    raise Refusal('UNSAFE_CREDENTIAL_FILE')
+                _assert_safe_path(root_abs)
             _assert_safe_path(cand_abs)
             if not os.path.lexists(cand_abs):
                 if not req:
@@ -85984,7 +86082,7 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
                                   saved=None, has_complete_marker=False, check_gateway=True,
                                   require_all_expected=False, address=None, expected_ports=None):
     root = Path(root)
-    root_abs = Path(os.path.abspath(os.fspath(root)))
+    root_canon = _canonical_path(root)
     expected_set = set(expected_services)
     eff_ports = expected_ports
     eff_addr = address
@@ -86051,8 +86149,7 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
         else:
             entries = []
         if svc in expected_set:
-            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                    or entries[0][1] is not True or entries[0][3] != 'raw'):
+            if not _is_canonical_service_env_entry(entries, root_canon, svc):
                 return True
             matched_canonical.add(svc)
         elif entries:
@@ -86080,6 +86177,8 @@ def _legacy_service_envs(text, *, allow_base_defaults=False):
 LEGACY = {'rustfs-secret': S3, 'rustfs-access': ACCESS, 'postgres-password': PG,
           'admin-token': ADMIN, 'auth-secret': AUTH, 'collab-token': COLLAB,
           'mail-token': MAIL, 'push-token': 'secrets.push_token'}
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
 LEGACY_ARTIFACTS = ('deploy-local.compose.yml', 'gateway.json', 'test-account.json',
                     'postgres-password', 'rustfs-access')
 
@@ -86127,8 +86226,6 @@ def _has_legacy_evidence(root, *, existing=False, ignore_files=None, raise_on_pr
                     or existing
                     or _project_has_containers(root.name, raise_on_error=raise_on_probe_error)):
                 return True
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
     if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink()) for name in LEGACY):
         return bool(existing or _project_has_containers(root.name, raise_on_error=raise_on_probe_error))
     return False
@@ -86890,6 +86987,8 @@ def _extract_yaml_rustfs_init_entrypoint(text):
                 items = []
                 while idx < len(lines):
                     sline = lines[idx]
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
                     if not sline.strip() or sline.lstrip().startswith('#'):
                         idx += 1
                         continue
@@ -86928,8 +87027,6 @@ def _extract_yaml_rustfs_init_entrypoint(text):
 
 
 def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None, values=None, explicit_pg_port=None, prior_model=None):
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
     root = Path(root)
     retire_set = set(retire or ())
     effective_model = copy.deepcopy(model)
@@ -86976,7 +87073,7 @@ DL73c4771380ee83cb
     prev_text = read_regular_text(prev_compose)
 
     seen_nonsecret = {}
-    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+    managed_paths = {_canonical_file_path(root / f'{s}.env') for s in MANAGED_ENV_SERVICES}
 
     def _record_nonsecret(norm_svc, ek, ev):
         if ek in SERVICE_KEYS:
@@ -86987,15 +87084,7 @@ DL73c4771380ee83cb
             raise Refusal('CREDENTIAL_CONFLICT')
 
     def _collect_non_managed_env_files(ef_list, norm_svc):
-        non_managed = []
-        for ef_item in ef_list:
-            raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-            if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                unesc = raw_p.replace('$$', '$')
-                cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                    continue
-            non_managed.append(ef_item)
+        non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
         if non_managed:
             for _cand_path, _req, pairs, _fmt in _resolve_env_file_specs(
                 non_managed, root=root, norm_svc=norm_svc
@@ -87260,7 +87349,7 @@ DL73c4771380ee83cb
 def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
     root = Path(root)
     preserved = {}
-    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+    managed_paths = {_canonical_file_path(root / f'{s}.env') for s in MANAGED_ENV_SERVICES}
 
     def _record(svc_name, ek, raw_val):
         val = checked(raw_val)
@@ -87313,15 +87402,7 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
                 ef_val = spec.get('env_file')
                 if ef_val is not None:
                     ef_list = [ef_val] if isinstance(ef_val, str) else (ef_val if isinstance(ef_val, list) else [])
-                    non_managed = []
-                    for ef_item in ef_list:
-                        raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-                        if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                            unesc = raw_p.replace('$$', '$')
-                            cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                            if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                                continue
-                        non_managed.append(ef_item)
+                    non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
                     if non_managed:
                         for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
                             for ek, ev in pairs.items():
@@ -87336,15 +87417,7 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
                 if norm_svc not in preserved:
                     continue
                 ef_list = env_files_by_svc.get(norm_svc) or []
-                non_managed = []
-                for ef_item in ef_list:
-                    raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-                    if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                        unesc = raw_p.replace('$$', '$')
-                        cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                        if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                            continue
-                    non_managed.append(ef_item)
+                non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
                 if non_managed:
                     for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
                         for ek, ev in pairs.items():
@@ -87537,6 +87610,8 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     if post_sources != pre_sources or post_values != values:
         raise Refusal('CREDENTIAL_CONFLICT')
     adopted_values = dict(values)
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
     for k, v in (explicit_secrets or {}).items():
         if v is not None and k not in adopted_values and k in WEB_SECRETS.values():
             adopted_values[k] = v
@@ -87546,8 +87621,6 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     return ensure_project_secrets(root, mode, adopted_values, dry_run=dry_run, address=address, adopted=True)
 
 
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
 WAL = 'secrets-rotation.pending.json'
 EXTERNAL_BIZ_KEYS = (
     'database.external_mega2_url',
@@ -87796,7 +87869,7 @@ def _db_key_targets_rotated_role(key, value, role, external):
 
 def _assert_no_inline_rotation_consumers(root, role, external, targets):
     root = Path(root)
-    managed_target_paths = {Path(os.path.abspath(os.fspath(root / fname))) for fname, _key in targets}
+    managed_target_paths = {_canonical_file_path(root / fname) for fname, _key in targets}
     target_files = {fn for fn, _ in targets}
     for fname in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / fname
@@ -87817,12 +87890,13 @@ def _assert_no_inline_rotation_consumers(root, role, external, targets):
             is_minimal_stub = bool(raw_doc.get('services')) and all(v == {} for v in raw_doc['services'].values())
         for svc in declared_svcs:
             expected_fn = f'{svc}.env'
-            expected_abs = Path(os.path.abspath(os.fspath(root / expected_fn)))
+            expected_canon = _canonical_file_path(root / expected_fn)
             raw_spec = env_files_by_svc.get(svc)
             specs = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
             for cand_abs, _req, pairs, _fmt in specs:
-                if cand_abs in managed_target_paths:
-                    if cand_abs != expected_abs:
+                cand_canon = _canonical_file_path(cand_abs)
+                if cand_canon in managed_target_paths:
+                    if cand_canon != expected_canon:
                         raise Refusal('CREDENTIAL_CONFLICT')
                     continue
                 for key, value in pairs.items():
@@ -87833,7 +87907,7 @@ def _assert_no_inline_rotation_consumers(root, role, external, targets):
             if fname == 'deploy-local.compose.yml' and not is_minimal_stub and expected_fn in target_files:
                 required_keys = {k for fn, k in targets if fn == expected_fn}
                 matched = any(
-                    cand_abs == expected_abs and req is True and all(k in pairs for k in required_keys)
+                    _canonical_file_path(cand_abs) == expected_canon and req is True and all(k in pairs for k in required_keys)
                     for cand_abs, req, pairs, _fmt in specs
                 )
                 unrelated_ext_override = (
@@ -88274,6 +88348,8 @@ DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.d
  ARRAY(SELECT json_build_object('role',setrole::bigint,'config',setconfig) FROM pg_db_role_setting
        WHERE setdatabase = d.oid ORDER BY setrole) AS settings,
  EXISTS(SELECT 1 FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
         WHERE a.privilege_type='CONNECT' AND a.grantee=0) AS public_connect,
  ARRAY(SELECT DISTINCT a.grantee::bigint
        FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
@@ -88281,8 +88357,6 @@ DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.d
  ARRAY(SELECT DISTINCT a.grantee::bigint
        FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
        WHERE a.grantee<>0 ORDER BY 1) AS grantee_oids,
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
  ARRAY(SELECT usename FROM pg_stat_activity WHERE datid=d.oid AND usename IS NOT NULL ORDER BY usename) AS active,
  ARRAY(SELECT DISTINCT pg_get_userbyid(refobjid) FROM pg_shdepend
        WHERE dbid=d.oid AND refclassid='pg_authid'::regclass ORDER BY 1) AS dependencies
@@ -88958,6 +89032,8 @@ def verify_external(values, *, needs_mega2_migration=False):
                 raise
             export_ok = False
         if not export_ok:
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
             raise Refusal('EXTERNAL_PG_EXPORT_UNREACHABLE')
 
     web_exists = check_business(plan, connect, db_exists=db_exists)
@@ -88965,8 +89041,6 @@ def verify_external(values, *, needs_mega2_migration=False):
         if connect(plan['urls']['db_init_admin'], 'SELECT current_database()') is not True:
             raise Refusal('PROBE_FAILED')
         if connect(plan['urls']['migrator'], 'SELECT current_database()') is not True:
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
             raise Refusal('PROBE_FAILED')
     migrator_probed = False
     if needs_mega2_migration:
@@ -89702,6 +89776,8 @@ def _verify_container_pg_storage(cid, expected_storage):
 
 def _verify_container_pg_endpoint(cid, expected_host_endpoint):
     try:
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         ports_map = json.loads(quiet(['docker', 'inspect', '--format', '{{json .NetworkSettings.Ports}}', cid]))
     except json.JSONDecodeError as exc:
         raise Refusal('PROBE_FAILED') from exc
@@ -89712,8 +89788,6 @@ def _verify_container_pg_endpoint(cid, expected_host_endpoint):
         if not isinstance(port_key, str) or not port_key.lower().endswith('/tcp'):
             continue
         target_str = port_key[:-4]
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         if not target_str.isdecimal():
             continue
         target_port = int(target_str)
@@ -90482,6 +90556,8 @@ def _has_other_pg_mount(volumes, best_mounts):
     )
 
 
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
 def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
     pgdata_env, pgdata_explicit = _normalize_pgdata_env(pg_svc)
     pgdata_known = _pgdata_path_known(pg_svc)
@@ -90493,8 +90569,6 @@ def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
         and best_mounts[0][0] == 'bind'
         and best_mounts[0][2] != pgdata_env
         and retained(best_mounts[0][1])
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
         and not _retained_pgdata_subdir(
             best_mounts[0][1], best_mounts[0][2], pgdata_env, pgdata_explicit, pgdata_known=False
         )
@@ -91121,6 +91195,7 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
     if not isinstance(services, dict):
         raise Refusal('INVALID_SERVICE_ENV')
     expected_dir = Path(os.path.abspath(os.fspath(expected_root)))
+    expected_canon = _canonical_path(expected_dir)
     expected_set = set(expected_services)
     for svc_name, svc_spec in services.items():
         if not isinstance(svc_spec, dict):
@@ -91137,8 +91212,15 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
             raise Refusal('INVALID_SERVICE_ENV')
         resolved_path = _resolve_compose_string(entry['path'])
         expected_path = str(expected_dir / (svc_name + '.env'))
-        if resolved_path != expected_path or Path(os.path.abspath(resolved_path)).parent != expected_dir:
-            raise Refusal('CREDENTIAL_CONFLICT')
+        if resolved_path != expected_path:
+            resolved_p = Path(resolved_path)
+            if (not os.path.isabs(resolved_path)
+                    or resolved_path != os.path.abspath(resolved_path)
+                    or _canonical_path(resolved_p.parent) != expected_canon
+                    or resolved_p.name != svc_name + '.env'):
+                raise Refusal('CREDENTIAL_CONFLICT')
+            _assert_safe_path(expected_dir)
+            _assert_safe_path(resolved_p)
         if check_project_label:
             labels = svc_spec.get('labels')
             if isinstance(labels, dict) and 'com.mega2.project' in labels:
@@ -91151,6 +91233,8 @@ def render(root, model, env, values, *, verified=None):
     from . import compose_gen
     try:
         if values.get('database.mode') == 'external':
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
             project = (values or {}).get('deployment.project_name') or Path(root).name or 'mega2'
             plan = external_plan(values, values['deployment.mode'])
             if isinstance(verified, dict):
@@ -91163,8 +91247,6 @@ def render(root, model, env, values, *, verified=None):
                     plan['website_controls'] = list(verified['control_and_migrator_roles'])
                 if 'website_db_oid' in verified:
                     plan['website_db_oid'] = verified['website_db_oid']
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
                 if 'website_owner_logins' in verified and verified['website_owner_logins'] is not None:
                     if not isinstance(verified['website_owner_logins'], dict):
                         raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
@@ -91922,6 +92004,8 @@ def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _see
                     found_dirs.append(norm_dir)
             else:
                 for base in (working_dir or '/data', '/data', posixpath.dirname(norm_conf)):
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                     norm_base = _normalize_container_path(base)
                     if norm_base:
                         joined = posixpath.normpath(posixpath.join(norm_base, raw_dir))
@@ -91940,8 +92024,6 @@ def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _see
                 inc_path, bind_mounts, working_dir=working_dir, _seen=_seen, _depth=_depth + 1
             )
             if inc_dirs:
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                 found_dirs.extend(inc_dirs)
             else:
                 found_dirs.append(posixpath.dirname(norm_conf))
@@ -92543,7 +92625,7 @@ def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
         else {f'{name}.env' for name in (MANAGED_ENV_SERVICES | {'mega2-migrator'})}
     )
     prev_stage = getattr(_RESTORE_STAGE_TLS, 'root_and_stage', None)
-    _RESTORE_STAGE_TLS.root_and_stage = (os.path.abspath(os.fspath(root)), root / RESTORE_STAGE_DIR)
+    _RESTORE_STAGE_TLS.root_and_stage = (os.fspath(_canonical_path(root)), root / RESTORE_STAGE_DIR)
     try:
         if root.exists():
             _cleanup_restore_stage(root)
@@ -92568,7 +92650,7 @@ def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
             atomic_write(path, content)
         if root.exists():
             sync_dir(root)
-        if compose_path.parent != root and compose_path.parent.exists():
+        if compose_path.parent != root and _canonical_path(compose_path.parent) != _canonical_path(root) and compose_path.parent.exists():
             sync_dir(compose_path.parent)
         if gen_snapshot is not None:
             atomic_write(gen_path, gen_snapshot)
@@ -92641,6 +92723,8 @@ def _cleanup_committed_publication(root):
 
 
 def _validate_otp_rollback_record(otp_rb, *, expected_pub_id=None):
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     from . import compose_gen
 
     if not isinstance(otp_rb, dict):
@@ -92661,8 +92745,6 @@ def _validate_otp_rollback_record(otp_rb, *, expected_pub_id=None):
         prior_b64 = otp_rb.get('prior_b64')
         prior_sha = otp_rb.get('prior_sha256')
         if not isinstance(prior_b64, str) or not isinstance(prior_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', prior_sha):
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
             raise Refusal('INVALID_PUBLISH_RECORD')
         try:
             raw = base64.b64decode(prior_b64.encode('ascii'), validate=True)
@@ -92980,8 +93062,10 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         raise Refusal('INVALID_PUBLISH_RECORD')
     rec_compose_path = record.get('compose_path')
     if (not isinstance(rec_compose_path, str) or not rec_compose_path
-            or os.path.abspath(rec_compose_path) != os.path.abspath(os.fspath(live_compose_path))):
+            or not os.path.isabs(rec_compose_path)
+            or _canonical_file_path(rec_compose_path) != _canonical_file_path(live_compose_path)):
         raise Refusal('INVALID_PUBLISH_RECORD')
+    _assert_safe_path(rec_compose_path)
     compose_present = record.get('compose_present')
     if not isinstance(compose_present, bool):
         raise Refusal('INVALID_PUBLISH_RECORD')
@@ -93329,6 +93413,8 @@ def _reconcile_interrupted_publication(root, live_compose_path, *, otp_lock_held
                 ):
                     compose_gen._dl28_recover_pending_commit(priv_dir)
                 if parsed_pub is not None:
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
                     status, _record, saved_snap, owned_envs = parsed_pub
                     _cleanup_restore_stage(root)
                     _cleanup_publish_live_stage(root)
@@ -93346,8 +93432,6 @@ def _reconcile_interrupted_publication(root, live_compose_path, *, otp_lock_held
                     _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
                     if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
                         _restore_external_otp_key(root, _record['otp_rollback'], lock_held=True)
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
                     pub_tx_path.unlink(missing_ok=True)
                     snap_path.unlink(missing_ok=True)
                     _remove_publish_snaps(root)
@@ -93927,6 +94011,8 @@ def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, pl
                         if web_env:
                             svc_env.update({k: str(v).replace('$', '$$') for k, v in web_env.items()})
                         if not feishu_enabled:
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                             _strip_feishu_env_keys(svc_env, values=values, provenance=provenance)
     port_override_keys = [
         k for k in values
@@ -93948,8 +94034,6 @@ def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, pl
             if not isinstance(svc_spec, dict):
                 continue
             if body.get('ports_override') is not None:
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                 svc_spec['ports'] = copy.deepcopy(body['ports_override'])
             if isinstance(body.get('environment'), dict):
                 if isinstance(svc_spec.get('environment'), list):
@@ -94510,6 +94594,8 @@ def preflight(args):
     )
     if root.exists() and not managed_complete and _should_adopt_legacy(root, existing=existing_volumes, ignore_files=ignore_files):
         vals = legacy_values(root, mode=mode_name, base_compose=values.get('_base_compose'),
+DL465eed2087ba0dbc
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
                              ignore_files=ignore_files, address=address)
         _validate_saved_dsns(root, saved, password=vals.get(PG), address=address)
         for k, v in saved.items():
@@ -94536,8 +94622,6 @@ def _stage_digests(stage_path, services, candidate_path):
     env_sha256 = {}
     for svc in sorted(services):
         raw_bytes = read_private_bytes(stage_path / (svc + '.env'))
-DL465eed2087ba0dbc
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
         env_sha256[svc] = hashlib.sha256(raw_bytes).hexdigest()
     return (
         env_sha256,
@@ -94692,7 +94776,10 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     _assert_safe_path(dest)
     dest_abs = str(Path(os.path.abspath(os.fspath(dest))))
     if require_dest_is_candidate and dest_abs != meta_stage_path:
-        raise Refusal('CREDENTIAL_CONFLICT')
+        if (not os.path.isabs(meta_stage_path)
+                or _canonical_file_path(dest_abs) != _canonical_file_path(meta_stage_path)):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        _assert_safe_path(meta_stage_path)
     candidate_path = Path(dest) if dest_abs == meta_stage_path else Path(meta_stage_path)
 
     live_compose_bytes = read_private_bytes(stage_path / 'live-compose.json')
@@ -95133,14 +95220,13 @@ def finalize_staged(args):
         declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
         if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
             raise Refusal('CREDENTIAL_CONFLICT')
-        root_abs = Path(os.path.abspath(os.fspath(root)))
+        root_canon = _canonical_path(root)
         matched_svcs = set()
         for svc in declared_svcs:
             raw_spec = env_files_by_svc.get(svc)
             entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
             if svc in expected_services:
-                if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                        or entries[0][1] is not True or entries[0][3] != 'raw'):
+                if not _is_canonical_service_env_entry(entries, root_canon, svc):
                     raise Refusal('CREDENTIAL_CONFLICT')
                 matched_svcs.add(svc)
             elif entries:
@@ -95162,7 +95248,7 @@ def finalize_staged(args):
                 if key in SERVICE_KEYS:
                     raise Refusal('CREDENTIAL_CONFLICT')
         ovr_parent = Path(override_file).parent
-        if ovr_parent != root and ovr_parent.exists():
+        if ovr_parent != root and _canonical_path(ovr_parent) != root_canon and ovr_parent.exists():
             sync_dir(ovr_parent)
         sync_dir(root)
         if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
@@ -95181,6 +95267,8 @@ def finalize_staged(args):
         if recorded_gw_sha is not None:
             if (
                 not isinstance(recorded_gw_sha, dict)
+DL1d171c0031a4a5e7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
                 or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
                 or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
             ):
@@ -95207,8 +95295,6 @@ def wizard(args):
     else:
         existing_volumes = (action != 'create') or inspect_volumes(root.name, model=model) or has_retained_bind
     if model is None:
-DL1d171c0031a4a5e7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
         prepare(root, values, existing_volumes, address, wipe=wipe)
         return
     env, publish_adopted, should_retire = _prepare_with_meta(
@@ -96069,7 +96155,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DLb36922e94f803802
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "9a1482ccf3130de5b3b907b8096f2ed1044931c694af8209797031d2c1f518d8"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "9c80c9bf89f9096d067c4f57f6c4b568d7ea6777b01c793f3f116a35feb3d934"
   rm -f "$root/deploy_local/py/test_disposable.py"
   if [[ -e "$root/deploy_local/py/test_disposable.py" || -L "$root/deploy_local/py/test_disposable.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_disposable.py" <<'DL698821531b9d14a9'

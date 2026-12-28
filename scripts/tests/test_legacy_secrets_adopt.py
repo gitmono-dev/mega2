@@ -7198,6 +7198,19 @@ ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.4
                 self.assertNotIn('publication_pending', gen_keep_done)
                 self.assertFalse(bool(gen_keep_done.get('adopted')))
                 self.assertEqual(sm.read_env(gw_dir / 'postgres.env')['POSTGRES_PASSWORD'], init_pg)
+                if sys.platform == 'darwin':
+                    canon_gw = Path(os.path.realpath(gw_dir))
+                    if canon_gw != gw_dir:
+                        self.assertTrue(sm.generation_complete(canon_gw, 'storage-only'))
+                        self.assertTrue(sm.generation_complete(gw_dir, 'storage-only'))
+                        alias_gw = gw_dir.parent / 'gw-symlink-alias'
+                        alias_gw.symlink_to(gw_dir)
+                        try:
+                            self.assertFalse(sm.generation_complete(alias_gw, 'storage-only'))
+                            with self.assertRaisesRegex(sm.Refusal, '^UNSAFE_PATH$'):
+                                sm.saved_values(alias_gw, validate_dsns=False)
+                        finally:
+                            alias_gw.unlink()
 
     def test_dl33_r42_base_compose_env_file_snapshot_conflict_and_precedence(self):
         # Codex R42 P1-1: base_compose env_file entries must participate in credential comparison,

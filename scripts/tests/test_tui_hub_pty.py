@@ -124,6 +124,30 @@ def run_hub_process(text, env):
     )
 
 
+def _free_port(host="127.0.0.1"):
+    """Pick an unused, unoccupied TCP port on host outside schema defaults."""
+    from deploy_local.py import options_schema, tui_hub
+    initial_values = options_schema.initial_state()["values"]
+    reserved = {
+        int(initial_values[key])
+        for key in (*options_schema.PORT_ROLE_KEYS, "ssh.port")
+        if initial_values.get(key) is not None
+    }
+    initial_text = json.dumps(initial_values)
+    for _ in range(64):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((host, 0))
+            port = sock.getsockname()[1]
+        finally:
+            sock.close()
+        if port in reserved or str(port) in initial_text:
+            continue
+        if not tui_hub.port_occupied(port, host):
+            return port
+    raise AssertionError("could not allocate a free TCP port on {0}".format(host))
+
+
 def write_generation(root, password="old-db-secret", rustfs="rustfs-secret-a"):
     from deploy_local.py import secrets_mgr
     root = Path(root)
@@ -218,16 +242,20 @@ class HubStateAndInputTests(unittest.TestCase):
             run = run_hub_process("quit\n", env)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertFalse(path.exists())
-            edited = run_hub_process("port ports.mega2_http 19001\nquit\n", env)
+            port = _free_port()
+            edited = run_hub_process("port ports.mega2_http {0}\nquit\n".format(port), env)
             self.assertEqual(edited.returncode, 0, edited.stderr)
-            self.assertTrue(path.is_file())
-            self.assertIn("19001", path.read_text(encoding="utf-8"))
+            self.assertTrue(path.is_file(), edited.stdout)
+            saved_text = path.read_text(encoding="utf-8")
+            self.assertIn(str(port), saved_text)
+            self.assertEqual(json.loads(saved_text)["values"]["ports.mega2_http"], port)
 
     def test_dl14_dirty_eof_warns_and_does_not_save(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = isolated_env(tmp)
             path = Path(env["HUB_STATE_FILE"])
-            run = run_hub_process("port ports.mega2_http 19123\n", env)
+            port = _free_port()
+            run = run_hub_process("port ports.mega2_http {0}\n".format(port), env)
             self.assertIn("unsaved edits", run.stdout)
             self.assertNotEqual(run.returncode, 0)
             self.assertFalse(path.exists())
@@ -412,20 +440,21 @@ class TuiHubPtyTests(unittest.TestCase):
 
     def test_dl14_pty_quick_uses_exact_args_and_edited_state(self):
         with tempfile.TemporaryDirectory() as tmp:
+            port = _free_port()
             log = Path(tmp) / "calls.log"
             stub = Path(tmp) / "installer"
             stub.write_text(
                 "#!/bin/sh\n"
-                "printf '%s\\n' \"$*\" >> '" + str(log) + "'\n"
-                "grep 19001 \"$MEGA2_DEPLOY_DIR/deploy-state.json\" >> '" + str(log) + "' || true\n"
-                "exit 0\n",
+                "printf '%s\\n' \"$*\" >> '{0}'\n"
+                "grep -F '{1}' \"$MEGA2_DEPLOY_DIR/deploy-state.json\" >> '{0}' || true\n"
+                "exit 0\n".format(log, port),
                 encoding="utf-8",
             )
             os.chmod(stub, 0o700)
             env = isolated_env(tmp, {"HUB_INSTALLER": str(stub)})
             output = run_hub(
                 [
-                    ("hub> ", "port ports.mega2_http 19001\n"),
+                    ("hub> ", "port ports.mega2_http {0}\n".format(port)),
                     ("hub> ", "quick\n"),
                     ("hub> ", "quit\n"),
                 ],
@@ -433,9 +462,11 @@ class TuiHubPtyTests(unittest.TestCase):
             )
             lines = log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(lines.count("--non-interactive --yes"), 1, lines)
-            self.assertTrue(any("19001" in line for line in lines), lines)
-            self.assertIn("19001", Path(env["HUB_STATE_FILE"]).read_text(encoding="utf-8"))
-            self.assertIn("19001", output)
+            self.assertTrue(any(str(port) in line for line in lines), lines)
+            saved_text = Path(env["HUB_STATE_FILE"]).read_text(encoding="utf-8")
+            self.assertIn(str(port), saved_text)
+            self.assertEqual(json.loads(saved_text)["values"]["ports.mega2_http"], port)
+            self.assertIn(str(port), output)
 
     def test_dl14_pty_installer_failure_is_propagated(self):
         with tempfile.TemporaryDirectory() as tmp:

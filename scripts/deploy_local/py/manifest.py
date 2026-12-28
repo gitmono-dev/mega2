@@ -268,8 +268,51 @@ def pending_sync_path(manifest_file):
     return Path(manifest_file).parent / PENDING_SYNC_NAME
 
 
+def _stat_path(path, *, follow_symlinks=True):
+    """Stat path, falling back to dir_fd lookup when full path hits ENAMETOOLONG."""
+    p = Path(path)
+    try:
+        return os.stat(str(p)) if follow_symlinks else os.lstat(str(p))
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        try:
+            dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as dir_exc:
+            if dir_exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP):
+                return None
+            raise
+        try:
+            return os.stat(p.name, dir_fd=dfd, follow_symlinks=follow_symlinks)
+        except OSError as leaf_exc:
+            if leaf_exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return None
+            raise
+        finally:
+            os.close(dfd)
+
+
+def _read_text_utf8(path):
+    """Read UTF-8 text, falling back to dir_fd open when full path hits ENAMETOOLONG."""
+    p = Path(path)
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd = os.open(p.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+
 def manifest_sync_pending(manifest_file):
-    return pending_sync_path(manifest_file).exists()
+    return _stat_path(pending_sync_path(manifest_file), follow_symlinks=True) is not None
 
 
 def _write_private_file(path, payload, mode=0o600):
@@ -717,12 +760,13 @@ def new_manifest(deployment_id, project, authority_root, *, generation=0, challe
 
 def load_manifest(manifest_file):
     path = Path(manifest_file)
-    if path.is_symlink():
-        raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
-    if not path.exists():
+    lst = _stat_path(path, follow_symlinks=False)
+    if lst is None:
         return None
+    if stat.S_ISLNK(lst.st_mode):
+        raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_utf8(path))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise AuthorityError("MANIFEST_CORRUPT", str(exc))
     return validate_manifest(data)
@@ -2690,7 +2734,11 @@ def precheck_write_entry(authority_root, project, op):
             "MANIFEST_DIR_SYNC_REQUIRED",
             "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
         )
-    if not manifest_file.is_file():
+    st = _stat_path(manifest_file, follow_symlinks=True)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        lst = _stat_path(manifest_file, follow_symlinks=False)
+        if lst is not None and stat.S_ISLNK(lst.st_mode):
+            raise AuthorityError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
         return {"allowed": True, "state": None}
     doc = load_manifest(manifest_file)
     validate_manifest(doc)
@@ -5730,10 +5778,12 @@ def cli(argv):
         return 0
     if args.command == "compose-override":
         path = authority_compose_override_path(args.authority_root)
-        if manifest_path(args.authority_root).is_file():
+        mf_st = _stat_path(manifest_path(args.authority_root), follow_symlinks=True)
+        if mf_st is not None and stat.S_ISREG(mf_st.st_mode):
             write_authority_compose_override(args.authority_root, args.project)
         print(str(path))
-        return 0 if path.is_file() else 3
+        ov_st = _stat_path(path, follow_symlinks=True)
+        return 0 if (ov_st is not None and stat.S_ISREG(ov_st.st_mode)) else 3
     if args.command == "hold-session":
         return hold_write_session(
             args.op,

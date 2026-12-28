@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import compose_gen
+from deploy_local.py import manifest
 from deploy_local.py import options_schema
 
 
@@ -196,7 +199,9 @@ sys.exit(0)
 # process boundary, alongside the existing engine and resource doubles.
 _SCOPE_RUNTIME = (
     'make_tmp; dl_ensure_modules; tui_init; '
+    'dl15_precheck_write() { return 0; }; '
     'dl15_run_guarded() { shift; "$@"; }; '
+    'dl15_authority_override_path() { return 1; }; '
     'dl_test() { [[ "$#" == 5 && "$1" == --post-deploy && "$2" == --state-dir '
     '&& "$3" == "$AUTHORITY_ROOT" && "$4" == --events '
     '&& "$5" == "$AUTHORITY_ROOT/.post-deploy-events.ndjson" '
@@ -4327,6 +4332,51 @@ class ScopeTests(unittest.TestCase):
             probe_idx = next(i for i, c in enumerate(calls) if c[:1] == ["run"] and "nslookup" in " ".join(c))
             up_idx = next(i for i, c in enumerate(calls) if c[:1] == ["compose"] and "up" in c)
             self.assertLess(probe_idx, up_idx)
+
+            # Direct ENAMETOOLONG regression check for manifest precheck/load/compose-override on >= PATH_MAX paths.
+            cur_mf = Path(compose_gen._canonical_physical_path(str(root / "mf-pmax")))
+            mf_dir_target = (_usable_pmax_ap + 2) - len(os.fsencode(manifest.MANIFEST_NAME)) - 1
+            while mf_dir_target - len(os.fsencode(str(cur_mf))) > 155:
+                cur_mf = cur_mf / ("m" * 150)
+            rem_mf = mf_dir_target - len(os.fsencode(str(cur_mf))) - 1
+            auth_long_mf = cur_mf / ("m" * max(1, rem_mf))
+            auth_long_mf.mkdir(parents=True, mode=0o700)
+            mf_long_path = manifest.manifest_path(auth_long_mf)
+            self.assertGreaterEqual(len(os.fsencode(str(mf_long_path))), _usable_pmax_ap + 1)
+            self.assertIsNone(manifest.load_manifest(mf_long_path))
+            self.assertEqual(
+                manifest.precheck_write_entry(str(auth_long_mf), ok_proj, "deploy"),
+                {"allowed": True, "state": None},
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as ov_out:
+                ov_rc = manifest.cli(["compose-override", "--authority-root", str(auth_long_mf), "--project", ok_proj])
+            self.assertEqual(ov_rc, 3)
+            self.assertIn(manifest.AUTHORITY_COMPOSE_NAME, ov_out.getvalue())
+            mf_doc = manifest.new_manifest(
+                manifest.new_deployment_id(),
+                ok_proj,
+                str(auth_long_mf),
+                challenge_state="fenced",
+            )
+            dfd_mf = os.open(str(auth_long_mf), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                mfd = os.open(manifest.MANIFEST_NAME, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=dfd_mf)
+                try:
+                    os.write(mfd, (json.dumps(mf_doc, sort_keys=True) + "\n").encode("utf-8"))
+                finally:
+                    os.close(mfd)
+            finally:
+                os.close(dfd_mf)
+            loaded_long = manifest.load_manifest(mf_long_path)
+            self.assertIsNotNone(loaded_long)
+            self.assertEqual(loaded_long["challenge_state"], "fenced")
+            with self.assertRaises(manifest.AuthorityError) as long_err:
+                manifest.precheck_write_entry(str(auth_long_mf), ok_proj, "deploy")
+            self.assertEqual(long_err.exception.code, "AUTHORITY_STATE_BLOCKED")
+            with contextlib.redirect_stdout(io.StringIO()) as pre_out:
+                pre_rc = manifest.cli(["precheck-write", "--authority-root", str(auth_long_mf), "--project", ok_proj, "--op", "deploy"])
+            self.assertEqual(pre_rc, 3)
+            self.assertEqual(json.loads(pre_out.getvalue())["error"]["code"], "AUTHORITY_STATE_BLOCKED")
 
     def test_dl06_root_compose_files_unchanged(self):
         def digest(name):

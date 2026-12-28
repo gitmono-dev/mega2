@@ -472,6 +472,41 @@ def _assert_safe_path(path):
         raise Refusal(exc.code) from exc
 
 
+def _canonical_path(path):
+    """Canonicalize directory components (e.g. macOS /var -> /private/var)."""
+    return Path(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def _canonical_file_path(path):
+    """Canonicalize parent directory while preserving the leaf without following leaf symlinks."""
+    p = Path(os.path.abspath(os.fspath(path)))
+    return _canonical_path(p.parent) / p.name
+
+
+def _filter_non_managed_env_files(ef_list, root, managed_paths):
+    non_managed = []
+    for ef_item in ef_list:
+        raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+        if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
+            unesc = raw_p.replace('$$', '$')
+            cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
+            if _canonical_file_path(cand_p) in managed_paths:
+                _assert_safe_path(root)
+                _assert_safe_path(cand_p)
+                continue
+        non_managed.append(ef_item)
+    return non_managed
+
+
+def _is_canonical_service_env_entry(entries, root_canon, svc):
+    return (
+        len(entries) == 1
+        and _canonical_file_path(entries[0][0]) == root_canon / f'{svc}.env'
+        and entries[0][1] is True
+        and entries[0][3] == 'raw'
+    )
+
+
 def private_root(root, create=False):
     root = Path(root)
     _assert_safe_path(root)
@@ -629,7 +664,7 @@ def _write_atomic_raw(path, text):
     stage_dir = None
     if stage_ctx is not None:
         root_abs, cand_stage = stage_ctx
-        if os.path.abspath(os.fspath(path.parent)) == root_abs:
+        if os.fspath(_canonical_path(path.parent)) == root_abs:
             private_root(cand_stage, create=True)
             stage_dir = cand_stage
     target_dir = stage_dir if stage_dir is not None else path.parent
@@ -2677,6 +2712,8 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
     root_abs = Path(os.path.abspath(os.fspath(root))) if root is not None else None
     base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
+    root_canon = _canonical_path(root_abs) if root_abs is not None else None
+    base_canon = _canonical_path(base_abs) if base_abs is not None else None
     resolved = []
     for item in items:
         if isinstance(item, str):
@@ -2697,10 +2734,17 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         if base_abs is not None:
             cand = Path(unescaped) if os.path.isabs(unescaped) else (base_abs / unescaped)
             cand_abs = Path(os.path.abspath(os.fspath(cand)))
-            in_base = cand_abs.parent == base_abs or base_abs in cand_abs.parents
-            in_root = root_abs is not None and (cand_abs.parent == root_abs or root_abs in cand_abs.parents)
-            if (not in_base and not in_root) or (cand_abs.suffix != '.env' and cand_abs.name != '.env'):
+            if cand_abs.suffix != '.env' and cand_abs.name != '.env':
                 raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            cand_parent_canon = _canonical_path(cand_abs.parent)
+            in_base = cand_parent_canon == base_canon or base_canon in cand_parent_canon.parents
+            in_root = root_canon is not None and (cand_parent_canon == root_canon or root_canon in cand_parent_canon.parents)
+            if not in_base and not in_root:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            if in_base:
+                _assert_safe_path(base_abs)
+            if in_root:
+                _assert_safe_path(root_abs)
             _assert_safe_path(cand_abs)
             if not os.path.lexists(cand_abs):
                 if not req:
@@ -2723,8 +2767,12 @@ def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', b
         else:
             cand = Path(unescaped) if os.path.isabs(unescaped) else (root / unescaped)
             cand_abs = Path(os.path.abspath(os.fspath(cand)))
-            if cand_abs.parent != root_abs or cand_abs.suffix != '.env':
+            if cand_abs.suffix != '.env':
                 raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            if cand_abs.parent != root_abs:
+                if _canonical_path(cand_abs.parent) != root_canon:
+                    raise Refusal('UNSAFE_CREDENTIAL_FILE')
+                _assert_safe_path(root_abs)
             _assert_safe_path(cand_abs)
             if not os.path.lexists(cand_abs):
                 if not req:
@@ -3039,7 +3087,7 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
                                   saved=None, has_complete_marker=False, check_gateway=True,
                                   require_all_expected=False, address=None, expected_ports=None):
     root = Path(root)
-    root_abs = Path(os.path.abspath(os.fspath(root)))
+    root_canon = _canonical_path(root)
     expected_set = set(expected_services)
     eff_ports = expected_ports
     eff_addr = address
@@ -3106,8 +3154,7 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
         else:
             entries = []
         if svc in expected_set:
-            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                    or entries[0][1] is not True or entries[0][3] != 'raw'):
+            if not _is_canonical_service_env_entry(entries, root_canon, svc):
                 return True
             matched_canonical.add(svc)
         elif entries:
@@ -4027,7 +4074,7 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
     prev_text = read_regular_text(prev_compose)
 
     seen_nonsecret = {}
-    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+    managed_paths = {_canonical_file_path(root / f'{s}.env') for s in MANAGED_ENV_SERVICES}
 
     def _record_nonsecret(norm_svc, ek, ev):
         if ek in SERVICE_KEYS:
@@ -4038,15 +4085,7 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
             raise Refusal('CREDENTIAL_CONFLICT')
 
     def _collect_non_managed_env_files(ef_list, norm_svc):
-        non_managed = []
-        for ef_item in ef_list:
-            raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-            if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                unesc = raw_p.replace('$$', '$')
-                cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                    continue
-            non_managed.append(ef_item)
+        non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
         if non_managed:
             for _cand_path, _req, pairs, _fmt in _resolve_env_file_specs(
                 non_managed, root=root, norm_svc=norm_svc
@@ -4311,7 +4350,7 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
 def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
     root = Path(root)
     preserved = {}
-    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+    managed_paths = {_canonical_file_path(root / f'{s}.env') for s in MANAGED_ENV_SERVICES}
 
     def _record(svc_name, ek, raw_val):
         val = checked(raw_val)
@@ -4364,15 +4403,7 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
                 ef_val = spec.get('env_file')
                 if ef_val is not None:
                     ef_list = [ef_val] if isinstance(ef_val, str) else (ef_val if isinstance(ef_val, list) else [])
-                    non_managed = []
-                    for ef_item in ef_list:
-                        raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-                        if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                            unesc = raw_p.replace('$$', '$')
-                            cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                            if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                                continue
-                        non_managed.append(ef_item)
+                    non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
                     if non_managed:
                         for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
                             for ek, ev in pairs.items():
@@ -4387,15 +4418,7 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
                 if norm_svc not in preserved:
                     continue
                 ef_list = env_files_by_svc.get(norm_svc) or []
-                non_managed = []
-                for ef_item in ef_list:
-                    raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-                    if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
-                        unesc = raw_p.replace('$$', '$')
-                        cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
-                        if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
-                            continue
-                    non_managed.append(ef_item)
+                non_managed = _filter_non_managed_env_files(ef_list, root, managed_paths)
                 if non_managed:
                     for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
                         for ek, ev in pairs.items():
@@ -4845,7 +4868,7 @@ def _db_key_targets_rotated_role(key, value, role, external):
 
 def _assert_no_inline_rotation_consumers(root, role, external, targets):
     root = Path(root)
-    managed_target_paths = {Path(os.path.abspath(os.fspath(root / fname))) for fname, _key in targets}
+    managed_target_paths = {_canonical_file_path(root / fname) for fname, _key in targets}
     target_files = {fn for fn, _ in targets}
     for fname in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / fname
@@ -4866,12 +4889,13 @@ def _assert_no_inline_rotation_consumers(root, role, external, targets):
             is_minimal_stub = bool(raw_doc.get('services')) and all(v == {} for v in raw_doc['services'].values())
         for svc in declared_svcs:
             expected_fn = f'{svc}.env'
-            expected_abs = Path(os.path.abspath(os.fspath(root / expected_fn)))
+            expected_canon = _canonical_file_path(root / expected_fn)
             raw_spec = env_files_by_svc.get(svc)
             specs = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
             for cand_abs, _req, pairs, _fmt in specs:
-                if cand_abs in managed_target_paths:
-                    if cand_abs != expected_abs:
+                cand_canon = _canonical_file_path(cand_abs)
+                if cand_canon in managed_target_paths:
+                    if cand_canon != expected_canon:
                         raise Refusal('CREDENTIAL_CONFLICT')
                     continue
                 for key, value in pairs.items():
@@ -4882,7 +4906,7 @@ def _assert_no_inline_rotation_consumers(root, role, external, targets):
             if fname == 'deploy-local.compose.yml' and not is_minimal_stub and expected_fn in target_files:
                 required_keys = {k for fn, k in targets if fn == expected_fn}
                 matched = any(
-                    cand_abs == expected_abs and req is True and all(k in pairs for k in required_keys)
+                    _canonical_file_path(cand_abs) == expected_canon and req is True and all(k in pairs for k in required_keys)
                     for cand_abs, req, pairs, _fmt in specs
                 )
                 unrelated_ext_override = (
@@ -8162,6 +8186,7 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
     if not isinstance(services, dict):
         raise Refusal('INVALID_SERVICE_ENV')
     expected_dir = Path(os.path.abspath(os.fspath(expected_root)))
+    expected_canon = _canonical_path(expected_dir)
     expected_set = set(expected_services)
     for svc_name, svc_spec in services.items():
         if not isinstance(svc_spec, dict):
@@ -8178,8 +8203,15 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
             raise Refusal('INVALID_SERVICE_ENV')
         resolved_path = _resolve_compose_string(entry['path'])
         expected_path = str(expected_dir / (svc_name + '.env'))
-        if resolved_path != expected_path or Path(os.path.abspath(resolved_path)).parent != expected_dir:
-            raise Refusal('CREDENTIAL_CONFLICT')
+        if resolved_path != expected_path:
+            resolved_p = Path(resolved_path)
+            if (not os.path.isabs(resolved_path)
+                    or resolved_path != os.path.abspath(resolved_path)
+                    or _canonical_path(resolved_p.parent) != expected_canon
+                    or resolved_p.name != svc_name + '.env'):
+                raise Refusal('CREDENTIAL_CONFLICT')
+            _assert_safe_path(expected_dir)
+            _assert_safe_path(resolved_p)
         if check_project_label:
             labels = svc_spec.get('labels')
             if isinstance(labels, dict) and 'com.mega2.project' in labels:
@@ -9580,7 +9612,7 @@ def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
         else {f'{name}.env' for name in (MANAGED_ENV_SERVICES | {'mega2-migrator'})}
     )
     prev_stage = getattr(_RESTORE_STAGE_TLS, 'root_and_stage', None)
-    _RESTORE_STAGE_TLS.root_and_stage = (os.path.abspath(os.fspath(root)), root / RESTORE_STAGE_DIR)
+    _RESTORE_STAGE_TLS.root_and_stage = (os.fspath(_canonical_path(root)), root / RESTORE_STAGE_DIR)
     try:
         if root.exists():
             _cleanup_restore_stage(root)
@@ -9605,7 +9637,7 @@ def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
             atomic_write(path, content)
         if root.exists():
             sync_dir(root)
-        if compose_path.parent != root and compose_path.parent.exists():
+        if compose_path.parent != root and _canonical_path(compose_path.parent) != _canonical_path(root) and compose_path.parent.exists():
             sync_dir(compose_path.parent)
         if gen_snapshot is not None:
             atomic_write(gen_path, gen_snapshot)
@@ -10015,8 +10047,10 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         raise Refusal('INVALID_PUBLISH_RECORD')
     rec_compose_path = record.get('compose_path')
     if (not isinstance(rec_compose_path, str) or not rec_compose_path
-            or os.path.abspath(rec_compose_path) != os.path.abspath(os.fspath(live_compose_path))):
+            or not os.path.isabs(rec_compose_path)
+            or _canonical_file_path(rec_compose_path) != _canonical_file_path(live_compose_path)):
         raise Refusal('INVALID_PUBLISH_RECORD')
+    _assert_safe_path(rec_compose_path)
     compose_present = record.get('compose_present')
     if not isinstance(compose_present, bool):
         raise Refusal('INVALID_PUBLISH_RECORD')
@@ -11721,7 +11755,10 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     _assert_safe_path(dest)
     dest_abs = str(Path(os.path.abspath(os.fspath(dest))))
     if require_dest_is_candidate and dest_abs != meta_stage_path:
-        raise Refusal('CREDENTIAL_CONFLICT')
+        if (not os.path.isabs(meta_stage_path)
+                or _canonical_file_path(dest_abs) != _canonical_file_path(meta_stage_path)):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        _assert_safe_path(meta_stage_path)
     candidate_path = Path(dest) if dest_abs == meta_stage_path else Path(meta_stage_path)
 
     live_compose_bytes = read_private_bytes(stage_path / 'live-compose.json')
@@ -12162,14 +12199,13 @@ def finalize_staged(args):
         declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
         if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
             raise Refusal('CREDENTIAL_CONFLICT')
-        root_abs = Path(os.path.abspath(os.fspath(root)))
+        root_canon = _canonical_path(root)
         matched_svcs = set()
         for svc in declared_svcs:
             raw_spec = env_files_by_svc.get(svc)
             entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
             if svc in expected_services:
-                if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                        or entries[0][1] is not True or entries[0][3] != 'raw'):
+                if not _is_canonical_service_env_entry(entries, root_canon, svc):
                     raise Refusal('CREDENTIAL_CONFLICT')
                 matched_svcs.add(svc)
             elif entries:
@@ -12191,7 +12227,7 @@ def finalize_staged(args):
                 if key in SERVICE_KEYS:
                     raise Refusal('CREDENTIAL_CONFLICT')
         ovr_parent = Path(override_file).parent
-        if ovr_parent != root and ovr_parent.exists():
+        if ovr_parent != root and _canonical_path(ovr_parent) != root_canon and ovr_parent.exists():
             sync_dir(ovr_parent)
         sync_dir(root)
         if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
