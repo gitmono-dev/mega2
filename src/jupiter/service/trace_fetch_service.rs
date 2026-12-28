@@ -752,8 +752,10 @@ mod tests {
                 s3: S3Config {
                     region: "us-east-1".into(),
                     bucket: "mega2".into(),
-                    access_key_id: "rustfs".into(),
-                    secret_access_key: "rustfs_secret".into(),
+                    access_key_id: std::env::var("MEGA2_IT_RUSTFS_ACCESS_KEY")
+                        .unwrap_or_else(|_| "rustfs".into()),
+                    secret_access_key: std::env::var("MEGA2_IT_RUSTFS_SECRET_KEY")
+                        .unwrap_or_else(|_| "rustfs_secret".into()),
                     endpoint_url: endpoint,
                     public_endpoint_url: String::new(),
                 },
@@ -887,8 +889,14 @@ mod tests {
                 let direct = AmazonS3Builder::new()
                     .with_region("us-east-1")
                     .with_bucket_name("mega2")
-                    .with_access_key_id("rustfs")
-                    .with_secret_access_key("rustfs_secret")
+                    .with_access_key_id(
+                        std::env::var("MEGA2_IT_RUSTFS_ACCESS_KEY")
+                            .unwrap_or_else(|_| "rustfs".into()),
+                    )
+                    .with_secret_access_key(
+                        std::env::var("MEGA2_IT_RUSTFS_SECRET_KEY")
+                            .unwrap_or_else(|_| "rustfs_secret".into()),
+                    )
                     .with_endpoint(&self.proxy.upstream)
                     .with_virtual_hosted_style_request(false)
                     .with_client_options(

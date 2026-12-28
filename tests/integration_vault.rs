@@ -999,10 +999,13 @@ fn integration_object_storage_s3_compatible_smoke() {
         .env("MEGA_OBJECT_STORAGE__S3__REGION", "us-east-1")
         .env("MEGA_OBJECT_STORAGE__S3__BUCKET", "mega2")
         .env("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", rustfs_endpoint)
-        .env("MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", "rustfs")
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID",
+            common::rustfs_access_key(),
+        )
         .env(
             "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
-            "rustfs_secret",
+            common::rustfs_secret_key(),
         );
 
     command.args([

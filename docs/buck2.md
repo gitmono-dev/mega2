@@ -38,8 +38,6 @@ Prepare the [Linux review stack](orion-compose.md), including its ordinary image
 ```sh
 export ORION_BUCK2_IMAGE=mega2-buck2-local:dev
 export ORION_DEFAULT_TARGETS=//:mega2-smoke
-# For a cold self-build. See the worker renewal trade-off in orion-compose.md.
-export ORION_WORKER_JWT_TTL_SECS=900
 python3 scripts/orion-compose.py --require-checks config --quiet
 python3 scripts/orion-compose.py --require-checks up -d --no-build --wait
 ```
@@ -117,3 +115,83 @@ To disable persistence, omit `--compile-cache` on the next `up`. Retained
 state stays in the project's dedicated volume. Reclaim only that volume
 after verifying its project label and that it has no attached containers.
 Do not use `down --volumes` on a deployment with valuable databases.
+
+## Native tests and trusted repository gates
+
+Upgrade the server, worker, agent and MegaUI together before sending test jobs.
+Apply the Orion database migrations. Existing rows and requests without an
+operation use `build`. A retry keeps its original operation. The same
+idempotency key cannot change a build into a test.
+
+The authenticated MegaUI route `POST /api/mega/cls/{n}/checks/trigger`
+uses the current CL revision, the UI origin and a fresh `Idempotency-Key`.
+It accepts the following JSON bodies.
+
+| Body | Buck2 invocation |
+| --- | --- |
+| `{"targets":["//:mega2-smoke","//:mega2-test"]}` | Two build actions with the original build separator |
+| `{"operation":"test","targets":["//:mega2-native-test"]}` | A native ExternalRunnerTestInfo test with three CLI assertions |
+| `{"operation":"test","targets":["//:mega2-all-tests"]}` | The complete repository gate in an explicitly trusted pool |
+
+The test patterns precede the optional executor separator. The API does not
+accept executor arguments. Open the CL's Checks page to inspect the matching
+revision, process logs and signed merge decision. A failed test must block
+a merge when `--require-checks` is enabled. The worker refreshes its runner JWT
+on the open socket only after the server advertises support. A missing
+acknowledgement preserves the old renewal deadline. Dispatch leases are still
+extended by heartbeats.
+
+### Run a full gate on a trusted Linux host
+
+Use a separate project with reviewed inputs. Only the operator can approve
+a snapshot. A client with access to this socket can trigger the preselected
+job, so do not mount this overlay in a general-purpose or public worker pool.
+The agent receives a private Unix socket and a read-only client. It has no
+Docker socket. The operator-side runner starts code from a local Git archive,
+including build scripts and tests that have host Docker access. Review that
+commit in full. Do not approve an untrusted CL or share the trusted Cargo
+target with other projects.
+
+Install stable Rust with Clippy, nightly rustfmt, cargo-nextest 0.9.143, Python
+3.11+, protoc, pkg-config and the OpenSSL development headers. Use a local
+Linux Docker daemon and the [review stack](orion-compose.md) with its SDK.
+Build the Git fixture once if unavailable. Run the commands below from Mega2.
+
+```sh
+docker build -f Dockerfile.git-cli -t mega2-git-cli:3.8.1 .
+export COMPOSE_PROJECT_NAME=mega2-trusted-review
+export MEGA2_TRUSTED_BRIDGE="$HOME/.local/state/mega2/trusted-bridge"
+install -d -m 700 "$MEGA2_TRUSTED_BRIDGE"
+export ORION_BUCK2_IMAGE=mega2-buck2-local:dev
+stack() {
+    python3 scripts/orion-compose.py --compile-cache --require-checks --trusted-full-test "$@"
+}
+stack init
+stack config --quiet
+stack up -d --no-build --wait
+
+reviewed=$(git rev-parse HEAD)
+run=$(date -u +%Y%m%dT%H%M%SZ)
+python3 tools/buck2/trusted_full_test.py \
+    --commit "$reviewed" --bridge "$MEGA2_TRUSTED_BRIDGE" \
+    --target "$HOME/.cache/mega2/trusted-target" \
+    --results "$HOME/mega-deploy/results/full-test-$run"
+```
+
+Wait for the one-shot runner to report readiness. Submit the third body
+above against the matching CL. Use a new results directory and restart
+the runner for every subsequent attempt or retry. The client compares a
+digest of paths and file bytes against the archive. The runner rejects
+links, excludes top-level Git, Libra and Buck2 state, and executes the
+archive's original file modes. It cannot execute a path from the socket.
+Only a successful gate and verified teardown return a passing result.
+
+Each attempt starts a unique Compose project with loopback ports, independent
+storage and a fresh Git work directory. The suite follows
+`.github/workflows/repository-gates.yml` and retains the nextest groups.
+Read `gate.log`, `inventory.json`, `required.json`, `nextest.xml`,
+`seam.log`, `cases.tsv`, `summary.json`, `metrics.json` and `cleanup.log`
+outside the attempt mount. The metrics record wall time, maximum individual
+child RSS and Linux resource-usage block counts. They exclude Docker services.
+Do not publish private test logs. Kubernetes shell suites are separate
+from the default workflow and listed in `shell-inventory.txt`.

@@ -15,6 +15,7 @@ stage() {
     printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" | tee -a "$out/stages.log"
 }
 stage prerequisites
+export CARGO_TERM_COLOR=never
 pkg-config --exists openssl
 test -r "$(pkg-config --variable=includedir openssl)/openssl/ssl.h"
 protoc --version
@@ -70,7 +71,7 @@ stage nextest
 cp .config/nextest.toml "$TMPDIR/nextest.toml"
 printf '\n[profile.default.junit]\npath = "%s.xml"\n' "$MEGA2_IT_PROJECT" >>"$TMPDIR/nextest.toml"
 cargo nextest run --workspace --no-fail-fast --config-file "$TMPDIR/nextest.toml" || rc=1
-cp "$CARGO_TARGET_DIR/nextest/default/$MEGA2_IT_PROJECT.xml" "$out/nextest.xml" || rc=1
+mv "target/nextest/default/$MEGA2_IT_PROJECT.xml" "$out/nextest.xml" || rc=1
 stage seam
 RUSTFLAGS='--cfg mega2_test_seam' cargo test -p mega2 --test integration_traces -- \
     --test-threads=1 trace_typed_ typed_offline_import:: 2>&1 | tee "$out/seam.log" || rc=1

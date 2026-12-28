@@ -6,6 +6,7 @@ the commit. Even a forged request can only run that pre-approved snapshot.
 """
 import argparse
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -131,7 +132,9 @@ def run(peer, src, out, temp, opts, revision):
     env.update(TMPDIR=str(temp), MEGA2_IT_PROJECT=project, MEGA2_IT_NETWORK=project + "-net",
                MEGA2_IT_GIT_WORKDIR=str(temp / "git"), RUSTUP_TOOLCHAIN="stable",
                MEGA2_FULL_RESULTS=str(out), CARGO_TARGET_DIR=str(opts.target.resolve()),
-               MEGA2_TEST_PASSWORD=secrets.token_hex(24))
+               MEGA2_TEST_PASSWORD=secrets.token_hex(24),
+               MEGA2_IT_RUSTFS_ACCESS_KEY=secrets.token_hex(10),
+               MEGA2_IT_RUSTFS_SECRET_KEY=secrets.token_hex(24))
     overlay = temp / "isolated.json"
     overlay.write_text(json.dumps({"services": {
         "postgres": {"environment": {"POSTGRES_PASSWORD": "${MEGA2_TEST_PASSWORD:?}"}},
@@ -144,8 +147,10 @@ def run(peer, src, out, temp, opts, revision):
         status = supervised(peer, src, out, env, opts.timeout)
     finally:
         stats = resource.getrusage(resource.RUSAGE_CHILDREN)
+        if not project.startswith("mega2-full-") or env["MEGA2_IT_PROJECT"] != project:
+            raise RuntimeError("unexpected test project")
         with (out / "cleanup.log").open("wb") as log:
-            cleanup = sp.run(cmd + ["down", "--timeout", "12"], cwd=src, env=env,
+            cleanup = sp.run(cmd + ["down", "--volumes", "--timeout", "12"], cwd=src, env=env,
                              stdout=log, stderr=sp.STDOUT, timeout=90)
         remaining = list(resources(project))
         metrics = dict(project=project, revision=revision, seconds=round(time.monotonic()-began, 2),
@@ -165,6 +170,11 @@ def serve(opts):
     os.umask(0o077)
     revision = sp.check_output(["git", "rev-parse", "--verify", "--end-of-options",
                                 opts.commit + "^{commit}"], text=True).strip()
+    opts.target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A private target directory may be reused sequentially by trusted runs.
+    # The fastcdc copy and JUnit files must not race another invocation.
+    lease = (opts.target / ".gate.lock").open("a")
+    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
     out = opts.results.resolve()
     out.mkdir(parents=True, exist_ok=False)
     bridge = opts.bridge.resolve()
@@ -172,7 +182,7 @@ def serve(opts):
     if bridge.stat().st_uid != os.getuid() or bridge.stat().st_mode & 0o077:
         raise ValueError("bridge directory must be private and owned by the runner")
     sock = bridge / "once.sock"
-    with tempfile.TemporaryDirectory(prefix="mega2-full-") as root:
+    with tempfile.TemporaryDirectory(prefix="m2-") as root:
         temp = Path(root)
         src = temp / "snapshot"
         src.mkdir()

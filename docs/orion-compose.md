@@ -102,14 +102,13 @@ limits or replacing the Buck2 image.
 
 ### Worker renewal during a long build
 
-The default worker JWT lasts 300 seconds. The current worker reconnects 60
-seconds before expiry. A build spanning that reconnect can lose its dispatch
-lease and start over. For a long cold build on a trusted, local stack, set
-`ORION_WORKER_JWT_TTL_SECS=900` before starting an idle worker and submit
-the job promptly. This also extends the validity of that worker credential.
-Do not increase the issuer limit or disable authentication. The 900 second
-value is the maximum this Orion2 version accepts. The renewal window starts
-when the worker connects. Longer or late jobs still require renewal-aware scheduling.
+The default worker JWT lasts 300 seconds. With matching Orion2 builds,
+the worker requests a refresh before its renewal deadline and continues on
+the same connection only after the server validates the replacement for
+that worker and environment. Missing support or a lost acknowledgement
+preserves the original deadline. Keep the normal heartbeat and lease checks.
+See [native tests](buck2.md#native-tests-and-trusted-repository-gates)
+or [中文说明](buck2.zh.md) for the separate trusted gate.
 
 ### Smaller builds on a shared host
 
