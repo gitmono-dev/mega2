@@ -1920,13 +1920,13 @@ while i<n:
  if eq and p in V:
   if not v or v[0]=="-":S(0)
   if p=="--mode":
-   if p in seen:S(0)
+   if p in seen or v not in("storage-only","megaui"):S(0)
    seen.add(p)
   t=p;i+=1
  elif t in V:
   if i+1>=n or not a[i+1]or a[i+1][0]=="-":S(0)
   if t=="--mode":
-   if t in seen:S(0)
+   if t in seen or a[i+1]not in("storage-only","megaui"):S(0)
    seen.add(t)
   v=a[i+1];i+=2
  elif t in B:
@@ -1947,8 +1947,22 @@ while i<n:
   k,sv=v.split("=",1)
   if k in K:cs.append(sv)
   elif k==D:dd=sv
+  elif k in("deployment.dry_run","dry_run")and"--dry-run"in seen:S(0)
+ elif t=="--unset":
+  if v in("deployment.dry_run","dry_run")and"--dry-run"in seen:S(0)
 if act in("--dump-defaults","config defaults"):S(0)
 if act=="wipe"and(("--confirm-wipe"not in seen and"--yes"not in seen)or"--regenerate-secrets"in seen):S(0)
+if"--dry-run"in seen:
+ j=0
+ while j<n:
+  tj=a[j];pj,eqj,vj=tj.partition("=")
+  if pj in("--set","--unset"):
+   if eqj:valj=vj
+   elif j+1<n:valj=a[j+1];j+=1
+   else:valj=""
+   kj=valj.split("=",1)[0]if pj=="--set"else valj
+   if kj in("deployment.dry_run","dry_run"):S(0)
+  j+=1
 def ex(p):h=E.get("HOME");return os.path.abspath(os.path.join(h,p[2:].lstrip("/"))if h and(p=="~"or p[:2]=="~/")else os.path.expanduser(p))
 class _TooBig(Exception):pass
 class _Dup(Exception):pass

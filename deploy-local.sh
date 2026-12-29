@@ -80919,7 +80919,7 @@ class PgPrecheckError(sm.Refusal):
 
 
 _COMPOSE_RE = re.compile(
-    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-desktop(?:\.\d+)*)?$"
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-desktop(?:\.\d+)*)?(?:\+[0-9A-Za-z][0-9A-Za-z.~-]*)?$"
 )
 _ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.$-]*$")
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -81463,9 +81463,9 @@ def require_rls(pg, databases, role=None):
         for row in [*first, *second]:
             if not _rls_visible(row):
                 raise PgPrecheckError(
-                    "RLS_READ_MISMATCH",
 DL7b9dd857f3cc045e
   cat >> "$root/deploy_local/py/pg_precheck.py" <<'DLf1d73c314f3d0841'
+                    "RLS_READ_MISMATCH",
                     "RLS read for %s is not fully visible" % db,
                 )
     return True
@@ -81939,7 +81939,7 @@ def capture_acl_preimage(pg, databases, role=None):
                 pass
 
 DLf1d73c314f3d0841
-  dl_verify_sha256 "$root/deploy_local/py/pg_precheck.py" "3898a482176158517c70b4c5bd422fa74e69965d46a8a2085eac9d9ae224c9a7"
+  dl_verify_sha256 "$root/deploy_local/py/pg_precheck.py" "f6873b2c0a2785440a3417e07ca2a5cd6e0ab78b80021aaa3ac6f0ed3e819000"
   rm -f "$root/deploy_local/py/platform_probe.py"
   if [[ -e "$root/deploy_local/py/platform_probe.py" || -L "$root/deploy_local/py/platform_probe.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/platform_probe.py" <<'DL3c980decc2610315'
@@ -84368,18 +84368,45 @@ MAX_CREDENTIAL_FILE_BYTES = 1048576
 def _open_regular_raw(path, *, max_size=MAX_CREDENTIAL_FILE_BYTES, binary=False):
     path = Path(path)
     _assert_safe_path(path)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         info = path.lstat()
     except OSError as exc:
-        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-            or info.st_size > max_size):
-        raise Refusal('UNSAFE_CREDENTIAL_FILE')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+        if exc.errno != errno.ENAMETOOLONG:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+        dfd = None
+        try:
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+            info = os.lstat(path.name, dir_fd=dfd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_size > max_size):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            fd = os.open(path.name, flags, dir_fd=dfd)
+        except Refusal:
+            raise
+        except OSError as dir_exc:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE') from dir_exc
+        finally:
+            if dfd is not None:
+                os.close(dfd)
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_size > max_size):
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+            dfd = None
+            try:
+                dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+                fd = os.open(path.name, flags, dir_fd=dfd)
+            except OSError as dir_exc:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE') from dir_exc
+            finally:
+                if dfd is not None:
+                    os.close(dfd)
     fd_owned = False
     try:
         current = os.fstat(fd)
@@ -84677,6 +84704,8 @@ def local_dsn_matches(value, password, address=None, *, database=None, expected_
         parsed_db = unquote(uri.path[1:], errors='strict') if uri.path.startswith('/') else ''
     except (UnicodeDecodeError, ValueError):
         return False
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     host_ok = (uri.hostname in allowed_hosts) if addr_is_non_loopback else (_is_local_pg_host(uri.hostname) or uri.hostname in allowed_hosts)
     if not (
         uri.scheme in ('postgres', 'postgresql')
@@ -84708,8 +84737,6 @@ def service_env(mode, values, address='postgres:5432'):
             continue
         if name == 'postgres' and PG not in values:
             continue
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
         env[name] = {key: checked(values[field]) for key, field in mapping.items() if field in values}
     if PG in values:
         env['mega2']['MEGA_DATABASE__DB_URL'] = pg_dsn(values[PG], 'mega2', address)
@@ -84836,10 +84863,24 @@ def _compose_requires_push_token(root):
     root = Path(root)
     for name in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / name
-        if not (path.exists() or path.is_symlink()):
-            continue
-        if path.is_symlink():
-            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        try:
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if path.is_symlink():
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                try:
+                    st_entry = os.lstat(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+            finally:
+                os.close(dfd)
+            if stat.S_ISLNK(st_entry.st_mode):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
         text = read_regular_text(path) if name == 'deploy-local.compose.yml' else read_private(path)
         if text.lstrip().startswith('{'):
             doc = _parse_json_compose(text)
@@ -85447,6 +85488,8 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=
         if mark_complete:
             done_doc = {'version': 1, 'complete': True, 'files': final_files}
             if is_adopted:
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
                 done_doc['adopted'] = True
             persistent_pt_sha = _persistent_push_token_digest_for_completion(root, final_files)
             if persistent_pt_sha is not None:
@@ -85490,8 +85533,6 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=
             try:
                 root.rmdir()
             except BaseException:
-DL964c580af4890a3f
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
                 pass
         if rollback_failures:
             incomplete_files = sorted(set(prev_files) | set(final_files) | {t.name for t in backups})
@@ -86227,6 +86268,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
             expected_exact.update(phys)
 
     for vol_key, vol_cfg in top_volumes.items():
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
         if _is_installer_private_volume(model, vol_key, vol_cfg):
             continue
         vol_phys = _resolve_volume_names(project, vol_key, top_volumes)
@@ -86270,8 +86313,6 @@ def inspect_model_storage(project, model, values, *, excluded_services=None):
         if excluded_services is None
         else frozenset(excluded_services)
     )
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
     if retained_mounts(model, vals, strict_config=True, excluded_services=excluded):
         return True
     exclude_pg = bool(
@@ -87012,6 +87053,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                     if reject_unpreserved_yaml and rest_vol not in ('', '{}'):
                         raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                     if not rest_vol:
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
                         top_volumes_indent = depth
                 if top_key == 'services':
                     if rest_top.strip():
@@ -87047,8 +87090,6 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if reject_unpreserved_yaml and current_svc not in retire_set:
                 if prop_key not in ('environment', 'env_file', 'image', 'entrypoint'):
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if prop_key == 'entrypoint' and current_svc != 'rustfs-init':
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
@@ -87770,6 +87811,8 @@ def _mounts_equivalent(m1, m2):
 
 def _collect_service_volume_names(services_dict, *, only_services=None):
     names = set()
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
     if not isinstance(services_dict, dict):
         return names
     for svc_name, spec in services_dict.items():
@@ -87813,8 +87856,6 @@ def _parse_port_entry(entry):
             raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
         try:
             pub_i = int(pub_s) if pub_s else None
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             tgt_i = int(tgt_s)
         except ValueError as exc:
             raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
@@ -88462,6 +88503,8 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
                                 _unescape_and_check(norm_svc, ek, ev, is_raw=True)
                 for ek, ev in _extract_json_env_dict(spec.get('environment')).items():
                     _unescape_and_check(norm_svc, ek, str(ev), is_raw=False)
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
         else:
             declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(
                 src_text, allow_base_defaults=False, include_nonsecret_env=True
@@ -88495,8 +88538,6 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
 def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regenerate=False,
           dry_run=False, explicit_secrets=None, address='postgres:5432', base_compose=None,
           ignore_files=None, model=None, values=None, explicit_options=None, explicit_pg_port=None,
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
           prior_model=None):
     root = Path(root)
     private_root(root)
@@ -89184,6 +89225,8 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
                     raise Refusal('CREDENTIAL_CONFLICT')
                 if verified_old is not True:
                     raise Refusal('ROTATION_LOGIN_FAILED')
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
                 check_admin = getattr(backend, 'check_admin', None)
                 if callable(check_admin):
                     check_admin()
@@ -89213,8 +89256,6 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
             if not external and wal_storage is not None:
                 record['pg_bind'] = wal_storage
             if isinstance(gen_doc, dict):
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
                 if gen_doc.get('adopted'):
                     record['adopted'] = True
                 if isinstance(gen_doc.get('database_mode'), str) and gen_doc['database_mode']:
@@ -89861,6 +89902,8 @@ def _role_precheck(plan, read, absent_dbs=()):
             priv_by_role = {}
             for pr in priv_rows:
                 rname = pr.get('role')
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                 if (not isinstance(rname, str) or not rname or rname in priv_by_role
                         or type(pr.get('has_usage')) is not bool
                         or type(pr.get('has_create')) is not bool):
@@ -89890,8 +89933,6 @@ def _role_precheck(plan, read, absent_dbs=()):
                     elif row.get('objtype') == 'S':
                         seq_chars[for_role].update(granted)
                 require(
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                     all({'a', 'r', 'w', 'd'} <= table_chars[r] and {'r', 'U'} <= seq_chars[r]
                         for r in req_default_roles),
                     'EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED',
@@ -90581,6 +90622,8 @@ def _external_generation_complete(root, plan):
     doc = _read_generation(root)
     if doc is None or doc.get('complete') is not True:
         return False
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     files = doc.get('files')
     if not isinstance(files, list) or not files or not all(isinstance(item, str) for item in files):
         return False
@@ -90622,8 +90665,6 @@ def _recover_managed_external_otp_key(root, *, plan=None):
     web_env_path = root / 'megaui-next.env'
     if not (os.path.lexists(compose_path) and os.path.lexists(web_env_path)):
         return None
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     doc = _read_generation(root)
     if not isinstance(doc, dict) or doc.get('complete') is not True:
         return None
@@ -91318,6 +91359,8 @@ def live_probe(project, values, *, read_only, root=None, address=None, allow_sto
         except json.JSONDecodeError:
             return False
         if not isinstance(ta_doc, dict):
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
             return False
         username = ta_doc.get('username')
         email = ta_doc.get('email')
@@ -91355,8 +91398,6 @@ def _dsn_target_identity(dsn):
     uri = urlsplit(checked(dsn))
     if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
         raise Refusal('INVALID_PG_ADDRESS')
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     _reject_dsn_credential_query(uri)
     role = unquote(uri.username or '')
     if not re.fullmatch(ROLE_RE, role):
@@ -92096,6 +92137,8 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
         if 'pg_bind' in record:
             norm_wal_bind = _validate_and_normalize_pg_bind(record['pg_bind'], require_complete=False)
         wal_pgdata = norm_wal_bind['pgdata'] if norm_wal_bind is not None else None
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
         model_storage = _intended_pg_storage(root, values, model=model, project=project, pgdata_hint=wal_pgdata) if model is not None else None
         if (explicit_compose or explicit_pg_override) and model is not None:
             model_status = _classify_pgdata_mount(model, values, project=project, pgdata_hint=wal_pgdata)
@@ -92120,8 +92163,6 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
         )
         if intended_storage is None and norm_wal_bind is not None:
             norm_wal_bind = _validate_and_normalize_pg_bind(record['pg_bind'], require_complete=True)
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
         expected_storage = intended_storage if intended_storage is not None else norm_wal_bind
         if (
             isinstance(expected_storage, dict)
@@ -92765,6 +92806,8 @@ def _publish_with_gateway_tx(root, env, *, retire=(), adopted=None, gateway_text
             root,
             root_existed=root_existed,
             publish_succeeded=publish_succeeded,
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
             prev_envs=prev_envs,
             prev_gen=prev_gen,
             extra_files=extra_files,
@@ -92797,8 +92840,6 @@ def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_
                 model_for_render['services']['megaui-next']['environment'].pop('AUTH_MODE', None)
     else:
         env_copy = copy.deepcopy(env)
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
     result = render(root, model_for_render, env_copy, values)
     _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
     compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
@@ -93546,6 +93587,8 @@ def _assert_wipe_allowed(model, has_retained_bind):
 
 
 def stage_wipe(args):
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     stage_root, mode, address, pgdata, rustfs, source, dest = args
     stage_path = Path(stage_root)
     values = {'deployment.mode': 'megaui' if mode == 'megaui' else 'storage-only',
@@ -93596,8 +93639,6 @@ def _resolve_deployed_compose_source(vals):
 
 
 def _resolve_compose_source(vals):
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     source = vals.get('compose.file') or ''
     if not source:
         platform = 'linux' if vals.get('deployment.platform') == 'linux' else 'macos-orbstack'
@@ -94244,6 +94285,8 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
     _assert_safe_path(rec_compose_path)
     compose_present = record.get('compose_present')
     if not isinstance(compose_present, bool):
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         raise Refusal('INVALID_PUBLISH_RECORD')
     owned_envs = None
     if 'owned_envs' in record:
@@ -94286,8 +94329,6 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
             if not os.path.lexists(env_file):
                 return False
             read_private_bytes(env_file)
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         return True
 
     if has_pub_id:
@@ -94902,6 +94943,8 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                         has_core_envs = root.exists() and (
                             any(os.path.lexists(root / f'{svc}.env') for svc in CORE_SERVICES)
                             or any(os.path.lexists(root / fn) for fn in ('rustfs-secret', 'rustfs-access', 'postgres-password'))
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                         )
                         has_megaui_prior = root.exists() and (has_megaui_envs or _has_legacy_megaui_evidence(root))
                         prior_mode = 'megaui' if has_megaui_prior else ('storage-only' if has_core_envs else req_mode)
@@ -94931,8 +94974,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                             if has_containers:
                                 raise Refusal('ROTATION_REQUIRED')
                             try:
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                                 has_vols = inspect_volumes(project)
                             except Refusal as exc:
                                 if exc.code != 'PROBE_FAILED':
@@ -95488,6 +95529,8 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                             file_digests[fname] = {
                                 'sha256': hashlib.sha256(f_raw).hexdigest(),
                                 'bytes': len(f_raw),
+DL465eed2087ba0dbc
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
                             }
                     publication_id = secrets.token_hex(16)
                     # Bind the exact post-publication env bytes and the new Compose
@@ -95516,8 +95559,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     }
                     post_otp_bytes = None
                     post_otp_sha = None
-DL465eed2087ba0dbc
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
                     if needs_otp:
                         if need_otp_write:
                             post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
@@ -96138,6 +96179,8 @@ def stage_candidate(args):
         _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
         stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
         atomic_write(dest, stage_compose_text)
+DL1d171c0031a4a5e7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
         live_compose = render(root, model, env_full, values)
         _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
         live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
@@ -96175,8 +96218,6 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
     root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
     if model is None or not dest:
         raise Refusal('UNKNOWN_ARGUMENT')
-DL1d171c0031a4a5e7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
     stage_path = Path(args[8])
     private_root(stage_path, create=False)
     _validate_live_files(root, dest=dest)
@@ -96956,6 +96997,8 @@ def _decoded_edge_spans(text, secrets_list):
                 size = _suffix_prefix_size(probe, form, min(len(form) - 1, len(probe)))
                 if size:
                     spans.append((mapping[len(probe) - size][0], mapping[-1][1]))
+DLb36922e94f803802
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL49653b749a2b5bac'
                 size = _prefix_suffix_size(decoded, form, min(len(form) - 1, len(decoded)))
                 if size:
                     spans.append((mapping[0][0], mapping[size - 1][1]))
@@ -97003,8 +97046,6 @@ _KEY_VALUE = re.compile(
     r"(?i)(\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*)([^\s&]+)"
 )
 _KEY_PREFIX = re.compile(
-DLb36922e94f803802
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL49653b749a2b5bac'
     r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*$"
 )
 _KEY_VALUE_OPEN = re.compile(
@@ -97333,7 +97374,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DL49653b749a2b5bac
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "2bb89b828eb50cfac0e74757aa55dafd230ed1b22b0272b0e4843de14371b670"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "df2f0f03d4e6f5bc854b11326d2ce38408a8a27fcd5f042e57ee4bbded66d3a2"
   rm -f "$root/deploy_local/py/test_disposable.py"
   if [[ -e "$root/deploy_local/py/test_disposable.py" || -L "$root/deploy_local/py/test_disposable.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_disposable.py" <<'DL698821531b9d14a9'
@@ -124857,13 +124898,13 @@ while i<n:
  if eq and p in V:
   if not v or v[0]=="-":S(0)
   if p=="--mode":
-   if p in seen:S(0)
+   if p in seen or v not in("storage-only","megaui"):S(0)
    seen.add(p)
   t=p;i+=1
  elif t in V:
   if i+1>=n or not a[i+1]or a[i+1][0]=="-":S(0)
   if t=="--mode":
-   if t in seen:S(0)
+   if t in seen or a[i+1]not in("storage-only","megaui"):S(0)
    seen.add(t)
   v=a[i+1];i+=2
  elif t in B:
@@ -124884,8 +124925,22 @@ while i<n:
   k,sv=v.split("=",1)
   if k in K:cs.append(sv)
   elif k==D:dd=sv
+  elif k in("deployment.dry_run","dry_run")and"--dry-run"in seen:S(0)
+ elif t=="--unset":
+  if v in("deployment.dry_run","dry_run")and"--dry-run"in seen:S(0)
 if act in("--dump-defaults","config defaults"):S(0)
 if act=="wipe"and(("--confirm-wipe"not in seen and"--yes"not in seen)or"--regenerate-secrets"in seen):S(0)
+if"--dry-run"in seen:
+ j=0
+ while j<n:
+  tj=a[j];pj,eqj,vj=tj.partition("=")
+  if pj in("--set","--unset"):
+   if eqj:valj=vj
+   elif j+1<n:valj=a[j+1];j+=1
+   else:valj=""
+   kj=valj.split("=",1)[0]if pj=="--set"else valj
+   if kj in("deployment.dry_run","dry_run"):S(0)
+  j+=1
 def ex(p):h=E.get("HOME");return os.path.abspath(os.path.join(h,p[2:].lstrip("/"))if h and(p=="~"or p[:2]=="~/")else os.path.expanduser(p))
 class _TooBig(Exception):pass
 class _Dup(Exception):pass

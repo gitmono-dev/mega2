@@ -783,7 +783,7 @@ class PgPrecheckError(sm.Refusal):
 
 
 _COMPOSE_RE = re.compile(
-    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-desktop(?:\.\d+)*)?$"
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-desktop(?:\.\d+)*)?(?:\+[0-9A-Za-z][0-9A-Za-z.~-]*)?$"
 )
 _ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.$-]*$")
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")

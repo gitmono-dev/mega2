@@ -2920,12 +2920,22 @@ manifest.sync_manifest_durable(path, doc)
 
     def test_dl15_missing_ps_is_unknown(self):
         real_run = manifest.subprocess.run
+        real_path = manifest.Path
+        proc_stat = f"/proc/{os.getpid()}/stat"
+
+        class MissingProcPath(type(real_path())):
+            def exists(self, *, follow_symlinks=True):
+                if str(self) == proc_stat:
+                    return False
+                return super().exists(follow_symlinks=follow_symlinks)
 
         def missing(argv, **kwargs):
             raise FileNotFoundError("ps")
 
         manifest.subprocess.run = missing
+        manifest.Path = MissingProcPath
         self.addCleanup(lambda: setattr(manifest.subprocess, "run", real_run))
+        self.addCleanup(lambda: setattr(manifest, "Path", real_path))
         exists, started = manifest.process_state(os.getpid())
         self.assertTrue(exists)
         self.assertIsNone(started)

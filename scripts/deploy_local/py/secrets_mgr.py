@@ -528,18 +528,45 @@ MAX_CREDENTIAL_FILE_BYTES = 1048576
 def _open_regular_raw(path, *, max_size=MAX_CREDENTIAL_FILE_BYTES, binary=False):
     path = Path(path)
     _assert_safe_path(path)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         info = path.lstat()
     except OSError as exc:
-        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-            or info.st_size > max_size):
-        raise Refusal('UNSAFE_CREDENTIAL_FILE')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+        if exc.errno != errno.ENAMETOOLONG:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+        dfd = None
+        try:
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+            info = os.lstat(path.name, dir_fd=dfd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_size > max_size):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            fd = os.open(path.name, flags, dir_fd=dfd)
+        except Refusal:
+            raise
+        except OSError as dir_exc:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE') from dir_exc
+        finally:
+            if dfd is not None:
+                os.close(dfd)
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_size > max_size):
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+            dfd = None
+            try:
+                dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+                fd = os.open(path.name, flags, dir_fd=dfd)
+            except OSError as dir_exc:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE') from dir_exc
+            finally:
+                if dfd is not None:
+                    os.close(dfd)
     fd_owned = False
     try:
         current = os.fstat(fd)
@@ -994,10 +1021,24 @@ def _compose_requires_push_token(root):
     root = Path(root)
     for name in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / name
-        if not (path.exists() or path.is_symlink()):
-            continue
-        if path.is_symlink():
-            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        try:
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if path.is_symlink():
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                try:
+                    st_entry = os.lstat(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+            finally:
+                os.close(dfd)
+            if stat.S_ISLNK(st_entry.st_mode):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
         text = read_regular_text(path) if name == 'deploy-local.compose.yml' else read_private(path)
         if text.lstrip().startswith('{'):
             doc = _parse_json_compose(text)

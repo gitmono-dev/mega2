@@ -5009,7 +5009,7 @@ class External(unittest.TestCase):
             # B. Codex R19 P2-2: fresh-root --dry-run checks psql (PSQL_NOT_FOUND without psql, 1x verify_external with psql, zero writes),
             # and retained-root --dry-run also checks psql once with zero writes across both app.py and standalone sm.cli.
             fresh_dep = tmp / 'fresh-probe-dep'
-            no_psql_env = {'PATH': f'{empty_bin}:/bin', 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(fresh_dep)}
+            no_psql_env = {'PATH': str(empty_bin), 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(fresh_dep)}
             fresh_args = [
                 '--non-interactive', '--mode', 'storage-only',
                 '--set', 'deployment.project_name=freshp',

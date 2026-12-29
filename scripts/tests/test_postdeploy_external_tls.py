@@ -502,7 +502,7 @@ class ExternalTlsTests(unittest.TestCase):
         self.assertTrue(hasattr(ro, "scope_prefix_of"))
         self.assertFalse(ro.is_owned("refs", {"name": "refs/heads/fix-dltest-parser"}, "dltest-"))
         self.assertFalse(ro.is_owned("repos", {"repo_path": "/x", "owner": "dltest-abc"}, "dltest-"))
-        rendered = Path(tls.build_gateway_overlay_services.__code__.co_filename).read_text(encoding="utf-8")
+        rendered = (ROOT / "scripts" / "deploy_local" / "py" / "tls_gateway.py").read_text(encoding="utf-8")
         start = rendered.index("def build_gateway_overlay_services")
         body = rendered[start:rendered.index("\ndef custom_gateway_overlay", start)]
         self.assertIn("if ($host != ", body)

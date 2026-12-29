@@ -217,7 +217,7 @@ class EngineWorld:
         self.docker("run", "-d", "--name", self.pg_name, *labels, "--restart", "unless-stopped",
                     "--network", self.project, "--network-alias", "postgres", "-e", "POSTGRES_PASSWORD=probe",
                     "-v", self.data + ":/var/lib/postgresql/data", "-p", "127.0.0.1:%d:5432" % self.port, "postgres:16")
-        for _ in range(120):
+        for _ in range(240):
             # The bootstrap server accepts only Unix sockets before its final restart.
             probe = subprocess.run(["docker", "exec", self.pg_name, "pg_isready", "-h", "127.0.0.1"], capture_output=True)
             if probe.returncode == 0:

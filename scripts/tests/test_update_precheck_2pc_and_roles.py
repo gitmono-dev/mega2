@@ -150,6 +150,7 @@ class Dl107Tests(unittest.TestCase):
         self.assertFalse(pg_precheck.compose_version_ok("3garbage"))
         self.assertTrue(pg_precheck.compose_version_ok("v2.24.4"))
         self.assertTrue(pg_precheck.compose_version_ok("2.24.4-desktop.1"))
+        self.assertTrue(pg_precheck.compose_version_ok("2.40.3+ds1-0ubuntu1~24.04.1"))
 
     def test_dl107_compose_probe_renders_override_and_ignores_spec_version(self):
         spec, docker, pg = updater.open_world()

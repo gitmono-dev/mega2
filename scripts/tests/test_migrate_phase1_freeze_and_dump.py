@@ -1039,7 +1039,7 @@ class Phase1FreezeTests(unittest.TestCase):
         self.assertEqual(recorded[0], ["image", "inspect", "sha256:mega2"])
         self.assertEqual(recorded[1], ["tag", "sha256:mega2", "mega2-rollback/mega2/tx-1:mega2"])
         self.assertEqual(adapter.orphan_freeze_tags(), [])
-        self.assertEqual(platform.system(), "Darwin")
+        self.assertIn(platform.system(), ("Darwin", "Linux"))
 
     def test_dl68_second_mount_group_is_renamed(self):
         workspace = self.make_workspace()
