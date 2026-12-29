@@ -3133,7 +3133,7 @@ def residual_fence_state(authority_root, op, *, docker=None, project=None, expec
         record = _read_fence_record(pre_freeze)
         if not (project and record is not None and _pre_freeze_owned_by(record, op, root, project)):
             residual.append({"kind": "fence", "path": str(pre_freeze)})
-        elif op in PRE_FREEZE_HOLDER_OPS and _nonempty_text(record.get("tx_id")):
+        elif op in (PRE_FREEZE_HOLDER_OPS | PRE_FREEZE_RECOVERY_OPS) and _nonempty_text(record.get("tx_id")):
             # Export leaves its rollback baseline in place during authorization.
             # Only its recorded rollback artifacts qualify, never candidates.
             tx_id = record["tx_id"]

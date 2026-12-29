@@ -4440,7 +4440,7 @@ MIGRATE_FLAGS = {
         "--confirm-wipe": "flag",
         "--dry-run": "flag",
     },
-    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
+    "revoke-cutover": {"--abandon": "flag", "--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
     "authorize-cutover": {"--grant-receipt": "value", "--dry-run": "flag"},
     "show-grant-pubkey": {"--dry-run": "flag"},
     "cutover": {},
@@ -4819,9 +4819,9 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 if seen_non_interactive:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_non_interactive = True
-            else:
 DL000ffc66046ba001
   cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
+            else:
                 return (None, _unregistered(token))
         return ("UPDATE_CHECK_NOT_YET_ENABLED" if seen_check else "UPDATE_NOT_YET_ENABLED", None)
     if head == "migrate":
@@ -6211,7 +6211,7 @@ DL503dafadd41fd8d5
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL4752bfb8767c03e2
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "10dd6e46e7f1f9636f76c2e2fc41c9198b2a535faeb8f377e5da39fabcdd31ee"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "2a35a23db3f9fc8ddb0f48701f840ce9885896dc1e8cf3f488c0ac5b2c399baa"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -49342,7 +49342,7 @@ def residual_fence_state(authority_root, op, *, docker=None, project=None, expec
         record = _read_fence_record(pre_freeze)
         if not (project and record is not None and _pre_freeze_owned_by(record, op, root, project)):
             residual.append({"kind": "fence", "path": str(pre_freeze)})
-        elif op in PRE_FREEZE_HOLDER_OPS and _nonempty_text(record.get("tx_id")):
+        elif op in (PRE_FREEZE_HOLDER_OPS | PRE_FREEZE_RECOVERY_OPS) and _nonempty_text(record.get("tx_id")):
             # Export leaves its rollback baseline in place during authorization.
             # Only its recorded rollback artifacts qualify, never candidates.
             tx_id = record["tx_id"]
@@ -49410,9 +49410,9 @@ def snapshot_baseline(snapshot):
     if not isinstance(snapshot, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "service snapshot must be an object")
     missing = [field for field in SNAPSHOT_FIELDS if field not in snapshot]
-    if missing:
 DL5978a601eac34c85
   cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
+    if missing:
         raise AuthorityError("MANIFEST_CORRUPT", "snapshot missing fields: " + ", ".join(missing))
     service = snapshot["service"]
     if not isinstance(service, str) or not service:
@@ -53299,7 +53299,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
 if __name__ == "__main__":
     raise SystemExit(main())
 DL374c4b249ee66b53
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "26ea09fdd1d657563466813448d78f63cffeebaf06f798c8576bf1b09eac625c"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "2e5df1c0531626cb1bf9a8fdc67c318ccd3a5c2aaa8504090bf7e82caddc99ab"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -65035,11 +65035,13 @@ def show_grant_pubkey_command(options, *, drivers=None, out=None, err=None):
     out = out or sys.stdout
     err = err or sys.stderr
     settings = dict(drivers or {})
-    project = settings.get("project", "mega2")
+    env = settings.get("env")
+    env_map = os.environ if env is None else env
+    project = settings.get("project") or env_map.get("MEGA2_PROJECT") or "mega2"
     try:
-        root = settings.get("authority_root")
+        root = settings.get("authority_root") or env_map.get("MEGA2_AUTHORITY_ROOT")
         if root is None:
-            root = resolve_grant_authority_root(project, env=settings.get("env"))
+            root = resolve_grant_authority_root(project, env=env)
         result = show_grant_pubkey(
             authority_root=root,
             project=project,
@@ -65379,13 +65381,13 @@ def capture_linux_smaps(proc_root="/proc"):
             continue
         except OSError as exc:
             raise MigrateError(
+DL017f41d60741ed5d
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL54aa0f0dcc8528b9'
                 "SOURCE_SMAPS_UNPROVEN", "the mappings of process %s cannot be read: %s" % (pid, exc),
             ) from exc
     return "".join(chunks)
 
 
-DL017f41d60741ed5d
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL54aa0f0dcc8528b9'
 def capture_darwin_lsof(host=None, *, geteuid=os.geteuid):
     """A complete `lsof` listing taken now; a partial or warned one proves nothing."""
     if geteuid() != 0:
@@ -66125,13 +66127,13 @@ def _recorded_sealed_modes(document):
     if not isinstance(document, dict):
         return {}
     sealed = document.get("sealed_modes")
+DL54aa0f0dcc8528b9
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe6e0b41ee6a8b126'
     if isinstance(sealed, dict) and sealed:
         return {str(root): dict(entry) for root, entry in sealed.items()}
     return {}
 
 
-DL54aa0f0dcc8528b9
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe6e0b41ee6a8b126'
 def _persisted_sealed_modes(authority_root):
     """The mode map already on disk, else `{}` when no freeze state exists yet."""
     try:
@@ -66905,11 +66907,11 @@ def guarded_revoke_docker_run(docker, argv):
     if any(MUTATED_LATEST_TOKEN in part for part in parts):
         raise MigrateError("SHARED_LATEST_MUTATION", "a revoke rebuild command named :latest: %s" % parts)
     if parts and parts[0] == "tag":
+DLe6e0b41ee6a8b126
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe45175bc4061cb60'
         if len(parts) < 3 or not _image_ref_is_qualified(parts[2]):
             raise MigrateError(
                 "SHARED_LATEST_MUTATION",
-DLe6e0b41ee6a8b126
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe45175bc4061cb60'
                 "a revoke rebuild tag destination is unqualified or floating: %s" % (parts[2:] or parts),
             )
     return docker.run(parts)
@@ -67676,14 +67678,14 @@ PRE_AUTH_CHECKS = (
     "stage3",
     "unit_dropin",
     "external_pg_quiescence",
+DLe45175bc4061cb60
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7153c3fba22bd59'
     "pg_controldata",
     "tree_digest",
 )
 
 
 def show_grant_pubkey_state(authority_root):
-DLe45175bc4061cb60
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7153c3fba22bd59'
     """The key path and its existence before any `show-grant-pubkey` call."""
     path = grant_key_path(authority_root)
     return {"key_path": str(path), "exists": path.is_file()}
@@ -68455,12 +68457,12 @@ class HostCommandDriver:
             text=True,
             stdin=subprocess.DEVNULL,
         )
+DLf7153c3fba22bd59
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL71176e83ba082115'
         return proc.returncode, proc.stdout, proc.stderr
 
 
 class DockerListDriver:
-DLf7153c3fba22bd59
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL71176e83ba082115'
     """Adapt `manifest.DockerClient.run(*args)` to the migrate `run(argv)` contract."""
 
     def __init__(self, client=None):
@@ -69188,10 +69190,10 @@ def run_drill_import(options, *, drivers=None):
                                "refusing to restore over an existing destination: %s" % restore_root)
         restore = restore_drill_workspace(opened["workspace"], target_root=restore_root, created=created)
         restore_owned = True
-        compose = attach_verify_clone_payload(compose, restore["payload_root"], project=project)
-        if not verify_clone_is_isolated(compose):
 DL71176e83ba082115
   cat >> "$root/deploy_local/py/migrator.py" <<'DL36ad233861b3ed57'
+        compose = attach_verify_clone_payload(compose, restore["payload_root"], project=project)
+        if not verify_clone_is_isolated(compose):
             raise MigrateError("VERIFY_CLONE_ISOLATION", "the verify-clone is not network isolated")
         # The exact configuration that will run, mount included, is what gets approved.
         with observed_intranet(compose, drivers, project=project, run_id=run_id) as probe:
@@ -69991,13 +69993,13 @@ def remove_owned_drill_asset(document, asset):
 
     A planned path without a recorded inode can be the leftover of a crash right
     after `mkdir`; that directory is still empty, and only an empty one is removed.
+DL36ad233861b3ed57
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe8e78cfdabd3cc5a'
     """
     target = Path(str(asset))
     if not os.path.lexists(str(target)):
         return None
     info = os.lstat(str(target))
-DL36ad233861b3ed57
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe8e78cfdabd3cc5a'
     if (document.get("created") or {}).get(str(asset)) == [info.st_dev, info.st_ino]:
         return remove_drill_asset(target)
     if stat.S_ISDIR(info.st_mode):
@@ -70776,9 +70778,9 @@ def resolve_index_platform(index_document, *, index_digest, recorded_index_diges
     raw = canonical_index_bytes(index_document)
     actual = "sha256:" + hashlib.sha256(raw).hexdigest()
     if actual != recorded_index_digest:
-        raise MigrateError("MANIFEST_INDEX_MISMATCH",
 DLe8e78cfdabd3cc5a
   cat >> "$root/deploy_local/py/migrator.py" <<'DL930bac7734ba6f6c'
+        raise MigrateError("MANIFEST_INDEX_MISMATCH",
                            "index bytes hash to %s, not recorded %s" % (actual, recorded_index_digest))
     try:
         document = json.loads(raw.decode("utf-8"))
@@ -71526,9 +71528,9 @@ def _resume_pending_prepare(document, *, secret_path, fingerprint, target_id):
 
 def prepare_target(options, *, drivers=None):
     """AC1-AC4: fingerprint and dual anchors, then the durable `PENDING` and its paired secret."""
-    _refuse_target_dry_run(options, "prepare-target")
 DL930bac7734ba6f6c
   cat >> "$root/deploy_local/py/migrator.py" <<'DLadf7df1a72019bfb'
+    _refuse_target_dry_run(options, "prepare-target")
     if (options or {}).get("abandon"):
         return exit_revoked(options, drivers=drivers)
     if (options or {}).get("reprepare"):
@@ -75845,7 +75847,7 @@ register_manifest_ops()
 if __name__ == "__main__":
     sys.exit(main())
 DLe4c42a7425b42221
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "9c097d80de79430920442cec9042b4ed62238467cb6e47ec54073575626b253a"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "f18ac37f0b0ca7081ed099fd21cda8b3977ec03ad6e76022ff1857f329d25560"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'

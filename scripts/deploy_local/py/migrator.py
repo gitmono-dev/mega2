@@ -11700,11 +11700,13 @@ def show_grant_pubkey_command(options, *, drivers=None, out=None, err=None):
     out = out or sys.stdout
     err = err or sys.stderr
     settings = dict(drivers or {})
-    project = settings.get("project", "mega2")
+    env = settings.get("env")
+    env_map = os.environ if env is None else env
+    project = settings.get("project") or env_map.get("MEGA2_PROJECT") or "mega2"
     try:
-        root = settings.get("authority_root")
+        root = settings.get("authority_root") or env_map.get("MEGA2_AUTHORITY_ROOT")
         if root is None:
-            root = resolve_grant_authority_root(project, env=settings.get("env"))
+            root = resolve_grant_authority_root(project, env=env)
         result = show_grant_pubkey(
             authority_root=root,
             project=project,

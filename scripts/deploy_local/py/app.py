@@ -3600,7 +3600,7 @@ MIGRATE_FLAGS = {
         "--confirm-wipe": "flag",
         "--dry-run": "flag",
     },
-    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
+    "revoke-cutover": {"--abandon": "flag", "--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
     "authorize-cutover": {"--grant-receipt": "value", "--dry-run": "flag"},
     "show-grant-pubkey": {"--dry-run": "flag"},
     "cutover": {},

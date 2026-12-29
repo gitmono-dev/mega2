@@ -606,8 +606,34 @@ class D96RevokeAndExitTests(unittest.TestCase):
         parsed = mg.parse_migrate_args(["revoke-cutover", "--wipe", "--confirm-wipe"])
         self.assertTrue(parsed["wipe"] and parsed["confirm_wipe"])
         from deploy_local.py import app
+        self.assertEqual(app.MIGRATE_FLAGS["revoke-cutover"]["--abandon"], "flag")
         self.assertEqual(app.MIGRATE_FLAGS["revoke-cutover"]["--wipe"], "flag")
         self.assertEqual(app.MIGRATE_FLAGS["revoke-cutover"]["--confirm-wipe"], "flag")
+
+    def test_dl70_revoke_cutover_abandon_flag_dispatches_via_app_and_cli(self):
+        from deploy_local.py import app
+        self.assertEqual(
+            app._parse_lifecycle(["migrate", "revoke-cutover", "--abandon"]),
+            ("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = prepared_workspace(self, tmp)
+            mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                mg.revoke_cutover_command({"abandon": True}, drivers=workspace, out=out, err=err),
+                2,
+            )
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TARGET_NOT_REVOKED")
+            mg.revoke_cutover({}, drivers=workspace)
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                mg.revoke_cutover_command({"abandon": True}, drivers=workspace, out=out, err=err),
+                0,
+                err.getvalue(),
+            )
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["challenge_state"], "clean")
 
 
 class D151RevokeHistoryTests(unittest.TestCase):

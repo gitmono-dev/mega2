@@ -532,6 +532,35 @@ class AuthorityGuardTests(unittest.TestCase):
         self.assertTrue((self.root / "pre_freeze_state.json").is_file())
         self.assertTrue(manifest.residual_fence_state(self.root, "migrate_drill_cleanup", project="alpha"))
 
+    def test_dl122_pre_freeze_recovery_ops_own_recorded_rollback_artifacts(self):
+        tx_id = "tx-freeze-122"
+        compose_name = f"rollback-compose-{tx_id}.yml"
+        own_tag = f"mega2-rollback/alpha/{tx_id}:mega2"
+        foreign_tag = "mega2-rollback/alpha/foreign:mega2"
+        (self.root / compose_name).write_text("services: {}\n", encoding="utf-8")
+        record = {
+            "op": "migrate_export",
+            "project": "alpha",
+            "authority_root": str(self.root),
+            "tx_id": tx_id,
+            "rollback_compose": compose_name,
+            "services": {
+                "mega2": {"rollback_tag": own_tag},
+            },
+        }
+        (self.root / "pre_freeze_state.json").write_text(json.dumps(record), encoding="utf-8")
+        self.docker.images[own_tag] = {"Id": self.docker.next_id(), "RepoTags": [own_tag], "RepoDigests": []}
+        for op in ("migrate_unfreeze", "migrate_unfreeze_revoke"):
+            self.assertEqual(
+                manifest.residual_fence_state(self.root, op, docker=self.docker, project="alpha"),
+                [],
+                msg=f"{op} should recognize freeze rollback artifacts",
+            )
+        self.docker.images[foreign_tag] = {"Id": self.docker.next_id(), "RepoTags": [foreign_tag], "RepoDigests": []}
+        for op in ("migrate_unfreeze", "migrate_unfreeze_revoke"):
+            residual = manifest.residual_fence_state(self.root, op, docker=self.docker, project="alpha")
+            self.assertEqual(residual, [{"kind": "tag", "ref": foreign_tag}])
+
     # ---- status ---------------------------------------------------------
 
     def test_dl58_status_classification_matrix(self):

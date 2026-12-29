@@ -1201,6 +1201,40 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
+    def test_dl71_show_grant_pubkey_command_respects_env_project_and_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deploy = Path(tmp) / "deploy"
+            explicit_root = Path(tmp) / "explicit" / "custom-proj"
+            env_explicit = {
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": str(Path(tmp) / "xdg"),
+                "MEGA2_DEPLOY_DIR": str(deploy),
+                "MEGA2_PROJECT": "custom-proj",
+                "MEGA2_AUTHORITY_ROOT": str(explicit_root),
+            }
+            out = io.StringIO()
+            err = io.StringIO()
+            code = mg.show_grant_pubkey_command({"dry_run": True}, drivers={"env": env_explicit}, out=out, err=err)
+            self.assertEqual(code, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual(Path(payload["key_path"]).resolve(), mg.grant_key_path(explicit_root).resolve())
+            self.assertFalse(explicit_root.exists())
+
+            derived_root = deploy / "secrets" / "env-proj"
+            env_derived = {
+                "HOME": tmp,
+                "XDG_CONFIG_HOME": str(Path(tmp) / "xdg"),
+                "MEGA2_DEPLOY_DIR": str(deploy),
+                "MEGA2_PROJECT": "env-proj",
+            }
+            out = io.StringIO()
+            err = io.StringIO()
+            code = mg.show_grant_pubkey_command({"dry_run": True}, drivers={"env": env_derived}, out=out, err=err)
+            self.assertEqual(code, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual(Path(payload["key_path"]).resolve(), mg.grant_key_path(derived_root).resolve())
+            self.assertFalse(derived_root.exists())
+
     def test_dl146_missing_or_failed_proof_signs_no_receipt(self):
         install_grant_key(self.authority)
         signed = []
