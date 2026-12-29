@@ -1778,6 +1778,55 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                 managed_env,
             )
 
+    def test_dl10_fresh_empty_binds_pin_permission_error_only_when_exact(self):
+        locked = self.base / 'fresh-locked-bind'
+        locked.mkdir(mode=0o700)
+        st = locked.lstat()
+        canon = os.path.realpath(locked)
+        rec = self.base / 'dl10-fresh-binds.json'
+        rec.write_text(json.dumps([{'path': canon, 'dev': st.st_dev, 'ino': st.st_ino}]), encoding='utf-8')
+        rec.chmod(0o600)
+
+        wrong_ino = self.base / 'wrong-ino.json'
+        wrong_ino.write_text(json.dumps([{'path': canon, 'dev': st.st_dev, 'ino': st.st_ino + 1}]), encoding='utf-8')
+        wrong_ino.chmod(0o600)
+
+        world_read = self.base / 'world-read.json'
+        world_read.write_text(json.dumps([{'path': canon, 'dev': st.st_dev, 'ino': st.st_ino}]), encoding='utf-8')
+        world_read.chmod(0o644)
+
+        orig_iterdir = Path.iterdir
+        orig_lstat = Path.lstat
+
+        def perm_iterdir(path_self):
+            if path_self == locked:
+                raise PermissionError(13, 'Permission denied')
+            return orig_iterdir(path_self)
+
+        def perm_child_lstat(path_self):
+            if str(path_self).startswith(str(locked) + os.sep):
+                raise PermissionError(13, 'Permission denied')
+            return orig_lstat(path_self)
+
+        with patch.object(Path, 'iterdir', autospec=True, side_effect=perm_iterdir):
+            with patch.dict(os.environ, {'DL_FRESH_EMPTY_BINDS': ''}, clear=False):
+                self.assertTrue(sm.retained(locked))
+            with patch.dict(os.environ, {'DL_FRESH_EMPTY_BINDS': str(wrong_ino)}, clear=False):
+                self.assertTrue(sm.retained(locked))
+            with patch.dict(os.environ, {'DL_FRESH_EMPTY_BINDS': str(world_read)}, clear=False):
+                self.assertTrue(sm.retained(locked))
+            with patch.dict(os.environ, {'DL_FRESH_EMPTY_BINDS': str(rec)}, clear=False):
+                self.assertFalse(sm.retained(locked))
+                self.assertFalse(sm._retained_bind_target(locked))
+                with patch.object(Path, 'lstat', autospec=True, side_effect=perm_child_lstat):
+                    self.assertFalse(sm._retained_bind_target(locked, rel_subpath='18/docker'))
+
+        # If the directory IS readable and non-empty, retained() must still return True.
+        (locked / 'existing-data').write_text('keep', encoding='utf-8')
+        with patch.dict(os.environ, {'DL_FRESH_EMPTY_BINDS': str(rec)}, clear=False):
+            self.assertTrue(sm.retained(locked))
+            self.assertTrue(sm._retained_bind_target(locked))
+
     def test_dl07_double_failure_rollback_preserves_private_recovery_backup(self):
         state_dir = self.base / 'double-fail-state'
         gw_dir = state_dir / 'secrets' / 'alpha'
@@ -7652,6 +7701,173 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 
         self.assertFalse(unified_root.exists())
         self.assertEqual({p.name: p.read_bytes() for p in sorted(legacy_root.iterdir())}, before_legacy)
+
+    def test_krd53_installer_private_external_volumes_are_exempt_only_when_strict(self):
+        cfg_name = 'mega2-config-' + ('a' * 32)
+        sec_name = 'mega2-secrets-' + ('b' * 32)
+
+        def _make_model():
+            return {
+                'services': {
+                    'mega2': {
+                        'volumes': [
+                            {'type': 'volume', 'source': 'mega2-data', 'target': '/var/lib/mega2'},
+                            {'type': 'volume', 'source': 'mega2-config', 'target': '/etc/mega2', 'read_only': True, 'volume': {'nocopy': True}},
+                            {'type': 'volume', 'source': 'mega2-secrets', 'target': '/run/secrets', 'read_only': True, 'volume': {'nocopy': True}},
+                        ],
+                    },
+                    'mega2-data-migrate': {
+                        'volumes': [
+                            {'type': 'volume', 'source': 'mega2-config', 'target': '/etc/mega2', 'read_only': True, 'volume': {'nocopy': True}},
+                            {'type': 'volume', 'source': 'mega2-secrets', 'target': '/run/secrets', 'read_only': True, 'volume': {'nocopy': True}},
+                        ],
+                    },
+                    'postgres': {
+                        'volumes': [
+                            {'type': 'volume', 'source': 'mega2-postgres', 'target': '/var/lib/postgresql'},
+                        ],
+                    },
+                },
+                'volumes': {
+                    'mega2-data': {},
+                    'mega2-postgres': {},
+                    'mega2-config': {'external': True, 'name': cfg_name},
+                    'mega2-secrets': {'external': True, 'name': sec_name},
+                },
+            }
+
+        valid = _make_model()
+        self.assertFalse(sm.retained_mounts(valid, {'deployment.mode': 'storage-only'}))
+        self.assertEqual(sm._external_volume_names(valid), set())
+        self.assertEqual(sm.model_volume_names(valid, 'proj'), {'proj_mega2-data', 'proj_mega2-postgres'})
+        _exact, has_ext, _excl = sm._model_volume_identities_with_excluded('proj', valid)
+        self.assertFalse(has_ext)
+        _exact_e, has_ext_e, _excl_e = sm._model_volume_identities_with_excluded('proj', valid, exclude_postgres=True)
+        self.assertFalse(has_ext_e)
+        sm._assert_wipe_allowed(valid, False)
+
+        # Spoofed/tampered variants must stay rejected as external/retained.
+        wrong_service = _make_model()
+        wrong_service['services']['postgres']['volumes'].append(
+            {'type': 'volume', 'source': 'mega2-config', 'target': '/etc/mega2', 'read_only': True, 'volume': {'nocopy': True}}
+        )
+        writable = _make_model()
+        writable['services']['mega2']['volumes'][1]['read_only'] = False
+        no_nocopy = _make_model()
+        no_nocopy['services']['mega2']['volumes'][1]['volume'] = {}
+        wrong_target = _make_model()
+        wrong_target['services']['mega2']['volumes'][2]['target'] = '/var/lib/mega2'
+        bad_name = _make_model()
+        bad_name['volumes']['mega2-config']['name'] = 'mega2-config-not-hex'
+        extra_key = _make_model()
+        extra_key['volumes']['mega2-config']['labels'] = {'x': 'y'}
+        unreferenced = _make_model()
+        unreferenced['services']['mega2']['volumes'].pop(1)
+        unreferenced['services']['mega2-data-migrate']['volumes'].pop(0)
+        for label, bad in (
+            ('wrong_service', wrong_service),
+            ('writable', writable),
+            ('no_nocopy', no_nocopy),
+            ('wrong_target', wrong_target),
+            ('bad_name', bad_name),
+            ('extra_key', extra_key),
+            ('unreferenced', unreferenced),
+        ):
+            with self.subTest(label=label):
+                self.assertTrue(sm.retained_mounts(bad, {'deployment.mode': 'storage-only'}))
+                self.assertTrue(bool(sm._external_volume_names(bad)))
+                with self.assertRaises(sm.Refusal) as ctx:
+                    sm._assert_wipe_allowed(bad, False)
+                self.assertEqual(ctx.exception.code, 'UNMANAGED_VOLUME')
+
+    def test_dl33_live_probe_allow_stopped_app_preserves_pg_and_rustfs_checks(self):
+        vals = {sm.PG: 'PgPw123', sm.ACCESS: 'ak', sm.S3: 'sk'}
+
+        def fake_quiet(cmd, input_text=None):
+            if cmd[:2] == ['docker', 'ps']:
+                filt = ' '.join(cmd)
+                if 'service=rustfs-init' in filt:
+                    return 'cid-rc\n'
+                if 'service=rustfs' in filt:
+                    return 'cid-rfs\n'
+                if 'service=mega2' in filt:
+                    return ''
+            if cmd[:3] == ['docker', 'inspect', '--format']:
+                return json.dumps(['RUSTFS_ACCESS_KEY=ak', 'RUSTFS_SECRET_KEY=sk'])
+            if cmd[:2] == ['docker', 'exec']:
+                return ''
+            raise AssertionError(f'unexpected cmd: {cmd}')
+
+        with patch.object(sm, '_verify_pg_auth', return_value=True), \
+                patch.object(sm, 'quiet', side_effect=fake_quiet):
+            self.assertFalse(sm.live_probe('proj', vals, read_only=True))
+            self.assertTrue(sm.live_probe('proj', vals, read_only=True, allow_stopped_app=True))
+
+        with patch.object(sm, '_verify_pg_auth', return_value=False), \
+                patch.object(sm, 'quiet', side_effect=fake_quiet):
+            self.assertFalse(sm.live_probe('proj', vals, read_only=True, allow_stopped_app=True))
+
+        # Missing PG password returns False instead of KeyError.
+        self.assertFalse(sm.live_probe('proj', {}, read_only=True, allow_stopped_app=True))
+
+        # Running mega2 with wrong credentials must still fail even with allow_stopped_app=True.
+        def fake_quiet_bad_mega2(cmd, input_text=None):
+            if cmd[:2] == ['docker', 'ps'] and 'service=mega2' in ' '.join(cmd):
+                return 'cid-m2\n'
+            if cmd[:3] == ['docker', 'inspect', '--format'] and 'cid-m2' in cmd:
+                return json.dumps(['MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID=WRONG'])
+            return fake_quiet(cmd, input_text=input_text)
+
+        with patch.object(sm, '_verify_pg_auth', return_value=True), \
+                patch.object(sm, 'quiet', side_effect=fake_quiet_bad_mega2):
+            self.assertFalse(sm.live_probe('proj', vals, read_only=True, allow_stopped_app=True))
+
+    def test_dl33_live_probe_verifies_single_exited_mega2_container(self):
+        vals = {sm.PG: 'PgPw123', sm.ACCESS: 'ak', sm.S3: 'sk'}
+        good_mega2_env = [
+            'MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID=ak',
+            'MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=sk',
+            'MEGA_DATABASE__DB_URL=postgres://mega2:PgPw123@127.0.0.1:15433/mega2',
+        ]
+
+        def make_fake(exited_cids, mega2_env):
+            def fake_quiet(cmd, payload='', env=None):
+                joined = ' '.join(cmd)
+                if cmd[:3] == ['docker', 'ps', '-q']:
+                    if 'service=rustfs-init' in joined:
+                        return 'cid-ri\n'
+                    if 'service=rustfs' in joined:
+                        return 'cid-rfs\n'
+                    return ''
+                if cmd[:3] == ['docker', 'ps', '-aq'] and 'service=mega2' in joined and 'status=exited' in joined:
+                    return exited_cids
+                if cmd[:4] == ['docker', 'inspect', '--format', '{{json .Config.Env}}']:
+                    cid = cmd[4]
+                    if cid == 'cid-rfs':
+                        return json.dumps(['RUSTFS_ACCESS_KEY=ak', 'RUSTFS_SECRET_KEY=sk'])
+                    if cid == 'cid-ri':
+                        return json.dumps(['RUSTFS_ACCESS_KEY=ak', 'RUSTFS_SECRET_KEY=sk'])
+                    if cid == 'cid-m2':
+                        return json.dumps(mega2_env)
+                if cmd[:2] == ['docker', 'exec']:
+                    return ''
+                raise AssertionError(f'unexpected cmd: {cmd}')
+            return fake_quiet
+
+        with patch.object(sm, '_verify_pg_auth', return_value=True):
+            with patch.object(sm, 'quiet', side_effect=make_fake('cid-m2\n', good_mega2_env)):
+                self.assertTrue(sm.live_probe('proj', vals, read_only=True, address='127.0.0.1:15433'))
+            bad_s3 = [good_mega2_env[0], 'MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=WRONG', good_mega2_env[2]]
+            with patch.object(sm, 'quiet', side_effect=make_fake('cid-m2\n', bad_s3)):
+                self.assertFalse(sm.live_probe('proj', vals, read_only=True, address='127.0.0.1:15433'))
+            bad_dsn = [good_mega2_env[0], good_mega2_env[1], 'MEGA_DATABASE__DB_URL=postgres://mega2:WRONG@127.0.0.1:15433/mega2']
+            with patch.object(sm, 'quiet', side_effect=make_fake('cid-m2\n', bad_dsn)):
+                self.assertFalse(sm.live_probe('proj', vals, read_only=True, address='127.0.0.1:15433'))
+            with patch.object(sm, 'quiet', side_effect=make_fake('', good_mega2_env)):
+                self.assertFalse(sm.live_probe('proj', vals, read_only=True, address='127.0.0.1:15433'))
+            with patch.object(sm, 'quiet', side_effect=make_fake('cid-m2\ncid-m2-extra\n', good_mega2_env)):
+                self.assertFalse(sm.live_probe('proj', vals, read_only=True, address='127.0.0.1:15433'))
+
 
 if __name__ == '__main__':
     unittest.main()

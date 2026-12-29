@@ -133,6 +133,9 @@ tui_init
 make_tmp
 HOST_OS=linux
 STATE_DIR=$1/state
+export MEGA2_DEPLOY_DIR=$1/state
+export MEGA2_DEPLOY_PULL_POLICY=never
+DL_PROJECT=$2
 DEPLOY_PULL_POLICY=never
 prepare_deployment "$1/linux-storage-only-compose.yml"
 test "$PROJECT" = "$2"
@@ -158,6 +161,9 @@ if [[ "$(uname -s)" == Darwin ]]; then
     fi
   }
 fi
+dl_ensure_modules
+ENGINE_SNAPSHOT=$(dl_engine_snapshot)
+ENGINE_ENDPOINT=$(run_python_code 'import json, sys; print(json.loads(sys.argv[1])["endpoint"])' "$ENGINE_SNAPSHOT")
 apply_stack
 """, "_", str(root), project, address, *ports, image], env=dict(clean_env, MEGA2_DEPLOY_LANG="en", **options),
                     text=True, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=600)
@@ -168,21 +174,37 @@ apply_stack
         if path.exists():
             assert path.read_text().strip() not in report
             assert path.stat().st_mode & 0o777 == 0o600
+    for env_name in ("rustfs.env", "mega2.env"):
+        env_path = credentials() / env_name
+        if env_path.exists():
+            assert env_path.stat().st_mode & 0o777 == 0o600
+            for raw_line in env_path.read_text().splitlines():
+                if "=" in raw_line and "SECRET" in raw_line.split("=", 1)[0]:
+                    secret_val = raw_line.split("=", 1)[1].strip()
+                    if secret_val:
+                        assert secret_val not in report
     if error:
-        assert result.returncode != 0 and error in report
-        if stage != "wrong owner":
+        if result.returncode == 0 or error not in report:
+            raise AssertionError(
+                "Expected error " + repr(error) + " during " + stage
+                + " (rc=" + str(result.returncode) + "):\n" + report[-4000:]
+            )
+        if stage not in ("wrong owner", "tampered token"):
             assert not service("mega2") or not service("mega2")["State"]["Running"]
         return
     if result.returncode:
-        raise AssertionError("Installer failed during " + stage)
+        raise AssertionError("Installer failed during " + stage + " (rc=" + str(result.returncode) + "):\n" + report[-4000:])
     assert "mega2 image " + image in report
     assert ("mega2-data-migrate image " + image in report) == (options.get("BIND_SERVICE") != "mega2")
     if stage in ("fresh", "recovery"):
         assert "mega2-snowflake-cutover image " + image in report
     app = service("mega2")
     assert app["Image"] == image and app["Config"]["User"] == "10001:10001"
-    for name in ("push-token", "rustfs-secret"):
-        assert (credentials() / name).read_text().strip() not in str(app["Config"]["Env"])
+    assert (credentials() / "push-token").read_text().strip() not in str(app["Config"]["Env"])
+    if (credentials() / "rustfs.env").is_file():
+        assert (credentials() / "rustfs.env").stat().st_mode & 0o777 == 0o600
+    else:
+        assert (credentials() / "rustfs-secret").read_text().strip() not in str(app["Config"]["Env"])
     assert docker("exec", app["Id"], "id", "-u") == "10001"
     mounts = {v["Destination"]: v for v in app["Mounts"]}
     for target in ("/etc/mega2", "/run/secrets"):
@@ -206,9 +228,18 @@ apply_stack
 def data_checks():
     # Exercise the same directory preparation used by the Linux installer.
     assert os.geteuid() != 0, "run the installer test as an ordinary Docker user"
-    code = sp.check_output(["bash", "-c", 'source ./deploy-local.sh; printf %s "$PY_CODE"'], text=True)
-    ns = {"__name__": "installer"}
-    exec(code, ns)
+    import importlib, sys
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as py_unpack:
+        sp.check_call([
+            "bash", "-c",
+            'source ./deploy-local.sh; dl_write_payload "$1"', "_", py_unpack
+        ], stdout=sp.DEVNULL)
+        sys.path.insert(0, py_unpack)
+        try:
+            mod = importlib.import_module("deploy_local.py.app")
+        finally:
+            sys.path.remove(py_unpack)
+        ns = vars(mod)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp).resolve() / "new"
         try:
@@ -298,6 +329,8 @@ def legacy_upgrade():
     # Run the historical image as root with RDB-only Redis, keeping the exact
     # host ports, logical endpoints and named volumes across the cutover.
     old = template.sub("name: " + project, source)
+    legacy_s3_secret = secrets.token_hex(32)
+    old = old.replace("rustfs_secret", legacy_s3_secret)
     for default, port in zip(("9000", "15433", "16380", "29000"), ports):
         if default == "9000":
             old = old.replace('"-p", "9000"', '"-p", "' + port + '"')
@@ -346,6 +379,20 @@ def legacy_upgrade():
         return target
 
     assert redis("SET", "installer:sentinel", "kept") == "OK"
+    install("unmanaged legacy", "UNMANAGED_VOLUME")
+    assert identity() == rd
+    cred_dir = credentials()
+    cred_dir.mkdir(parents=True, exist_ok=True)
+    cred_dir.chmod(0o700)
+    for fname, val in (
+        ("postgres-password", "mega2_local_password\n"),
+        ("rustfs-access", "rustfs\n"),
+        ("rustfs-secret", legacy_s3_secret + "\n"),
+    ):
+        fpath = cred_dir / fname
+        fpath.write_text(val, encoding="utf-8")
+        fpath.chmod(0o600)
+    (root / "linux-storage-only-compose.yml").write_text(old, encoding="utf-8")
     install("reject RDB", "Redis must use AOF")
     assert identity() == rd
     wait_for(lambda: not redis("--scan", "--pattern", "mega2:snowflake:worker:*"))
@@ -456,20 +503,39 @@ with fixture():
     first = install("fresh")
     original = identity()
     assert service("postgres")["Config"]["Healthcheck"]["StartPeriod"] == 120_000_000_000
-    assert "start_period: 120s" in (credentials() / "deploy-local.compose.yml").read_text()
+    saved_compose_text = (credentials() / "deploy-local.compose.yml").read_text()
+    if saved_compose_text.lstrip().startswith("{"):
+        assert json.loads(saved_compose_text)["services"]["postgres"]["healthcheck"]["start_period"] in ("120s", "2m0s")
+    else:
+        assert "start_period: 120s" in saved_compose_text
     second = install("rerun")
     assert first != second and identity() == original
     docker("rm", "-fv", service("mega2")["Id"])
     third = install("rebuild")
     assert third != second and identity() == original
+    def sync_push_token(raw_bytes):
+        token.write_bytes(raw_bytes)
+        token.chmod(0o600)
+        gen = credentials() / ".generation.json"
+        if gen.is_file():
+            doc = json.loads(gen.read_text(encoding="utf-8"))
+            if "persistent_push_token_sha256" in doc:
+                doc["persistent_push_token_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+                gen.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+                gen.chmod(0o600)
+
     token = credentials() / "push-token"
     old = token.read_bytes()
-    token.write_text(secrets.token_hex(32) + "\n")
+    new_token = (secrets.token_hex(32) + "\n").encode("utf-8")
+    token.write_bytes(new_token)
+    install("tampered token", "CREDENTIAL_CONFLICT")
+    assert service("mega2")["State"]["Running"] and identity() == original
+    sync_push_token(new_token)
     rotated = install("rotation")
     assert third != rotated and identity() == original
     wrong_owner()
     assert identity() == original
-    token.write_bytes(old)
+    sync_push_token(old)
     assert rotated != install("rollback") and identity() == original
 
 with fixture():

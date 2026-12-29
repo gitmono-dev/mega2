@@ -969,6 +969,18 @@ def identity(role, service, config, lookup):
                 "unverified privilege drop")
         uid, gid, groups = resolve(role)
         require(uid != 0, "privilege drop failed")
+    elif uid == 0 and role == "mega2-data-migrate":
+        raw_cmd = service.get("command")
+        if raw_cmd is None:
+            raw_cmd = config.get("Cmd")
+        cmd_words = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else list(raw_cmd or [])
+        require(
+            entry == "sh"
+            and len(cmd_words) == 2
+            and cmd_words[0] == "-ec"
+            and cmd_words[1] == "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +",
+            "unknown root entrypoint",
+        )
     elif uid == 0:
         require(entry in ("", role), "unknown root entrypoint")
     extra = set(map(numeric, groups))
@@ -1318,7 +1330,13 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
             fresh = True
         created = _missing_prefixes(path, row.get("pgdata") or "")
         o_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dir_fd = os.open(path, o_flags)
+        try:
+            dir_fd = os.open(path, o_flags)
+        except PermissionError:
+            o_path = getattr(os, "O_PATH", 0)
+            if fresh or not o_path:
+                raise
+            dir_fd = os.open(path, o_path | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         token = ""
         probe_ok = False
         before = None

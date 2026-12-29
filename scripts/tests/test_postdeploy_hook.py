@@ -638,6 +638,56 @@ class PostDeployHookTests(unittest.TestCase):
             self.assertEqual(result["status"], "fail")
             self.assertNotIn("FICTIONAL_CANARY", path.read_text(encoding="utf-8"))
 
+    def test_dl56_hook_forwards_unexported_wizard_project_port_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deploy_dir = Path(tmp) / "deploy"
+            values = runner.load_effective_values(environ={
+                "HOME": tmp,
+                "MEGA2_DEPLOY_DIR": str(deploy_dir),
+                "PROJECT": "krd53-test-proj",
+                "DL_POST_DEPLOY_PORT_MEGA2": "50937",
+                "DL_POST_DEPLOY_MODE": "storage",
+                "DL_POST_DEPLOY_PLATFORM": "linux",
+                "DL_POST_DEPLOY_ACCESS": "external",
+                "DL_POST_DEPLOY_OCI": "true",
+                "DL_POST_DEPLOY_ARTIFACTS": "true",
+                "DL_POST_DEPLOY_BIND_IP": "172.18.0.1",
+                "DL_POST_DEPLOY_DOMAIN": "workspace.mega2.internal",
+                "DL_POST_DEPLOY_GW_GIT": "60445",
+                "DL_POST_DEPLOY_GW_S3": "52061",
+                "DL_POST_DEPLOY_CA_FILE": "/tmp/ca.crt",
+            })
+            self.assertEqual(values["deployment.project_name"], "krd53-test-proj")
+            self.assertEqual(values["ports.mega2_http"], 50937)
+            self.assertTrue(values["_port_explicit"])
+            self.assertEqual(values["deployment.mode"], "storage-only")
+            self.assertEqual(values["deployment.platform"], "linux")
+            self.assertEqual(values["access.scope"], "external")
+            self.assertTrue(values["oci.enabled"])
+            self.assertTrue(values["artifacts.enabled"])
+            plan = runner.plan_from_effective(values)
+            self.assertEqual(plan["gateway_host"], "172.18.0.1")
+            self.assertEqual(plan["targets"]["gateway_sni"], "workspace.mega2.internal")
+            self.assertEqual(plan["targets"]["gateway_host_header"], "workspace.mega2.internal")
+            self.assertEqual(plan["targets"]["gateway_web"], "60445")
+            self.assertEqual(plan["targets"]["gateway_object"], "52061")
+            self.assertEqual(plan["ca_file"], "/tmp/ca.crt")
+
+            # Verify sh_40_ops.sh forwards unexported shell vars into dl_post_deploy_test.
+            probe_sh = (
+                source_bundle_script("")
+                + '\ndl_post_deploy_test() { printf "%s|%s|%s|%s\\n" "${PROJECT:-}" "${DL_POST_DEPLOY_PORT_MEGA2:-}" "${DL_POST_DEPLOY_MODE:-}" "${DL_POST_DEPLOY_PLATFORM:-}"; }\n'
+                + 'PROJECT=krd53-shell PORT_MEGA2=54321 MODE=storage-only PLATFORM=linux ACCESS="" OCI_ENABLED="" ARTIFACTS_ENABLED="" '
+                + 'dl_run_post_deploy_after_health\n'
+            )
+            ran = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", probe_sh],
+                capture_output=True, text=True,
+                env=isolated_env(HOME=tmp, MEGA2_DEPLOY_DIR=str(deploy_dir), TMPDIR=tmp),
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.strip(), "krd53-shell|54321|storage-only|linux")
+
     def test_dl56_zero_skip_guard(self):
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
         skipped = []

@@ -1766,6 +1766,39 @@ def _assert_complete_recorded_megaui(root, mode, saved):
     _assert_complete_service_envs(root, 'megaui')
 
 
+def _is_fresh_empty_bind(path, info):
+    """Return True only when DL_FRESH_EMPTY_BINDS pins this exact (realpath, dev, ino)."""
+    rec_path = os.environ.get('DL_FRESH_EMPTY_BINDS')
+    if not rec_path:
+        return False
+    rec = Path(rec_path)
+    try:
+        rec_info = rec.lstat()
+        if not stat.S_ISREG(rec_info.st_mode) or stat.S_ISLNK(rec_info.st_mode):
+            return False
+        if rec_info.st_uid != os.getuid():
+            return False
+        raw = read_private_bytes(rec)
+        entries = json.loads(raw.decode('utf-8'))
+    except (OSError, Refusal, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(entries, list):
+        return False
+    canon = os.path.realpath(path)
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get('path') == canon
+            and type(item.get('dev')) is int
+            and type(item.get('ino')) is int
+            and item['dev'] == info.st_dev
+            and item['ino'] == info.st_ino
+        ):
+            return True
+    return False
+
+
 def retained(pgdata):
     if not pgdata:
         return False
@@ -1782,6 +1815,8 @@ def retained(pgdata):
         return True
     try:
         return any(path.iterdir())
+    except PermissionError:
+        return not _is_fresh_empty_bind(path, info)
     except OSError:
         return True
 
@@ -2004,6 +2039,59 @@ PG_AUTH_SQL = (
 )
 
 
+_INSTALLER_PRIVATE_VOLUMES = {
+    'mega2-config': (re.compile(r'^mega2-config-[0-9a-f]{32}$'), '/etc/mega2'),
+    'mega2-secrets': (re.compile(r'^mega2-secrets-[0-9a-f]{32}$'), '/run/secrets'),
+}
+_INSTALLER_PRIVATE_VOLUME_SERVICES = frozenset({'mega2', 'mega2-data-migrate', 'mega2-snowflake-cutover'})
+
+
+def _is_installer_private_volume(model, vol_key, vol_spec):
+    """Return True only for strict KRD-53 installer-managed external private volumes."""
+    if not isinstance(model, dict) or vol_key not in _INSTALLER_PRIVATE_VOLUMES:
+        return False
+    if not isinstance(vol_spec, dict) or vol_spec.get('external') is not True:
+        return False
+    if not (set(vol_spec.keys()) <= {'external', 'name'}):
+        return False
+    name_re, expected_target = _INSTALLER_PRIVATE_VOLUMES[vol_key]
+    vol_name = vol_spec.get('name')
+    if not isinstance(vol_name, str) or not name_re.fullmatch(vol_name):
+        return False
+    services = model.get('services')
+    if not isinstance(services, dict):
+        return False
+    matched_refs = 0
+    for svc_name, svc_spec in services.items():
+        if not isinstance(svc_spec, dict):
+            continue
+        for mount in svc_spec.get('volumes') or []:
+            if isinstance(mount, str):
+                if ':' in mount and mount.split(':', 1)[0].strip() == vol_key:
+                    return False
+                continue
+            if not isinstance(mount, dict):
+                continue
+            if mount.get('source') != vol_key:
+                continue
+            if mount.get('type') != 'volume':
+                return False
+            if svc_name not in _INSTALLER_PRIVATE_VOLUME_SERVICES:
+                return False
+            raw_target = mount.get('target')
+            if not isinstance(raw_target, str) or not raw_target.startswith('/'):
+                return False
+            if posixpath.normpath(raw_target) != expected_target:
+                return False
+            if mount.get('read_only') is not True:
+                return False
+            vol_opts = mount.get('volume')
+            if not isinstance(vol_opts, dict) or vol_opts.get('nocopy') is not True or 'subpath' in vol_opts:
+                return False
+            matched_refs += 1
+    return matched_refs > 0
+
+
 def model_volume_names(model, project):
     if not isinstance(model, dict):
         return set()
@@ -2012,6 +2100,8 @@ def model_volume_names(model, project):
     if not isinstance(top_volumes, dict):
         top_volumes = {}
     for vol_key, vol_spec in top_volumes.items():
+        if _is_installer_private_volume(model, vol_key, vol_spec):
+            continue
         if isinstance(vol_spec, dict):
             explicit_name = vol_spec.get('name')
             if isinstance(explicit_name, str) and explicit_name.strip():
@@ -2190,6 +2280,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
     )
     if not exclude_postgres and not excluded_set:
         for vol_key, vol_cfg in top_volumes.items():
+            if _is_installer_private_volume(model, vol_key, vol_cfg):
+                continue
             if _volume_driver_retained(vol_cfg):
                 has_external_or_unknown = True
             cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
@@ -2221,6 +2313,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
                     has_external_or_unknown = True
                     continue
                 vol_cfg = top_volumes.get(src)
+                if _is_installer_private_volume(model, str(src), vol_cfg):
+                    continue
                 if _volume_driver_retained(vol_cfg):
                     has_external_or_unknown = True
                 cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
@@ -2278,8 +2372,10 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
             if not src:
                 has_external_or_unknown = True
                 continue
-            active_logical.add(str(src))
             vol_cfg = top_volumes.get(src)
+            if _is_installer_private_volume(model, str(src), vol_cfg):
+                continue
+            active_logical.add(str(src))
             if _volume_driver_retained(vol_cfg):
                 has_external_or_unknown = True
             phys = _resolve_volume_names(project, str(src), top_volumes)
@@ -2287,6 +2383,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
             expected_exact.update(phys)
 
     for vol_key, vol_cfg in top_volumes.items():
+        if _is_installer_private_volume(model, vol_key, vol_cfg):
+            continue
         vol_phys = _resolve_volume_names(project, vol_key, top_volumes)
         is_excluded_only = (
             vol_key not in active_logical
@@ -7226,8 +7324,8 @@ def _runtime_dsn_matches(value, password, *, database, address=None, published_p
     return local_dsn_matches(value, password, database=database, expected_ports=ports)
 
 
-def live_probe(project, values, *, read_only, root=None, address=None):
-    if not read_only or not _verify_pg_auth(project, values[PG]):
+def live_probe(project, values, *, read_only, root=None, address=None, allow_stopped_app=False):
+    if not read_only or PG not in values or not _verify_pg_auth(project, values[PG]):
         return False
     published_ports = _compose_pg_expected_ports(Path(root) / 'deploy-local.compose.yml') if (root is not None and address is None) else None
     services = ['rustfs', 'rustfs-init', 'mega2']
@@ -7241,8 +7339,25 @@ def live_probe(project, values, *, read_only, root=None, address=None):
             continue
         cids = [line.strip() for line in quiet(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + project,
                                                '--filter', 'label=com.docker.compose.service=' + name]).splitlines() if line.strip()]
-        if len(cids) != 1:
+        if len(cids) > 1:
             return False
+        if len(cids) == 0:
+            if allow_stopped_app and name in ('mega2', 'megaui-next', 'megaui-collab'):
+                continue
+            if name == 'mega2':
+                try:
+                    cids = [line.strip() for line in quiet([
+                        'docker', 'ps', '-aq',
+                        '--filter', 'label=com.docker.compose.project=' + project,
+                        '--filter', 'label=com.docker.compose.service=' + name,
+                        '--filter', 'status=exited',
+                    ]).splitlines() if line.strip()]
+                except Refusal:
+                    cids = []
+                if len(cids) != 1:
+                    return False
+            else:
+                return False
         cid = cids[0]
         try:
             entries = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Config.Env}}', cid]))
@@ -8931,9 +9046,12 @@ def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retain
         raise Refusal('UNSAFE_BIND')
     if not stat.S_ISDIR(info.st_mode):
         return True
+    fresh_empty = _is_fresh_empty_bind(cur, info)
     if not rel_subpath or rel_subpath == '.':
         try:
             return any(cur.iterdir())
+        except PermissionError:
+            return not fresh_empty
         except OSError:
             return True
     parts = Path(rel_subpath).parts
@@ -8945,13 +9063,35 @@ def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retain
             info = cur.lstat()
         except FileNotFoundError:
             return False
+        except PermissionError:
+            return not fresh_empty
         except OSError:
             return True
         if stat.S_ISLNK(info.st_mode):
             raise Refusal('UNSAFE_BIND')
         if not stat.S_ISDIR(info.st_mode):
             return True
-    return retained(cur / parts[-1])
+    target_path = cur / parts[-1]
+    if fresh_empty:
+        try:
+            target_info = target_path.lstat()
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(target_info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+        if not stat.S_ISDIR(target_info.st_mode):
+            return True
+        try:
+            return any(target_path.iterdir())
+        except PermissionError:
+            return False
+        except OSError:
+            return True
+    return retained(target_path)
 
 
 def _volume_spec_retained(vol_spec, rel_subpath=None, *, subpath=None):
@@ -9356,7 +9496,11 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
         return True
     # Inspect referenced volumes at their effective data paths. Preserve the
     # whole-volume check for declarations without a matching data mount.
-    unchecked = set(top_volumes)
+    unchecked = {
+        vol_key
+        for vol_key, vol_spec in top_volumes.items()
+        if not _is_installer_private_volume(model, vol_key, vol_spec)
+    }
     if exclude_pg:
         active_logical = set()
         active_physical = set()
@@ -9496,6 +9640,8 @@ def _external_volume_names(model):
     top_volumes = model.get('volumes') or {}
     if isinstance(top_volumes, dict):
         for vol_key, vol_spec in top_volumes.items():
+            if _is_installer_private_volume(model, vol_key, vol_spec):
+                continue
             if isinstance(vol_spec, dict) and vol_spec.get('external'):
                 name = _external_spec_name(vol_key, vol_spec)
                 if name:
@@ -9511,6 +9657,8 @@ def _external_volume_names(model):
                     if isinstance(src, str) and src.strip():
                         vol_key = src if (isinstance(top_volumes, dict) and src in top_volumes) else src.strip()
                         vol_spec = top_volumes.get(vol_key) if isinstance(top_volumes, dict) else None
+                        if _is_installer_private_volume(model, vol_key, vol_spec):
+                            continue
                         if mount.get('external') or (isinstance(vol_spec, dict) and vol_spec.get('external')):
                             name = _external_spec_name(vol_key, vol_spec)
                             if name:
@@ -9519,6 +9667,8 @@ def _external_volume_names(model):
                     src = mount.split(':', 1)[0]
                     if isinstance(top_volumes, dict) and src in top_volumes:
                         vol_spec = top_volumes[src]
+                        if _is_installer_private_volume(model, src, vol_spec):
+                            continue
                         if isinstance(vol_spec, dict) and vol_spec.get('external'):
                             name = _external_spec_name(src, vol_spec)
                             if name:

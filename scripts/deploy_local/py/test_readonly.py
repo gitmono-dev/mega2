@@ -787,6 +787,9 @@ def _authority_root(values):
     explicit = os.environ.get("AUTHORITY_ROOT")
     if explicit:
         return Path(explicit)
+    secrets_dir = values.get("paths.secrets_dir")
+    if secrets_dir:
+        return Path(str(secrets_dir))
     deploy = values.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR")
     project = values.get("deployment.project_name") or "mega2"
     if deploy:
@@ -914,13 +917,29 @@ def resolve_gateway(plan):
         object_port = values.get("ports.gateway_object") or 10443
     if ca_file is None and saved:
         ca_file = _discover_ca(values)
+    if ca_file is None and plan.get("state_dir"):
+        ca_file = _discover_ca({
+            "paths.secrets_dir": plan["state_dir"],
+            "tls.mode": values.get("tls.mode") or "auto-ca",
+            "tls.ca_file": values.get("tls.ca_file"),
+        })
     if not host:
         raise ProbeError("GATEWAY_HOST_REQUIRED", "external probes need an explicit gateway host")
     sni = sni or host
     host_header = host_header or sni
     config = targets.get("gateway_config") or plan.get("gateway_config")
     if not config:
-        found = _discover_gateway_config(values)
+        found = (
+            _discover_gateway_config({"paths.secrets_dir": plan["state_dir"]})
+            if plan.get("state_dir")
+            else None
+        )
+        if found is None:
+            found = _discover_gateway_config(values)
+        if found is None and plan.get("project"):
+            proj_values = dict(values)
+            proj_values["deployment.project_name"] = plan["project"]
+            found = _discover_gateway_config(proj_values)
         config = str(found) if found else None
     return {
         "host": str(host),

@@ -189,25 +189,71 @@ _dl_pin_rendered_digests() {
 
 _dl_probe_volume_binds() {
   local rows errf="$TMP_DIR/dl10-volumes.err" req="$TMP_DIR/dl10-volume-req.json"
+  local pre_absent="$TMP_DIR/dl10-pre-absent.json" fresh_binds="$TMP_DIR/dl10-fresh-binds.json"
   : >"$errf"
   # The merge step imports the unpacked package. Install paths unpack it via
   # run_py; tests that stub run_py still need the same files present.
   dl_ensure_modules || return 1
-  run_python_code 'import json, sys
-final, engine, policy, dest = sys.argv[1:]
+  run_python_code 'import json, os, sys
+final, engine, policy, dest, pre_absent = sys.argv[1:]
 doc = json.load(open(final, encoding="utf-8"))
+services = doc.get("services") or {}
 req = {
     "engine": json.loads(engine),
     "pull_policy": policy,
-    "services": doc.get("services") or {},
+    "services": services,
 }
 json.dump(req, open(dest, "w", encoding="utf-8"))
-' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" || return 1
+absent = []
+seen = set()
+for svc in services.values():
+    if not isinstance(svc, dict):
+        continue
+    for mount in svc.get("volumes") or []:
+        if not isinstance(mount, dict) or mount.get("type") != "bind" or mount.get("read_only", False):
+            continue
+        src = mount.get("source")
+        if isinstance(src, str) and src and src not in seen and not os.path.lexists(src):
+            seen.add(src)
+            absent.append(src)
+fd = os.open(pre_absent, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.write(fd, json.dumps(absent).encode("utf-8"))
+finally:
+    os.close(fd)
+' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" "$pre_absent" || return 1
   if ! rows=$(dl_volumes <"$req" 2>"$errf"); then
     DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
     printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
     return 2
   fi
+  run_python_code 'import json, os, stat, sys
+pre_absent, fresh_binds = sys.argv[1:]
+entries = {}
+if os.path.isfile(fresh_binds) and not os.path.islink(fresh_binds):
+    try:
+        for item in json.load(open(fresh_binds, encoding="utf-8")):
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("dev"), int) and isinstance(item.get("ino"), int):
+                entries[(item["path"], item["dev"], item["ino"])] = item
+    except (OSError, ValueError):
+        pass
+for src in json.load(open(pre_absent, encoding="utf-8")):
+    try:
+        info = os.lstat(src)
+    except OSError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        canon = os.path.realpath(src)
+        entries[(canon, info.st_dev, info.st_ino)] = {"path": canon, "dev": info.st_dev, "ino": info.st_ino}
+if entries:
+    fd = os.open(fresh_binds, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(list(entries.values()), sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(fd)
+    print("1")
+' "$pre_absent" "$fresh_binds" | grep -qx 1 && DL10_FRESH_BINDS_FILE="$fresh_binds" || true
+  rm -f "$pre_absent"
   printf '%s\n' "$rows" >"$TMP_DIR/dl10-volume-rows.json"
   if ! run_python_code 'import json, sys
 from pathlib import Path
@@ -1960,6 +2006,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" \
       COMPOSE_PROFILES= python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" \
       prepare-stack "$GATEWAY_DIR" "${ACTIVE_GATEWAY:-}" "$DEPLOY_PULL_POLICY" "$VOLUME_ACTION" "${ps_cmd[@]}"
     return $?
@@ -4578,6 +4625,8 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
+  DL10_FRESH_BINDS_FILE=""
+  rm -f "$TMP_DIR/dl10-fresh-binds.json"
   DLWB_OVERRIDE_FILE=""
   DLWB_STATE_FILE=""
   DLWB_OVERRIDE_IMAGES_ONLY=1
@@ -4899,7 +4948,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
@@ -5034,7 +5083,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -5043,7 +5092,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -5055,7 +5104,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -5154,7 +5203,7 @@ finally:
   fi
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-        DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+        DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
         dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
@@ -5244,7 +5293,7 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   dl_assert_engine_pin
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
@@ -5506,8 +5555,17 @@ finally:
   if [[ "$ACCESS" == external ]]; then
     if ! run_python_code 'import json,sys
 data=json.load(open(sys.argv[1]))
-labels=data.get("services",{}).get("nginx",{}).get("labels",{})
-out={"services":{"nginx":{"labels":labels}}}
+nginx=data.get("services",{}).get("nginx",{})
+labels=nginx.get("labels",{})
+nginx_out={"labels":labels}
+vols=[
+    v for v in (nginx.get("volumes") or [])
+    if (isinstance(v, dict) and (v.get("target") or v.get("dst") or v.get("destination")) == "/etc/nginx/conf.d/default.conf")
+    or (isinstance(v, str) and ":/etc/nginx/conf.d/default.conf" in v)
+]
+if vols:
+    nginx_out["volumes"]=vols
+out={"services":{"nginx":nginx_out}}
 if isinstance(data.get("volumes"), dict) and data["volumes"]:
     out["volumes"] = data["volumes"]
 open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
@@ -10236,6 +10294,46 @@ dl06_stamp_scope_labels() {
   local -a cmd=(labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file")
   [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
   [[ -n "${DL43_ORB_PROJECT:-}" ]] && cmd+=(--orb-project "$DL43_ORB_PROJECT")
+  if [[ "${VOLUME_ACTION:-keep}" != wipe && "${MEGA2_TLS_DRY_RUN:-0}" != 1 && "${DL45_DRY_RUN:-0}" != 1 ]] && command -v docker >/dev/null 2>&1; then
+    local adopt_out="" pair=""
+    adopt_out=$(run_python_code 'import json, os, subprocess, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+project = sys.argv[2]
+canon_root = os.path.realpath(os.path.abspath(sys.argv[3]))
+endpoint = sys.argv[4]
+raw_nets = cfg.get("networks") or {"default": {}}
+base = ["docker"] + (["--host", endpoint] if endpoint else [])
+for net_key, body in raw_nets.items():
+    ext = body.get("external") if isinstance(body, dict) else False
+    if ext is True or (isinstance(ext, dict) and bool(ext)):
+        continue
+    net_name = (body.get("name") if isinstance(body, dict) else None) or f"{project}_{net_key}"
+    try:
+        proc = subprocess.run(
+            base + ["network", "inspect", net_name, "--format", "{{json .Labels}}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        continue
+    if proc.returncode != 0:
+        continue
+    try:
+        labels = json.loads(proc.stdout) or {}
+    except Exception:
+        continue
+    if labels.get("com.docker.compose.project") != project or labels.get("com.docker.compose.network") != net_key:
+        continue
+    if labels.get("com.mega2.project") != project or labels.get("com.mega2.authority_root") != canon_root:
+        print(f"{net_key}={net_name}")
+' "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "${ENGINE_ENDPOINT:-}" 2>/dev/null) || adopt_out=""
+    while IFS= read -r pair; do
+      [[ -n "$pair" ]] && cmd+=(--adopt-existing-network "$pair")
+    done <<<"$adopt_out"
+  fi
   dl06_run_compose_gen "${cmd[@]}" || return $?
   DL06_LABELS_FILE="$labels_file"
 }

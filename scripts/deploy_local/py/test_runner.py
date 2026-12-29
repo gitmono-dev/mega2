@@ -202,6 +202,28 @@ def plan_from_effective(values, extra=None):
     bearer = _bearer_from_values(values)
     if bearer:
         document["auth"] = {"token": bearer}
+    if document["access.scope"] == "external":
+        bind = str(values.get("access.bind_ip") or "").strip()
+        domain = str(values.get("access.domain") or "").strip()
+        if bind or domain:
+            connect_host = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+            document["gateway_host"] = connect_host
+            if domain:
+                document["targets"]["gateway_sni"] = domain
+                document["targets"]["gateway_host_header"] = domain
+        gw_web = (
+            values.get("ports.gateway_web")
+            if (document["deployment.mode"] != "storage-only" or values.get("_gw_web_explicit"))
+            else (values.get("ports.gateway_git") or values.get("ports.gateway_web"))
+        )
+        if gw_web:
+            document["targets"]["gateway_web"] = int(gw_web)
+        gw_obj = values.get("ports.gateway_object")
+        if gw_obj:
+            document["targets"]["gateway_object"] = int(gw_obj)
+        ca_file = values.get("_post_deploy_ca_file")
+        if ca_file:
+            document["ca_file"] = str(ca_file)
     if extra:
         document.update(extra)
     return plan_from_config(document)
@@ -243,6 +265,63 @@ def load_effective_values(environ=None, config_path=None):
     provenance = state.get("provenance") or {}
     if provenance.get("ports.mega2_http") not in (None, "default"):
         values["_port_explicit"] = True
+    env_project = str((environ or {}).get("PROJECT") or "").strip()
+    if env_project and provenance.get("deployment.project_name") in (None, "default"):
+        values["deployment.project_name"] = env_project
+    env_port = str((environ or {}).get("DL_POST_DEPLOY_PORT_MEGA2") or "").strip()
+    if env_port.isdigit():
+        parsed_port = int(env_port)
+        if 1 <= parsed_port <= 65535:
+            values["ports.mega2_http"] = parsed_port
+            values["_port_explicit"] = True
+    env_mode = str((environ or {}).get("DL_POST_DEPLOY_MODE") or "").strip()
+    if env_mode in ("storage", "storage-only"):
+        values["deployment.mode"] = "storage-only"
+    elif env_mode == "megaui":
+        values["deployment.mode"] = "megaui"
+    env_platform = str((environ or {}).get("DL_POST_DEPLOY_PLATFORM") or "").strip()
+    if env_platform in ("linux", "macos"):
+        values["deployment.platform"] = env_platform
+    env_access = str((environ or {}).get("DL_POST_DEPLOY_ACCESS") or "").strip()
+    if env_access in ("local", "external"):
+        values["access.scope"] = env_access
+    env_oci = str((environ or {}).get("DL_POST_DEPLOY_OCI") or "").strip()
+    if env_oci in ("true", "false"):
+        values["oci.enabled"] = (env_oci == "true")
+    env_artifacts = str((environ or {}).get("DL_POST_DEPLOY_ARTIFACTS") or "").strip()
+    if env_artifacts in ("true", "false"):
+        values["artifacts.enabled"] = (env_artifacts == "true")
+    env_bind = str((environ or {}).get("DL_POST_DEPLOY_BIND_IP") or "").strip()
+    if env_bind:
+        values["access.bind_ip"] = env_bind
+    env_domain = str((environ or {}).get("DL_POST_DEPLOY_DOMAIN") or "").strip()
+    if env_domain:
+        values["access.domain"] = env_domain
+    for env_key, val_key in (
+        ("DL_POST_DEPLOY_GW_WEB", "ports.gateway_web"),
+        ("DL_POST_DEPLOY_GW_GIT", "ports.gateway_git"),
+        ("DL_POST_DEPLOY_GW_S3", "ports.gateway_object"),
+    ):
+        raw_gw = str((environ or {}).get(env_key) or "").strip()
+        if raw_gw.isdigit():
+            parsed_gw = int(raw_gw)
+            if 1 <= parsed_gw <= 65535:
+                values[val_key] = parsed_gw
+                if env_key == "DL_POST_DEPLOY_GW_WEB":
+                    values["_gw_web_explicit"] = True
+    env_ca = str((environ or {}).get("DL_POST_DEPLOY_CA_FILE") or "").strip()
+    if env_ca:
+        values["_post_deploy_ca_file"] = env_ca
+    env_tok_file = str((environ or {}).get("DL_POST_DEPLOY_PUSH_TOKEN_FILE") or "").strip()
+    if env_tok_file and not _bearer_from_values(values):
+        tok_path = Path(env_tok_file)
+        if tok_path.is_file() and not tok_path.is_symlink():
+            try:
+                tok_val = tok_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                tok_val = ""
+            if tok_val:
+                values["secrets.push_token"] = tok_val
     bearer = str((environ or {}).get("MEGA2_TRACES_BEARER") or "").strip()
     if bearer and not _bearer_from_values(values):
         values["traces.bearer"] = bearer

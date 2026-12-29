@@ -492,11 +492,22 @@ def _labels_as_dict(raw_labels):
     return out
 
 
+def _is_external_resource(resource):
+    """Return True when a Compose network or volume entry declares `external: true`."""
+    if not isinstance(resource, dict):
+        return False
+    ext = resource.get("external")
+    return ext is True or (isinstance(ext, dict) and bool(ext))
+
+
 def stamp_labels(model, project, authority_root):
-    """Stamp pre-manifest scope labels on services, networks, and named volumes."""
+    """Stamp pre-manifest scope labels on services, managed networks, and managed volumes."""
     labels = scope_labels(project, authority_root)
-    for collection in (model["services"], model["networks"], model["volumes"]):
+    for col_name in ("services", "networks", "volumes"):
+        collection = model[col_name]
         for resource in collection.values():
+            if col_name != "services" and _is_external_resource(resource):
+                continue
             current = resource.setdefault("labels", {})
             for existing_key in [k for k in current if _is_forbidden_label(k)]:
                 current.pop(existing_key, None)
@@ -504,20 +515,30 @@ def stamp_labels(model, project, authority_root):
     return model
 
 
-def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, expected_authority_root=None):
+def count_label_gaps(
+    model,
+    allow_empty_volumes=False,
+    expected_project=None,
+    expected_authority_root=None,
+    allow_empty_networks=False,
+):
     """Count missing/mismatched scope labels, forbidden pre-manifest labels, or empty collections."""
     gaps = 0
-    if not model.get("services") or not model.get("networks"):
+    if not model.get("services"):
+        gaps += 1
+    if not allow_empty_networks and not model.get("networks"):
         gaps += 1
     if not allow_empty_volumes and not model.get("volumes"):
         gaps += 1
-    for collection in (
-        model.get("services") or {},
-        model.get("networks") or {},
-        model.get("volumes") or {},
-    ):
+    for col_name in ("services", "networks", "volumes"):
+        collection = model.get(col_name) or {}
         for resource in collection.values():
-            labels = _labels_as_dict(resource.get("labels"))
+            labels = _labels_as_dict((resource or {}).get("labels"))
+            for key in labels:
+                if _is_forbidden_label(key):
+                    gaps += 1
+            if col_name != "services" and _is_external_resource(resource):
+                continue
             for key in schema.SCOPE_LABELS:
                 val = labels.get(key)
                 if not val:
@@ -525,9 +546,6 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
                 elif key == "com.mega2.project" and expected_project is not None and val != expected_project:
                     gaps += 1
                 elif key == "com.mega2.authority_root" and expected_authority_root is not None and val != expected_authority_root:
-                    gaps += 1
-            for key in labels:
-                if _is_forbidden_label(key):
                     gaps += 1
     return gaps
 
@@ -1686,11 +1704,17 @@ def emit_model(model):
         if networks:
             lines.append("networks:")
             for name in sorted(networks):
+                body = networks[name] or {}
                 lines.append(f"  {name}:")
-                lines.append("    labels:")
-                for key in sorted(networks[name].get("labels") or {}):
-                    value = networks[name]["labels"][key]
-                    lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
+                if _is_external_resource(body):
+                    lines.append("    external: true")
+                    if body.get("name"):
+                        lines.append(f"    name: {_dq(body['name'])}")
+                else:
+                    lines.append("    labels:")
+                    for key in sorted(body.get("labels") or {}):
+                        value = body["labels"][key]
+                        lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
         else:
             lines.append("networks: {}")
     if "volumes" in model:
@@ -7521,7 +7545,14 @@ def _is_legacy_ports_override_content(text):
     return saw_ports_feature
 
 
-def model_from_compose_config(config, project, authority_root, platform=None, orb_project=None):
+def model_from_compose_config(
+    config,
+    project,
+    authority_root,
+    platform=None,
+    orb_project=None,
+    adopt_existing_networks=None,
+):
     """Build a pre-manifest label + macOS Orb isolation model after rejecting forbidden input labels."""
     clean_project = resolve_project_name(cli_project=project)
     raw_services = config.get("services") or {}
@@ -7536,9 +7567,26 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
                         f"Forbidden pre-manifest label {key!r} present on {col_name}/{res_name}.",
                     )
     services = {name: {} for name in raw_services}
-    networks = {name: {} for name in raw_networks}
-    volumes = {name: {} for name in raw_volumes}
-    if not networks:
+    adopted = adopt_existing_networks or {}
+    networks = {}
+    for name, body in raw_networks.items():
+        if _is_external_resource(body):
+            continue
+        if name in adopted:
+            net_name = _validate_safe_text(
+                adopted[name],
+                key="deployment.project_name",
+                message="expected a valid existing network name",
+            )
+            networks[name] = {"external": True, "name": net_name}
+        else:
+            networks[name] = {}
+    volumes = {
+        name: {}
+        for name, body in raw_volumes.items()
+        if not _is_external_resource(body)
+    }
+    if not networks and not raw_networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
     apply_macos_orb_isolation(model, config, orb_project or clean_project, platform=platform)
@@ -10949,13 +10997,43 @@ def _cli(argv):
             sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return 0
     if command == "labels-override":
-        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(argv[1:])
+        raw_args = list(argv[1:])
+        adopt_nets = {}
+        filtered_args = []
+        idx = 0
+        while idx < len(raw_args):
+            if raw_args[idx] == "--adopt-existing-network":
+                if idx + 1 >= len(raw_args) or "=" not in raw_args[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Expected key=network for --adopt-existing-network.")
+                net_key, net_name = raw_args[idx + 1].split("=", 1)
+                if not net_key or not net_name:
+                    raise ConfigError("INVALID_VALUE", "Expected non-empty key=network for --adopt-existing-network.")
+                adopt_nets[net_key] = net_name
+                idx += 2
+                continue
+            filtered_args.append(raw_args[idx])
+            idx += 1
+        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(filtered_args)
         if len(pos) == 4:
             config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
             orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
-            model = model_from_compose_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project)
+            model = model_from_compose_config(
+                config,
+                pos[1],
+                pos[2],
+                platform=platform,
+                orb_project=orb_project,
+                adopt_existing_networks=adopt_nets,
+            )
             allow_empty_vols = len(model["volumes"]) == 0
-            if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
+            allow_empty_nets = len(model["networks"]) == 0 and any(
+                _is_external_resource(v) for v in (config.get("networks") or {}).values()
+            )
+            if count_label_gaps(
+                model,
+                allow_empty_volumes=allow_empty_vols,
+                allow_empty_networks=allow_empty_nets,
+            ) != 0:
                 raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
             write_generated(pos[3], emit_model(model), mode=0o600)
             return 0

@@ -2547,6 +2547,72 @@ manifest.sync_manifest_durable(path, doc)
         self.assertEqual(seen["external"], 1)
         self.assertEqual(seen["local"], 0)
 
+    def test_dl15_authority_live_probe_missing_password_and_stopped_app_flag(self):
+        from deploy_local.py import secrets_mgr
+
+        empty_root = self.base / "no-creds"
+        empty_root.mkdir(mode=0o700, exist_ok=True)
+        # Missing database.password must return False instead of raising KeyError.
+        self.assertFalse(manifest.authority_live_probe("alpha", empty_root)())
+        self.assertFalse(app._authority_live_probe({"values": {"deployment.project_name": "alpha", "database.mode": "local"}})(authority_root=str(empty_root)))
+
+        # When postgres.env exists, authority_live_probe passes allow_stopped_app=True.
+        pw_root = self.base / "pg-only-creds"
+        pw_root.mkdir(mode=0o700, exist_ok=True)
+        pg_env = pw_root / "postgres.env"
+        pg_env.write_text("POSTGRES_PASSWORD=UnitOnlyPw123\n", encoding="utf-8")
+        pg_env.chmod(0o600)
+        captured = []
+        original_live_probe = secrets_mgr.live_probe
+
+        def fake_live_probe(project, values, **kwargs):
+            captured.append((project, values.get("database.password"), kwargs.get("allow_stopped_app")))
+            return True
+
+        secrets_mgr.live_probe = fake_live_probe
+        self.addCleanup(lambda: setattr(secrets_mgr, "live_probe", original_live_probe))
+        self.assertTrue(manifest.authority_live_probe("alpha", pw_root)())
+        self.assertEqual(captured, [("alpha", "UnitOnlyPw123", True)])
+
+    def test_dl15_pin_services_accepts_present_bare_sha256_id_and_rejects_missing(self):
+        id_hex = "a" * 64
+        ref = "sha256:" + id_hex
+        self.docker.images[id_hex] = {
+            "Id": ref,
+            "Os": "linux",
+            "Architecture": "arm64",
+            "Variant": "",
+            "RepoTags": ["genedna/mega2:v0.45.16"],
+            "RepoDigests": ["genedna/mega2@sha256:" + ("b" * 64)],
+        }
+        pinned, _report = manifest.pin_services(
+            "alpha",
+            ["mega2"],
+            {"mega2": ref},
+            authority_root=self.root,
+            docker=self.docker,
+            registry=None,
+            platform="linux/arm64",
+            policy="never",
+        )
+        self.assertEqual(pinned["mega2"]["image_id"], id_hex)
+        self.assertEqual(pinned["mega2"]["digest"], ref)
+        manifest.validated_pin_metadata("mega2", pinned["mega2"])
+
+        missing_ref = "sha256:" + ("c" * 64)
+        with self.assertRaises(manifest.AuthorityError) as ctx:
+            manifest.pin_services(
+                "alpha",
+                ["mega2"],
+                {"mega2": missing_ref},
+                authority_root=self.root,
+                docker=self.docker,
+                registry=None,
+                platform="linux/arm64",
+                policy="never",
+            )
+        self.assertEqual(ctx.exception.code, "PINNED_IMAGE_MISSING")
+
     def test_dl15_v1_wipe_refuses_foreign_business_volume(self):
         self.anchored()
         self.docker.volumes["alpha-pg"] = {
@@ -3005,6 +3071,150 @@ class ShellEntryPointTests(unittest.TestCase):
         proc = subprocess.run(["bash", str(sh), "manifest", "version"], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["schema_version"], 1)
+
+    def test_standalone_manifest_saved_probe_values_reads_env_files(self):
+        manifest_py = CARD / "scripts" / "deploy_local" / "py" / "manifest.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "secrets" / "alpha"
+            root.mkdir(parents=True)
+            root.chmod(0o700)
+            pg_env = root / "postgres.env"
+            pg_env.write_text("POSTGRES_PASSWORD=pg-secret-test\n", encoding="utf-8")
+            pg_env.chmod(0o600)
+            rustfs_env = root / "rustfs.env"
+            rustfs_env.write_text(
+                "RUSTFS_ACCESS_KEY=rf-access-test\nRUSTFS_SECRET_KEY=rf-secret-test\n",
+                encoding="utf-8",
+            )
+            rustfs_env.chmod(0o600)
+            snippet = (
+                "import importlib.util, json, sys\n"
+                "spec = importlib.util.spec_from_file_location('manifest_standalone', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "print(json.dumps(mod._saved_probe_values('alpha', sys.argv[2])))\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", snippet, str(manifest_py), str(root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            values = json.loads(proc.stdout)
+            self.assertEqual(values.get("database.password"), "pg-secret-test")
+            self.assertEqual(values.get("secrets.rustfs_access_key"), "rf-access-test")
+            self.assertEqual(values.get("secrets.rustfs_secret_key"), "rf-secret-test")
+
+
+class RunJobPromptTests(unittest.TestCase):
+    """app.run_job handles Docker Compose v2.40.3 legacy volume mismatch prompts safely."""
+
+    def test_run_job_strips_compose_volume_mismatch_prompt(self):
+        from unittest.mock import patch
+
+        cid = hexid("job-ok")
+        image = "sha256:" + hexid("img")
+        engine_calls = []
+        created = False
+
+        def fake_engine(*args):
+            nonlocal created
+            engine_calls.append(args)
+            if args[:2] == ("ps", "-aq"):
+                return cid if created else ""
+            if args == ("logs", cid):
+                return "job-log-output"
+            if args == ("rm", "-v", cid):
+                created = False
+                return cid
+            raise AssertionError(f"unexpected engine call: {args!r}")
+
+        def fake_inspect(kind, ref):
+            self.assertEqual((kind, ref), ("container", cid))
+            return {
+                "Id": cid,
+                "Image": image,
+                "State": {"Running": False, "OOMKilled": False},
+                "Config": {
+                    "Labels": {
+                        "com.docker.compose.project": "alpha",
+                        "com.docker.compose.service": "mega2-data-migrate",
+                    }
+                },
+            }
+
+        def fake_compose(*_args):
+            nonlocal created
+            created = True
+            return (
+                'Volume "alpha_mega2-data" exists but doesn\'t match configuration '
+                f"in compose file. Recreate (data will be lost)?{cid}"
+            )
+
+        wait_calls = []
+
+        def fake_check_output(cmd, **_kwargs):
+            wait_calls.append(cmd)
+            return "0\n"
+
+        with (
+            patch.object(app, "engine", side_effect=fake_engine),
+            patch.object(app, "inspect_resource", side_effect=fake_inspect),
+            patch.object(app.subprocess, "check_output", side_effect=fake_check_output),
+        ):
+            logs = app.run_job(fake_compose, "alpha", "mega2-data-migrate", image)
+
+        self.assertEqual(logs, "job-log-output")
+        self.assertEqual(len(wait_calls), 1)
+        self.assertEqual(wait_calls[0][-2:], ["wait", cid])
+        self.assertIn(("rm", "-v", cid), engine_calls)
+
+    def test_run_job_still_rejects_arbitrary_stdout_prefix(self):
+        from unittest.mock import patch
+
+        cid = hexid("job-bad")
+        image = "sha256:" + hexid("img")
+        engine_calls = []
+        created = False
+
+        def fake_engine(*args):
+            nonlocal created
+            engine_calls.append(args)
+            if args[:2] == ("ps", "-aq"):
+                return cid if created else ""
+            if args == ("rm", "-v", cid):
+                created = False
+                return cid
+            raise AssertionError(f"unexpected engine call: {args!r}")
+
+        def fake_inspect(kind, ref):
+            self.assertEqual((kind, ref), ("container", cid))
+            return {
+                "Id": cid,
+                "Image": image,
+                "State": {"Running": False, "OOMKilled": False},
+                "Config": {
+                    "Labels": {
+                        "com.docker.compose.project": "alpha",
+                        "com.docker.compose.service": "mega2-data-migrate",
+                    }
+                },
+            }
+
+        def fake_compose(*_args):
+            nonlocal created
+            created = True
+            return f"unexpected output\n{cid}"
+
+        with (
+            patch.object(app, "engine", side_effect=fake_engine),
+            patch.object(app, "inspect_resource", side_effect=fake_inspect),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                app.run_job(fake_compose, "alpha", "mega2-data-migrate", image)
+
+        self.assertIn("Unexpected one-off job", str(caught.exception))
+        self.assertIn(("rm", "-v", cid), engine_calls)
 
 
 if __name__ == "__main__":

@@ -435,7 +435,7 @@ dl15_wrap_wizard_guards() {
             break
           fi
         done
-      elif [[ "${2:-}" == up ]]; then
+      elif [[ "${2:-}" == up || "${2:-}" == _prepare_stack ]]; then
         guarded=1
         op=deploy
       fi
@@ -1031,7 +1031,23 @@ dl_run_post_deploy_after_health() {
     events="$root/.post-deploy-events.ndjson"
   fi
   args+=(--events "$events")
-  dl_post_deploy_test ${args[@]+"${args[@]}"} || rc=$?
+  (
+    if [[ -n "${PROJECT:-}" ]]; then export PROJECT; fi
+    if [[ -n "${PORT_MEGA2:-}" ]]; then export DL_POST_DEPLOY_PORT_MEGA2="$PORT_MEGA2"; fi
+    if [[ -n "${MODE:-}" ]]; then export DL_POST_DEPLOY_MODE="$MODE"; fi
+    if [[ -n "${PLATFORM:-}" ]]; then export DL_POST_DEPLOY_PLATFORM="$PLATFORM"; fi
+    if [[ -n "${ACCESS:-}" ]]; then export DL_POST_DEPLOY_ACCESS="$ACCESS"; fi
+    if [[ -n "${OCI_ENABLED:-}" ]]; then export DL_POST_DEPLOY_OCI="$OCI_ENABLED"; fi
+    if [[ -n "${ARTIFACTS_ENABLED:-}" ]]; then export DL_POST_DEPLOY_ARTIFACTS="$ARTIFACTS_ENABLED"; fi
+    if [[ -n "${BIND_IP:-}" ]]; then export DL_POST_DEPLOY_BIND_IP="$BIND_IP"; fi
+    if [[ -n "${DOMAIN:-}" ]]; then export DL_POST_DEPLOY_DOMAIN="$DOMAIN"; fi
+    if [[ -n "${GW_WEB:-}" ]]; then export DL_POST_DEPLOY_GW_WEB="$GW_WEB"; fi
+    if [[ -n "${GW_GIT:-}" ]]; then export DL_POST_DEPLOY_GW_GIT="$GW_GIT"; fi
+    if [[ -n "${GW_S3:-}" ]]; then export DL_POST_DEPLOY_GW_S3="$GW_S3"; fi
+    if [[ -n "${GATEWAY_DIR:-}" && -f "$GATEWAY_DIR/ca/ca.crt" ]]; then export DL_POST_DEPLOY_CA_FILE="$GATEWAY_DIR/ca/ca.crt"; fi
+    if [[ -n "${GATEWAY_DIR:-}" && -f "$GATEWAY_DIR/push-token" ]]; then export DL_POST_DEPLOY_PUSH_TOKEN_FILE="$GATEWAY_DIR/push-token"; fi
+    dl_post_deploy_test ${args[@]+"${args[@]}"}
+  ) || rc=$?
   return "$rc"
 }
 

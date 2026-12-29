@@ -2750,16 +2750,31 @@ def precheck_write_entry(authority_root, project, op):
     return {"allowed": True, "state": doc.get("challenge_state")}
 
 
+def _import_secrets_mgr():
+    try:
+        from deploy_local.py import secrets_mgr
+        return secrets_mgr
+    except ImportError:
+        pkg_root = str(Path(__file__).resolve().parents[2])
+        if pkg_root not in sys.path:
+            sys.path.insert(0, pkg_root)
+        try:
+            from deploy_local.py import secrets_mgr
+            return secrets_mgr
+        except ImportError:
+            parent = str(Path(__file__).resolve().parent)
+            if parent not in sys.path:
+                sys.path.insert(0, parent)
+            import secrets_mgr
+            return secrets_mgr
+
+
 def _saved_probe_values(project, authority_root):
     values = {"deployment.project_name": project, "paths.secrets_dir": str(authority_root)}
     root = Path(authority_root)
     if not root.exists():
         return values
-    try:
-        from deploy_local.py import secrets_mgr
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import secrets_mgr
+    secrets_mgr = _import_secrets_mgr()
     try:
         saved = secrets_mgr.saved_values(root, validate_dsns=False)
     except Exception:
@@ -2767,28 +2782,45 @@ def _saved_probe_values(project, authority_root):
     for key, value in (saved or {}).items():
         if values.get(key) in (None, ""):
             values[key] = value
+    if not values.get("database.password") and (root / "postgres.env").is_file():
+        try:
+            pg_env = secrets_mgr.read_env(root / "postgres.env")
+            if pg_env.get("POSTGRES_PASSWORD"):
+                values["database.password"] = pg_env["POSTGRES_PASSWORD"]
+        except Exception:
+            pass
+    if (root / "rustfs.env").is_file() and (
+        not values.get(secrets_mgr.ACCESS) or not values.get(secrets_mgr.S3)
+    ):
+        try:
+            r_env = secrets_mgr.read_env(root / "rustfs.env")
+            if not values.get(secrets_mgr.ACCESS) and r_env.get("RUSTFS_ACCESS_KEY"):
+                values[secrets_mgr.ACCESS] = r_env["RUSTFS_ACCESS_KEY"]
+            if not values.get(secrets_mgr.S3) and r_env.get("RUSTFS_SECRET_KEY"):
+                values[secrets_mgr.S3] = r_env["RUSTFS_SECRET_KEY"]
+        except Exception:
+            pass
     return values
 
 
 def authority_live_probe(project, authority_root):
     """DL-33 probe using saved service credentials, including the external-PG case."""
     values = _saved_probe_values(project, authority_root)
-    try:
-        from deploy_local.py import secrets_mgr
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import secrets_mgr
+    secrets_mgr = _import_secrets_mgr()
 
     def probe(**_kwargs):
         if values.get("database.mode") == "external":
             secrets_mgr._verify_external_with_migrator(values)
             return True
+        if not values.get("database.password"):
+            return False
         return bool(
             secrets_mgr.live_probe(
                 project,
                 values,
                 read_only=True,
                 root=str(authority_root),
+                allow_stopped_app=True,
             )
         )
 
@@ -4275,6 +4307,21 @@ def pin_services(
         if service not in image_refs:
             raise AuthorityError("IMAGE_DRIFT_BLOCKED", f"no image reference configured for service {service}")
         ref = image_refs[service]
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+            id_hex = ref.split("sha256:", 1)[1]
+            local_image = inspect_image(docker, ref)
+            if _usable_image(local_image, platform) and _normalize_image_id(local_image["Id"]) == id_hex:
+                local_pins[service] = {
+                    "ref": ref,
+                    "digest": id_hex,
+                    "image_id": id_hex,
+                    "image": local_image,
+                }
+                continue
+            raise AuthorityError(
+                "PINNED_IMAGE_MISSING",
+                f"image {ref} is missing locally under pull policy {policy}",
+            )
         repo, tag, digest = _split_ref(ref)
         if digest:
             digest_ref = f"{repo}@sha256:{digest}"

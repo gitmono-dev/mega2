@@ -2207,6 +2207,12 @@ def matches_generation(state, db_id, generation):
     )
 
 
+_VOLUME_RECREATE_PROMPT_RE = re.compile(
+    r'^(?:Volume "[^"]+" exists but doesn\'t match configuration in compose file\. '
+    r'Recreate \(data will be lost\)\?\s*)+'
+)
+
+
 def run_job(compose, project, service, image, *args):
     nonce = secrets.token_hex(16)
     label = "ai.gitmega.deploy-local.job=" + nonce
@@ -2220,6 +2226,7 @@ def run_job(compose, project, service, image, *args):
             "--profile", "upgrade", "run", "-d", "--no-deps", "--pull", "never",
             "--label", label, service, *args,
         )
+        cid = _VOLUME_RECREATE_PROMPT_RE.sub("", cid).strip()
         require(re.fullmatch("[0-9a-f]{64}", cid) and jobs() == [cid], "Unexpected one-off job")
         obj = inspect_resource("container", cid)
         require(obj["Image"] == image, "Job image mismatch")
@@ -2261,7 +2268,9 @@ def prepare_stack(state, gateway, pull, action, *cmd):
     receipt = root / "snowflake.json"
 
     def compose(*args):
-        return subprocess.check_output([*cmd, *args], text=True, timeout=600).strip()
+        return subprocess.check_output(
+            [*cmd, *args], stdin=subprocess.DEVNULL, text=True, timeout=600
+        ).strip()
 
     config = json.loads(compose("--profile", "upgrade", "config", "--format", "json"))
     project = config["name"]
@@ -2301,7 +2310,13 @@ def prepare_stack(state, gateway, pull, action, *cmd):
             try:
                 fresh = not any(Path(source).iterdir())
             except PermissionError:
-                raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
+                sm = _import_secrets_mgr()
+                try:
+                    src_info = os.lstat(source)
+                except OSError:
+                    src_info = None
+                if src_info is None or not sm._is_fresh_empty_bind(Path(source), src_info):
+                    raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
     if pull != "never":
         compose("pull", "--policy", pull, "mega2")
     iid = inspect_resource("image", image)["Id"]
@@ -3248,7 +3263,7 @@ def _session_docker(docker, environ):
     return manifest_mod.DockerClient()
 
 
-def _authority_probe_values(resolved_state):
+def _authority_probe_values(resolved_state, authority_root=None):
     """Merge saved service credentials into the option-schema values.
 
     Option state leaves ``database.password`` and ``secrets.*`` as None. The
@@ -3257,7 +3272,7 @@ def _authority_probe_values(resolved_state):
     from deploy_local.py import secrets_mgr
 
     values = dict((resolved_state or {}).get("values") or {})
-    root = values.get("paths.secrets_dir")
+    root = values.get("paths.secrets_dir") or authority_root
     if not root:
         return values
     root_path = Path(root)
@@ -3270,6 +3285,13 @@ def _authority_probe_values(resolved_state):
     for key, value in (saved or {}).items():
         if values.get(key) in (None, ""):
             values[key] = value
+    if not values.get("database.password") and (root_path / "postgres.env").is_file():
+        try:
+            pg_env = secrets_mgr.read_env(root_path / "postgres.env")
+            if pg_env.get("POSTGRES_PASSWORD"):
+                values["database.password"] = pg_env["POSTGRES_PASSWORD"]
+        except secrets_mgr.Refusal:
+            pass
     return values
 
 
@@ -3282,13 +3304,16 @@ def _authority_live_probe(resolved_state):
     """
     from deploy_local.py import secrets_mgr
 
-    def probe(**_kwargs):
-        values = _authority_probe_values(resolved_state)
-        project = values.get("deployment.project_name")
-        root = values.get("paths.secrets_dir")
+    def probe(**kwargs):
+        eff_root = kwargs.get("authority_root")
+        values = _authority_probe_values(resolved_state, authority_root=eff_root)
+        project = kwargs.get("project") or values.get("deployment.project_name")
+        root = values.get("paths.secrets_dir") or eff_root
         if values.get("database.mode") == "external":
             secrets_mgr._verify_external_with_migrator(values)
             return True
+        if not values.get("database.password"):
+            return False
         return bool(secrets_mgr.live_probe(project, values, read_only=True, root=root))
 
     return probe

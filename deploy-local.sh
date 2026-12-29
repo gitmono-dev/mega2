@@ -3043,6 +3043,12 @@ def matches_generation(state, db_id, generation):
     )
 
 
+_VOLUME_RECREATE_PROMPT_RE = re.compile(
+    r'^(?:Volume "[^"]+" exists but doesn\'t match configuration in compose file\. '
+    r'Recreate \(data will be lost\)\?\s*)+'
+)
+
+
 def run_job(compose, project, service, image, *args):
     nonce = secrets.token_hex(16)
     label = "ai.gitmega.deploy-local.job=" + nonce
@@ -3056,6 +3062,7 @@ def run_job(compose, project, service, image, *args):
             "--profile", "upgrade", "run", "-d", "--no-deps", "--pull", "never",
             "--label", label, service, *args,
         )
+        cid = _VOLUME_RECREATE_PROMPT_RE.sub("", cid).strip()
         require(re.fullmatch("[0-9a-f]{64}", cid) and jobs() == [cid], "Unexpected one-off job")
         obj = inspect_resource("container", cid)
         require(obj["Image"] == image, "Job image mismatch")
@@ -3097,7 +3104,9 @@ def prepare_stack(state, gateway, pull, action, *cmd):
     receipt = root / "snowflake.json"
 
     def compose(*args):
-        return subprocess.check_output([*cmd, *args], text=True, timeout=600).strip()
+        return subprocess.check_output(
+            [*cmd, *args], stdin=subprocess.DEVNULL, text=True, timeout=600
+        ).strip()
 
     config = json.loads(compose("--profile", "upgrade", "config", "--format", "json"))
     project = config["name"]
@@ -3137,7 +3146,13 @@ def prepare_stack(state, gateway, pull, action, *cmd):
             try:
                 fresh = not any(Path(source).iterdir())
             except PermissionError:
-                raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
+                sm = _import_secrets_mgr()
+                try:
+                    src_info = os.lstat(source)
+                except OSError:
+                    src_info = None
+                if src_info is None or not sm._is_fresh_empty_bind(Path(source), src_info):
+                    raise ValueError(f"Cannot verify an empty {service} directory. Inspect its owner and history.") from None
     if pull != "never":
         compose("pull", "--policy", pull, "mega2")
     iid = inspect_resource("image", image)["Id"]
@@ -3195,6 +3210,8 @@ def prepare_stack(state, gateway, pull, action, *cmd):
         if join:
             args += ["--join-snowflake-generation", join]
         output = run_job(compose, project, cutover, iid, *args)
+DL7baceaa5af7ad87c
+  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
         match = re.search(r"^snowflake_db_id=([0-9a-f]+) snowflake_generation=([0-9a-f-]{36})$", output, re.M)
         require(match and matches_generation(before, match[1], match[2]), "Cutover receipt mismatch")
         record = {"identity": before, "db": match[1], "generation": match[2]}
@@ -3203,8 +3220,6 @@ def prepare_stack(state, gateway, pull, action, *cmd):
     tmp.write_text(json.dumps(record) + "\n", encoding="utf-8")
     tmp.replace(receipt)
     compose("up", "-d", "--wait", "--pull", pull, "--no-deps", "rustfs")
-DL7baceaa5af7ad87c
-  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
     compose("up", "-d", "--wait", "--pull", pull, "--no-deps", "rustfs-init")
     require(redis_state(config) == before, "Redis identity changed before application startup")
     (root / "image.id").write_text(iid + "\n", encoding="utf-8")
@@ -4003,6 +4018,8 @@ def _manifest_mod():
         from . import manifest as manifest_mod
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
         import manifest as manifest_mod
     return manifest_mod
 
@@ -4024,8 +4041,6 @@ def _deploy_images_from_state(state):
     images = {}
     for role, key in (
         ("nginx", "images.nginx"),
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
         ("redis", "images.redis"),
         ("postgres", "images.postgres"),
         ("mega2", "images.mega2"),
@@ -4088,7 +4103,7 @@ def _session_docker(docker, environ):
     return manifest_mod.DockerClient()
 
 
-def _authority_probe_values(resolved_state):
+def _authority_probe_values(resolved_state, authority_root=None):
     """Merge saved service credentials into the option-schema values.
 
     Option state leaves ``database.password`` and ``secrets.*`` as None. The
@@ -4097,7 +4112,7 @@ def _authority_probe_values(resolved_state):
     from deploy_local.py import secrets_mgr
 
     values = dict((resolved_state or {}).get("values") or {})
-    root = values.get("paths.secrets_dir")
+    root = values.get("paths.secrets_dir") or authority_root
     if not root:
         return values
     root_path = Path(root)
@@ -4110,6 +4125,13 @@ def _authority_probe_values(resolved_state):
     for key, value in (saved or {}).items():
         if values.get(key) in (None, ""):
             values[key] = value
+    if not values.get("database.password") and (root_path / "postgres.env").is_file():
+        try:
+            pg_env = secrets_mgr.read_env(root_path / "postgres.env")
+            if pg_env.get("POSTGRES_PASSWORD"):
+                values["database.password"] = pg_env["POSTGRES_PASSWORD"]
+        except secrets_mgr.Refusal:
+            pass
     return values
 
 
@@ -4122,13 +4144,16 @@ def _authority_live_probe(resolved_state):
     """
     from deploy_local.py import secrets_mgr
 
-    def probe(**_kwargs):
-        values = _authority_probe_values(resolved_state)
-        project = values.get("deployment.project_name")
-        root = values.get("paths.secrets_dir")
+    def probe(**kwargs):
+        eff_root = kwargs.get("authority_root")
+        values = _authority_probe_values(resolved_state, authority_root=eff_root)
+        project = kwargs.get("project") or values.get("deployment.project_name")
+        root = values.get("paths.secrets_dir") or eff_root
         if values.get("database.mode") == "external":
             secrets_mgr._verify_external_with_migrator(values)
             return True
+        if not values.get("database.password"):
+            return False
         return bool(secrets_mgr.live_probe(project, values, read_only=True, root=root))
 
     return probe
@@ -4793,6 +4818,8 @@ def _parse_lifecycle(args, *, migrate_options=None):
                     index += 1
                     continue
                 if subcommand == "export" and token and "archive" not in seen:
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     seen["archive"] = token
                     index += 1
                     continue
@@ -4819,8 +4846,6 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 index += 1
             elif has_equals:
                 if inline == "" or inline.startswith("-"):
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     return (None, ("UNKNOWN_ARGUMENT", "The option requires a non-empty value."))
                 seen[name] = inline
                 index += 1
@@ -5434,6 +5459,8 @@ def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
 
 def _run_secrets_dry_run_probe(resolved_state):
     from deploy_local.py import secrets_mgr
+DLa85786a016e9f830
+  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
     values = resolved_state["values"]
     mode = values["deployment.mode"]
     is_external = values.get("database.mode") == "external"
@@ -5460,8 +5487,6 @@ def _run_secrets_dry_run_probe(resolved_state):
                 include_yaml_volumes=True,
                 state=resolved_state,
             )
-DLa85786a016e9f830
-  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
             secrets_mgr._inspect_external_dry_run_storage(root, values, verified=verified, model=ext_model, state=resolved_state)
         if not (root.exists() or root.is_symlink() or has_retained_bind):
             return
@@ -6084,6 +6109,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     detail = getattr(exc, "_redacted_stderr_tail", None)
                     msg = (
                         f"Failed to start external PostgreSQL deployment: {detail}"
+DL503dafadd41fd8d5
+  cat >> "$root/deploy_local/py/app.py" <<'DL4752bfb8767c03e2'
                         if detail
                         else "Failed to start external PostgreSQL deployment."
                     )
@@ -6101,8 +6128,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     if persisted_unsets:
                         raise schema.ConfigError(
                             "CONFLICTING_ARGUMENT",
-DL503dafadd41fd8d5
-  cat >> "$root/deploy_local/py/app.py" <<'DL4752bfb8767c03e2'
                             "--unset of persisted settings cannot be combined with --regenerate-secrets.",
                             persisted_unsets[0],
                         )
@@ -6163,7 +6188,7 @@ DL503dafadd41fd8d5
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL4752bfb8767c03e2
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "777059363012c46df835fc363f71120bf8dabf7f968ffb426db8f85fbe646780"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "4a4fb187699edc6ad96f4a722c9d61f27b381a2880bfeddb2f95512b614a2ae5"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -26219,11 +26244,22 @@ def _labels_as_dict(raw_labels):
     return out
 
 
+def _is_external_resource(resource):
+    """Return True when a Compose network or volume entry declares `external: true`."""
+    if not isinstance(resource, dict):
+        return False
+    ext = resource.get("external")
+    return ext is True or (isinstance(ext, dict) and bool(ext))
+
+
 def stamp_labels(model, project, authority_root):
-    """Stamp pre-manifest scope labels on services, networks, and named volumes."""
+    """Stamp pre-manifest scope labels on services, managed networks, and managed volumes."""
     labels = scope_labels(project, authority_root)
-    for collection in (model["services"], model["networks"], model["volumes"]):
+    for col_name in ("services", "networks", "volumes"):
+        collection = model[col_name]
         for resource in collection.values():
+            if col_name != "services" and _is_external_resource(resource):
+                continue
             current = resource.setdefault("labels", {})
             for existing_key in [k for k in current if _is_forbidden_label(k)]:
                 current.pop(existing_key, None)
@@ -26231,20 +26267,30 @@ def stamp_labels(model, project, authority_root):
     return model
 
 
-def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, expected_authority_root=None):
+def count_label_gaps(
+    model,
+    allow_empty_volumes=False,
+    expected_project=None,
+    expected_authority_root=None,
+    allow_empty_networks=False,
+):
     """Count missing/mismatched scope labels, forbidden pre-manifest labels, or empty collections."""
     gaps = 0
-    if not model.get("services") or not model.get("networks"):
+    if not model.get("services"):
+        gaps += 1
+    if not allow_empty_networks and not model.get("networks"):
         gaps += 1
     if not allow_empty_volumes and not model.get("volumes"):
         gaps += 1
-    for collection in (
-        model.get("services") or {},
-        model.get("networks") or {},
-        model.get("volumes") or {},
-    ):
+    for col_name in ("services", "networks", "volumes"):
+        collection = model.get(col_name) or {}
         for resource in collection.values():
-            labels = _labels_as_dict(resource.get("labels"))
+            labels = _labels_as_dict((resource or {}).get("labels"))
+            for key in labels:
+                if _is_forbidden_label(key):
+                    gaps += 1
+            if col_name != "services" and _is_external_resource(resource):
+                continue
             for key in schema.SCOPE_LABELS:
                 val = labels.get(key)
                 if not val:
@@ -26252,9 +26298,6 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
                 elif key == "com.mega2.project" and expected_project is not None and val != expected_project:
                     gaps += 1
                 elif key == "com.mega2.authority_root" and expected_authority_root is not None and val != expected_authority_root:
-                    gaps += 1
-            for key in labels:
-                if _is_forbidden_label(key):
                     gaps += 1
     return gaps
 
@@ -26510,6 +26553,8 @@ def verify_rendered_config(
                     f"Service {svc_name} env {env_key} must use canonical hostname without a trailing dot, got {raw_host!r}.",
                     key="deployment.project_name",
                 )
+DL19225a2bd6e01d27
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
             if effective_orb != schema.DEFAULT_PROJECT and canon_host == "mega2-rustfs.orb.local":
                 raise ConfigError(
                     "ORB_ISOLATION_MISMATCH",
@@ -26521,8 +26566,6 @@ def verify_rendered_config(
                     port = parsed.port
                 except ValueError:
                     port = None
-DL19225a2bd6e01d27
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
                 if scheme != "http" or port != schema.MACOS_RUSTFS_INTERNAL_PORT:
                     raise ConfigError(
                         "ORB_ISOLATION_MISMATCH",
@@ -27246,6 +27289,8 @@ def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None,
             extra_ops = json.loads(raw_ops_json)
         except ValueError as exc:
             raise ConfigError("INVALID_CONFIG", "Invalid DL_SET_OPS_JSON payload.") from exc
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         if not isinstance(extra_ops, list):
             raise ConfigError("INVALID_CONFIG", "DL_SET_OPS_JSON must be a JSON list.")
         for item in extra_ops:
@@ -27255,8 +27300,6 @@ def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None,
     cli_ops_for_dir = list(eff_cli_ops)
     deploy_dir = (env.get("DL_DEPLOY_DIR_CLI") or "").strip()
     if deploy_dir:
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", deploy_dir)))
     saved_path = config_loader.resolve_saved_state_path(
         environ=env,
@@ -27417,11 +27460,17 @@ def emit_model(model):
         if networks:
             lines.append("networks:")
             for name in sorted(networks):
+                body = networks[name] or {}
                 lines.append(f"  {name}:")
-                lines.append("    labels:")
-                for key in sorted(networks[name].get("labels") or {}):
-                    value = networks[name]["labels"][key]
-                    lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
+                if _is_external_resource(body):
+                    lines.append("    external: true")
+                    if body.get("name"):
+                        lines.append(f"    name: {_dq(body['name'])}")
+                else:
+                    lines.append("    labels:")
+                    for key in sorted(body.get("labels") or {}):
+                        value = body["labels"][key]
+                        lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
         else:
             lines.append("networks: {}")
     if "volumes" in model:
@@ -27924,6 +27973,8 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
     if svc_name == "mega2":
         eff_argv = _effective_mega2_argv(svc_cfg.get("command"), svc_cfg.get("entrypoint"))
         peeled = eff_argv[_peel_init_wrapper_prefix(eff_argv) :]
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
         http_port = _mega2_http_port_from_cmd(peeled, default="8000")
         raw_ssh = _cmd_flag(peeled, "--ssh-port")
         ssh_port = (
@@ -27941,8 +27992,6 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
         env_map = _env_as_dict(svc_cfg.get("environment"))
         raw_port = env_map.get("PORT")
         web_port = (
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
             str(_parse_port_range(raw_port, field_name="PORT", service=svc_name, allow_range=False)[0])
             if raw_port not in (None, "")
             else "7001"
@@ -28567,6 +28616,8 @@ def _parse_proc_net_tcp_lines(lines, port_int, *, is_v6=False):
                     norm_ip = "0.0.0.0"
                 elif v6_addr.ipv4_mapped is not None:
                     norm_ip = str(v6_addr.ipv4_mapped)
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 else:
                     continue
             else:
@@ -28589,8 +28640,6 @@ def _proc_net_tcp_listeners(port_int):
             continue
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 lines = fh.read().splitlines()
         except OSError:
             if not is_v6:
@@ -29405,6 +29454,8 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
         if rest == "":
             ports = [80]
         elif rest.startswith(":") and len(rest) > 1:
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
             ports = _parse_nginx_port_spec(rest[1:])
         else:
             ports = None
@@ -29424,8 +29475,6 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
         return bindings
 
     if ":" in addr_tok:
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
         host_part, port_part = addr_tok.split(":", 1)
         if not host_part or not port_part or ":" in port_part:
             _reject(f"Malformed TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
@@ -30141,6 +30190,8 @@ def _parse_nginx_mounted_bindings(
             raise ConfigError(
                 "INVALID_CONFIG",
                 "Selected host-network Nginx config path does not match any readable declared container mount.",
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                 key="compose.nginx",
             )
         return [], True
@@ -30161,8 +30212,6 @@ def _parse_nginx_mounted_bindings(
             if strict
             else bool(confd_matches)
         )
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
         for root_src, root_dst in confd_matches:
             _parse_file(root_src, root_dst, "http", "http", 0, [])
     try:
@@ -30965,6 +31014,8 @@ def find_available_port(bind_ip, start_port, *, reserved_bindings=(), min_port=1
                 key=key,
             )
     raise ConfigError(
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
         "NO_AVAILABLE_PORT",
         f"No available TCP port found on {norm_ip} in range {min_int}..{max_int}.",
         key=key,
@@ -30980,8 +31031,6 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
             return [], False
         return _parse_mega2_service_cmd_with_meta(argv, strict=True)
     elif svc_name in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
         env_map = _env_as_dict(svc_cfg.get("environment"))
         base_env = (
             {"MEGA_COLLAB_BIND": "0.0.0.0", **env_map}
@@ -31709,6 +31758,8 @@ def _resolve_megaui_host_invocation(
                         cleared_or_unset_port = not v.strip()
                     if k == bind_key:
                         overrides_bind_env = True
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                     idx += 1
                     continue
                 break
@@ -31729,8 +31780,6 @@ def _resolve_megaui_host_invocation(
     is_non_listening = False
     script_rel = None
     if svc_name == "website-db-init":
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
         if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
             if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
                 for stock_bin in ("node", "pnpm", "drizzle-kit"):
@@ -32379,6 +32428,8 @@ def _collect_compose_effective_bindings(
                         multi_replica_conflict_keys.add(b["key"])
                 else:
                     pub_desc = ", ".join(f"{ip}:{p}" for ip, p in available_pubs)
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                     raise ConfigError(
                         "PORT_CONFLICT",
                         f"Explicit {b['key']} ({b['bind_ip']}:{b['host_port']}) contradicts bridge Compose service {svc_name!r} ({pub_desc}).",
@@ -32391,8 +32442,6 @@ def _collect_compose_effective_bindings(
                         raise ConfigError(
                             "PORT_CONFLICT",
                             f"Explicit access.bind_ip ({b['bind_ip']}) contradicts bridge Compose service {svc_name!r}.",
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                             key="access.bind_ip",
                         )
                     cfg_ip, cfg_port = ip_matched[0]
@@ -33030,6 +33079,8 @@ def probe_active_ports(
                 "Cannot reliably verify host-network 'nginx' TCP listeners because image-internal configuration is not fully mounted or overridden.",
                 key="compose.nginx",
                 details={
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                     "service": "nginx",
                     "reason": unresolved_host_nginx[0]["reason"],
                     "unresolved_invocations": unresolved_host_nginx,
@@ -33043,8 +33094,6 @@ def probe_active_ports(
                 if first_ui["reason"] == "unresolved_container_network_mode"
                 else f"Cannot reliably resolve host-network {first_ui['service']!r} TCP listeners from supplied Compose command/entrypoint/runtime options."
             )
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
             raise ConfigError(
                 "INVALID_CONFIG",
                 msg,
@@ -33268,7 +33317,14 @@ def _is_legacy_ports_override_content(text):
     return saw_ports_feature
 
 
-def model_from_compose_config(config, project, authority_root, platform=None, orb_project=None):
+def model_from_compose_config(
+    config,
+    project,
+    authority_root,
+    platform=None,
+    orb_project=None,
+    adopt_existing_networks=None,
+):
     """Build a pre-manifest label + macOS Orb isolation model after rejecting forbidden input labels."""
     clean_project = resolve_project_name(cli_project=project)
     raw_services = config.get("services") or {}
@@ -33283,9 +33339,26 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
                         f"Forbidden pre-manifest label {key!r} present on {col_name}/{res_name}.",
                     )
     services = {name: {} for name in raw_services}
-    networks = {name: {} for name in raw_networks}
-    volumes = {name: {} for name in raw_volumes}
-    if not networks:
+    adopted = adopt_existing_networks or {}
+    networks = {}
+    for name, body in raw_networks.items():
+        if _is_external_resource(body):
+            continue
+        if name in adopted:
+            net_name = _validate_safe_text(
+                adopted[name],
+                key="deployment.project_name",
+                message="expected a valid existing network name",
+            )
+            networks[name] = {"external": True, "name": net_name}
+        else:
+            networks[name] = {}
+    volumes = {
+        name: {}
+        for name, body in raw_volumes.items()
+        if not _is_external_resource(body)
+    }
+    if not networks and not raw_networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
     apply_macos_orb_isolation(model, config, orb_project or clean_project, platform=platform)
@@ -33817,6 +33890,8 @@ def _validate_authority_root(authority_root):
             check_child_files=(".m2w.999999999",),
         )
         secrets_dir = dep_phys / absp.parent.name
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
         secrets_str = str(secrets_dir)
         if os.path.islink(secrets_str):
             raise ConfigError("UNSAFE_PATH", "Refusing to access secrets directory through a symlink.")
@@ -33838,8 +33913,6 @@ def _validate_authority_root(authority_root):
         _validate_fs_path_limits(
             str(auth_phys),
             "deployment.deploy_dir",
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
             "Authority root",
             check_child_files=authority_files,
         )
@@ -34623,6 +34696,8 @@ def _override_has_bind(override_path, role, target_dir):
             stripped = line.strip()
             if indent == 0:
                 flush_item()
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                 in_services = stripped == "services:" or stripped.startswith("services:")
                 in_role = False
                 in_volumes = False
@@ -34653,8 +34728,6 @@ def _override_has_bind(override_path, role, target_dir):
                 elif rest:
                     decoded = _decode_yaml_scalar(rest)
                     host_part, sep, rest_part = decoded.partition(":/")
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                     if sep and host_part.startswith("/"):
                         candidates.append(host_part)
             elif stripped.startswith("type:"):
@@ -35357,6 +35430,8 @@ def validate_scope(
         if role not in schema.BIND_ROLES:
             raise ConfigError("INVALID_VALUE", "Unknown bind role.", key=role)
         if role in seen_roles:
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
             raise ConfigError("INVALID_VALUE", "Duplicate bind role.", key=role)
         seen_roles.add(role)
         real = _resolve_bind_path(host_path, role)
@@ -35381,8 +35456,6 @@ def validate_scope(
             raise ConfigError("INVALID_VALUE", f"Marker path cannot be a directory: {marker}", key=role)
         marker_ancestor = _nearest_existing_ancestor(os.path.dirname(marker))
         writable = os.path.exists(str(marker_ancestor)) and os.path.isdir(str(marker_ancestor)) and os.access(marker_ancestor, os.W_OK | os.X_OK)
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
         if writable:
             _validate_fs_path_limits(
                 real,
@@ -36146,6 +36219,8 @@ def _parse_resolve_scope_args(argv):
         flag = argv[i]
         if flag == "--nul":
             opts["nul"] = True
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
             i += 1
             continue
         if flag in ("--cwd", "--home", "--cli-dir", "--env-dir", "--cfg-dir", "--state-dir", "--cli-project", "--cfg-project"):
@@ -36176,8 +36251,6 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
     try:
         raw_text = sys.stdin.read() if state_json == "-" else Path(state_json).read_text(encoding="utf-8")
         doc = json.loads(raw_text)
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ConfigError("INVALID_SAVED_STATE", "Port state JSON could not be parsed.") from exc
     schema._assert_json_utf8(doc)
@@ -36704,13 +36777,43 @@ def _cli(argv):
             sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return 0
     if command == "labels-override":
-        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(argv[1:])
+        raw_args = list(argv[1:])
+        adopt_nets = {}
+        filtered_args = []
+        idx = 0
+        while idx < len(raw_args):
+            if raw_args[idx] == "--adopt-existing-network":
+                if idx + 1 >= len(raw_args) or "=" not in raw_args[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Expected key=network for --adopt-existing-network.")
+                net_key, net_name = raw_args[idx + 1].split("=", 1)
+                if not net_key or not net_name:
+                    raise ConfigError("INVALID_VALUE", "Expected non-empty key=network for --adopt-existing-network.")
+                adopt_nets[net_key] = net_name
+                idx += 2
+                continue
+            filtered_args.append(raw_args[idx])
+            idx += 1
+        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(filtered_args)
         if len(pos) == 4:
             config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
             orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
-            model = model_from_compose_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project)
+            model = model_from_compose_config(
+                config,
+                pos[1],
+                pos[2],
+                platform=platform,
+                orb_project=orb_project,
+                adopt_existing_networks=adopt_nets,
+            )
             allow_empty_vols = len(model["volumes"]) == 0
-            if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
+            allow_empty_nets = len(model["networks"]) == 0 and any(
+                _is_external_resource(v) for v in (config.get("networks") or {}).values()
+            )
+            if count_label_gaps(
+                model,
+                allow_empty_volumes=allow_empty_vols,
+                allow_empty_networks=allow_empty_nets,
+            ) != 0:
                 raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
             write_generated(pos[3], emit_model(model), mode=0o600)
             return 0
@@ -36824,6 +36927,8 @@ def _cli(argv):
                 f"Parent path {parent} is not a directory.",
             )
         try:
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
             dir_fd = os.open(parent, os.O_RDONLY)
         except OSError as exc:
             raise ConfigError(
@@ -36883,8 +36988,6 @@ def _cli(argv):
                         os.close(rfd)
                 is_empty_file = len(existing_bytes) == 0
                 try:
-DL63e72661cc15bc52
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
                     existing = existing_bytes.decode("utf-8")
                 except UnicodeDecodeError:
                     existing = None
@@ -37550,6 +37653,8 @@ def collect_external_base_ports(model):
     base = {}
     redis_cfg = services.get("redis") or {}
     base["ports.redis"] = _first_published_port_for_target(redis_cfg, 6379) or "16380"
+DLc16d47afa312d878
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
     rustfs_cfg = services.get("rustfs") or {}
     base["ports.rustfs_api"] = _first_published_port_for_target(rustfs_cfg, 9000) or "29000"
     mega2_cfg = services.get("mega2") or {}
@@ -37607,8 +37712,6 @@ _EXTERNAL_PORT_CLIENT_ENV_KEYS = {
 }
 
 
-DLc16d47afa312d878
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
 def apply_external_port_env_updates(state, model, base_ports):
     """Rewrite loopback client URLs in `model` when external deployment overrides service ports."""
     services = (model or {}).get("services") or {}
@@ -38130,6 +38233,8 @@ def _dl08_verify_locked_state_and_override(checked_target, expected_exists, expe
     exists = config_loader.saved_state_exists(checked_target, environ=environ)
     if exists:
         if payload is not None:
+DL1029e83b529ebaba
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
             state_bytes, committed_values = schema._read_saved_bytes_and_values(checked_target, environ=environ)
         else:
             state_bytes = checked_target.read_bytes()
@@ -38192,8 +38297,6 @@ def _dl08_extract_mega2_env_from_override(text):
             k, raw_v = line.split(":", 1)
             k = k.strip()
             v = raw_v.strip()
-DL1029e83b529ebaba
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
             if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
                 try:
                     v = str(json.loads(v))
@@ -38932,6 +39035,8 @@ def _dl28_recover_pending_commit(private_dir):
         if raw_tmp is None:
             return None
         if not isinstance(raw_tmp, str) or not Path(raw_tmp).is_absolute():
+DL4b9cb26297eac36b
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
             raise ConfigError(
                 "OTP_COMMIT_RECOVERY_FAILED",
                 "Pending OTP commit journal contains ambiguous relative temporary paths.",
@@ -38981,8 +39086,6 @@ def _dl28_recover_pending_commit(private_dir):
     prior_key_sha = record.get("prior_key_sha256")
     if prior_key_exists:
         b64 = record.get("prior_key_b64")
-DL4b9cb26297eac36b
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
         if not isinstance(b64, str) or not isinstance(prior_key_sha, str):
             raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior key backup in pending journal.", schema.FEISHU_OTP_KEY)
         prior_key_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
@@ -39640,6 +39743,8 @@ def _dl28_commit_rendered(
                 images_only=images_only,
             )
         return 0, {"message": "", "suggestions": [], "keys": []}
+DL1de096e3264950af
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
     provided = values.get("megaui.feishu.otp_hmac_key")
     if provided not in (None, ""):
         provided = schema._dl28_assert_otp_key(provided)
@@ -39685,8 +39790,6 @@ def _dl28_commit_rendered(
         tmp_dest_fd, tmp_dest_name = tempfile.mkstemp(prefix=dest_path.name + ".tmp-", dir=dest_path.parent)
         tmp_key_name = None
         pending_path = key_path.parent / _DL28_PENDING_COMMIT_NAME
-DL1de096e3264950af
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
         prior_dest_bak_path = key_path.parent / _DL28_PRIOR_OVERRIDE_BAK_NAME
         pending_written = False
         prior_dest_bak_written = False
@@ -40349,6 +40452,8 @@ def prepare(state, dest, records=None, probe=None, updates=None):
         if applied:
             schema.derive_values(state, environ={})
         else:
+DLa8b470e5c437a5ae
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1c1e205fe1446bf6'
             schema.dl28_validate_feishu_credentials(state)
         if probe is None:
             return prepare_dlwb_override(state, dest, probe_ports=True, updates=None)
@@ -40403,8 +40508,6 @@ def dl08_cedar_volume(state):
     """Read-only bind mount of an explicitly configured host policy file."""
     values = state["values"]
     mode = values.get("cedar.enforcement") or "off"
-DLa8b470e5c437a5ae
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1c1e205fe1446bf6'
     policy_path = values.get("cedar.policy_path")
     if mode == "off" or not policy_path:
         return None
@@ -40844,7 +40947,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL1c1e205fe1446bf6
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "40979d0bbbb957c2bda54180cc5cfc7d02b4e9dfdc8469ae1ad2f8d07ff7d56c"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "db146d6f4eb25997e6dee7bfd693f722c23138179b3cb4042eb44fe7780ce8b0"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -48833,16 +48936,31 @@ def precheck_write_entry(authority_root, project, op):
     return {"allowed": True, "state": doc.get("challenge_state")}
 
 
+def _import_secrets_mgr():
+    try:
+        from deploy_local.py import secrets_mgr
+        return secrets_mgr
+    except ImportError:
+        pkg_root = str(Path(__file__).resolve().parents[2])
+        if pkg_root not in sys.path:
+            sys.path.insert(0, pkg_root)
+        try:
+            from deploy_local.py import secrets_mgr
+            return secrets_mgr
+        except ImportError:
+            parent = str(Path(__file__).resolve().parent)
+            if parent not in sys.path:
+                sys.path.insert(0, parent)
+            import secrets_mgr
+            return secrets_mgr
+
+
 def _saved_probe_values(project, authority_root):
     values = {"deployment.project_name": project, "paths.secrets_dir": str(authority_root)}
     root = Path(authority_root)
     if not root.exists():
         return values
-    try:
-        from deploy_local.py import secrets_mgr
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import secrets_mgr
+    secrets_mgr = _import_secrets_mgr()
     try:
         saved = secrets_mgr.saved_values(root, validate_dsns=False)
     except Exception:
@@ -48850,28 +48968,45 @@ def _saved_probe_values(project, authority_root):
     for key, value in (saved or {}).items():
         if values.get(key) in (None, ""):
             values[key] = value
+    if not values.get("database.password") and (root / "postgres.env").is_file():
+        try:
+            pg_env = secrets_mgr.read_env(root / "postgres.env")
+            if pg_env.get("POSTGRES_PASSWORD"):
+                values["database.password"] = pg_env["POSTGRES_PASSWORD"]
+        except Exception:
+            pass
+    if (root / "rustfs.env").is_file() and (
+        not values.get(secrets_mgr.ACCESS) or not values.get(secrets_mgr.S3)
+    ):
+        try:
+            r_env = secrets_mgr.read_env(root / "rustfs.env")
+            if not values.get(secrets_mgr.ACCESS) and r_env.get("RUSTFS_ACCESS_KEY"):
+                values[secrets_mgr.ACCESS] = r_env["RUSTFS_ACCESS_KEY"]
+            if not values.get(secrets_mgr.S3) and r_env.get("RUSTFS_SECRET_KEY"):
+                values[secrets_mgr.S3] = r_env["RUSTFS_SECRET_KEY"]
+        except Exception:
+            pass
     return values
 
 
 def authority_live_probe(project, authority_root):
     """DL-33 probe using saved service credentials, including the external-PG case."""
     values = _saved_probe_values(project, authority_root)
-    try:
-        from deploy_local.py import secrets_mgr
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import secrets_mgr
+    secrets_mgr = _import_secrets_mgr()
 
     def probe(**_kwargs):
         if values.get("database.mode") == "external":
             secrets_mgr._verify_external_with_migrator(values)
             return True
+        if not values.get("database.password"):
+            return False
         return bool(
             secrets_mgr.live_probe(
                 project,
                 values,
                 read_only=True,
                 root=str(authority_root),
+                allow_stopped_app=True,
             )
         )
 
@@ -49253,6 +49388,8 @@ def snapshot_baseline(snapshot):
         raise AuthorityError("MANIFEST_CORRUPT", "service snapshot must be an object")
     missing = [field for field in SNAPSHOT_FIELDS if field not in snapshot]
     if missing:
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
         raise AuthorityError("MANIFEST_CORRUPT", "snapshot missing fields: " + ", ".join(missing))
     service = snapshot["service"]
     if not isinstance(service, str) or not service:
@@ -49273,8 +49410,6 @@ def snapshot_baseline(snapshot):
         if not isinstance(restart, str) or restart not in RESTART_POLICIES:
             raise AuthorityError("MANIFEST_CORRUPT", "snapshot restart_policy is not a supported policy")
         if not isinstance(image_id, str) or not image_id:
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
             raise AuthorityError("MANIFEST_CORRUPT", "snapshot image_id must be a non-empty string")
     cid = snapshot["cid"]
     if cid is None:
@@ -49917,6 +50052,8 @@ def _repair_preflight(authority_root, project, docker, *, environ=None, deploy_d
 
 
 def authority_repair(
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
     authority_root,
     project,
     docker,
@@ -49949,8 +50086,6 @@ def authority_repair(
         manifest_doc = _repair_preflight(
             root, project, docker, environ=environ, deploy_dir=deploy_dir
         )
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
         ensure_authority_root(root)
         repaired = []
         deployment_id = manifest_doc["deployment_id"]
@@ -50362,6 +50497,21 @@ def pin_services(
         if service not in image_refs:
             raise AuthorityError("IMAGE_DRIFT_BLOCKED", f"no image reference configured for service {service}")
         ref = image_refs[service]
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+            id_hex = ref.split("sha256:", 1)[1]
+            local_image = inspect_image(docker, ref)
+            if _usable_image(local_image, platform) and _normalize_image_id(local_image["Id"]) == id_hex:
+                local_pins[service] = {
+                    "ref": ref,
+                    "digest": id_hex,
+                    "image_id": id_hex,
+                    "image": local_image,
+                }
+                continue
+            raise AuthorityError(
+                "PINNED_IMAGE_MISSING",
+                f"image {ref} is missing locally under pull policy {policy}",
+            )
         repo, tag, digest = _split_ref(ref)
         if digest:
             digest_ref = f"{repo}@sha256:{digest}"
@@ -50659,6 +50809,8 @@ def plan_pull_policy(pull, manifest_doc, config_refs, *, project, authority_root
     return plan
 
 
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
 def compose_up_argv_for(op, project, files, services, *, pull, plan):
     registry = OPERATIONS.get(op)
     if registry is None or registry.get("compose_op") is None:
@@ -50727,8 +50879,6 @@ DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 def _update_cli_enabled():
     try:
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         updater = _load_sibling("updater")
     except Exception:
         return False
@@ -51457,6 +51607,8 @@ def preflight_existing_pin_refs(authority_root, project, image_refs, docker, *, 
     return doc
 
 
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
 def _plan_ops_readonly(
     op,
     *,
@@ -51506,8 +51658,6 @@ def _plan_ops_readonly(
                             raise AuthorityError(
                                 "PINNED_IMAGE_MISSING", f"local image {ref} has no repository digest"
                             )
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
                         resolve_remote_digest(registry, repo, resolved_platform, tag or "latest")
                     continue
                 if requested == "never":
@@ -52200,6 +52350,8 @@ def commit_generation(path, document, *, dir_sync=None, replace=os.replace, expe
                 }
             intended = (marker or {}).get("intended_generation")
             if intended is not None and current_generation(on_disk) == int(intended):
+DLacf47c1a07863681
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
                 raise ManifestSyncError(
                     "MANIFEST_DIR_SYNC_PENDING",
                     "pending marker belongs to another commit of the generation already on disk",
@@ -52246,8 +52398,6 @@ def commit_generation(path, document, *, dir_sync=None, replace=os.replace, expe
             lock.close()
 
 
-DLacf47c1a07863681
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
 def activate_generation(path, *, dir_sync=None, tx_id=None, candidate_sha256=None):
     """Roll a pending commit forward only when the on-disk generation matches."""
     path = Path(path)
@@ -52938,6 +53088,8 @@ def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=Non
     if disk_state != TARGET_REVOKED_STATE:
         raise AuthorityError(
             "TARGET_NOT_REVOKED",
+DL4edaab64f693668b
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
             "only a REVOKED target may abandon or wipe (challenge_state=%s)" % (disk_state or "missing"),
         )
     if (on_disk or {}).get("active_grant") not in (None, "", {}):
@@ -52983,8 +53135,6 @@ def target_revoke_residue(document):
     """Non-zero while the target still carries prepare, revoke, or fingerprint residue."""
     state = document or {}
     return {
-DL4edaab64f693668b
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL374c4b249ee66b53'
         "challenge_state": int(str(state.get("challenge_state") or TARGET_CLEAN_STATE) != TARGET_CLEAN_STATE),
         "target_prepare": int(bool(state.get("target_prepare"))),
         "target_revoke": int(bool(state.get(TARGET_REVOKE_SECTION))),
@@ -53126,7 +53276,7 @@ def commit_target_reprepared(path, document, *, challenge, target_id, source_gra
 if __name__ == "__main__":
     raise SystemExit(main())
 DL374c4b249ee66b53
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "e4b947e279aa4a91c27ec09296771dd1ac4568090606ecdf66a9b003a73edaf9"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "26ea09fdd1d657563466813448d78f63cffeebaf06f798c8576bf1b09eac625c"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -82741,6 +82891,18 @@ def identity(role, service, config, lookup):
                 "unverified privilege drop")
         uid, gid, groups = resolve(role)
         require(uid != 0, "privilege drop failed")
+    elif uid == 0 and role == "mega2-data-migrate":
+        raw_cmd = service.get("command")
+        if raw_cmd is None:
+            raw_cmd = config.get("Cmd")
+        cmd_words = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else list(raw_cmd or [])
+        require(
+            entry == "sh"
+            and len(cmd_words) == 2
+            and cmd_words[0] == "-ec"
+            and cmd_words[1] == "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +",
+            "unknown root entrypoint",
+        )
     elif uid == 0:
         require(entry in ("", role), "unknown root entrypoint")
     extra = set(map(numeric, groups))
@@ -83090,7 +83252,13 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
             fresh = True
         created = _missing_prefixes(path, row.get("pgdata") or "")
         o_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dir_fd = os.open(path, o_flags)
+        try:
+            dir_fd = os.open(path, o_flags)
+        except PermissionError:
+            o_path = getattr(os, "O_PATH", 0)
+            if fresh or not o_path:
+                raise
+            dir_fd = os.open(path, o_path | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         token = ""
         probe_ok = False
         before = None
@@ -83279,6 +83447,8 @@ def parse_mount_dropin(text):
     """The `[Mount]` keys one drop-in defines.
 
     A trailing backslash continues the value on the next line, matching
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     systemd. An unfinished continuation is refused rather than truncated.
     """
     section = None
@@ -83298,8 +83468,6 @@ def parse_mount_dropin(text):
             if continued:
                 continue
             values[pending_key] = pending_value
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
             pending_key = None
             pending_value = ""
             continue
@@ -83580,7 +83748,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "3372fd13fac0dc9e166089ff4ba6ad4d5806b58688f066219fc934ff2d2a3f05"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "918a167db070dfaa4e5b3988eb46c92470486a302386c9b861881c8db517a8cb"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -85356,6 +85524,39 @@ def _assert_complete_recorded_megaui(root, mode, saved):
     _assert_complete_service_envs(root, 'megaui')
 
 
+def _is_fresh_empty_bind(path, info):
+    """Return True only when DL_FRESH_EMPTY_BINDS pins this exact (realpath, dev, ino)."""
+    rec_path = os.environ.get('DL_FRESH_EMPTY_BINDS')
+    if not rec_path:
+        return False
+    rec = Path(rec_path)
+    try:
+        rec_info = rec.lstat()
+        if not stat.S_ISREG(rec_info.st_mode) or stat.S_ISLNK(rec_info.st_mode):
+            return False
+        if rec_info.st_uid != os.getuid():
+            return False
+        raw = read_private_bytes(rec)
+        entries = json.loads(raw.decode('utf-8'))
+    except (OSError, Refusal, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(entries, list):
+        return False
+    canon = os.path.realpath(path)
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get('path') == canon
+            and type(item.get('dev')) is int
+            and type(item.get('ino')) is int
+            and item['dev'] == info.st_dev
+            and item['ino'] == info.st_ino
+        ):
+            return True
+    return False
+
+
 def retained(pgdata):
     if not pgdata:
         return False
@@ -85372,6 +85573,8 @@ def retained(pgdata):
         return True
     try:
         return any(path.iterdir())
+    except PermissionError:
+        return not _is_fresh_empty_bind(path, info)
     except OSError:
         return True
 
@@ -85594,6 +85797,59 @@ PG_AUTH_SQL = (
 )
 
 
+_INSTALLER_PRIVATE_VOLUMES = {
+    'mega2-config': (re.compile(r'^mega2-config-[0-9a-f]{32}$'), '/etc/mega2'),
+    'mega2-secrets': (re.compile(r'^mega2-secrets-[0-9a-f]{32}$'), '/run/secrets'),
+}
+_INSTALLER_PRIVATE_VOLUME_SERVICES = frozenset({'mega2', 'mega2-data-migrate', 'mega2-snowflake-cutover'})
+
+
+def _is_installer_private_volume(model, vol_key, vol_spec):
+    """Return True only for strict KRD-53 installer-managed external private volumes."""
+    if not isinstance(model, dict) or vol_key not in _INSTALLER_PRIVATE_VOLUMES:
+        return False
+    if not isinstance(vol_spec, dict) or vol_spec.get('external') is not True:
+        return False
+    if not (set(vol_spec.keys()) <= {'external', 'name'}):
+        return False
+    name_re, expected_target = _INSTALLER_PRIVATE_VOLUMES[vol_key]
+    vol_name = vol_spec.get('name')
+    if not isinstance(vol_name, str) or not name_re.fullmatch(vol_name):
+        return False
+    services = model.get('services')
+    if not isinstance(services, dict):
+        return False
+    matched_refs = 0
+    for svc_name, svc_spec in services.items():
+        if not isinstance(svc_spec, dict):
+            continue
+        for mount in svc_spec.get('volumes') or []:
+            if isinstance(mount, str):
+                if ':' in mount and mount.split(':', 1)[0].strip() == vol_key:
+                    return False
+                continue
+            if not isinstance(mount, dict):
+                continue
+            if mount.get('source') != vol_key:
+                continue
+            if mount.get('type') != 'volume':
+                return False
+            if svc_name not in _INSTALLER_PRIVATE_VOLUME_SERVICES:
+                return False
+            raw_target = mount.get('target')
+            if not isinstance(raw_target, str) or not raw_target.startswith('/'):
+                return False
+            if posixpath.normpath(raw_target) != expected_target:
+                return False
+            if mount.get('read_only') is not True:
+                return False
+            vol_opts = mount.get('volume')
+            if not isinstance(vol_opts, dict) or vol_opts.get('nocopy') is not True or 'subpath' in vol_opts:
+                return False
+            matched_refs += 1
+    return matched_refs > 0
+
+
 def model_volume_names(model, project):
     if not isinstance(model, dict):
         return set()
@@ -85602,6 +85858,8 @@ def model_volume_names(model, project):
     if not isinstance(top_volumes, dict):
         top_volumes = {}
     for vol_key, vol_spec in top_volumes.items():
+        if _is_installer_private_volume(model, vol_key, vol_spec):
+            continue
         if isinstance(vol_spec, dict):
             explicit_name = vol_spec.get('name')
             if isinstance(explicit_name, str) and explicit_name.strip():
@@ -85780,6 +86038,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
     )
     if not exclude_postgres and not excluded_set:
         for vol_key, vol_cfg in top_volumes.items():
+            if _is_installer_private_volume(model, vol_key, vol_cfg):
+                continue
             if _volume_driver_retained(vol_cfg):
                 has_external_or_unknown = True
             cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
@@ -85811,6 +86071,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
                     has_external_or_unknown = True
                     continue
                 vol_cfg = top_volumes.get(src)
+                if _is_installer_private_volume(model, str(src), vol_cfg):
+                    continue
                 if _volume_driver_retained(vol_cfg):
                     has_external_or_unknown = True
                 cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
@@ -85868,8 +86130,10 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
             if not src:
                 has_external_or_unknown = True
                 continue
-            active_logical.add(str(src))
             vol_cfg = top_volumes.get(src)
+            if _is_installer_private_volume(model, str(src), vol_cfg):
+                continue
+            active_logical.add(str(src))
             if _volume_driver_retained(vol_cfg):
                 has_external_or_unknown = True
             phys = _resolve_volume_names(project, str(src), top_volumes)
@@ -85877,6 +86141,8 @@ def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=F
             expected_exact.update(phys)
 
     for vol_key, vol_cfg in top_volumes.items():
+        if _is_installer_private_volume(model, vol_key, vol_cfg):
+            continue
         vol_phys = _resolve_volume_names(project, vol_key, top_volumes)
         is_excluded_only = (
             vol_key not in active_logical
@@ -85918,6 +86184,8 @@ def inspect_model_storage(project, model, values, *, excluded_services=None):
         if excluded_services is None
         else frozenset(excluded_services)
     )
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
     if retained_mounts(model, vals, strict_config=True, excluded_services=excluded):
         return True
     exclude_pg = bool(
@@ -86005,8 +86273,6 @@ def cli_state(args):
                 if regen_explicit is not None and regen_explicit != rval:
                     raise Refusal('CONFLICTING_ARGUMENT')
                 if regen_set_explicit is not None and regen_set_explicit != rval:
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
                     raise Refusal('CONFLICTING_ARGUMENT')
                 regen_set_explicit = rval
                 if rval is False:
@@ -86695,6 +86961,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if reject_unpreserved_yaml and current_svc not in retire_set:
                 if prop_key not in ('environment', 'env_file', 'image', 'entrypoint'):
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
                 if prop_key == 'entrypoint' and current_svc != 'rustfs-init':
                     raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
@@ -86773,8 +87041,6 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
     eff_ports = expected_ports
     eff_addr = address
     if eff_ports is None:
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
         eff_ports = _compose_pg_expected_ports(root / 'deploy-local.compose.yml')
     if eff_ports is not None:
         eff_addr = None
@@ -87461,6 +87727,8 @@ def _parse_port_entry(entry):
             raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
         try:
             pub_i = int(pub_s) if pub_s else None
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             tgt_i = int(tgt_s)
         except ValueError as exc:
             raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
@@ -87570,8 +87838,6 @@ def _extract_yaml_service_images(text):
             continue
         if svc_indent is not None and depth <= svc_indent:
             prop_indent = None
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             svc_indent = None
             current_svc = ''
         if services_indent is not None and depth <= services_indent:
@@ -88143,6 +88409,8 @@ def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
 def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regenerate=False,
           dry_run=False, explicit_secrets=None, address='postgres:5432', base_compose=None,
           ignore_files=None, model=None, values=None, explicit_options=None, explicit_pg_port=None,
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
           prior_model=None):
     root = Path(root)
     private_root(root)
@@ -88225,8 +88493,6 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
             if retire and (model_svcs & set(retire)):
                 raise Refusal('CREDENTIAL_CONFLICT')
             if mode == 'megaui' and not ({'megaui-next', 'website-next'} & model_svcs):
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
                 raise Refusal('CREDENTIAL_CONFLICT')
             merged_model = _merge_prior_compose_overrides(
                 root,
@@ -88861,6 +89127,8 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
             if not external and wal_storage is not None:
                 record['pg_bind'] = wal_storage
             if isinstance(gen_doc, dict):
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
                 if gen_doc.get('adopted'):
                     record['adopted'] = True
                 if isinstance(gen_doc.get('database_mode'), str) and gen_doc['database_mode']:
@@ -88948,8 +89216,6 @@ def pg_parts(value):
 def with_sslmode(value, sslmode):
     pg_parts(value)
     if sslmode is not None and sslmode not in SSLMODES:
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
         raise Refusal('INVALID_SSLMODE')
     uri = urlsplit(value)
     if not sslmode or 'sslmode' in dict(_pg_query_params(uri.query)):
@@ -89538,6 +89804,8 @@ def _role_precheck(plan, read, absent_dbs=()):
                     elif row.get('objtype') == 'S':
                         seq_chars[for_role].update(granted)
                 require(
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                     all({'a', 'r', 'w', 'd'} <= table_chars[r] and {'r', 'U'} <= seq_chars[r]
                         for r in req_default_roles),
                     'EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED',
@@ -89613,8 +89881,6 @@ def external_env(plan, values):
     return env
 
 
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
 def psql(url, db, sql, password=None):
     role, _, (host, port) = pg_parts(url)
     uri = urlsplit(url)
@@ -90270,6 +90536,8 @@ def _recover_managed_external_otp_key(root, *, plan=None):
     web_env_path = root / 'megaui-next.env'
     if not (os.path.lexists(compose_path) and os.path.lexists(web_env_path)):
         return None
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     doc = _read_generation(root)
     if not isinstance(doc, dict) or doc.get('complete') is not True:
         return None
@@ -90359,8 +90627,6 @@ def prepare_external(root, values, existing, dry_run, verified=None):
             raise Refusal('UNMANAGED_VOLUME')
     is_committed_gen = bool(
         isinstance(gen_doc, dict)
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         and gen_doc.get('complete') is True
         and os.path.lexists(root / 'deploy-local.compose.yml')
     )
@@ -90830,8 +91096,8 @@ def _runtime_dsn_matches(value, password, *, database, address=None, published_p
     return local_dsn_matches(value, password, database=database, expected_ports=ports)
 
 
-def live_probe(project, values, *, read_only, root=None, address=None):
-    if not read_only or not _verify_pg_auth(project, values[PG]):
+def live_probe(project, values, *, read_only, root=None, address=None, allow_stopped_app=False):
+    if not read_only or PG not in values or not _verify_pg_auth(project, values[PG]):
         return False
     published_ports = _compose_pg_expected_ports(Path(root) / 'deploy-local.compose.yml') if (root is not None and address is None) else None
     services = ['rustfs', 'rustfs-init', 'mega2']
@@ -90845,8 +91111,25 @@ def live_probe(project, values, *, read_only, root=None, address=None):
             continue
         cids = [line.strip() for line in quiet(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + project,
                                                '--filter', 'label=com.docker.compose.service=' + name]).splitlines() if line.strip()]
-        if len(cids) != 1:
+        if len(cids) > 1:
             return False
+        if len(cids) == 0:
+            if allow_stopped_app and name in ('mega2', 'megaui-next', 'megaui-collab'):
+                continue
+            if name == 'mega2':
+                try:
+                    cids = [line.strip() for line in quiet([
+                        'docker', 'ps', '-aq',
+                        '--filter', 'label=com.docker.compose.project=' + project,
+                        '--filter', 'label=com.docker.compose.service=' + name,
+                        '--filter', 'status=exited',
+                    ]).splitlines() if line.strip()]
+                except Refusal:
+                    cids = []
+                if len(cids) != 1:
+                    return False
+            else:
+                return False
         cid = cids[0]
         try:
             entries = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Config.Env}}', cid]))
@@ -90986,6 +91269,8 @@ def _dsn_target_identity(dsn):
     uri = urlsplit(checked(dsn))
     if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
         raise Refusal('INVALID_PG_ADDRESS')
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     _reject_dsn_credential_query(uri)
     role = unquote(uri.username or '')
     if not re.fullmatch(ROLE_RE, role):
@@ -91104,8 +91389,6 @@ def _external_backend(root, role, external, login_dsn, old_pw, ext_admin):
         alter_run = lambda _pw, sql: external_pg(ext_admin, admin_pw, sql)
         def admin_check():
             admin_rot = PgRotation(lambda pw, sql: external_pg(ext_admin, pw, sql), admin_pw)
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
             if admin_rot.login(admin_role, admin_pw) is not True:
                 raise Refusal('AUTH_REJECTED')
     else:
@@ -91751,6 +92034,8 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
         )
         if intended_storage is None and norm_wal_bind is not None:
             norm_wal_bind = _validate_and_normalize_pg_bind(record['pg_bind'], require_complete=True)
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
         expected_storage = intended_storage if intended_storage is not None else norm_wal_bind
         if (
             isinstance(expected_storage, dict)
@@ -91837,8 +92122,6 @@ def _apply_local_with_meta(root, values, existing, address, dry_run=False, wipe=
     keys = set(required(mode))
     if mode == 'megaui':
         keys.update(WEB_SECRETS.values())
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     explicit = {k: v for k, v in values.items() if k in keys and v is not None}
     ignore_raw = values.get('_ignore_legacy_files') or ''
     ignore_files = {item.strip() for item in ignore_raw.split(',') if item.strip()}
@@ -92428,6 +92711,8 @@ def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_
                 model_for_render['services']['megaui-next']['environment'].pop('AUTH_MODE', None)
     else:
         env_copy = copy.deepcopy(env)
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
     result = render(root, model_for_render, env_copy, values)
     _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
     compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
@@ -92539,9 +92824,12 @@ def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retain
         raise Refusal('UNSAFE_BIND')
     if not stat.S_ISDIR(info.st_mode):
         return True
+    fresh_empty = _is_fresh_empty_bind(cur, info)
     if not rel_subpath or rel_subpath == '.':
         try:
             return any(cur.iterdir())
+        except PermissionError:
+            return not fresh_empty
         except OSError:
             return True
     parts = Path(rel_subpath).parts
@@ -92553,15 +92841,35 @@ def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retain
             info = cur.lstat()
         except FileNotFoundError:
             return False
+        except PermissionError:
+            return not fresh_empty
         except OSError:
             return True
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
         if stat.S_ISLNK(info.st_mode):
             raise Refusal('UNSAFE_BIND')
         if not stat.S_ISDIR(info.st_mode):
             return True
-    return retained(cur / parts[-1])
+    target_path = cur / parts[-1]
+    if fresh_empty:
+        try:
+            target_info = target_path.lstat()
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(target_info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+        if not stat.S_ISDIR(target_info.st_mode):
+            return True
+        try:
+            return any(target_path.iterdir())
+        except PermissionError:
+            return False
+        except OSError:
+            return True
+    return retained(target_path)
 
 
 def _volume_spec_retained(vol_spec, rel_subpath=None, *, subpath=None):
@@ -92966,7 +93274,11 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
         return True
     # Inspect referenced volumes at their effective data paths. Preserve the
     # whole-volume check for declarations without a matching data mount.
-    unchecked = set(top_volumes)
+    unchecked = {
+        vol_key
+        for vol_key, vol_spec in top_volumes.items()
+        if not _is_installer_private_volume(model, vol_key, vol_spec)
+    }
     if exclude_pg:
         active_logical = set()
         active_physical = set()
@@ -93106,6 +93418,8 @@ def _external_volume_names(model):
     top_volumes = model.get('volumes') or {}
     if isinstance(top_volumes, dict):
         for vol_key, vol_spec in top_volumes.items():
+            if _is_installer_private_volume(model, vol_key, vol_spec):
+                continue
             if isinstance(vol_spec, dict) and vol_spec.get('external'):
                 name = _external_spec_name(vol_key, vol_spec)
                 if name:
@@ -93121,6 +93435,8 @@ def _external_volume_names(model):
                     if isinstance(src, str) and src.strip():
                         vol_key = src if (isinstance(top_volumes, dict) and src in top_volumes) else src.strip()
                         vol_spec = top_volumes.get(vol_key) if isinstance(top_volumes, dict) else None
+                        if _is_installer_private_volume(model, vol_key, vol_spec):
+                            continue
                         if mount.get('external') or (isinstance(vol_spec, dict) and vol_spec.get('external')):
                             name = _external_spec_name(vol_key, vol_spec)
                             if name:
@@ -93129,6 +93445,8 @@ def _external_volume_names(model):
                     src = mount.split(':', 1)[0]
                     if isinstance(top_volumes, dict) and src in top_volumes:
                         vol_spec = top_volumes[src]
+                        if _is_installer_private_volume(model, src, vol_spec):
+                            continue
                         if isinstance(vol_spec, dict) and vol_spec.get('external'):
                             name = _external_spec_name(src, vol_spec)
                             if name:
@@ -93192,6 +93510,8 @@ def _resolve_deployed_compose_source(vals):
 
 
 def _resolve_compose_source(vals):
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     source = vals.get('compose.file') or ''
     if not source:
         platform = 'linux' if vals.get('deployment.platform') == 'linux' else 'macos-orbstack'
@@ -93312,8 +93632,6 @@ def _resolve_cli_local_endpoint(root, project, values, provenance, *, load_defau
                     and saved_loop is not None
                     and default_loop is not None
                 ):
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
                     address = saved_addr
                 elif live_rotation_target or not (
                     has_port_override
@@ -93882,6 +94200,8 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
             if not os.path.lexists(env_file):
                 return False
             read_private_bytes(env_file)
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         return True
 
     if has_pub_id:
@@ -94004,8 +94324,6 @@ def _validate_publish_tx_read_only(root, live_compose_path=None):
     root = Path(root)
     if not (root.exists() or root.is_symlink()):
         return
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
     compose_path = Path(live_compose_path) if live_compose_path is not None else (root / 'deploy-local.compose.yml')
     parsed = _parse_and_validate_publish_tx(root, compose_path)
     if parsed is not None:
@@ -94527,6 +94845,8 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                             if has_containers:
                                 raise Refusal('ROTATION_REQUIRED')
                             try:
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                                 has_vols = inspect_volumes(project)
                             except Refusal as exc:
                                 if exc.code != 'PROBE_FAILED':
@@ -94628,8 +94948,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                     continue
                 cand_raw = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(tpl), 'config', '--format', 'json']))
                 rendered_dep_tpls[os.path.abspath(str(tpl))] = cand_raw
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
                 if inspect_model_storage(project, cand_raw, values):
                     if not (
                         is_live_pg_target
@@ -95112,6 +95430,8 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     }
                     post_otp_bytes = None
                     post_otp_sha = None
+DL465eed2087ba0dbc
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
                     if needs_otp:
                         if need_otp_write:
                             post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
@@ -95211,8 +95531,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         except compose_gen.ConfigError as exc:
             raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
         if excluded_cids:
-DL465eed2087ba0dbc
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
             quiet(['docker', 'rm', '-f', *excluded_cids])
         try:
             subprocess.run(
@@ -95771,6 +96089,8 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
     root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
     if model is None or not dest:
         raise Refusal('UNKNOWN_ARGUMENT')
+DL1d171c0031a4a5e7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
     stage_path = Path(args[8])
     private_root(stage_path, create=False)
     _validate_live_files(root, dest=dest)
@@ -95894,8 +96214,6 @@ def commit_staged(args):
             if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
                 expected_svcs.update(MEGAUI_SERVICES)
             declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
-DL1d171c0031a4a5e7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
             pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
         publish(
             root,
@@ -96599,6 +96917,8 @@ _KEY_VALUE = re.compile(
     r"(?i)(\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*)([^\s&]+)"
 )
 _KEY_PREFIX = re.compile(
+DLb36922e94f803802
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL49653b749a2b5bac'
     r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*$"
 )
 _KEY_VALUE_OPEN = re.compile(
@@ -96760,8 +97080,6 @@ class StreamingRedactor:
                     stop = _DROP_TERMINATORS["userinfo"]
                 if stop(char):
                     cut = index
-DLb36922e94f803802
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL49653b749a2b5bac'
                     break
             if cut is None:
                 if final:
@@ -96929,7 +97247,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DL49653b749a2b5bac
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "03442d8c4819f2f9103d58deb1cb6f31d3940f32ecb5de6f33c50cd6b6a648d8"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "2bb89b828eb50cfac0e74757aa55dafd230ed1b22b0272b0e4843de14371b670"
   rm -f "$root/deploy_local/py/test_disposable.py"
   if [[ -e "$root/deploy_local/py/test_disposable.py" || -L "$root/deploy_local/py/test_disposable.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_disposable.py" <<'DL698821531b9d14a9'
@@ -98694,6 +99012,9 @@ def _authority_root(values):
     explicit = os.environ.get("AUTHORITY_ROOT")
     if explicit:
         return Path(explicit)
+    secrets_dir = values.get("paths.secrets_dir")
+    if secrets_dir:
+        return Path(str(secrets_dir))
     deploy = values.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR")
     project = values.get("deployment.project_name") or "mega2"
     if deploy:
@@ -98756,10 +99077,10 @@ def _compose_default_conf(root):
         for line in text.splitlines():
             stripped = line.strip().strip("-").strip().strip("'\"")
             if "/etc/nginx/conf.d/default.conf" not in stripped:
-                continue
-            if ":" in stripped:
 DL2e9cc91132bc9f3c
   cat >> "$root/deploy_local/py/test_readonly.py" <<'DL0c5de621f86d2ba2'
+                continue
+            if ":" in stripped:
                 source = stripped.split(":/etc/nginx/conf.d/default.conf", 1)[0].strip().strip("'\"")
                 candidate = Path(source)
                 if candidate.is_file():
@@ -98823,13 +99144,29 @@ def resolve_gateway(plan):
         object_port = values.get("ports.gateway_object") or 10443
     if ca_file is None and saved:
         ca_file = _discover_ca(values)
+    if ca_file is None and plan.get("state_dir"):
+        ca_file = _discover_ca({
+            "paths.secrets_dir": plan["state_dir"],
+            "tls.mode": values.get("tls.mode") or "auto-ca",
+            "tls.ca_file": values.get("tls.ca_file"),
+        })
     if not host:
         raise ProbeError("GATEWAY_HOST_REQUIRED", "external probes need an explicit gateway host")
     sni = sni or host
     host_header = host_header or sni
     config = targets.get("gateway_config") or plan.get("gateway_config")
     if not config:
-        found = _discover_gateway_config(values)
+        found = (
+            _discover_gateway_config({"paths.secrets_dir": plan["state_dir"]})
+            if plan.get("state_dir")
+            else None
+        )
+        if found is None:
+            found = _discover_gateway_config(values)
+        if found is None and plan.get("project"):
+            proj_values = dict(values)
+            proj_values["deployment.project_name"] = plan["project"]
+            found = _discover_gateway_config(proj_values)
         config = str(found) if found else None
     return {
         "host": str(host),
@@ -99285,7 +99622,7 @@ def clone_probe_names():
     """The ordered names of the core read-only probes `verify-clone` runs."""
     return list(CLONE_CORE_PROBES)
 DL0c5de621f86d2ba2
-  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "1a9c5ce050c4b1a8b6aa9e9bf0092cc6b43fafc4474afed069cbd6c9556c2084"
+  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "e785768bff1ab2207910a4d094fb65added3858073dec98711df681a3696ae11"
   rm -f "$root/deploy_local/py/test_reversible.py"
   if [[ -e "$root/deploy_local/py/test_reversible.py" || -L "$root/deploy_local/py/test_reversible.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_reversible.py" <<'DLf0e07cf012c2ab5b'
@@ -101642,6 +101979,28 @@ def plan_from_effective(values, extra=None):
     bearer = _bearer_from_values(values)
     if bearer:
         document["auth"] = {"token": bearer}
+    if document["access.scope"] == "external":
+        bind = str(values.get("access.bind_ip") or "").strip()
+        domain = str(values.get("access.domain") or "").strip()
+        if bind or domain:
+            connect_host = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+            document["gateway_host"] = connect_host
+            if domain:
+                document["targets"]["gateway_sni"] = domain
+                document["targets"]["gateway_host_header"] = domain
+        gw_web = (
+            values.get("ports.gateway_web")
+            if (document["deployment.mode"] != "storage-only" or values.get("_gw_web_explicit"))
+            else (values.get("ports.gateway_git") or values.get("ports.gateway_web"))
+        )
+        if gw_web:
+            document["targets"]["gateway_web"] = int(gw_web)
+        gw_obj = values.get("ports.gateway_object")
+        if gw_obj:
+            document["targets"]["gateway_object"] = int(gw_obj)
+        ca_file = values.get("_post_deploy_ca_file")
+        if ca_file:
+            document["ca_file"] = str(ca_file)
     if extra:
         document.update(extra)
     return plan_from_config(document)
@@ -101683,6 +102042,63 @@ def load_effective_values(environ=None, config_path=None):
     provenance = state.get("provenance") or {}
     if provenance.get("ports.mega2_http") not in (None, "default"):
         values["_port_explicit"] = True
+    env_project = str((environ or {}).get("PROJECT") or "").strip()
+    if env_project and provenance.get("deployment.project_name") in (None, "default"):
+        values["deployment.project_name"] = env_project
+    env_port = str((environ or {}).get("DL_POST_DEPLOY_PORT_MEGA2") or "").strip()
+    if env_port.isdigit():
+        parsed_port = int(env_port)
+        if 1 <= parsed_port <= 65535:
+            values["ports.mega2_http"] = parsed_port
+            values["_port_explicit"] = True
+    env_mode = str((environ or {}).get("DL_POST_DEPLOY_MODE") or "").strip()
+    if env_mode in ("storage", "storage-only"):
+        values["deployment.mode"] = "storage-only"
+    elif env_mode == "megaui":
+        values["deployment.mode"] = "megaui"
+    env_platform = str((environ or {}).get("DL_POST_DEPLOY_PLATFORM") or "").strip()
+    if env_platform in ("linux", "macos"):
+        values["deployment.platform"] = env_platform
+    env_access = str((environ or {}).get("DL_POST_DEPLOY_ACCESS") or "").strip()
+    if env_access in ("local", "external"):
+        values["access.scope"] = env_access
+    env_oci = str((environ or {}).get("DL_POST_DEPLOY_OCI") or "").strip()
+    if env_oci in ("true", "false"):
+        values["oci.enabled"] = (env_oci == "true")
+    env_artifacts = str((environ or {}).get("DL_POST_DEPLOY_ARTIFACTS") or "").strip()
+    if env_artifacts in ("true", "false"):
+        values["artifacts.enabled"] = (env_artifacts == "true")
+    env_bind = str((environ or {}).get("DL_POST_DEPLOY_BIND_IP") or "").strip()
+    if env_bind:
+        values["access.bind_ip"] = env_bind
+    env_domain = str((environ or {}).get("DL_POST_DEPLOY_DOMAIN") or "").strip()
+    if env_domain:
+        values["access.domain"] = env_domain
+    for env_key, val_key in (
+        ("DL_POST_DEPLOY_GW_WEB", "ports.gateway_web"),
+        ("DL_POST_DEPLOY_GW_GIT", "ports.gateway_git"),
+        ("DL_POST_DEPLOY_GW_S3", "ports.gateway_object"),
+    ):
+        raw_gw = str((environ or {}).get(env_key) or "").strip()
+        if raw_gw.isdigit():
+            parsed_gw = int(raw_gw)
+            if 1 <= parsed_gw <= 65535:
+                values[val_key] = parsed_gw
+                if env_key == "DL_POST_DEPLOY_GW_WEB":
+                    values["_gw_web_explicit"] = True
+    env_ca = str((environ or {}).get("DL_POST_DEPLOY_CA_FILE") or "").strip()
+    if env_ca:
+        values["_post_deploy_ca_file"] = env_ca
+    env_tok_file = str((environ or {}).get("DL_POST_DEPLOY_PUSH_TOKEN_FILE") or "").strip()
+    if env_tok_file and not _bearer_from_values(values):
+        tok_path = Path(env_tok_file)
+        if tok_path.is_file() and not tok_path.is_symlink():
+            try:
+                tok_val = tok_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                tok_val = ""
+            if tok_val:
+                values["secrets.push_token"] = tok_val
     bearer = str((environ or {}).get("MEGA2_TRACES_BEARER") or "").strip()
     if bearer and not _bearer_from_values(values):
         values["traces.bearer"] = bearer
@@ -102152,6 +102568,8 @@ def write_run_context(intent_root, plan):
         "mode": plan.get("mode"),
         "project": plan.get("project"),
         "account": str((plan.get("auth") or {}).get("user_id") or ""),
+DL2e513af1b33de395
+  cat >> "$root/deploy_local/py/test_runner.py" <<'DLb99ab5b0514c5464'
         "target": str((plan.get("targets") or {}).get("core") or ""),
         "features": dict(plan.get("features") or {}),
         "targets": {key: value for key, value in dict(plan.get("targets") or {}).items() if key != "token"},
@@ -102255,8 +102673,6 @@ def load_document(path, stdin=None):
     return json.loads(text) if text.strip() else {}
 
 
-DL2e513af1b33de395
-  cat >> "$root/deploy_local/py/test_runner.py" <<'DLb99ab5b0514c5464'
 def _looks_like_deploy_config(document):
     """Deployment inputs, including nested JSON, are not test documents."""
     if not isinstance(document, dict):
@@ -102697,7 +103113,7 @@ def post_deploy_cli(args, plan, out, transport_factory=None, environ=None):
 if __name__ == "__main__":
     sys.exit(main())
 DLb99ab5b0514c5464
-  dl_verify_sha256 "$root/deploy_local/py/test_runner.py" "995bd3d02ade1f35f1f4a6959123e0b889a6906c49698cbf032b0adbc5f3c497"
+  dl_verify_sha256 "$root/deploy_local/py/test_runner.py" "14b1d208fc27094377e2a655c7f05b22b4aa6ed8e4e0ee8e978eb0a9fa627a7c"
   rm -f "$root/deploy_local/py/tls_gateway.py"
   if [[ -e "$root/deploy_local/py/tls_gateway.py" || -L "$root/deploy_local/py/tls_gateway.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tls_gateway.py" <<'DL789fcb871e6cd771'
@@ -125511,7 +125927,7 @@ dl15_wrap_wizard_guards() {
             break
           fi
         done
-      elif [[ "${2:-}" == up ]]; then
+      elif [[ "${2:-}" == up || "${2:-}" == _prepare_stack ]]; then
         guarded=1
         op=deploy
       fi
@@ -126107,7 +126523,23 @@ dl_run_post_deploy_after_health() {
     events="$root/.post-deploy-events.ndjson"
   fi
   args+=(--events "$events")
-  dl_post_deploy_test ${args[@]+"${args[@]}"} || rc=$?
+  (
+    if [[ -n "${PROJECT:-}" ]]; then export PROJECT; fi
+    if [[ -n "${PORT_MEGA2:-}" ]]; then export DL_POST_DEPLOY_PORT_MEGA2="$PORT_MEGA2"; fi
+    if [[ -n "${MODE:-}" ]]; then export DL_POST_DEPLOY_MODE="$MODE"; fi
+    if [[ -n "${PLATFORM:-}" ]]; then export DL_POST_DEPLOY_PLATFORM="$PLATFORM"; fi
+    if [[ -n "${ACCESS:-}" ]]; then export DL_POST_DEPLOY_ACCESS="$ACCESS"; fi
+    if [[ -n "${OCI_ENABLED:-}" ]]; then export DL_POST_DEPLOY_OCI="$OCI_ENABLED"; fi
+    if [[ -n "${ARTIFACTS_ENABLED:-}" ]]; then export DL_POST_DEPLOY_ARTIFACTS="$ARTIFACTS_ENABLED"; fi
+    if [[ -n "${BIND_IP:-}" ]]; then export DL_POST_DEPLOY_BIND_IP="$BIND_IP"; fi
+    if [[ -n "${DOMAIN:-}" ]]; then export DL_POST_DEPLOY_DOMAIN="$DOMAIN"; fi
+    if [[ -n "${GW_WEB:-}" ]]; then export DL_POST_DEPLOY_GW_WEB="$GW_WEB"; fi
+    if [[ -n "${GW_GIT:-}" ]]; then export DL_POST_DEPLOY_GW_GIT="$GW_GIT"; fi
+    if [[ -n "${GW_S3:-}" ]]; then export DL_POST_DEPLOY_GW_S3="$GW_S3"; fi
+    if [[ -n "${GATEWAY_DIR:-}" && -f "$GATEWAY_DIR/ca/ca.crt" ]]; then export DL_POST_DEPLOY_CA_FILE="$GATEWAY_DIR/ca/ca.crt"; fi
+    if [[ -n "${GATEWAY_DIR:-}" && -f "$GATEWAY_DIR/push-token" ]]; then export DL_POST_DEPLOY_PUSH_TOKEN_FILE="$GATEWAY_DIR/push-token"; fi
+    dl_post_deploy_test ${args[@]+"${args[@]}"}
+  ) || rc=$?
   return "$rc"
 }
 
@@ -126656,25 +127088,71 @@ _dl_pin_rendered_digests() {
 
 _dl_probe_volume_binds() {
   local rows errf="$TMP_DIR/dl10-volumes.err" req="$TMP_DIR/dl10-volume-req.json"
+  local pre_absent="$TMP_DIR/dl10-pre-absent.json" fresh_binds="$TMP_DIR/dl10-fresh-binds.json"
   : >"$errf"
   # The merge step imports the unpacked package. Install paths unpack it via
   # run_py; tests that stub run_py still need the same files present.
   dl_ensure_modules || return 1
-  run_python_code 'import json, sys
-final, engine, policy, dest = sys.argv[1:]
+  run_python_code 'import json, os, sys
+final, engine, policy, dest, pre_absent = sys.argv[1:]
 doc = json.load(open(final, encoding="utf-8"))
+services = doc.get("services") or {}
 req = {
     "engine": json.loads(engine),
     "pull_policy": policy,
-    "services": doc.get("services") or {},
+    "services": services,
 }
 json.dump(req, open(dest, "w", encoding="utf-8"))
-' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" || return 1
+absent = []
+seen = set()
+for svc in services.values():
+    if not isinstance(svc, dict):
+        continue
+    for mount in svc.get("volumes") or []:
+        if not isinstance(mount, dict) or mount.get("type") != "bind" or mount.get("read_only", False):
+            continue
+        src = mount.get("source")
+        if isinstance(src, str) and src and src not in seen and not os.path.lexists(src):
+            seen.add(src)
+            absent.append(src)
+fd = os.open(pre_absent, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.write(fd, json.dumps(absent).encode("utf-8"))
+finally:
+    os.close(fd)
+' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" "$pre_absent" || return 1
   if ! rows=$(dl_volumes <"$req" 2>"$errf"); then
     DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
     printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
     return 2
   fi
+  run_python_code 'import json, os, stat, sys
+pre_absent, fresh_binds = sys.argv[1:]
+entries = {}
+if os.path.isfile(fresh_binds) and not os.path.islink(fresh_binds):
+    try:
+        for item in json.load(open(fresh_binds, encoding="utf-8")):
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("dev"), int) and isinstance(item.get("ino"), int):
+                entries[(item["path"], item["dev"], item["ino"])] = item
+    except (OSError, ValueError):
+        pass
+for src in json.load(open(pre_absent, encoding="utf-8")):
+    try:
+        info = os.lstat(src)
+    except OSError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        canon = os.path.realpath(src)
+        entries[(canon, info.st_dev, info.st_ino)] = {"path": canon, "dev": info.st_dev, "ino": info.st_ino}
+if entries:
+    fd = os.open(fresh_binds, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(list(entries.values()), sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(fd)
+    print("1")
+' "$pre_absent" "$fresh_binds" | grep -qx 1 && DL10_FRESH_BINDS_FILE="$fresh_binds" || true
+  rm -f "$pre_absent"
   printf '%s\n' "$rows" >"$TMP_DIR/dl10-volume-rows.json"
   if ! run_python_code 'import json, sys
 from pathlib import Path
@@ -128427,6 +128905,7 @@ docker_compose() {
       -u MEGAUI_PULL_POLICY \
       -u MEGA_SITE_NAME \
       -u MEGA_WORKSPACE_NAME \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" \
       COMPOSE_PROFILES= python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" \
       prepare-stack "$GATEWAY_DIR" "${ACTIVE_GATEWAY:-}" "$DEPLOY_PULL_POLICY" "$VOLUME_ACTION" "${ps_cmd[@]}"
     return $?
@@ -131045,6 +131524,8 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
+  DL10_FRESH_BINDS_FILE=""
+  rm -f "$TMP_DIR/dl10-fresh-binds.json"
   DLWB_OVERRIDE_FILE=""
   DLWB_STATE_FILE=""
   DLWB_OVERRIDE_IMAGES_ONLY=1
@@ -131366,7 +131847,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
@@ -131501,7 +131982,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -131510,7 +131991,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -131522,7 +132003,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
@@ -131621,7 +132102,7 @@ finally:
   fi
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-        DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+        DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
         dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
@@ -131711,7 +132192,7 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   dl_assert_engine_pin
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      DL_FRESH_EMPTY_BINDS="${DL10_FRESH_BINDS_FILE:-}" DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
       dl_engine_pinned dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
@@ -131973,8 +132454,17 @@ finally:
   if [[ "$ACCESS" == external ]]; then
     if ! run_python_code 'import json,sys
 data=json.load(open(sys.argv[1]))
-labels=data.get("services",{}).get("nginx",{}).get("labels",{})
-out={"services":{"nginx":{"labels":labels}}}
+nginx=data.get("services",{}).get("nginx",{})
+labels=nginx.get("labels",{})
+nginx_out={"labels":labels}
+vols=[
+    v for v in (nginx.get("volumes") or [])
+    if (isinstance(v, dict) and (v.get("target") or v.get("dst") or v.get("destination")) == "/etc/nginx/conf.d/default.conf")
+    or (isinstance(v, str) and ":/etc/nginx/conf.d/default.conf" in v)
+]
+if vols:
+    nginx_out["volumes"]=vols
+out={"services":{"nginx":nginx_out}}
 if isinstance(data.get("volumes"), dict) and data["volumes"]:
     out["volumes"] = data["volumes"]
 open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
@@ -136703,6 +137193,46 @@ dl06_stamp_scope_labels() {
   local -a cmd=(labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file")
   [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
   [[ -n "${DL43_ORB_PROJECT:-}" ]] && cmd+=(--orb-project "$DL43_ORB_PROJECT")
+  if [[ "${VOLUME_ACTION:-keep}" != wipe && "${MEGA2_TLS_DRY_RUN:-0}" != 1 && "${DL45_DRY_RUN:-0}" != 1 ]] && command -v docker >/dev/null 2>&1; then
+    local adopt_out="" pair=""
+    adopt_out=$(run_python_code 'import json, os, subprocess, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+project = sys.argv[2]
+canon_root = os.path.realpath(os.path.abspath(sys.argv[3]))
+endpoint = sys.argv[4]
+raw_nets = cfg.get("networks") or {"default": {}}
+base = ["docker"] + (["--host", endpoint] if endpoint else [])
+for net_key, body in raw_nets.items():
+    ext = body.get("external") if isinstance(body, dict) else False
+    if ext is True or (isinstance(ext, dict) and bool(ext)):
+        continue
+    net_name = (body.get("name") if isinstance(body, dict) else None) or f"{project}_{net_key}"
+    try:
+        proc = subprocess.run(
+            base + ["network", "inspect", net_name, "--format", "{{json .Labels}}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        continue
+    if proc.returncode != 0:
+        continue
+    try:
+        labels = json.loads(proc.stdout) or {}
+    except Exception:
+        continue
+    if labels.get("com.docker.compose.project") != project or labels.get("com.docker.compose.network") != net_key:
+        continue
+    if labels.get("com.mega2.project") != project or labels.get("com.mega2.authority_root") != canon_root:
+        print(f"{net_key}={net_name}")
+' "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "${ENGINE_ENDPOINT:-}" 2>/dev/null) || adopt_out=""
+    while IFS= read -r pair; do
+      [[ -n "$pair" ]] && cmd+=(--adopt-existing-network "$pair")
+    done <<<"$adopt_out"
+  fi
   dl06_run_compose_gen "${cmd[@]}" || return $?
   DL06_LABELS_FILE="$labels_file"
 }

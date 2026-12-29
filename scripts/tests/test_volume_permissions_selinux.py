@@ -1512,3 +1512,70 @@ apply_stack
             deployed = json.loads((gw_dir / "deploy-local.compose.yml").read_text(encoding="utf-8"))
             self.assertEqual(deployed["services"]["rustfs"]["volumes"][0]["bind"]["selinux"], "Z")
             self.assertTrue(deployed["services"]["mega2"]["volumes"][0]["read_only"])
+
+    def test_dl10_mega2_data_migrate_identity_and_o_path_fallback(self):
+        official_cmd = ["-ec", "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +"]
+        self.assertEqual(
+            p.identity(
+                "mega2-data-migrate",
+                {"user": "0:0", "entrypoint": ["/bin/sh"], "command": official_cmd},
+                {},
+                None,
+            ),
+            (0, 0, ()),
+        )
+        for bad_service in (
+            {"user": "0:0", "entrypoint": ["/bin/sh"], "command": ["-ec", "id"]},
+            {"user": "0:0", "entrypoint": ["/bin/bash"], "command": official_cmd},
+            {"user": "0:0", "entrypoint": ["/bin/sh"], "command": official_cmd + ["extra"]},
+        ):
+            err = self.refuse("PLATFORM_PREFLIGHT", p.identity, "mega2-data-migrate", bad_service, {}, None)
+            self.assertIn("unknown root entrypoint", str(err))
+
+        snap = p.Snapshot("unix:///test", "demo", "1.47", "rootful")
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            existing = (Path(tmp) / "existing-mega2").resolve()
+            existing.mkdir(mode=0o700)
+            fresh = (Path(tmp) / "fresh-mega2").resolve()
+            fake_o_path = 0x200000
+            real_open = os.open
+            o_path_calls = []
+
+            def wrapped_open(path, flags, *args, **kwargs):
+                target = Path(path)
+                if target == existing and (flags & fake_o_path):
+                    o_path_calls.append(flags)
+                    clean_flags = (flags & ~fake_o_path) | os.O_RDONLY
+                    return real_open(path, clean_flags, *args, **kwargs)
+                if target in (existing, fresh):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_open(path, flags, *args, **kwargs)
+
+            engine = self._redis_engine(snap, user="10001:10001")
+            req_existing = {
+                "engine": p.asdict(snap),
+                "services": {
+                    "mega2": {
+                        "image": "mega2:local",
+                        "volumes": [{"type": "bind", "source": str(existing), "target": "/var/lib/mega2"}],
+                    },
+                },
+            }
+            with patch.object(os, "O_PATH", fake_o_path, create=True), patch.object(os, "open", side_effect=wrapped_open):
+                rows = p.volumes(engine, req_existing)
+            self.assertEqual(len(o_path_calls), 1)
+            self.assertEqual(rows[0]["role"], "mega2")
+
+            req_fresh = {
+                "engine": p.asdict(snap),
+                "services": {
+                    "mega2": {
+                        "image": "mega2:local",
+                        "volumes": [{"type": "bind", "source": str(fresh), "target": "/var/lib/mega2"}],
+                    },
+                },
+            }
+            with patch.object(os, "O_PATH", fake_o_path, create=True), patch.object(os, "open", side_effect=wrapped_open):
+                with self.assertRaises(PermissionError):
+                    p.volumes(engine, req_fresh)
+            self.assertEqual(len(o_path_calls), 1)

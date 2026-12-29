@@ -725,6 +725,75 @@ class ExternalTlsTests(unittest.TestCase):
         finally:
             tls.default_connector = original
 
+    def test_dl30_resolve_gateway_discovers_default_conf_from_state_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deploy_dir = Path(tmp) / "deploy"
+            stale_dir = deploy_dir / "secrets" / "mega2"
+            stale_dir.mkdir(parents=True)
+            stale_conf = stale_dir / "stale.conf"
+            stale_conf.write_text(WRONG_OBJECT_CONF, encoding="utf-8")
+            (stale_dir / "gateway.json").write_text(
+                json.dumps({
+                    "services": {
+                        "nginx": {
+                            "volumes": [{
+                                "type": "bind",
+                                "source": str(stale_conf),
+                                "target": "/etc/nginx/conf.d/default.conf",
+                            }],
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            state_dir = deploy_dir / "secrets" / "krd53-test"
+            rel_dir = state_dir / "gateway-rel1"
+            rel_dir.mkdir(parents=True)
+            active_conf = rel_dir / "default.conf"
+            active_conf.write_text(OBJECT_CONF, encoding="utf-8")
+            (state_dir / "gateway.json").write_text(
+                json.dumps({
+                    "services": {
+                        "nginx": {
+                            "labels": {"ai.gitmega.deploy-local.gateway": "1"},
+                            "volumes": [{
+                                "type": "bind",
+                                "source": str(active_conf),
+                                "target": "/etc/nginx/conf.d/default.conf",
+                                "read_only": True,
+                            }],
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            env = {
+                "MEGA2_DEPLOY_DIR": str(deploy_dir),
+                "HOME": tmp,
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("AUTHORITY_ROOT", None)
+                plan = make_plan()
+                plan["state_dir"] = str(state_dir)
+                plan["project"] = "krd53-test"
+                resolved = ro.resolve_gateway(plan)
+                self.assertEqual(resolved["gateway_config"], str(active_conf))
+                ro._case_external_objects(plan, Gateway(live_shaped=True))
+
+                empty_state = deploy_dir / "secrets" / "missing-proj"
+                empty_state.mkdir(parents=True)
+                missing_plan = make_plan()
+                missing_plan["state_dir"] = str(empty_state)
+                missing_plan["project"] = "missing-proj"
+                with mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": str(deploy_dir / "other")}, clear=False):
+                    resolved_missing = ro.resolve_gateway(missing_plan)
+                    self.assertIsNone(resolved_missing["gateway_config"])
+                    with self.assertRaises(AssertionError) as raised:
+                        ro._case_external_objects(missing_plan, Gateway(live_shaped=True))
+                    self.assertIn("HOST_EVIDENCE_MISSING", str(raised.exception))
+
     def test_dl30_methods_contain_assertions(self):
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
         empty = []

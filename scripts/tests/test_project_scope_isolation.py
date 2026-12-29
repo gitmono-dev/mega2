@@ -1181,6 +1181,40 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(json.loads(proc.stderr)["error"]["code"], "FORBIDDEN_PREMANIFEST_LABEL")
 
+    def test_dl06_external_volumes_and_networks_skip_scope_labels(self):
+        authority = "/var/mega2/secrets/team"
+        nonce = "0" * 32
+        cfg = {
+            "services": {"mega2": {}, "nginx": {}},
+            "networks": {
+                "default": {},
+                "ext-net": {"external": True, "name": "ext-net-1"},
+            },
+            "volumes": {
+                "mega2-data": {},
+                "mega2-config": {"external": True, "name": f"mega2-config-{nonce}"},
+                "mega2-secrets": {"external": True, "name": f"mega2-secrets-{nonce}"},
+            },
+        }
+        model = compose_gen.model_from_compose_config(cfg, "team", authority, platform="linux")
+        self.assertEqual(set(model["networks"]), {"default"})
+        self.assertEqual(set(model["volumes"]), {"mega2-data"})
+        self.assertEqual(compose_gen.count_label_gaps(model), 0)
+
+        rendered = json.loads(json.dumps(cfg))
+        labels = compose_gen.scope_labels("team", authority)
+        rendered["services"]["mega2"]["labels"] = dict(labels)
+        rendered["services"]["nginx"]["labels"] = dict(labels)
+        rendered["networks"]["default"]["labels"] = dict(labels)
+        rendered["volumes"]["mega2-data"]["labels"] = dict(labels)
+        compose_gen.verify_rendered_config(rendered, "team", authority, platform="linux")
+
+        bad_ext = json.loads(json.dumps(rendered))
+        bad_ext["volumes"]["mega2-config"]["labels"] = {"authority_schema": "1"}
+        with self.assertRaises(options_schema.ConfigError) as err:
+            compose_gen.verify_rendered_config(bad_ext, "team", authority, platform="linux")
+        self.assertEqual(err.exception.code, "FORBIDDEN_PREMANIFEST_LABEL")
+
     def test_dl06_scope_file_mode_0600_and_unwritable_or_0333_parent(self):
         with tempfile.TemporaryDirectory() as tmp:
             authority = os.path.join(tmp, "secrets", "team")
@@ -5288,6 +5322,106 @@ class ScopeTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class LegacyNetworkAdoptionTests(unittest.TestCase):
+    """Legacy unlabeled Compose networks are adopted as external without adding labels."""
+
+    def test_adopt_existing_network_emits_external_without_labels_and_verifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth = Path(tmp) / "secrets" / "alpha"
+            auth.mkdir(parents=True)
+            config = {
+                "services": {"postgres": {"image": "postgres:18"}, "rustfs": {"image": "rustfs/rustfs:1"}},
+                "networks": {"default": {}},
+                "volumes": {"mega2-data": {}},
+            }
+            model = compose_gen.model_from_compose_config(
+                config,
+                "alpha",
+                str(auth),
+                platform="linux",
+                adopt_existing_networks={"default": "alpha_default"},
+            )
+            self.assertEqual(model["networks"], {"default": {"external": True, "name": "alpha_default"}})
+            self.assertEqual(compose_gen.count_label_gaps(model), 0)
+            rendered = compose_gen.emit_model(model)
+            self.assertIn(
+                'networks:\n  default:\n    external: true\n    name: "alpha_default"\n',
+                rendered,
+            )
+            self.assertNotIn("    labels:\n", rendered.split("networks:\n", 1)[1].split("volumes:\n", 1)[0])
+            merged = {
+                "services": model["services"],
+                "networks": {"default": {"external": True, "name": "alpha_default"}},
+                "volumes": model["volumes"],
+            }
+            compose_gen.verify_rendered_config(merged, "alpha", str(auth), platform="linux")
+
+    def test_labels_override_cli_adopts_and_reenters_external_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth = root / "secrets" / "alpha"
+            auth.mkdir(parents=True)
+            cfg_in = root / "in.json"
+            out_yml = root / "out.yml"
+            cfg_in.write_text(
+                json.dumps(
+                    {
+                        "services": {"mega2": {"image": "genedna/mega2:v0.45.16"}},
+                        "networks": {"default": {}},
+                        "volumes": {"mega2-data": {}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc = compose_gen._cli(
+                [
+                    "labels-override",
+                    str(cfg_in),
+                    "alpha",
+                    str(auth),
+                    str(out_yml),
+                    "--platform",
+                    "linux",
+                    "--adopt-existing-network",
+                    "default=alpha_default",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            first_text = out_yml.read_text(encoding="utf-8")
+            self.assertIn(
+                'networks:\n  default:\n    external: true\n    name: "alpha_default"\n',
+                first_text,
+            )
+
+            cfg_reenter = root / "reenter.json"
+            out_reenter = root / "reenter.yml"
+            cfg_reenter.write_text(
+                json.dumps(
+                    {
+                        "services": {"mega2": {"image": "genedna/mega2:v0.45.16"}},
+                        "networks": {"default": {"external": True, "name": "alpha_default"}},
+                        "volumes": {"mega2-data": {}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc2 = compose_gen._cli(
+                [
+                    "labels-override",
+                    str(cfg_reenter),
+                    "alpha",
+                    str(auth),
+                    str(out_reenter),
+                    "--platform",
+                    "linux",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            second_text = out_reenter.read_text(encoding="utf-8")
+            self.assertIn("networks: {}\n", second_text)
+            self.assertNotIn("com.mega2.project", second_text.split("networks:", 1)[1].split("volumes:", 1)[0])
 
 
 if __name__ == "__main__":
