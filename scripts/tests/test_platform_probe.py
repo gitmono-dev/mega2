@@ -850,3 +850,40 @@ else:
             )
             self.assertEqual(drift.returncode, 2, drift.stdout + drift.stderr)
             self.assertEqual(json.loads(drift.stderr)["error"]["code"], "ENGINE_DRIFT")
+
+    def test_parse_dropin_paths_systemd_255_c_quoted_and_legacy(self):
+        from deploy_local.py import platform_probe as probe
+
+        quoted = (
+            'DropInPaths="/etc/systemd/system/'
+            'var-lib-dl\\\\x2dp6\\\\x2dlvm-s5\\\\x2dlin-postgres.mount.d/'
+            '99-mega2-freeze.conf"'
+        )
+        self.assertEqual(
+            probe.parse_dropin_paths(quoted),
+            [
+                "/etc/systemd/system/"
+                "var-lib-dl\\x2dp6\\x2dlvm-s5\\x2dlin-postgres.mount.d/"
+                "99-mega2-freeze.conf"
+            ],
+        )
+        mixed = (
+            'DropInPaths="/etc/systemd/system/foo\\\\x2dbar.mount.d/99-a.conf" '
+            '/run/systemd/system/foo\\x2dbar.mount.d/10-vol.conf'
+        )
+        self.assertEqual(
+            probe.parse_dropin_paths(mixed),
+            [
+                "/etc/systemd/system/foo\\x2dbar.mount.d/99-a.conf",
+                "/run/systemd/system/foo\\x2dbar.mount.d/10-vol.conf",
+            ],
+        )
+        legacy = 'DropInPaths=/etc/systemd/system/var-lib-dl\\x2dp6.mount.d/99.conf'
+        self.assertEqual(
+            probe.parse_dropin_paths(legacy),
+            ["/etc/systemd/system/var-lib-dl\\x2dp6.mount.d/99.conf"],
+        )
+        with self.assertRaises(ValueError):
+            probe.parse_dropin_paths('DropInPaths="/etc/systemd/system/unterminated.conf')
+        with self.assertRaises(ValueError):
+            probe.parse_dropin_paths('DropInPaths=/a.conf\nDropInPaths=/b.conf')

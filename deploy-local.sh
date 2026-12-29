@@ -83780,19 +83780,59 @@ def parse_dropin_paths(show_output):
         text = text.split("=", 1)[1]
     elif "DropInPaths=" in text:
         raise ValueError("DropInPaths output is ambiguous")
-    return [part for part in text.split() if part]
-
-
-if __name__ == "__main__":
-    import sys
-    sys.exit(cli(sys.argv[1:]))
+    paths = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if text[i] == '"':
+            i += 1
+            buf = []
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt in ("\\", '"'):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                    if nxt == "t":
+                        buf.append("\t")
+                        i += 2
+                        continue
+                    if nxt == "n":
+                        buf.append("\n")
+                        i += 2
+                        continue
+                    if nxt == "x" and i + 3 < n:
+                        hex_pair = text[i + 2:i + 4]
+                        if all(ch in "0123456789abcdefABCDEF" for ch in hex_pair):
+                            buf.append(chr(int(hex_pair, 16)))
+                            i += 4
+                            continue
+                buf.append(text[i])
+                i += 1
+            if i >= n or text[i] != '"':
+                raise ValueError("DropInPaths output has an unterminated quote")
+            i += 1
+            if i < n and not text[i].isspace():
+                raise ValueError("DropInPaths output has trailing characters after quote")
+            paths.append("".join(buf))
+        else:
+            start = i
+            while i < n and not text[i].isspace():
+                i += 1
+            paths.append(text[start:i])
+    return [part for part in paths if part]
 
 
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "0d05aef732a7f1f7c0277e936626c9c7d211691ccba46f4caa749dffbc3607a3"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "953aea8b108962cf5a51c0b2c52d1a6ad418e90af9e4d196424b236ae82d4da6"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
