@@ -32,6 +32,7 @@ kind(lib) & (
     test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_reserved_window_sequence_overflow)
     | test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_invalid_hwm_refused)
     | test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit)
+    | test(=jupiter::redis::snowflake_worker::tests::k8s_readiness_slow_renewal_keeps_confirmed_owner)
     | test(=api::router::snapshot_router::content::tests::schedule_http::scheduling_off_preserves_protocol_output_on_fixed_storage)
 )
 """
