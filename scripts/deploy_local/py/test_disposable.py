@@ -281,7 +281,7 @@ def stack_model(plan, run_id, stand_ins):
                 },
                 "ports": ["127.0.0.1:" + str(ports["postgres"]) + ":5432"],
                 "volumes": [run_id + "-pg:/var/lib/postgresql/data"],
-                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U " + creds["database_user"] + " -d " + blank["database"]], "interval": "2s", "retries": 20},
+                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U " + creds["database_user"] + " -d " + blank["database"]], "interval": "2s", "retries": 20, "start_period": "120s"},
             },
             "rustfs": {
                 "image": "rustfs/rustfs:latest",

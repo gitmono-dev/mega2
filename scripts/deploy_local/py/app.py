@@ -3922,6 +3922,9 @@ def _parse_lifecycle(args, *, migrate_options=None):
         return ("BACKUP_NOT_YET_ENABLED", None)
     if head == "restore":
         seen_confirm = False
+        seen_yes = False
+        seen_non_interactive = False
+        seen_provenance = False
         seen_archive = False
         index = 0
         while index < len(rest):
@@ -3930,6 +3933,21 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 if seen_confirm:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_confirm = True
+                index += 1
+            elif token == "--yes":
+                if seen_yes:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_yes = True
+                index += 1
+            elif token == "--non-interactive":
+                if seen_non_interactive:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_non_interactive = True
+                index += 1
+            elif token == "--provenance-only":
+                if seen_provenance:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_provenance = True
                 index += 1
             elif token == "--target-server-address":
                 if index + 1 >= len(rest) or not rest[index + 1] or rest[index + 1].startswith("-"):
@@ -3947,6 +3965,7 @@ def _parse_lifecycle(args, *, migrate_options=None):
     if head == "update":
         seen_check = False
         seen_dry = False
+        seen_non_interactive = False
         for token in rest:
             if token == "--check":
                 if seen_check:
@@ -3956,6 +3975,10 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 if seen_dry:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_dry = True
+            elif token == "--non-interactive":
+                if seen_non_interactive:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_non_interactive = True
             else:
                 return (None, _unregistered(token))
         return ("UPDATE_CHECK_NOT_YET_ENABLED" if seen_check else "UPDATE_NOT_YET_ENABLED", None)

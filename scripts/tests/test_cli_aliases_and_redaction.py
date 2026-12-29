@@ -1093,5 +1093,39 @@ class CliBundledDispatchTests(unittest.TestCase):
         self.assertEqual(ctx_fsur.exception.code, "INVALID_VALUE")
 
 
+class WaveB1LifecycleFlagsTests(unittest.TestCase):
+    """Ensure app._parse_lifecycle matches restore/update subcommand parsers."""
+
+    def test_restore_yes_requires_confirm_destroy(self):
+        proc = subprocess.run(
+            [str(SCRIPT), "restore", "--yes", "/tmp/fake.tar.gz"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+        self.assertEqual(json.loads(proc.stderr)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
+
+    def test_parse_lifecycle_accepts_restore_and_update_flags(self):
+        self.assertEqual(
+            app._parse_lifecycle([
+                "restore",
+                "--non-interactive",
+                "--confirm-destroy",
+                "--target-server-address",
+                "http://127.0.0.1:9310",
+                "/tmp/fake.tar.gz",
+            ]),
+            ("RESTORE_NOT_YET_ENABLED", None),
+        )
+        self.assertEqual(
+            app._parse_lifecycle(["update", "--non-interactive"]),
+            ("UPDATE_NOT_YET_ENABLED", None),
+        )
+        self.assertEqual(
+            app._parse_lifecycle(["update", "--non-interactive", "--check"]),
+            ("UPDATE_CHECK_NOT_YET_ENABLED", None),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

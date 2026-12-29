@@ -4762,6 +4762,9 @@ def _parse_lifecycle(args, *, migrate_options=None):
         return ("BACKUP_NOT_YET_ENABLED", None)
     if head == "restore":
         seen_confirm = False
+        seen_yes = False
+        seen_non_interactive = False
+        seen_provenance = False
         seen_archive = False
         index = 0
         while index < len(rest):
@@ -4770,6 +4773,21 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 if seen_confirm:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_confirm = True
+                index += 1
+            elif token == "--yes":
+                if seen_yes:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_yes = True
+                index += 1
+            elif token == "--non-interactive":
+                if seen_non_interactive:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_non_interactive = True
+                index += 1
+            elif token == "--provenance-only":
+                if seen_provenance:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_provenance = True
                 index += 1
             elif token == "--target-server-address":
                 if index + 1 >= len(rest) or not rest[index + 1] or rest[index + 1].startswith("-"):
@@ -4787,6 +4805,7 @@ def _parse_lifecycle(args, *, migrate_options=None):
     if head == "update":
         seen_check = False
         seen_dry = False
+        seen_non_interactive = False
         for token in rest:
             if token == "--check":
                 if seen_check:
@@ -4796,7 +4815,13 @@ def _parse_lifecycle(args, *, migrate_options=None):
                 if seen_dry:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_dry = True
+            elif token == "--non-interactive":
+                if seen_non_interactive:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_non_interactive = True
             else:
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 return (None, _unregistered(token))
         return ("UPDATE_CHECK_NOT_YET_ENABLED" if seen_check else "UPDATE_NOT_YET_ENABLED", None)
     if head == "migrate":
@@ -4818,8 +4843,6 @@ def _parse_lifecycle(args, *, migrate_options=None):
                     index += 1
                     continue
                 if subcommand == "export" and token and "archive" not in seen:
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     seen["archive"] = token
                     index += 1
                     continue
@@ -5435,6 +5458,8 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
 
 
 def _require_cli_regenerate_flag(state, regenerate_flag):
+DLa85786a016e9f830
+  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
     if state["values"].get("deployment.regenerate_secrets") and not regenerate_flag:
         raise schema.ConfigError(
             "CLI_FLAG_REQUIRED",
@@ -5459,8 +5484,6 @@ def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
 
 def _run_secrets_dry_run_probe(resolved_state):
     from deploy_local.py import secrets_mgr
-DLa85786a016e9f830
-  cat >> "$root/deploy_local/py/app.py" <<'DL503dafadd41fd8d5'
     values = resolved_state["values"]
     mode = values["deployment.mode"]
     is_external = values.get("database.mode") == "external"
@@ -6090,6 +6113,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         # opening the install lock, including during recovery.
                         return _install()
                     # Refuse invalid credentials before allocating authority
+DL503dafadd41fd8d5
+  cat >> "$root/deploy_local/py/app.py" <<'DL4752bfb8767c03e2'
                     # state. Recheck the target under both authority locks.
                     _check_install_target(None)
                     return _run_with_write_authority(
@@ -6109,8 +6134,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     detail = getattr(exc, "_redacted_stderr_tail", None)
                     msg = (
                         f"Failed to start external PostgreSQL deployment: {detail}"
-DL503dafadd41fd8d5
-  cat >> "$root/deploy_local/py/app.py" <<'DL4752bfb8767c03e2'
                         if detail
                         else "Failed to start external PostgreSQL deployment."
                     )
@@ -6188,7 +6211,7 @@ DL503dafadd41fd8d5
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL4752bfb8767c03e2
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "4a4fb187699edc6ad96f4a722c9d61f27b381a2880bfeddb2f95512b614a2ae5"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "10dd6e46e7f1f9636f76c2e2fc41c9198b2a535faeb8f377e5da39fabcdd31ee"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -82032,7 +82055,7 @@ class Engine:
         self.info = {}
 
     def snapshot(self):
-        end = time.monotonic() + 5
+        end = time.monotonic() + 20
 
         def query(*args):
             remaining = end - time.monotonic()
@@ -82095,10 +82118,10 @@ class Engine:
         require(not self.dry and self.snapshot() == snap, "dry-run or Docker endpoint/DaemonID drift", "ENGINE_DRIFT")
         return ["docker", "--host", snap.endpoint]
 
-    def mutate(self, snap, args, timeout=10):
+    def mutate(self, snap, args, timeout=30):
         return self.run(self.check(snap) + args, timeout=timeout)
 
-    def mutate_volume(self, snap, args, timeout=10):
+    def mutate_volume(self, snap, args, timeout=30):
         # check() raises ENGINE_DRIFT before the container starts. Volume stderr
         # mapping must not see that exception, or drift becomes VOLUME_DENIED.
         cmd = self.check(snap) + args
@@ -82868,6 +82891,15 @@ def first_word(value):
     return Path(words[0]).name if words else ""
 
 
+_REDIS_AOF_GUARD_SCRIPT = (
+    'if { [ -e dump.rdb ] || [ -e appendonlydir ]; } && [ ! -s appendonlydir/appendonly.aof.manifest ]; then\n'
+    '  echo "Redis AOF manifest missing. Stop writers and convert the existing RDB online first (docs/deployment.md)." >&2\n'
+    '  exit 1\n'
+    'fi\n'
+    'exec docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction'
+)
+
+
 def identity(role, service, config, lookup):
     require(role in TARGETS and service.get("userns_mode") in (None, ""), "unsupported role or user namespace")
     user = service.get("user")
@@ -82887,7 +82919,19 @@ def identity(role, service, config, lookup):
     uid, gid, groups = resolve(user)
     if uid == 0 and role in ("postgres", "redis"):
         expected = "postgres" if role == "postgres" else "redis-server"
-        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and (cmd == expected or cmd.startswith("-")),
+        allowed_cmd = cmd == expected or cmd.startswith("-")
+        if not allowed_cmd and role == "redis":
+            raw_cmd = service.get("command")
+            if raw_cmd is None:
+                raw_cmd = config.get("Cmd")
+            cmd_words = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else list(raw_cmd or [])
+            allowed_cmd = (
+                len(cmd_words) == 3
+                and Path(cmd_words[0]).name == "sh"
+                and cmd_words[1] == "-ec"
+                and cmd_words[2].strip() == _REDIS_AOF_GUARD_SCRIPT
+            )
+        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and allowed_cmd,
                 "unverified privilege drop")
         uid, gid, groups = resolve(role)
         require(uid != 0, "privilege drop failed")
@@ -83417,6 +83461,8 @@ RUN_SYSTEMD_LAYERS = (
     "/run/systemd/generator",
     "/run/systemd/generator.early",
     "/run/systemd/generator.late",
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     "/run/systemd/transient",
 )
 MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
@@ -83447,8 +83493,6 @@ def parse_mount_dropin(text):
     """The `[Mount]` keys one drop-in defines.
 
     A trailing backslash continues the value on the next line, matching
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     systemd. An unfinished continuation is refused rather than truncated.
     """
     section = None
@@ -83748,7 +83792,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "918a167db070dfaa4e5b3988eb46c92470486a302386c9b861881c8db517a8cb"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "0d05aef732a7f1f7c0277e936626c9c7d211691ccba46f4caa749dffbc3607a3"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -97534,7 +97578,7 @@ def stack_model(plan, run_id, stand_ins):
                 },
                 "ports": ["127.0.0.1:" + str(ports["postgres"]) + ":5432"],
                 "volumes": [run_id + "-pg:/var/lib/postgresql/data"],
-                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U " + creds["database_user"] + " -d " + blank["database"]], "interval": "2s", "retries": 20},
+                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U " + creds["database_user"] + " -d " + blank["database"]], "interval": "2s", "retries": 20, "start_period": "120s"},
             },
             "rustfs": {
                 "image": "rustfs/rustfs:latest",
@@ -98045,9 +98089,9 @@ def start_stack(plan, run_id=None):
     parent = Path(os.environ.get("DL_DISPOSABLE_ROOT") or tempfile.gettempdir())
     if parent.exists() and not parent.is_dir():
         raise DisposableError("DISPOSABLE_ROOT_INVALID", "disposable parent is not a directory")
-    parent.mkdir(parents=True, exist_ok=True)
 DL698821531b9d14a9
   cat >> "$root/deploy_local/py/test_disposable.py" <<'DLbfe5543c61e1e68f'
+    parent.mkdir(parents=True, exist_ok=True)
     child = parent / run.run_id
     if child.exists():
         raise DisposableError("DISPOSABLE_ROOT_INVALID", "disposable child already exists")
@@ -98219,7 +98263,7 @@ def execute(plan, *, dry_run=False, transport=None, stream=None):
         raise SystemExit(128 + pending)
     return summary
 DLbfe5543c61e1e68f
-  dl_verify_sha256 "$root/deploy_local/py/test_disposable.py" "0c92ac098afddb6c23d464f4856e3e8c364c96efc54d49cc365b5e5255852f78"
+  dl_verify_sha256 "$root/deploy_local/py/test_disposable.py" "90c82ea558f7b745a481bae5c8f8d5800ff79d46b5f03cbebf23f7284f40910e"
   rm -f "$root/deploy_local/py/test_readonly.py"
   if [[ -e "$root/deploy_local/py/test_readonly.py" || -L "$root/deploy_local/py/test_readonly.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/test_readonly.py" <<'DL2e9cc91132bc9f3c'

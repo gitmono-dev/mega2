@@ -48,6 +48,21 @@ class VolumeTests(unittest.TestCase):
         err = self.refuse("PLATFORM_PREFLIGHT", p.identity, "postgres", {}, {"Entrypoint": ["custom"]}, None)
         self.assertIn("unverified privilege drop", str(err))
 
+    def test_dl10_redis_official_aof_guard_wrapper_allowed_and_tamper_rejected(self):
+        config = {"User": "", "Entrypoint": ["docker-entrypoint.sh"], "Cmd": ["redis-server"]}
+        guard_script = (
+            'if { [ -e dump.rdb ] || [ -e appendonlydir ]; } && [ ! -s appendonlydir/appendonly.aof.manifest ]; then\n'
+            '  echo "Redis AOF manifest missing. Stop writers and convert the existing RDB online first (docs/deployment.md)." >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            'exec docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction\n'
+        )
+        service = {"command": ["/bin/sh", "-ec", guard_script]}
+        self.assertEqual(p.identity("redis", service, config, lambda u: (999, 999, [999])), (999, 999, ()))
+        tampered = {"command": ["/bin/sh", "-ec", "echo evil; exec redis-server"]}
+        err = self.refuse("PLATFORM_PREFLIGHT", p.identity, "redis", tampered, config, lambda u: (999, 999, [999]))
+        self.assertIn("unverified privilege drop", str(err))
+
     def test_dl10_pgdata_and_root_drop_denied(self):
         # PGDATA outside bind, '..' traversal, and missing PGDATA all fail with PLATFORM_PREFLIGHT (never KeyError).
         self.assertEqual(

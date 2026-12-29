@@ -112,7 +112,7 @@ class Engine:
         self.info = {}
 
     def snapshot(self):
-        end = time.monotonic() + 5
+        end = time.monotonic() + 20
 
         def query(*args):
             remaining = end - time.monotonic()
@@ -175,10 +175,10 @@ class Engine:
         require(not self.dry and self.snapshot() == snap, "dry-run or Docker endpoint/DaemonID drift", "ENGINE_DRIFT")
         return ["docker", "--host", snap.endpoint]
 
-    def mutate(self, snap, args, timeout=10):
+    def mutate(self, snap, args, timeout=30):
         return self.run(self.check(snap) + args, timeout=timeout)
 
-    def mutate_volume(self, snap, args, timeout=10):
+    def mutate_volume(self, snap, args, timeout=30):
         # check() raises ENGINE_DRIFT before the container starts. Volume stderr
         # mapping must not see that exception, or drift becomes VOLUME_DENIED.
         cmd = self.check(snap) + args
@@ -946,6 +946,15 @@ def first_word(value):
     return Path(words[0]).name if words else ""
 
 
+_REDIS_AOF_GUARD_SCRIPT = (
+    'if { [ -e dump.rdb ] || [ -e appendonlydir ]; } && [ ! -s appendonlydir/appendonly.aof.manifest ]; then\n'
+    '  echo "Redis AOF manifest missing. Stop writers and convert the existing RDB online first (docs/deployment.md)." >&2\n'
+    '  exit 1\n'
+    'fi\n'
+    'exec docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction'
+)
+
+
 def identity(role, service, config, lookup):
     require(role in TARGETS and service.get("userns_mode") in (None, ""), "unsupported role or user namespace")
     user = service.get("user")
@@ -965,7 +974,19 @@ def identity(role, service, config, lookup):
     uid, gid, groups = resolve(user)
     if uid == 0 and role in ("postgres", "redis"):
         expected = "postgres" if role == "postgres" else "redis-server"
-        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and (cmd == expected or cmd.startswith("-")),
+        allowed_cmd = cmd == expected or cmd.startswith("-")
+        if not allowed_cmd and role == "redis":
+            raw_cmd = service.get("command")
+            if raw_cmd is None:
+                raw_cmd = config.get("Cmd")
+            cmd_words = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else list(raw_cmd or [])
+            allowed_cmd = (
+                len(cmd_words) == 3
+                and Path(cmd_words[0]).name == "sh"
+                and cmd_words[1] == "-ec"
+                and cmd_words[2].strip() == _REDIS_AOF_GUARD_SCRIPT
+            )
+        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and allowed_cmd,
                 "unverified privilege drop")
         uid, gid, groups = resolve(role)
         require(uid != 0, "privilege drop failed")
