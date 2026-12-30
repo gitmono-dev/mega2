@@ -41,6 +41,12 @@ impl Clock {
         })
     }
 
+    fn renewal_budget(self, deadline: Self) -> Duration {
+        RENEW_LIMIT
+            .min(deadline.mono.saturating_duration_since(self.mono))
+            .min(deadline.wall.duration_since(self.wall).unwrap_or_default())
+    }
+
     fn before(self, deadline: Self) -> bool {
         self.mono < deadline.mono && self.wall < deadline.wall
     }
@@ -75,6 +81,11 @@ const MAX_ADVANCE: u64 = 1000;
 const COST_LIMIT: u32 = 897;
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const REFRESH: Duration = Duration::from_millis(SLOT_TTL_MS / 2);
+// At the normal refresh point we have ten seconds of confirmed ownership left.
+// Keep two seconds in reserve. A late wake-up can only shorten this budget.
+const RENEW_LIMIT: Duration = VALID_FOR
+    .saturating_sub(REFRESH)
+    .saturating_sub(Duration::from_secs(2));
 
 fn tick(wall: SystemTime) -> Result<u64, MegaError> {
     wall.duration_since(SystemTime::UNIX_EPOCH)
@@ -116,16 +127,19 @@ struct Session {
 }
 
 impl Session {
-    async fn open(client: &Client) -> Result<Self, MegaError> {
-        Self::open_for(client, None).await
+    async fn connect(client: &Client) -> Result<(MultiplexedConnection, String), MegaError> {
+        Self::connect_with_budget(client, IO_TIMEOUT).await
     }
 
-    async fn connect(client: &Client) -> Result<(MultiplexedConnection, String), MegaError> {
+    async fn connect_with_budget(
+        client: &Client,
+        budget: Duration,
+    ) -> Result<(MultiplexedConnection, String), MegaError> {
         // AOF always can exceed the driver's default 500 ms response timeout.
         // The caller caps the entire operation, including this handshake.
         let options = redis::AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(IO_TIMEOUT))
-            .set_response_timeout(Some(IO_TIMEOUT));
+            .set_connection_timeout(Some(budget))
+            .set_response_timeout(Some(budget));
         let mut conn = client
             .get_multiplexed_async_connection_with_config(&options)
             .await
@@ -145,7 +159,15 @@ impl Session {
     }
 
     async fn open_for(client: &Client, db_id: Option<&str>) -> Result<Self, MegaError> {
-        let (mut conn, run_id) = Self::connect(client).await?;
+        Self::open_with_budget(client, db_id, IO_TIMEOUT).await
+    }
+
+    async fn open_with_budget(
+        client: &Client,
+        db_id: Option<&str>,
+        budget: Duration,
+    ) -> Result<Self, MegaError> {
+        let (mut conn, run_id) = Self::connect_with_budget(client, budget).await?;
         // Report a missing per-database marker even on an empty Redis.
         // The allocation script repeats both checks atomically with the claim.
         let mut metadata = redis::pipe();
@@ -779,11 +801,11 @@ impl WorkerLease {
         }
     }
 
-    async fn session(&self, client: &Client) -> Result<Session, MegaError> {
+    async fn session(&self, client: &Client, budget: Duration) -> Result<Session, MegaError> {
         if self.domain != domain(client)? {
             return Err(unavailable());
         }
-        let session = Session::open(client).await?;
+        let session = Session::open_with_budget(client, None, budget).await?;
         if self.generation != session.generation || self.run_id != session.run_id {
             return Err(unavailable());
         }
@@ -792,7 +814,7 @@ impl WorkerLease {
 
     async fn verify(&self, client: &Client, db_id: Option<&str>) -> Result<(), MegaError> {
         let prior = self.lock()?.upper;
-        let mut session = self.session(client).await?;
+        let mut session = self.session(client, IO_TIMEOUT).await?;
         let high = session
             .command_for("verify", &self.token, db_id)
             .arg(self.id())
@@ -807,8 +829,14 @@ impl WorkerLease {
         Ok(())
     }
 
-    async fn renew_once(&self, client: &Client) -> Result<(), MegaError> {
-        let mut session = self.session(client).await?;
+    async fn renew_once(
+        &self,
+        client: &Client,
+        budget: Duration,
+        phase: &mut &'static str,
+    ) -> Result<(), MegaError> {
+        let mut session = self.session(client, budget).await?;
+        *phase = "fence";
         let (attempt, upper, prior) = {
             let mut state = self.lock()?;
             let attempt = Clock::now();
@@ -819,6 +847,7 @@ impl WorkerLease {
             state.renewing = true;
             (attempt, reserve_until(now)?, state.upper)
         };
+        *phase = "renew";
         let ok = session
             .command("renew", &self.token)
             .arg(self.id())
@@ -830,6 +859,7 @@ impl WorkerLease {
         if ok != 1 {
             return Err(unavailable());
         }
+        *phase = "confirm";
         let mut state = self.lock()?;
         let reply = Clock::now();
         state.sample(reply)?;
@@ -840,13 +870,46 @@ impl WorkerLease {
     }
 
     async fn renew(&self, client: &Client) -> Result<(), MegaError> {
-        if matches!(
-            timeout(IO_TIMEOUT, self.renew_once(client)).await,
-            Ok(Ok(()))
-        ) {
+        let (start, budget) = {
+            let mut state = self.lock()?;
+            let now = Clock::now();
+            state.sample(now)?;
+            let Fence::Active(deadline) = state.fence else {
+                return Err(unavailable());
+            };
+            (now.mono, now.renewal_budget(deadline))
+        };
+        // One budget covers the handshake, metadata and a single EVAL. Never
+        // retry an ambiguous write or extend the fence before confirmation.
+        let mut phase = "session";
+        let result = tokio::time::timeout_at(
+            (start + budget).into(),
+            self.renew_once(client, budget, &mut phase),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        if matches!(result, Ok(Ok(()))) {
+            if elapsed >= IO_TIMEOUT {
+                tracing::warn!(
+                    worker_id = self.id(),
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    budget_ms = budget.as_millis() as u64,
+                    "Snowflake renewal delayed"
+                );
+            }
             return Ok(());
         }
         self.poison();
+        if !self.closing.is_cancelled() {
+            tracing::error!(
+                worker_id = self.id(),
+                phase,
+                elapsed_ms = elapsed.as_millis() as u64,
+                budget_ms = budget.as_millis() as u64,
+                timed_out = result.is_err(),
+                "Snowflake worker lease lost"
+            );
+        }
         Err(unavailable())
     }
 
@@ -875,7 +938,7 @@ impl WorkerLease {
     }
 
     async fn release(&self, client: &Client) -> Result<(), MegaError> {
-        let mut session = self.session(client).await?;
+        let mut session = self.session(client, IO_TIMEOUT).await?;
         let (prior, high) = loop {
             {
                 let mut state = self.lock()?;
@@ -1041,9 +1104,6 @@ impl Refresher {
                 _ = tokio::time::sleep_until(refresh_at.into()) => {}
             }
             if lease.renew(&client).await.is_err() {
-                if !lease.closing.is_cancelled() {
-                    tracing::error!(worker_id = lease.id(), "Snowflake worker lease lost");
-                }
                 return;
             }
         }
@@ -2158,6 +2218,53 @@ pub(crate) mod tests {
         assert!(lease.with_active(|| ()).is_err());
     }
 
+    #[test]
+    fn renewal_is_bounded_by_both_clocks() {
+        let now = Clock::now();
+        let end = now.deadline().unwrap();
+        let mut wake = Clock {
+            mono: now.mono + REFRESH,
+            wall: now.wall + REFRESH,
+        };
+        assert_eq!(wake.renewal_budget(end), Duration::from_secs(8));
+        wake.wall = end.wall - Duration::from_secs(3);
+        assert_eq!(wake.renewal_budget(end), Duration::from_secs(3));
+        wake.mono = end.mono - Duration::from_millis(250);
+        assert_eq!(wake.renewal_budget(end), Duration::from_millis(250));
+        wake.wall = end.wall;
+        assert!(wake.renewal_budget(end).is_zero());
+        wake.wall = now.wall;
+        wake.mono = end.mono;
+        assert!(wake.renewal_budget(end).is_zero());
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_slow_renewal_keeps_confirmed_owner() {
+        let server = PrivateRedis::initialized().await;
+        let client = server.client();
+        let lease = claim(&client, Some(48)).await.unwrap();
+        let mut conn = server.connection().await;
+        let key = format!("{SLOT_KEY_PREFIX}48");
+        let prior = lease.lock().unwrap().upper;
+        sleep(Duration::from_millis(20)).await;
+        redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(4800)
+            .arg("WRITE")
+            .query_async::<String>(&mut conn)
+            .await
+            .unwrap();
+        let start = Instant::now();
+        lease.renew(&client).await.unwrap();
+        assert!(start.elapsed() >= IO_TIMEOUT);
+        assert!(lease.healthy());
+        let upper = lease.lock().unwrap().upper;
+        assert!(upper > prior);
+        assert_eq!(conn.hget::<_, _, u64>(HWM, "48").await.unwrap(), upper);
+        assert!(conn.get::<_, String>(&key).await.unwrap() == lease.token);
+        assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
+    }
+
     #[tokio::test]
     async fn k8s_readiness_late_pexpire_poisons_fence() {
         let server = PrivateRedis::initialized().await;
@@ -2819,7 +2926,7 @@ pub(crate) mod tests {
         drop(conn);
         server.refresh_address();
         let client = server.client();
-        let session = Session::open(&client).await.unwrap();
+        let session = Session::open_for(&client, None).await.unwrap();
         assert_eq!(session.generation, prior.generation);
         assert_ne!(session.run_id, prior.run_id);
         let mut restored = server.connection().await;
@@ -3093,7 +3200,7 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline);
                 sleep(Duration::from_millis(30)).await;
             }
-            let mut session = Session::open(&client).await.unwrap();
+            let mut session = Session::open_for(&client, None).await.unwrap();
             for skew in [high - 2_000, high] {
                 let result = session
                     .command("claim", "v2:test")

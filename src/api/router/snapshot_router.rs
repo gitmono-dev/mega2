@@ -487,18 +487,22 @@ fn internal<E: std::fmt::Display>(e: E) -> SnapshotError {
 async fn capabilities(State(state): State<MonoApiServiceState>) -> Json<serde_json::Value> {
     capabilities_document(
         &state.storage.git_service.obj_storage,
+        state.storage.local_build_receipts.as_ref(),
         state.storage.config().mst2.region_hints_enabled,
     )
 }
 
 fn capabilities_document(
     backend: &MegaObjectStorageWrapper,
+    local_receipts: Option<&MegaObjectStorageWrapper>,
     region_hints_enabled: bool,
 ) -> Json<serde_json::Value> {
     // Full delivery must work from a cold source, including receipt admission.
     // Existing warm receipts do not establish this backend-wide contract.
-    let full_delivery =
-        backend.supports_chunk_map_retention() && backend.inner.supports_exact_ranges();
+    let full_delivery = local_receipts
+        .unwrap_or(backend)
+        .supports_chunk_map_retention()
+        && backend.inner.supports_exact_ranges();
     Json(json!({
         "protocol_versions": [2],
         "metadata_codecs": [1],
@@ -628,6 +632,12 @@ async fn resolve(
     authorize_paths(&state, &req.scope, [])?;
     scheduling::metadata(1).await?;
     let config = state.storage.config();
+    if config.mst2.fixed_build_views && req.target.kind == "view" && req.target.view_id.is_none() {
+        return Err(mst2_error_response(SnapshotError::new(
+            SnapshotErrorCode::InvalidRequest,
+            "fixed target requires view_id",
+        )));
+    }
     if req.target.kind != "view" && req.target.view_id.is_some() {
         return Err(mst2_error_response(SnapshotError::new(
             SnapshotErrorCode::ViewNotFound,
@@ -651,6 +661,7 @@ async fn resolve(
     }
     let mut native_source = None;
     let mut selected_native_head = None;
+    let mut tree_is_scope = false;
     let mut composed_digest: Option<String> = None;
     let mut composed_key: Option<String> = None;
     let (commit_oid, tree_oid, sequence, writer_epoch) = if config.mst2.publication_enabled {
@@ -788,9 +799,34 @@ async fn resolve(
             composed_digest = Some(digest);
             provisional
         };
+        // Explicit build pins cannot change the current tip or bypass a
+        // published namespace. An unresolved pin still fails the check below.
+        let mut commit = main.ref_commit_hash;
+        let mut tree = main.ref_tree_hash;
+        if config.mst2.fixed_build_views
+            && req.composed_sources.is_empty()
+            && let Some(want) = req.target.view_id.as_deref()
+            && want != SnapshotView::from_commit(&commit, &tree).view_id
+            && let Some(root) = state
+                .storage
+                .mono_storage()
+                .fixed_build_root(
+                    &commit,
+                    &tree,
+                    &req.scope,
+                    want,
+                    config.monorepo.push_policy == crate::config::PushPolicy::Review,
+                )
+                .await
+                .map_err(internal)?
+        {
+            commit = root.commit;
+            tree = root.tree;
+            tree_is_scope = root.scoped;
+        }
         (
-            main.ref_commit_hash,
-            main.ref_tree_hash,
+            commit,
+            tree,
             sequence,
             config.mst2.writer_epoch_i64().to_string(),
         )
@@ -818,7 +854,10 @@ async fn resolve(
     if selected_native_head.is_none() && composed_key.is_none() {
         use crate::ceres::snapshot::namespace::{NamespaceError, projection};
         let db = ProjectionDb::open(&state.storage).await?;
-        let (root, delta) = projection::build(&db, &state.storage, &tree_oid, &req.scope, &[])
+        // A CL commit already roots its tree at the exact authorized path.
+        // Keep the signed descriptor scoped, including on all subsequent reads.
+        let tree_scope = if tree_is_scope { "/" } else { &req.scope };
+        let (root, delta) = projection::build(&db, &state.storage, &tree_oid, tree_scope, &[])
             .await
             .map_err(|error| match error {
                 NamespaceError::Snapshot(error) => error,
@@ -1170,12 +1209,33 @@ async fn lease_renew(
         .await
         .map_err(mst2_error_response)?;
     // Renewal never changes the version or authorization (spec 04 §4).
-    let body = json!({
+    let mut body = json!({
         "lease_id": renewed.lease_id,
         "snapshot_id": renewed.snapshot_id,
         "lease_expires_at":
             crate::ceres::snapshot::runtime::rfc3339(renewed.expires_at_unix),
     });
+    if state.storage.config().mst2.fixed_build_views {
+        // Canonical readers require the authority bound at resolve time. Never
+        // relabel a stale lease with the current configuration after a reload.
+        let (_, epoch) = state
+            .storage
+            .snapshot_lease_authorization(&lease_id)
+            .await
+            .map_err(mst2_error_response)?
+            .filter(|(sid, epoch)| {
+                renewed.lease_id == lease_id
+                    && sid == &renewed.snapshot_id
+                    && epoch == &state.storage.config().mst2.authorization_epoch
+            })
+            .ok_or_else(|| {
+                mst2_error_response(SnapshotError::new(
+                    SnapshotErrorCode::ScopeForbidden,
+                    "snapshot lease authorization changed",
+                ))
+            })?;
+        body["authorization_epoch"] = json!(epoch);
+    }
     Ok(Json(body).into_response())
 }
 
@@ -1908,11 +1968,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fixed_build_renewals_preserve_the_epoch_and_legacy_response() {
+        for fixed_build_views in [false, true] {
+            let mst2 = crate::config::Mst2Config {
+                enabled: true,
+                fixed_build_views,
+                instance_uuid: Some(uuid::Uuid::new_v4().to_string()),
+                auth_token: Some(crate::config::secret::SecretString::new("renew-fixture")),
+                ..Default::default()
+            };
+            let fixture = request_tests::Fixture::with_mst2(mst2, "enforce").await;
+            let response = fixture
+                .renew_with_auth(HeaderValue::from_static("Bearer renew-fixture"))
+                .await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let lease = body["lease_id"].as_str().unwrap();
+            let (sid, epoch) = runtime().lease_authorization(lease).unwrap();
+            assert_eq!(body["snapshot_id"], sid);
+            assert!(body["lease_expires_at"].is_string());
+            if fixed_build_views {
+                assert_eq!(body["authorization_epoch"], epoch);
+                assert_eq!(body.as_object().unwrap().len(), 4);
+            } else {
+                assert!(body.get("authorization_epoch").is_none());
+                assert_eq!(body.as_object().unwrap().len(), 3);
+            }
+        }
+    }
+
     #[test]
     fn capabilities_advertise_the_canonical_full_delivery_contract() {
         let backend = crate::jupiter::storage::object_storage::mock_object_storage();
-        let Json(value) = capabilities_document(&backend, false);
-        let Json(mut opted_in) = capabilities_document(&backend, true);
+        let Json(value) = capabilities_document(&backend, None, false);
+        let Json(mut opted_in) = capabilities_document(&backend, None, true);
         assert_eq!(opted_in["features"]["region_hints"], true);
         assert_eq!(opted_in["features"].as_object().unwrap().len(), 10);
         opted_in["features"]["region_hints"] = json!(false);

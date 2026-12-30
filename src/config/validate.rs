@@ -134,6 +134,18 @@ impl Config {
         validate_redis_config(&self.redis)?;
         validate_cedar_config(&self.cedar)?;
         validate_mst2_config(&self.mst2, &self.monorepo.push_policy)?;
+        if self.mst2.local_build_receipts
+            && (!self.mst2.fixed_build_views
+                || !matches!(
+                    self.object_storage.storage_type,
+                    ObjectStorageBackend::S3Compatible
+                ))
+        {
+            return Err(MegaError::Other(
+                "mst2.local_build_receipts requires fixed_build_views and s3compatible storage"
+                    .into(),
+            ));
+        }
         if let Some(buck_config) = &self.buck {
             validate_buck_config(buck_config)?;
         }
@@ -389,6 +401,27 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
 }
 
 fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
+    if config.fixed_build_views
+        && (!config.enabled || config.publication_enabled || config.auth_token.is_none())
+    {
+        return Err(MegaError::Other(
+            "mst2.fixed_build_views requires MST/2, a service token and publication_enabled=false"
+                .into(),
+        ));
+    }
+    if config.fixed_build_views {
+        // ScorpioFS expects a canonical, nonnegative signed-64-bit counter
+        // on both the initial resolve and subsequent lease renewals.
+        let epoch = &config.authorization_epoch;
+        if !epoch
+            .parse::<i64>()
+            .is_ok_and(|n| n >= 0 && n.to_string() == *epoch)
+        {
+            return Err(MegaError::Other(
+                "mst2.fixed_build_views requires a canonical mst2.authorization_epoch".into(),
+            ));
+        }
+    }
     if !(1..Mst2Config::DATA_STREAMS).contains(&config.hydrate_reserved_streams) {
         return Err(MegaError::Other(
             "mst2.hydrate_reserved_streams must reserve 1..7 of the eight data streams".into(),
@@ -2609,6 +2642,8 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
+            "fixed_build_views",
+            "local_build_receipts",
             "scheduling_enabled",
             "region_hints_enabled",
             "prefetch_streams",
@@ -3057,6 +3092,36 @@ mod tests {
         config.mst2.publication_enabled = true;
         config.validate().unwrap();
         assert!(is_known_field_path("mst2.projection_observation_enabled"));
+    }
+
+    #[test]
+    fn fixed_build_views_require_a_private_provisional_service() {
+        let mut config = valid_config();
+        assert!(!config.mst2.local_build_receipts);
+        assert!(is_known_field_path("mst2.local_build_receipts"));
+        config.mst2.local_build_receipts = true;
+        assert!(config.validate().is_err());
+        config.mst2.local_build_receipts = false;
+        assert!(!config.mst2.fixed_build_views);
+        assert!(is_known_field_path("mst2.fixed_build_views"));
+        config.mst2.fixed_build_views = true;
+        assert!(config.validate().is_err());
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        config.mst2.auth_token = None;
+        assert!(config.validate().is_err());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new("local-build-test"));
+        config.validate().unwrap();
+        for invalid in ["", "01", "+2", "-1", "a", "9223372036854775808"] {
+            config.mst2.authorization_epoch = invalid.into();
+            assert!(config.validate().is_err());
+        }
+        for valid in ["0", "73", "9223372036854775807"] {
+            config.mst2.authorization_epoch = valid.into();
+            config.validate().unwrap();
+        }
+        config.mst2.publication_enabled = true;
+        assert!(config.validate().is_err());
     }
 
     #[test]

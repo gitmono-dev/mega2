@@ -8,10 +8,17 @@
 
 ---
 
+变更单构建沿用 [Linux MegaUI 栈](../linux-megaui-compose.yml)。按[部署指南](../docs/orion-compose.md)使用 `scripts/orion-compose.py` 加载下方覆盖文件。运行需要本地 Docker Engine、共享挂载和 `/dev/fuse`。构建 Mega2 自身请参阅 [Buck2 目标](../docs/buck2.md)。
+
 ## 目录文件说明
 
 | 文件 | 用途 |
 | --- | --- |
+| [`compose.orion.yml`](./compose.orion.yml) | 在 Linux 评估栈上叠加 Orion2、ScorpioFS 和 Buck2 |
+| [`compose.orion-checks.yml`](./compose.orion-checks.yml) | 可选签名回调与合并检查 |
+| [`compose.orion-compile.yml`](./compose.orion-compile.yml) | 仅在 `--compile-cache` 时挂载 Buck2 私有增量缓存 |
+| [`compose.postgres-address.yml`](./compose.postgres-address.yml) | 固定新栈的 PostgreSQL 地址 |
+| [`Dockerfile.buck2-mega2`](./Dockerfile.buck2-mega2) | 给现有 Buck2 代理加入 Mega2 的离线 Rust 构建环境 |
 | [`docker-compose.test.yml`](./docker-compose.test.yml) | 本地联调与集成测试主栈（默认启动数据面，通过 `--profile` 按需拉起 `mega2`、`megaui`、`git-cli`、`git-smoke`、`scorpiofs`） |
 | [`docker-compose-storage-only.yml`](./docker-compose-storage-only.yml) | 本地构建的 `storage-only`（trunk 模式）调试与冒烟栈（不含 MegaUI，支持 HTTP + SSH upload-pack + RustFS） |
 | [`docker-compose-storage-only.auth-none.yml`](./docker-compose-storage-only.auth-none.yml) | `storage-only` 覆盖文件：临时切换为 `push_auth = "none"`（仅限本机） |

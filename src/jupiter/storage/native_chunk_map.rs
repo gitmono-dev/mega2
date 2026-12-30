@@ -87,6 +87,7 @@ pub(crate) struct PostgresChunkMapRepository {
     primary_scope: Vec<u8>,
     budget: Arc<MemoryBudget>,
     schema: String,
+    local_receipts: Option<MegaObjectStorageWrapper>,
     receipt_observation: Arc<tokio::sync::Mutex<Option<Arc<retention::BackingObservation>>>>,
     cancelled_installs: Arc<std::sync::Mutex<Vec<retention::CancelledInstall>>>,
     admission_maintenance: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
@@ -166,7 +167,49 @@ impl AuthenticatedChunkPage {
     }
 }
 
+/// On a single-host build deployment, the bounded receipt ledger can live
+/// next to the database's persistent state. Never infer cloud version
+/// retention from a successful GET or list of current S3 objects.
+pub(super) async fn local_build_receipts(
+    config: &crate::config::Config,
+) -> Result<Option<MegaObjectStorageWrapper>, crate::common::errors::MegaError> {
+    use crate::{
+        common::errors::MegaError,
+        orbit_api::factory::{LocalConfig, ObjectStorageConfig},
+    };
+    if !config.mst2.local_build_receipts {
+        return Ok(None);
+    }
+    let instance = config
+        .mst2
+        .instance_uuid
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| MegaError::Other("missing local build receipt identity".into()))?;
+    let root = config
+        .base_dir
+        .join(format!("mst2-build-receipts-{instance}"));
+    let root_dir = root
+        .to_str()
+        .ok_or_else(|| MegaError::Other("local build receipt directory must be UTF-8".into()))?
+        .to_owned();
+    let store = super::object_storage::build_object_storage(&ObjectStorageConfig {
+        local: LocalConfig { root_dir },
+        ..Default::default()
+    })
+    .await?;
+    Ok(Some(store))
+}
+
 impl PostgresChunkMapRepository {
+    fn receipts<'a>(
+        &'a self,
+        objects: &'a MegaObjectStorageWrapper,
+    ) -> &'a MegaObjectStorageWrapper {
+        self.local_receipts.as_ref().unwrap_or(objects)
+    }
+
     pub(crate) async fn new(connection: DatabaseConnection) -> Result<Self, SnapshotError> {
         let schema = capture_schema(&connection).await?;
         let primary_scope = read_scope(&connection, &schema).await?;
@@ -180,6 +223,7 @@ impl PostgresChunkMapRepository {
                 &schema,
             ),
             schema,
+            local_receipts: None,
             receipt_observation: Arc::default(),
             cancelled_installs: Arc::default(),
             admission_maintenance: Arc::default(),
@@ -280,8 +324,13 @@ impl PostgresChunkMapRepository {
         };
         // Admission is durable before I/O. No completion barrier or fact row
         // lock is held while the independent backend receipt is consumed.
-        map.await_backend(read_receipt(objects, &key, &bytes, RECEIPT_READ_BOUND))
-            .await??;
+        map.await_backend(read_receipt(
+            self.receipts(objects),
+            &key,
+            &bytes,
+            RECEIPT_READ_BOUND,
+        ))
+        .await??;
         map.reader.validate_after_receipt().await?;
         if map.locator.state == LocatorState::Pending {
             // One-time upgrade of pre-locator receipts. Authenticate the
@@ -371,8 +420,10 @@ impl PostgresChunkMapRepository {
         }
         let bytes = admission.prepare(&verified).await?;
         let key = admission.key();
+        // Source verification above must use the original object store.
+        let receipts = self.receipts(objects);
         admission
-            .await_backend(objects.inner.put_metadata_atomic_create(
+            .await_backend(receipts.inner.put_metadata_atomic_create(
                 key,
                 Bytes::copy_from_slice(&bytes),
                 ObjectMeta {
@@ -384,7 +435,7 @@ impl PostgresChunkMapRepository {
             .map_err(storage_error)?;
         admission.acknowledge_create().await?;
         admission
-            .await_backend(read_receipt(objects, key, &bytes, RECEIPT_READ_BOUND))
+            .await_backend(read_receipt(receipts, key, &bytes, RECEIPT_READ_BOUND))
             .await??;
         let observation = retention::inventory(self, objects).await?;
         let map_generation = self
@@ -849,9 +900,12 @@ impl super::Storage {
         use super::base_storage::StorageConnector;
         self.native_chunk_maps
             .get_or_try_init(|| async {
-                let repository =
+                let mut repository =
                     PostgresChunkMapRepository::new(self.mono_storage().get_connection().clone())
                         .await?;
+                repository
+                    .local_receipts
+                    .clone_from(&self.local_build_receipts);
                 #[cfg(test)]
                 let repository = match self.test_chunk_map_maintenance_bound {
                     Some(bound) => repository.with_test_maintenance_backend_bound(bound),

@@ -1,0 +1,24 @@
+# Optional merge gate. Opt in separately after the first manual build succeeds.
+services:
+  mega2:
+    environment:
+      MEGA_CI_CHECKS__ENABLED: "true"
+    secrets: [ci_callback]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        MEGA_MST2__AUTH_TOKEN="$$(cat /run/secrets/mst2_token)"
+        MEGA_CI_CHECKS__HMAC_SECRET="$$(cat /run/secrets/ci_callback)"
+        test -n "$$MEGA_MST2__AUTH_TOKEN" && test -n "$$MEGA_CI_CHECKS__HMAC_SECRET"
+        export MEGA_MST2__AUTH_TOKEN MEGA_CI_CHECKS__HMAC_SECRET
+        exec /usr/local/bin/mega2 "$$@"
+      - mega2
+  orion-server:
+    environment:
+      ORION_MEGA2_CALLBACK_BASE_URL: http://127.0.0.1:9000
+      ORION_MEGA2_CALLBACK_SECRET_FILE: /run/secrets/ci_callback
+    secrets: [ci_callback]
+secrets:
+  ci_callback:
+    file: ${ORION_SECRET_DIR:?run scripts/orion-compose.py init}/ci_callback

@@ -60,8 +60,8 @@ services:
       RUSTFS_ADDRESS: 0.0.0.0:9000
       RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
       RUSTFS_CONSOLE_ENABLE: "true"
-      RUSTFS_ACCESS_KEY: rustfs
-      RUSTFS_SECRET_KEY: rustfs_secret
+      RUSTFS_ACCESS_KEY: ${MEGA2_IT_RUSTFS_ACCESS_KEY:-rustfs}
+      RUSTFS_SECRET_KEY: ${MEGA2_IT_RUSTFS_SECRET_KEY:-rustfs_secret}
       # Single-volume local smoke; required when not using multi-disk topology.
       RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
     ports:
@@ -80,13 +80,16 @@ services:
   # rustfs if the bucket disappears; `mb --ignore-existing` is idempotent on
   # fresh starts. `rc` is the official S3 client; MinIO `mc` is not required.
   rustfs-init:
+    environment:
+      RUSTFS_ACCESS_KEY: ${MEGA2_IT_RUSTFS_ACCESS_KEY:-rustfs}
+      RUSTFS_SECRET_KEY: ${MEGA2_IT_RUSTFS_SECRET_KEY:-rustfs_secret}
     image: rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a
     depends_on:
       rustfs:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
-      /usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret &&
+      /usr/bin/rc alias set local http://rustfs:9000 \"$${RUSTFS_ACCESS_KEY}\" \"$${RUSTFS_SECRET_KEY}\" &&
       /usr/bin/rc mb --ignore-existing local/mega2 &&
       /usr/bin/rc anonymous set download local/mega2 &&
       /usr/bin/rc mb --ignore-existing local/monoui &&

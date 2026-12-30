@@ -31,6 +31,11 @@ async fn authenticate_reader(
     {
         return Ok(Reader::Deployment);
     }
+    // A build view can contain unmerged changes. The same service principal
+    // must authenticate both resolve and every read or renewal of its lease.
+    if config.mst2.fixed_build_views {
+        return Err(unauthenticated("build snapshot service token required"));
+    }
     match Enforcement::parse(&config.cedar.enforcement) {
         Some(Enforcement::Enforce) => {
             let cookie = headers

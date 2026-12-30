@@ -55,6 +55,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 ### 2.1 评估栈（本机试用，推荐入口）
 
+Linux 评估栈可以按需接入 [Orion2、ScorpioFS 和 Buck2](orion-compose.md)，从 MegaUI 变更单的「检查」页触发构建。扩展会启用 Cedar 强制鉴权。是否要求 CI 通过才能合并，需另外选择。
+
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
 
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。容器通过 Compose 服务名 `http://rustfs:9000` 访问 RustFS。宿主机下载使用的预签名 URL 保留 `http://mega2-rustfs.orb.local:9000`，请确认宿主机能解析该名称。
@@ -536,6 +538,8 @@ docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover serv
 使用专用 Redis 单写主节点，启用 `appendonly yes`、`appendfsync always` 和 `maxmemory-policy noeviction`，持久化数据目录并核验备份。不要在运行时恢复快照或自动切主。分配器通过同一连接读取 `INFO server` 并执行 Lua，要求 `mega2:snowflake:hwm:v2` 保存实例 `run_id`、分配代号和全部 64 个槽的上界。元数据缺失或代号不一致会阻止准入。重启、恢复或换主后必须停写，禁止重调度，排空全域写入者，核实备份和历史签发上界后重新割接。请按[分配域恢复步骤](#snowflake-发号进程)操作。常规应用重建或重新部署必须保留同一 Redis 实例。不要删除高水位或自行补零。
 
 每次认领或续租预留从本机当前时间起 31 秒的逻辑时间，含最多 1 秒预支。进程正常释放时只保留已签发的最高毫秒，未发号则保留上代上界。异常退出或结果不明时保留整个预留窗。即使租约已过期，新进程的时钟也必须越过上界。动态申请会尝试下一个槽，固定编号最多等待 1 秒。预留滚动容量时考虑时钟偏差和剩余预留时间。保持节点时钟同步，检测到回拨后本代停止签发。
+
+一次续租的建连、校验和 Redis 脚本执行共用最多 8 秒。唤醒较晚时，等待时间还受两个原有截止点中较早者限制。只有收到有效确认才能推进截止点。结果不明的写入不得重试。慢续租日志以毫秒记录耗时和预算，失败时另记所处阶段。
 
 进程从每次认领或续租发出前开始计时。单调时钟和系统时钟都必须早于 25 秒截止点，系统时钟不得回拨。续租失败、超时或签发检查失败会永久停止本进程发号，取消服务，并以状态码 1 退出。独立看门狗在 30 秒租约到期前终止未能及时退出的进程。若整个进程或虚拟机暂停，恢复后必须重新检查截止时间。请让编排器重启进程。不要在原进程内重新认领。
 
