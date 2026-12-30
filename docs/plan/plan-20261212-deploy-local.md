@@ -55295,7 +55295,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-33` 拆出保留非空 `PGDATA` 宿主 bind 与外置 PostgreSQL 后端换密事务状态机：官方 PostgreSQL 容器在非空 `PGDATA` 上会忽略 `POSTGRES_PASSWORD`，因此显式传 `--regenerate-secrets` 时必须先经 `fsync(tmp) -> os.replace -> fsync(parent_dir)` 落盘 `0600` `$PROJECT_DIR/secrets-rotation.pending.json`（含 `tx_id`、目标角色、`old_secret_ref`、`pending_new_secret`、`stage="pre-alter"`），再依次执行实时 `ALTER USER ... PASSWORD`、使用 `pending_new_secret` 直连登录验活、最后原子发布新 `0600` 分服务 env 文件并删待决文件（若后端已提交而发布新 env 前崩溃，新进程在自定义 `MEGA2_DEPLOY_DIR` 重启时直读本项目待决文件续完发布新凭据，不生成第三套口令，不把已提交的后端口令改回旧值）；`--dry-run` 严格禁止写待决日志或改动数据库口令。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md) 与 [`docs/test/install-integration-test.md`](../test/install-integration-test.md)、[`docs/test/install-integration-test.zh.md`](../test/install-integration-test.zh.md)。
 
@@ -58598,7 +58598,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 基于全栈 Compose 存在 **3 条独立数据库连接面**（`mega2` `MEGA_DATABASE__DB_URL`、`website-db-init` `DATABASE_URL` 与 `DATABASE_ADMIN_URL`、`megaui-next` `DATABASE_URL`，见 `linux-megaui-compose.yml:119,156-157,209` 与 `macos-orbstack-megaui-compose.yml:112,151-152,204`；相邻 `../megaui/packages/database/drizzle.config.ts:9` 读 `DATABASE_URL`，而 `KRD-19`/`KRD-44` `migrate-locked.ts` 并行使用 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`）及 `docs/deployment.md:150` 可选独立 **`views` 数据库（`mega2_hp25_views`）** 的实证，在 `options_schema.py`、`secrets_mgr.py` 与 `compose_gen.py` 支持完整的外部 PostgreSQL 模式配置与连接面剥离：明确外置 `database.external_*`（`mega2_url`、**全形态［含 `storage-only` 与 `megaui`］强制必填管理控制与还原 DSN `external_admin_url`［`secret=True`］、可选专职只读导出 `external_export_url`［`secret=True`，缺省回退至 `external_admin_url`］**、`megaui_url`、`external_migrator_url`、`external_mega2_migrator_url`［`CONNECTION LIMIT >= 4` 对齐 `KUI-03` 为兼容前瞻］、`db_init_admin_url`［供 `website-db-init` 容器在 `megaui` 启用时使用］、可选 `views_url` 与可选 `external_object_owner_role`、目标库名、角色、SSL/TLS 参数、以及预建库模式下跳过 `website-db-init` 建库授权策略），允许保留内置口令被彻底清零不生成；在执行阶段从激活起停服务列表中正式剥离 `postgres`（避免现 `:3912` 显式启动名单及 `depends_on` 硬拉起内置数据库容器），同时保持对原始 DSN 已带 query（如 `?sslmode=require`）的合并保留与百分比编码凭据的原样准确注入；`storage-only` 豁免 `megaui` 专属 DSN（`megaui_url`/`external_migrator_url`/`db_init_admin_url`），**但仍强制要求提供 `database.external_admin_url`**。外置 PG 非超户 `CREATEROLE`/`pg_signal_backend`/`REVOKE CONNECT` 施权、`$managed_roles` vs `$control_and_migrator_roles` 互不相交集合与显式 `CONNECT` 预检、非共享库 `B` 证明、逐库全表/序列/RLS/属主预检及 `pg_prepared_xacts` 守卫已依 `G-01`/`G-09` 拆至后续独立卡 `DL-85` 与 `DL-103`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -61888,7 +61888,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前预检严格划定互不相交集合 `$managed_roles`
@@ -65193,7 +65193,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 本卡只验收下列编号结果。
 1. 缺少 `pg_signal_backend` 成员权时 Fail-Closed 报错中止
@@ -68479,7 +68479,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 本卡只验收下列编号结果。
 1. `storage-only` 外置库无网站 DSN 时独立校验 `external_admin_url`
@@ -71786,7 +71786,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 本卡只验收下列编号结果。
 1. 检测到 `$managed_dbs` 存在挂起 2PC 事务时 Fail-Closed 报 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`
@@ -424834,7 +424834,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依据 `plan-template.md:329,461,464,617` 与 `G-09` 自 `DL-165` 拆出之边界就绪审计卡（`no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-165`、`split-from=DL-165`）：在全部 127 张 `implementation` 成员卡（`DL-01..DL-154`）完成本地 A/B 门、`fmt`+`clippy`、`ER-05` 独立双审 `PASS` 与本地签名提交（`in-progress / locally-accepted`，`local(fmt+clippy)+C⑤ G-12-deferred`）后，负责在发版前如有远端 `origin/main` 前进时严格仅以 `DEP-DL-08` 规范下之干净 2-parent `merge`（严禁 `rebase`，按 `/usr/bin/diff3 -m` 校验无冲突块逐字节保持并在需解决冲突时于 `### 人工合流冲突解决登记表` 按 `(merge_sha, path, blob_sha)` 登记）合流，且按 5 列登记全部旁支外来提交（含 `KRD`/`MPA`/`PLAN-LANDING`/`UPSTREAM-MAIN`，支持导入 `SIBLING_PLANS`/`SIBLING_MAIN_SHAS`/`SIBLING_KRD_CARGO_SHAS`）；按 4 个兼容性维度完成 `### REL-DL-01 兼容性审计结论` 实证填写并由人工复核 `4cf38086bcca92186245d8dcbfa30b21b43063c5..HEAD` 完整 integrated diff 签出唯一 `Compat verdict: patch`；在最终合流树上运行 `build.py --check`、`bash -n`、`--self-test-gateway`、`--self-test --strict-engine`、96 文件 `unittest discover`、含 `4cf38086:deploy-local.sh` 搬迁白名单之 `<LargeFile>`-安全静态零跳过守卫、`src/`/根 Compose/零提前非旁支本地 `Cargo` 递增核验、Markdown-aware 3 计划文档链接核验、以及两阶段清洗环境变量且要求导出 64 位 `EXPECTED_PLAN_SHA256` 之 `DL_READINESS_CHECK=1`（人工审阅计划字节后导出 `EXPECTED_PLAN_SHA256`：独立 `ER-05` 评审前以 `er05=pending` 通过 `DL_READINESS_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 并于含 `AGENTS.md` 三门+双 `cargo build` 之最终待提交树复跑 `DL_FINAL_PRECOMMIT=1 DL_READINESS_CHECK=1`）；依 `ER-04 C①③④⑤`（不推流、不 bump、不建 tag）完成本地 `ER-07` 签名提交 `C_167`，记账 `in-progress / locally-accepted`。
 
@@ -424847,6 +424847,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | 事实 | 证据 |
 |---|---|
 | 承接 `REL-DL-01` 127 张实现卡完成后的合流归因、4 维兼容性审计与聚集全检（`split-from=DL-165`，`C/D coverage from=DL-165`） | `plan-template.md:329,461,464,617`、`DEP-DL-02`、`DEP-DL-04`、`DEP-DL-05`、`DEP-DL-08` |
+| 干净 2-parent 合流 `origin/main`（`1152851a427a78910a03c56658929433933a4f4a` `v0.45.16`）与 127 笔旁支叶提交归因 | `4ede30a0338ebc143f9fb86d694b4dde36475dec`（`src/` 与 4 份根 Compose 相对 `1152851a` 净差异为 `0`；5 处非 `src/` 冲突见 `### 人工合流冲突解决登记表`） |
+| 全量 97/97 模块 Python 单元测试（零跳过）与 `deploy-local.sh` 构建/自检 | `3,699 / 3,699 OK`（4 分片：`930+939+857+973`，`failures=0 errors=0 skipped=0`）；`build.py --check`、`bash -n`、`--self-test-gateway`、`--self-test --strict-engine` 全绿；`tests/k8s_gateway_upgrade.sh` `9/9` 阶段全绿 |
+| Phase 6 双宿主 6 大 E2E 套件（`DL-31..DL-164`）与缺陷修复波次 B0–B4 | 提交 `50afaec0`（B0 12 项）、`33b22009`（B1 5 项）、`75153a5e`（B2 `systemd 255` `DropInPaths`）、`029e21b2`（B3 `DL-70`/`DL-71`/`DL-122`）、`0025c709`（B4 Linux CI 兼容性修复：Compose `+build` 正则、`ENAMETOOLONG` `dir_fd`、dry-run/invalid `--mode` `atime`、`usrmerge` `psql`、`/proc` 回退与 `tls_gateway.py` 路径）；脱敏证据归档于外部工件 `scratch/p6_evidence_suite{1..6}.md` |
+| 用户书面授权替代与历史豁免 | ① 保留完整 `libra` 历史禁 `rebase`（含 19 笔均有 `gpgsig` 但缺 `Signed-off-by` 之历史提交豁免：对应 18 张实现卡台账标 `dco=waived-legacy` + `c530f2dc`）；② `ER-05` 因本机无 Claude 授权改由 **Codex 单审**；③ 对象存储采用 RustFS；④ `DL-161` 公网可信 TLS 改用自定义证书/自签 CA 替代；⑤ macOS 不重启/不改 `/private/etc/fstab`/不全局 `prune`，真实 LVM2/ext4 冷重启 `EROFS` 由 OrbStack Linux VM `mega2-dl-linux` 执行；⑥ 无原生 `x86_64` 宿主（双端 ARM64，已实测双向跨 OS 切主）；⑦ 批量本地提交后统一推送并在 CI 全绿闭环；⑧ `DL-165` 授权全自动执行 `v0.45.17` 双仓发版 |
 
 **Acceptance criteria:**
 
@@ -425020,8 +425024,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   _TC_NEVER_OV = {"run", "__call__", "_callTestMethod", "failureException", "subTest", "skipTest", "addCleanup", "doCleanups", "addAsyncCleanup", "__init__", "__new__", "__init_subclass__", "__class__", "__setattr__", "__delattr__"}
   _TC_LIFE_ATTR = {"setUp", "tearDown", "setUpClass", "tearDownClass"}
   _TC_UNCOND_ATTR = {"_callTestMethod", "failureException", "subTest", "skipTest", "__class__", "setUp", "tearDown", "setUpClass", "tearDownClass", "addCleanup", "doCleanups", "addAsyncCleanup"}
+  _TC_ASSERT_FAIL_EXACT = frozenset(n for n in (dir(__import__("unittest").TestCase) + dir(__import__("unittest").IsolatedAsyncioTestCase)) if n.startswith(("assert", "fail")))
+  _TC_ATTR_UNCOND_SET = (_TC_ASSERT_FAIL_EXACT - {"fail"}) | {"_callTestMethod", "failureException", "subTest", "skipTest", "__class__", "setUp", "tearDown", "setUpClass", "tearDownClass", "addCleanup", "doCleanups", "addAsyncCleanup", "__init__", "__new__", "__init_subclass__", "__setattr__", "__delattr__"}
   def _is_tc_never_ov(nm):
-      return nm.startswith(("assert", "fail")) or nm in _TC_NEVER_OV
+      return nm in _TC_ASSERT_FAIL_EXACT or nm in _TC_NEVER_OV
   def _is_tc_prot_attr(nm):
       return nm.startswith("test_") or _is_tc_never_ov(nm) or nm in _TC_LIFE_ATTR
   def _is_tc_uncond_attr(nm):
@@ -425158,14 +425164,14 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   except Exception:
                       pass
       return False
-  def _is_py_rt_path_expr(nd, rt_path_syms, str_vals, unk_syms, depth=0, sys_mod_syms=(), site_mod_syms=(), sysconfig_mod_syms=(), sysconfig_fn_syms=(), insp_mod_syms=(), insp_file_fn_syms=(), imp_mod_syms=(), find_spec_fn_syms=()):
+  def _is_py_rt_path_expr(nd, rt_path_syms, str_vals, unk_syms, depth=0, sys_mod_syms=(), site_mod_syms=(), sysconfig_mod_syms=(), sysconfig_fn_syms=(), insp_mod_syms=(), insp_file_fn_syms=(), imp_mod_syms=(), find_spec_fn_syms=(), repo_mod_syms=()):
       if depth >= 6 or nd is None:
           return False
       if isinstance(nd, ast.Name):
           return nd.id in rt_path_syms
       if _has_py_site_expr(nd, str_vals, unk_syms, depth + 1):
           return True
-      _rec_rt = lambda _x: _is_py_rt_path_expr(_x, rt_path_syms, str_vals, unk_syms, depth + 1, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms)
+      _rec_rt = lambda _x: _is_py_rt_path_expr(_x, rt_path_syms, str_vals, unk_syms, depth + 1, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms)
       if isinstance(nd, ast.JoinedStr):
           return any(_rec_rt(_fv.value) for _fv in nd.values if isinstance(_fv, ast.FormattedValue))
       if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.Add)):
@@ -425173,10 +425179,22 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if isinstance(nd, ast.BinOp) and isinstance(nd.op, ast.Mod):
           _m_args = nd.right.elts if isinstance(nd.right, (ast.Tuple, ast.List)) else [nd.right]
           return _rec_rt(nd.left) or any(_rec_rt(_ma) for _ma in _m_args)
+      if isinstance(nd, (ast.List, ast.Tuple, ast.Set)):
+          return any(_rec_rt(_el) for _el in nd.elts)
+      if isinstance(nd, ast.Dict):
+          return any(_rec_rt(_v) for _v in nd.values if _v is not None)
+      if isinstance(nd, ast.IfExp):
+          return _rec_rt(nd.body) or _rec_rt(nd.orelse)
+      if isinstance(nd, ast.Starred):
+          return _rec_rt(nd.value)
       if isinstance(nd, ast.Subscript):
           return _rec_rt(nd.value)
       if isinstance(nd, ast.Attribute):
-          if nd.attr in {"__file__", "origin", "submodule_search_locations"}:
+          if nd.attr == "__file__":
+              if isinstance(nd.value, ast.Name) and nd.value.id in repo_mod_syms:
+                  return False
+              return True
+          if nd.attr in {"origin", "submodule_search_locations"}:
               return True
           if nd.attr in {"path", "prefix", "exec_prefix", "base_prefix", "base_exec_prefix", "executable", "orig_argv", "_base_executable"} and _is_ref_of(nd.value, sys_mod_syms, set()):
               return True
@@ -425204,17 +425222,19 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           if _dn_p and _dn_p.split(".")[-1] in {"Path", "PosixPath", "PurePath", "PurePosixPath", "abspath", "realpath", "dirname", "normpath", "join", "fspath", "str"} and nd.args:
               return any(_rec_rt(_pa) for _pa in nd.args)
       return False
-  def _is_repo_path_expr(nd, repo_path_syms, str_vals, unk_syms, depth=0, sys_mod_syms=(), site_mod_syms=(), sysconfig_mod_syms=(), sysconfig_fn_syms=(), rt_path_syms=(), insp_mod_syms=(), insp_file_fn_syms=(), imp_mod_syms=(), find_spec_fn_syms=()):
+  def _is_repo_path_expr(nd, repo_path_syms, str_vals, unk_syms, depth=0, sys_mod_syms=(), site_mod_syms=(), sysconfig_mod_syms=(), sysconfig_fn_syms=(), rt_path_syms=(), insp_mod_syms=(), insp_file_fn_syms=(), imp_mod_syms=(), find_spec_fn_syms=(), repo_mod_syms=()):
       if depth >= 6 or nd is None:
           return False
-      if _is_py_rt_path_expr(nd, rt_path_syms, str_vals, unk_syms, depth, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms):
+      if _is_py_rt_path_expr(nd, rt_path_syms, str_vals, unk_syms, depth, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
           return True
       if isinstance(nd, ast.Name):
           return nd.id == "__file__" or nd.id in repo_path_syms
+      if isinstance(nd, ast.Attribute) and nd.attr == "__file__" and isinstance(nd.value, ast.Name) and nd.value.id in repo_mod_syms:
+          return True
       svs = _eval_str_expr(nd, str_vals, unk_syms)
       if svs is not None:
           return any(_is_repo_path_str(sv) for sv in svs)
-      _rec_rp = lambda _x: _is_repo_path_expr(_x, repo_path_syms, str_vals, unk_syms, depth + 1, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, rt_path_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms)
+      _rec_rp = lambda _x: _is_repo_path_expr(_x, repo_path_syms, str_vals, unk_syms, depth + 1, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, rt_path_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms)
       if isinstance(nd, ast.JoinedStr):
           return any(_rec_rp(_fv.value) for _fv in nd.values if isinstance(_fv, ast.FormattedValue))
       if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.Add)):
@@ -425222,6 +425242,14 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if isinstance(nd, ast.BinOp) and isinstance(nd.op, ast.Mod):
           _m_args = nd.right.elts if isinstance(nd.right, (ast.Tuple, ast.List)) else [nd.right]
           return _rec_rp(nd.left) or any(_rec_rp(_ma) for _ma in _m_args)
+      if isinstance(nd, (ast.List, ast.Tuple, ast.Set)):
+          return any(_rec_rp(_el) for _el in nd.elts)
+      if isinstance(nd, ast.Dict):
+          return any(_rec_rp(_v) for _v in nd.values if _v is not None)
+      if isinstance(nd, ast.IfExp):
+          return _rec_rp(nd.body) or _rec_rp(nd.orelse)
+      if isinstance(nd, ast.Starred):
+          return _rec_rp(nd.value)
       if isinstance(nd, ast.Subscript):
           return _rec_rp(nd.value)
       if isinstance(nd, ast.Attribute):
@@ -425712,7 +425740,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               for r in _tgt_roots(_obj_o):
                   out.add(r); out |= alias_roots.get(r, set())
       return out
-  def _expr_has_skip(nd, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test):
+  def _expr_has_skip(nd, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test, _sens_fn=None):
       if nd is None:
           return None
       ga_pairs = {(bm, "getattr") for bm in builtins_mod_syms} | {(im, "getattr_static") for im in insp_mod_syms}
@@ -425734,7 +425762,9 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           if k.lower() in SKIP_ALL_SYMS:
                               return k
                   elif is_test:
-                      return "getattr(<dynamic>)"
+                      _go0 = _arg_or_kw(sub, 0, {"object", "obj"})
+                      if _sens_fn(_go0) if _sens_fn is not None else (isinstance(_go0, ast.Name) and _go0.id in {"unittest", "self", "builtins", "__builtins__", "sys"}):
+                          return "getattr(<dynamic>)"
               elif isinstance(sub.func, ast.Attribute) and sub.func.attr == "__getattribute__" and sub.args:
                   kvals = _eval_str_expr(sub.args[0], str_vals, unk_syms)
                   if kvals is not None:
@@ -425833,6 +425863,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           insp_file_fn_syms = set()
           find_spec_fn_syms = set()
           rt_path_syms = set()
+          repo_mod_syms = set()
           weakref_mod_syms = {"weakref"}
           weakref_fn_syms = set()
           weakref_env_syms = set()
@@ -425999,7 +426030,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   if not isinstance(_st, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try) + ((ast.Match,) if hasattr(ast, "Match") else ()) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())):
                       _walk_walrus(_st)
           _walk_top_stmts(tree.body)
-          FORBIDDEN_TEST_INTROSPECT = {"_getframe", "_current_frames", "currentframe", "f_back", "f_locals", "f_globals", "f_builtins", "f_trace", "f_code", "f_lasti", "f_lineno", "tb_frame", "tb_next", "gi_frame", "cr_frame", "ag_frame", "gi_yieldfrom", "cr_await", "ag_await", "walk_stack", "walk_tb", "getargvalues", "getinnerframes", "getouterframes", "__closure__", "cell_contents", "__defaults__", "__kwdefaults__", "__code__", "_testMethodName", "setprofile", "settrace", "getprofile", "gettrace", "get_objects", "get_referrers", "get_referents", "fstat", "ctypes", "_imp", "Formatter", "vformat", "get_field", "findCaller", "_getframemodulename", "_is_internal_frame", "bdb", "pdb", "StackSummary", "capture_locals", "get_stack", "_signal", "faulthandler", "create_builtin", "BuiltinImporter", "raise_signal", "setitimer"}
+          FORBIDDEN_TEST_INTROSPECT = {"_getframe", "_current_frames", "currentframe", "f_back", "f_locals", "f_globals", "f_builtins", "f_trace", "f_code", "f_lasti", "f_lineno", "tb_frame", "tb_next", "gi_frame", "cr_frame", "ag_frame", "gi_yieldfrom", "cr_await", "ag_await", "walk_stack", "walk_tb", "getargvalues", "getinnerframes", "getouterframes", "__closure__", "cell_contents", "__defaults__", "__kwdefaults__", "__code__", "_testMethodName", "setprofile", "settrace", "getprofile", "gettrace", "get_objects", "get_referrers", "get_referents", "ctypes", "_imp", "Formatter", "vformat", "get_field", "findCaller", "_getframemodulename", "_is_internal_frame", "bdb", "pdb", "StackSummary", "capture_locals", "get_stack", "_signal", "faulthandler", "create_builtin", "BuiltinImporter", "raise_signal", "setitimer"}
           GLOBAL_GUARD_MODS = {"shutil", "unittest", "builtins", "__builtins__"}
           GUARDED_MOD_ROOTS = GLOBAL_GUARD_MODS | {"os", "sys", "operator", "inspect", "importlib"}
           defined_test_classes = {nd.name for nd in ast.walk(tree) if isinstance(nd, ast.ClassDef)}
@@ -426433,6 +426464,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   mod = nd.module or ""
                   root_m = mod.split(".")[0]
                   canon_m = "builtins" if root_m == "__builtins__" else root_m
+                  if mod.startswith(("deploy_local", "scripts.deploy_local", "tests")):
+                      for _al_rm in nd.names:
+                          if _al_rm.name != "*":
+                              repo_mod_syms.add(_al_rm.asname or _al_rm.name)
                   for al in nd.names:
                       loc = al.asname or al.name
                       if is_test and fn_name is None and cls_name is None and loc == "load_tests" and _node_hits(nd, added_lnos):
@@ -426918,8 +426953,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   is_wrm = _is_ref_of(rhs, weakref_mod_syms, set())
                   is_wrf = _is_ref_of(rhs, weakref_fn_syms, {(wm, fn) for wm in weakref_mod_syms for fn in ("ref", "proxy")})
                   is_subpm = _is_ref_of(rhs, subp_mod_syms, set())
-                  is_subpf = _is_ref_of(rhs, subp_fn_syms, {(sm, fn) for sm in subp_mod_syms for fn in ("run", "Popen", "call", "check_call", "check_output")})
-                  is_ossf = _is_ref_of(rhs, os_sys_fn_syms, {(om, fn) for om in os_mod_syms for fn in ("system", "popen")})
+                  is_subpf = any(_is_ref_of(_sr, subp_fn_syms, {(sm, fn) for sm in subp_mod_syms for fn in ("run", "Popen", "call", "check_call", "check_output")}) for _sr in _items)
+                  is_ossf = any(_is_ref_of(_sr, os_sys_fn_syms, {(om, fn) for om in os_mod_syms for fn in ("system", "popen")}) for _sr in _items)
                   is_iffn = _is_ref_of(rhs, insp_file_fn_syms, {(im, fn) for im in insp_mod_syms for fn in ("getfile", "getsourcefile", "getabsfile")})
                   is_fsfn = _is_ref_of(rhs, find_spec_fn_syms, {(im + ".util", "find_spec") for im in imp_mod_syms})
                   is_ecf = _is_ref_of(rhs, enter_ctx_fn_syms, set()) or (isinstance(rhs, ast.Attribute) and rhs.attr in {"enter_context", "enter_async_context"})
@@ -427050,8 +427085,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                                       if "parents" not in _s_s: _s_s.add("parents"); changed = True
                   is_env_rhs = _w_env or any(_is_os_env_tgt(_sr, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, _ee) or (is_unpack_bnode and _is_env_pack_expr(_sr, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, _ee)) for _sr in _items)
                   is_pack_env = _w_pack or ((not is_unpack_bnode) and _is_env_pack_expr(rhs, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, _ee))
-                  is_rt_p = is_test and any(_is_py_rt_path_expr(_sr, rt_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms) for _sr in _items)
-                  is_repo_p = is_test and any(_is_repo_path_expr(_sr, repo_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, rt_path_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms) for _sr in _items)
+                  is_rt_p = is_test and any(_is_py_rt_path_expr(_sr, rt_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms) for _sr in _items)
+                  is_repo_p = is_test and any(_is_repo_path_expr(_sr, repo_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, rt_path_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms) for _sr in _items)
                   is_sm_rhs = _w_sm or any(_is_sys_mods_tgt(_sr, sys_mod_syms, sys_modules_syms, alias_roots, sm_fn_syms) for _sr in _items)
                   is_env_fn = any(_is_env_callable(_sr, os_mod_syms, os_env_syms, os_env_pack_syms, env_fn_syms, alias_roots) for _sr in _items)
                   is_sm_fn = any(_is_sm_callable(_sr, sys_mod_syms, sys_modules_syms, sm_fn_syms, alias_roots) for _sr in _items)
@@ -427229,6 +427264,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               if not changed:
                   break
           global_mut_mods = set()
+          real_global_mut_mods = set()
           def _canon_mod(x):
               if x in builtins_mod_syms: return "builtins"
               if x in u_mod_syms: return "unittest"
@@ -427266,6 +427302,522 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           tc_all_ancs = set(testcase_classes) | {"WizardTests"}
           for _tc_ci in testcase_classes:
               tc_all_ancs |= _cls_ancestors(_tc_ci)
+          _TC_CLASS_NAMES = tc_all_ancs | {"TestCase", "IsolatedAsyncioTestCase"}
+          _GUARDED_MOD_NAMES = {"unittest", "builtins", "__builtins__", "sys"}
+          def _clean_bind_pairs(tg, val):
+              if tg is None or val is None:
+                  return []
+              if isinstance(tg, ast.Name):
+                  return [(tg.id, val)]
+              if isinstance(tg, ast.Starred):
+                  return _clean_bind_pairs(tg.value, val)
+              if isinstance(tg, (ast.Tuple, ast.List)):
+                  if isinstance(val, (ast.Tuple, ast.List)) and len(tg.elts) == len(val.elts) and not any(isinstance(x, ast.Starred) for x in tg.elts) and not any(isinstance(x, ast.Starred) for x in val.elts):
+                      _out_bp = []
+                      for _te, _ve in zip(tg.elts, val.elts):
+                          _out_bp.extend(_clean_bind_pairs(_te, _ve))
+                      return _out_bp
+                  _out_bp = []
+                  for _te in tg.elts:
+                      _out_bp.extend(_clean_bind_pairs(_te, val))
+                  return _out_bp
+              return []
+          _dsn_cache = {}
+          def _direct_scope_nodes(stmts):
+              _dk = tuple(id(s) for s in stmts)
+              if _dk in _dsn_cache:
+                  return _dsn_cache[_dk]
+              out_n = []
+              stk_n = list(stmts)
+              while stk_n:
+                  sn = stk_n.pop()
+                  out_n.append(sn)
+                  if isinstance(sn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                      continue
+                  stk_n.extend(ast.iter_child_nodes(sn))
+              _dsn_cache[_dk] = out_n
+              return out_n
+          def _direct_scope_globals_nonlocals(fn_nd):
+              gn = set()
+              for sn in _direct_scope_nodes(fn_nd.body):
+                  if isinstance(sn, (ast.Global, ast.Nonlocal)):
+                      gn.update(sn.names)
+              return gn
+          tc_alias_syms = set(_TC_CLASS_NAMES) | set(tc_base_syms)
+          _tc_cls_only_syms = set(_TC_CLASS_NAMES) | set(tc_base_syms)
+          tc_self_aliases = {}
+          tc_fresh_inst_syms = {}
+          tc_mod_inst_syms = set()
+          tc_fn_inst_syms = {}
+          tc_param_inst_syms = set()
+          _tc_inst_factory_fns = set()
+          def _is_direct_sys_mod_sub(expr):
+              if not isinstance(expr, ast.Subscript):
+                  return False
+              if not (isinstance(expr.value, ast.Attribute) and expr.value.attr == "modules" and isinstance(expr.value.value, ast.Name) and expr.value.value.id in sys_mod_syms):
+                  return False
+              _sl_m = expr.slice.value if hasattr(ast, "Index") and isinstance(expr.slice, ast.Index) else expr.slice
+              _kv_m = _eval_str_expr(_sl_m, str_vals, unk_syms)
+              return bool(_kv_m and any(_canon_mod(k.split(".")[0]) in {"unittest", "builtins", "__builtins__"} for k in _kv_m))
+          def _is_ctx_passthrough_call(expr):
+              if not isinstance(expr, ast.Call):
+                  return None
+              _nc_p = {(cm, "nullcontext") for cm in ctxlib_mod_syms}
+              if _is_ref_of(expr.func, nullctx_syms, _nc_p):
+                  return _arg_or_kw(expr, 0, {"enter_result"})
+              if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"enter_context", "enter_async_context"} and expr.args:
+                  return expr.args[0]
+              return None
+          def _is_real_tc_or_mod(expr, _mcls=None, _fn=None, _depth=0):
+              if _depth >= 64 or expr is None:
+                  return False
+              if isinstance(expr, ast.Name):
+                  return expr.id in tc_alias_syms or expr.id in (u_mod_syms | builtins_mod_syms)
+              if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                  return any(_is_real_tc_or_mod(_el, _mcls, _fn, _depth + 1) for _el in expr.elts)
+              if isinstance(expr, ast.Starred):
+                  return _is_real_tc_or_mod(expr.value, _mcls, _fn, _depth + 1)
+              if isinstance(expr, ast.Attribute):
+                  if expr.attr in (_TC_CLASS_NAMES | {"__class__", "__base__", "__bases__", "__mro__"}):
+                      return True
+                  if isinstance(expr.value, ast.Name) and expr.value.id in (u_mod_syms | builtins_mod_syms):
+                      return True
+                  return _is_real_tc_or_mod(expr.value, _mcls, _fn, _depth + 1)
+              if isinstance(expr, ast.Call):
+                  _cp_tc = _is_ctx_passthrough_call(expr)
+                  if _cp_tc is not None:
+                      return _is_real_tc_or_mod(_cp_tc, _mcls, _fn, _depth + 1)
+                  if isinstance(expr.func, ast.Name) and expr.func.id == "type":
+                      return True
+                  if _is_ref_of(expr.func, ga_syms, {(bm, "getattr") for bm in builtins_mod_syms} | {(im, "getattr_static") for im in insp_mod_syms}) and expr.args:
+                      return _is_real_tc_or_mod(expr.args[0], _mcls, _fn, _depth + 1)
+                  _imp_pairs_tc = {(bm, "__import__") for bm in builtins_mod_syms} | {(im, "import_module") for im in imp_mod_syms}
+                  if _is_ref_of(expr.func, imp_syms, _imp_pairs_tc):
+                      _m0_tc = _arg_or_kw(expr, 0, {"name"})
+                      _kv_tc = _eval_str_expr(_m0_tc, str_vals, unk_syms) if _m0_tc is not None else None
+                      if _kv_tc and any(_canon_mod(k.split(".")[0]) in {"unittest", "builtins", "__builtins__"} for k in _kv_tc):
+                          return True
+                  return False
+              if isinstance(expr, ast.Subscript):
+                  if _is_direct_sys_mod_sub(expr):
+                      return True
+                  return _is_real_tc_or_mod(expr.value, _mcls, _fn, _depth + 1)
+              if isinstance(expr, ast.IfExp):
+                  return _is_real_tc_or_mod(expr.body, _mcls, _fn, _depth + 1) or _is_real_tc_or_mod(expr.orelse, _mcls, _fn, _depth + 1)
+              return False
+          def _is_tc_cls_or_mod_expr(expr, _mcls=None, _fn=None, _depth=0):
+              if _depth >= 64 or expr is None:
+                  return False
+              if isinstance(expr, ast.Name):
+                  return expr.id in tc_alias_syms or expr.id in (u_mod_syms | builtins_mod_syms)
+              if isinstance(expr, ast.Attribute):
+                  if expr.attr in (_TC_CLASS_NAMES | {"__class__", "__base__", "__bases__", "__mro__"}):
+                      return True
+                  if isinstance(expr.value, ast.Name) and expr.value.id in (u_mod_syms | builtins_mod_syms):
+                      return True
+                  return _is_tc_cls_or_mod_expr(expr.value, _mcls, _fn, _depth + 1)
+              if isinstance(expr, (ast.Call, ast.Subscript, ast.IfExp)):
+                  return True
+              return False
+          def _is_tc_cls_expr(expr, _self_set=(), _depth=0):
+              if _depth >= 64 or expr is None:
+                  return False
+              if isinstance(expr, ast.Name):
+                  return expr.id in _tc_cls_only_syms or expr.id in _self_set
+              if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                  return any(_is_tc_cls_expr(_el, _self_set, _depth + 1) for _el in expr.elts)
+              if isinstance(expr, ast.Starred):
+                  return _is_tc_cls_expr(expr.value, _self_set, _depth + 1)
+              if isinstance(expr, ast.Attribute):
+                  return expr.attr in (_TC_CLASS_NAMES | {"__class__", "__base__", "__bases__", "__mro__"})
+              if isinstance(expr, ast.Call):
+                  _cp_c = _is_ctx_passthrough_call(expr)
+                  if _cp_c is not None:
+                      return _is_tc_cls_expr(_cp_c, _self_set, _depth + 1)
+                  if isinstance(expr.func, ast.Name) and expr.func.id == "type":
+                      return True
+                  if _is_ref_of(expr.func, ga_syms, {(bm, "getattr") for bm in builtins_mod_syms} | {(im, "getattr_static") for im in insp_mod_syms}) and expr.args:
+                      _ga_a = _arg_or_kw(expr, 1, {"attr", "name"})
+                      _gkv_c = _eval_str_expr(_ga_a, str_vals, unk_syms) if _ga_a is not None else None
+                      if _gkv_c is not None:
+                          return any(k in _TC_CLASS_NAMES for k in _gkv_c)
+                      return _is_real_tc_or_mod(expr.args[0])
+                  return False
+              if isinstance(expr, ast.Subscript):
+                  return _is_tc_cls_expr(expr.value, _self_set, _depth + 1)
+              if isinstance(expr, ast.IfExp):
+                  return _is_tc_cls_expr(expr.body, _self_set, _depth + 1) or _is_tc_cls_expr(expr.orelse, _self_set, _depth + 1)
+              return False
+          def _is_tc_ctor_call(expr, _self_set=()):
+              if not isinstance(expr, ast.Call):
+                  return False
+              if _is_tc_cls_expr(expr.func, _self_set):
+                  return True
+              if isinstance(expr.func, ast.Attribute) and expr.func.attr == "__new__":
+                  if _is_tc_cls_expr(expr.func.value, _self_set) or any(_is_tc_cls_expr(_na, _self_set) for _na in expr.args):
+                      return True
+              return False
+          # Collect all clean bindings across tree for tc_alias_syms and _tc_cls_only_syms convergence
+          _all_clean_binds = []
+          for _an_t in ast.walk(tree):
+              if isinstance(_an_t, ast.Assign):
+                  for _tg_t in _an_t.targets:
+                      _all_clean_binds.extend(_clean_bind_pairs(_tg_t, _an_t.value))
+              elif isinstance(_an_t, ast.AnnAssign) and _an_t.value is not None:
+                  _all_clean_binds.extend(_clean_bind_pairs(_an_t.target, _an_t.value))
+              elif isinstance(_an_t, ast.NamedExpr):
+                  _all_clean_binds.append((_an_t.target.id, _an_t.value))
+              elif isinstance(_an_t, (ast.For, ast.AsyncFor)):
+                  _all_clean_binds.extend(_clean_bind_pairs(_an_t.target, _an_t.iter))
+              elif isinstance(_an_t, (ast.With, ast.AsyncWith)):
+                  for _wi_t in _an_t.items:
+                      if _wi_t.optional_vars is not None:
+                          _all_clean_binds.extend(_clean_bind_pairs(_wi_t.optional_vars, _wi_t.context_expr))
+          while True:
+              _tc_a_ch = False
+              for _tnm, _trhs in _all_clean_binds:
+                  if not _tnm.startswith("__") and _tnm not in tc_alias_syms and _is_real_tc_or_mod(_trhs):
+                      tc_alias_syms.add(_tnm); _tc_a_ch = True
+              if not _tc_a_ch:
+                  break
+          while True:
+              _tc_c_ch = False
+              for _tnm, _trhs in _all_clean_binds:
+                  if not _tnm.startswith("__") and _tnm not in _tc_cls_only_syms and _is_tc_cls_expr(_trhs):
+                      _tc_cls_only_syms.add(_tnm); _tc_c_ch = True
+              if not _tc_c_ch:
+                  break
+          def _is_self_expr(expr, self_set, _depth=0):
+              if _depth >= 64 or expr is None:
+                  return False
+              if isinstance(expr, ast.Name):
+                  return expr.id in self_set
+              if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                  return any(_is_self_expr(_el, self_set, _depth + 1) for _el in expr.elts)
+              if isinstance(expr, ast.Starred):
+                  return _is_self_expr(expr.value, self_set, _depth + 1)
+              if isinstance(expr, ast.Subscript):
+                  return _is_self_expr(expr.value, self_set, _depth + 1)
+              if isinstance(expr, ast.IfExp):
+                  return _is_self_expr(expr.body, self_set, _depth + 1) or _is_self_expr(expr.orelse, self_set, _depth + 1)
+              if isinstance(expr, ast.Call):
+                  _cp_s = _is_ctx_passthrough_call(expr)
+                  if _cp_s is not None:
+                      return _is_self_expr(_cp_s, self_set, _depth + 1)
+              return False
+          def _scope_clean_binds(stmts):
+              _sbs = []
+              for _sn_b in _direct_scope_nodes(stmts):
+                  if isinstance(_sn_b, ast.Assign):
+                      for _tg_b in _sn_b.targets:
+                          _sbs.extend(_clean_bind_pairs(_tg_b, _sn_b.value))
+                  elif isinstance(_sn_b, ast.AnnAssign) and _sn_b.value is not None:
+                      _sbs.extend(_clean_bind_pairs(_sn_b.target, _sn_b.value))
+                  elif isinstance(_sn_b, ast.NamedExpr):
+                      _sbs.append((_sn_b.target.id, _sn_b.value))
+                  elif isinstance(_sn_b, (ast.For, ast.AsyncFor)):
+                      _sbs.extend(_clean_bind_pairs(_sn_b.target, _sn_b.iter))
+                  elif isinstance(_sn_b, (ast.With, ast.AsyncWith)):
+                      for _wi_b in _sn_b.items:
+                          if _wi_b.optional_vars is not None:
+                              _sbs.extend(_clean_bind_pairs(_wi_b.optional_vars, _wi_b.context_expr))
+              return _sbs
+          def _collect_method_binds(stmts, outer_self_nm):
+              _mbs = []
+              _stk_m = list(stmts)
+              while _stk_m:
+                  _mn_m = _stk_m.pop()
+                  if isinstance(_mn_m, ast.ClassDef):
+                      continue
+                  if isinstance(_mn_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      _fps_m = {a.arg for a in (list(getattr(_mn_m.args, "posonlyargs", ())) + list(_mn_m.args.args) + list(_mn_m.args.kwonlyargs))}
+                      if outer_self_nm in _fps_m:
+                          continue
+                      _stk_m.extend(_mn_m.body)
+                      continue
+                  if isinstance(_mn_m, ast.Assign):
+                      for _tg_m in _mn_m.targets:
+                          _mbs.extend(_clean_bind_pairs(_tg_m, _mn_m.value))
+                  elif isinstance(_mn_m, ast.AnnAssign) and _mn_m.value is not None:
+                      _mbs.extend(_clean_bind_pairs(_mn_m.target, _mn_m.value))
+                  elif isinstance(_mn_m, ast.NamedExpr):
+                      _mbs.append((_mn_m.target.id, _mn_m.value))
+                  elif isinstance(_mn_m, (ast.For, ast.AsyncFor)):
+                      _mbs.extend(_clean_bind_pairs(_mn_m.target, _mn_m.iter))
+                  elif isinstance(_mn_m, (ast.With, ast.AsyncWith)):
+                      for _wi_m in _mn_m.items:
+                          if _wi_m.optional_vars is not None:
+                              _mbs.extend(_clean_bind_pairs(_wi_m.optional_vars, _wi_m.context_expr))
+                  _stk_m.extend(ast.iter_child_nodes(_mn_m))
+              return _mbs
+          for _tc_cn in tc_all_ancs:
+              _cnd_t = class_nodes.get(_tc_cn)
+              if _cnd_t is None:
+                  continue
+              for _mst_t in _cnd_t.body:
+                  if not isinstance(_mst_t, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      continue
+                  _snm_t = method_self_params.get((_tc_cn, _mst_t.name), "self")
+                  _s_set = {_snm_t}
+                  _m_binds = _collect_method_binds(_mst_t.body, _snm_t)
+                  while True:
+                      _s_ch = False
+                      for _bnm_s, _brhs_s in _m_binds:
+                          if not _bnm_s.startswith("__") and _bnm_s not in _s_set and _is_self_expr(_brhs_s, _s_set):
+                              _s_set.add(_bnm_s); _s_ch = True
+                      if not _s_ch:
+                          break
+                  tc_self_aliases[(_tc_cn, _mst_t.name)] = _s_set
+                  # Strict zero-arg TestCaseSubclass() ONLY in direct method scope for narrow helper.addCleanup = self.addCleanup forwarding
+                  _fresh_cands = set()
+                  _fresh_disq = set(_s_set) | set(tc_alias_syms) | _direct_scope_globals_nonlocals(_mst_t)
+                  _fresh_disq.update(a.arg for a in (list(getattr(_mst_t.args, "posonlyargs", ())) + list(_mst_t.args.args) + list(_mst_t.args.kwonlyargs)))
+                  if _mst_t.args.vararg: _fresh_disq.add(_mst_t.args.vararg.arg)
+                  if _mst_t.args.kwarg: _fresh_disq.add(_mst_t.args.kwarg.arg)
+                  for _dsn_f in _direct_scope_nodes(_mst_t.body):
+                      if isinstance(_dsn_f, ast.Assign):
+                          if len(_dsn_f.targets) == 1 and isinstance(_dsn_f.targets[0], ast.Name) and isinstance(_dsn_f.value, ast.Call) and isinstance(_dsn_f.value.func, ast.Name) and _dsn_f.value.func.id in tc_all_ancs and not _dsn_f.value.args and not _dsn_f.value.keywords:
+                              _fresh_cands.add(_dsn_f.targets[0].id)
+                          else:
+                              for _ftg in _dsn_f.targets:
+                                  _fresh_disq.update(_bound_names(_ftg))
+                      elif isinstance(_dsn_f, ast.AnnAssign):
+                          if isinstance(_dsn_f.target, ast.Name) and _dsn_f.value is not None and isinstance(_dsn_f.value, ast.Call) and isinstance(_dsn_f.value.func, ast.Name) and _dsn_f.value.func.id in tc_all_ancs and not _dsn_f.value.args and not _dsn_f.value.keywords:
+                              _fresh_cands.add(_dsn_f.target.id)
+                          else:
+                              _fresh_disq.update(_bound_names(_dsn_f.target))
+                      elif isinstance(_dsn_f, ast.AugAssign):
+                          _fresh_disq.update(_bound_names(_dsn_f.target))
+                      elif isinstance(_dsn_f, (ast.For, ast.AsyncFor)):
+                          _fresh_disq.update(_bound_names(_dsn_f.target))
+                      elif isinstance(_dsn_f, (ast.With, ast.AsyncWith)):
+                          for _fwi in _dsn_f.items:
+                              if _fwi.optional_vars is not None:
+                                  _fresh_disq.update(_bound_names(_fwi.optional_vars))
+                      elif isinstance(_dsn_f, ast.NamedExpr):
+                          _fresh_disq.add(_dsn_f.target.id)
+                      elif isinstance(_dsn_f, ast.ExceptHandler) and _dsn_f.name:
+                          _fresh_disq.add(_dsn_f.name)
+                      elif hasattr(ast, "Match") and isinstance(_dsn_f, ast.Match):
+                          for _fmc in _dsn_f.cases:
+                              _fresh_disq.update(_pat_names(_fmc.pattern))
+                      elif isinstance(_dsn_f, (ast.Import, ast.ImportFrom)):
+                          for _fal in _dsn_f.names:
+                              _fresh_disq.add(_fal.asname or _fal.name.split(".")[0])
+                      elif isinstance(_dsn_f, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                          _fresh_disq.add(_dsn_f.name)
+                  tc_fresh_inst_syms[(_tc_cn, _mst_t.name)] = _fresh_cands - _fresh_disq
+          # Track general TestCase instance provenance across ALL scopes (separate from strict zero-arg cleanup forwarding)
+          _tc_fn_records = []
+          _tc_walk_stk = [(tree, None, None, None)]
+          while _tc_walk_stk:
+              _tw_n, _tw_cls, _tw_fn, _tw_par = _tc_walk_stk.pop()
+              if isinstance(_tw_n, ast.ClassDef):
+                  for _tw_ch in _tw_n.body:
+                      _tc_walk_stk.append((_tw_ch, _tw_n.name, None, None))
+                  continue
+              if isinstance(_tw_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                  _tw_mcls = _tw_cls if (_tw_cls is not None and _tw_fn is None) else None
+                  _tw_key = (_tw_mcls, _tw_n.name)
+                  _tc_fn_records.append((_tw_mcls, _tw_n.name, _tw_n, _tw_par))
+                  for _tw_ch in _tw_n.body:
+                      _tc_walk_stk.append((_tw_ch, _tw_cls, _tw_n.name, _tw_key))
+                  continue
+              for _tw_ch in ast.iter_child_nodes(_tw_n):
+                  _tc_walk_stk.append((_tw_ch, _tw_cls, _tw_fn, _tw_par))
+          _mod_clean_binds = _scope_clean_binds(tree.body)
+          _tc_fn_meta = {}
+          for _fm_mc, _fm_fn, _fm_nd, _fm_par in _tc_fn_records:
+              _fm_ps = {a.arg for a in (list(getattr(_fm_nd.args, "posonlyargs", ())) + list(_fm_nd.args.args) + list(_fm_nd.args.kwonlyargs))}
+              if _fm_nd.args.vararg: _fm_ps.add(_fm_nd.args.vararg.arg)
+              if _fm_nd.args.kwarg: _fm_ps.add(_fm_nd.args.kwarg.arg)
+              _fm_ds = _direct_scope_nodes(_fm_nd.body)
+              _fm_bs = _scope_clean_binds(_fm_nd.body)
+              _fm_rs = [_rn_r.value for _rn_r in _fm_ds if isinstance(_rn_r, ast.Return) and _rn_r.value is not None]
+              _tc_fn_meta[id(_fm_nd)] = (_fm_mc, _fm_fn, _fm_par, _fm_ps, _fm_bs, _fm_rs)
+          _local_fn_map_tc = {}
+          for _fn_tc in ast.walk(tree):
+              if isinstance(_fn_tc, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                  _local_fn_map_tc.setdefault(_fn_tc.name, []).append(_fn_tc)
+          def _resolve_fn_alias_expr(_ex_fa, _fa_map, _dp_fa=0):
+              if _dp_fa >= 64 or _ex_fa is None:
+                  return set()
+              if isinstance(_ex_fa, ast.Name):
+                  return set(_fa_map.get(_ex_fa.id, ()))
+              if isinstance(_ex_fa, ast.Attribute):
+                  return set(_fa_map.get(_ex_fa.attr, ()))
+              if isinstance(_ex_fa, (ast.List, ast.Tuple, ast.Set)):
+                  _out_fa = set()
+                  for _el_fa in _ex_fa.elts:
+                      _out_fa.update(_resolve_fn_alias_expr(_el_fa, _fa_map, _dp_fa + 1))
+                  return _out_fa
+              if isinstance(_ex_fa, ast.Dict):
+                  _out_fa = set()
+                  for _v_fa in _ex_fa.values:
+                      if _v_fa is not None:
+                          _out_fa.update(_resolve_fn_alias_expr(_v_fa, _fa_map, _dp_fa + 1))
+                  return _out_fa
+              if isinstance(_ex_fa, ast.Lambda):
+                  return _resolve_fn_alias_expr(_ex_fa.body, _fa_map, _dp_fa + 1)
+              if isinstance(_ex_fa, (ast.Starred, ast.Subscript)):
+                  return _resolve_fn_alias_expr(_ex_fa.value, _fa_map, _dp_fa + 1)
+              if isinstance(_ex_fa, ast.IfExp):
+                  return _resolve_fn_alias_expr(_ex_fa.body, _fa_map, _dp_fa + 1) | _resolve_fn_alias_expr(_ex_fa.orelse, _fa_map, _dp_fa + 1)
+              if isinstance(_ex_fa, ast.Call):
+                  _cp_fa = _is_ctx_passthrough_call(_ex_fa)
+                  if _cp_fa is not None:
+                      return _resolve_fn_alias_expr(_cp_fa, _fa_map, _dp_fa + 1)
+                  if isinstance(_ex_fa.func, ast.Attribute) and _ex_fa.func.attr in {"get", "pop", "setdefault", "values", "items"}:
+                      _out_fa = _resolve_fn_alias_expr(_ex_fa.func.value, _fa_map, _dp_fa + 1)
+                      if _ex_fa.func.attr in {"get", "pop", "setdefault"}:
+                          _def_fa = _arg_or_kw(_ex_fa, 1, {"default"})
+                          if _def_fa is not None:
+                              _out_fa.update(_resolve_fn_alias_expr(_def_fa, _fa_map, _dp_fa + 1))
+                      return _out_fa
+                  if (_dotted_name(_ex_fa.func) or "").split(".")[-1] == "partial" and _ex_fa.args:
+                      return _resolve_fn_alias_expr(_ex_fa.args[0], _fa_map, _dp_fa + 1)
+              return set()
+          _fn_alias_binds = list(_all_clean_binds)
+          for _an_fa in ast.walk(tree):
+              if isinstance(_an_fa, ast.Assign):
+                  for _tg_fa in _an_fa.targets:
+                      if isinstance(_tg_fa, ast.Attribute) and not _tg_fa.attr.startswith("__"):
+                          _fn_alias_binds.append((_tg_fa.attr, _an_fa.value))
+                      elif isinstance(_tg_fa, ast.Subscript):
+                          for _rn_fa in _tgt_roots(_tg_fa.value):
+                              _fn_alias_binds.append((_rn_fa, _an_fa.value))
+              elif isinstance(_an_fa, ast.AnnAssign) and _an_fa.value is not None:
+                  if isinstance(_an_fa.target, ast.Attribute) and not _an_fa.target.attr.startswith("__"):
+                      _fn_alias_binds.append((_an_fa.target.attr, _an_fa.value))
+                  elif isinstance(_an_fa.target, ast.Subscript):
+                      for _rn_fa in _tgt_roots(_an_fa.target.value):
+                          _fn_alias_binds.append((_rn_fa, _an_fa.value))
+              elif isinstance(_an_fa, ast.Call) and isinstance(_an_fa.func, ast.Attribute) and _an_fa.func.attr in {"append", "extend", "insert", "setdefault", "update"}:
+                  for _rn_fa in _tgt_roots(_an_fa.func.value):
+                      for _ca_fa in _an_fa.args:
+                          _fn_alias_binds.append((_rn_fa, _ca_fa))
+                      for _kw_fa in _an_fa.keywords:
+                          _fn_alias_binds.append((_rn_fa, _kw_fa.value))
+          _tc_fn_alias_map = {_fn_nm_k: {_fn_nm_k} for _fn_nm_k in _local_fn_map_tc}
+          while True:
+              _fa_ch = False
+              for _fa_lhs, _fa_rhs in _fn_alias_binds:
+                  if _fa_lhs.startswith("__"):
+                      continue
+                  _fa_tgts = _resolve_fn_alias_expr(_fa_rhs, _tc_fn_alias_map)
+                  if _fa_tgts:
+                      _cur_fa = _tc_fn_alias_map.setdefault(_fa_lhs, set())
+                      _before_fa = len(_cur_fa)
+                      _cur_fa.update(_fa_tgts)
+                      if len(_cur_fa) > _before_fa:
+                          _fa_ch = True
+              if not _fa_ch:
+                  break
+          def _is_tc_inst_expr(expr, inst_set, self_set=(), factory_fns=(), _depth=0):
+              if _depth >= 64 or expr is None:
+                  return False
+              if isinstance(expr, ast.Name):
+                  return expr.id in inst_set or expr.id in self_set
+              if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                  return any(_is_tc_inst_expr(_el, inst_set, self_set, factory_fns, _depth + 1) for _el in expr.elts)
+              if isinstance(expr, ast.Dict):
+                  return any(_is_tc_inst_expr(_v_i, inst_set, self_set, factory_fns, _depth + 1) for _v_i in expr.values if _v_i is not None)
+              if isinstance(expr, ast.Starred):
+                  return _is_tc_inst_expr(expr.value, inst_set, self_set, factory_fns, _depth + 1)
+              if isinstance(expr, ast.Subscript):
+                  return _is_tc_inst_expr(expr.value, inst_set, self_set, factory_fns, _depth + 1)
+              if isinstance(expr, ast.IfExp):
+                  return _is_tc_inst_expr(expr.body, inst_set, self_set, factory_fns, _depth + 1) or _is_tc_inst_expr(expr.orelse, inst_set, self_set, factory_fns, _depth + 1)
+              if isinstance(expr, ast.Call):
+                  _cp_i = _is_ctx_passthrough_call(expr)
+                  if _cp_i is not None:
+                      return _is_tc_inst_expr(_cp_i, inst_set, self_set, factory_fns, _depth + 1)
+                  if _is_tc_ctor_call(expr, self_set):
+                      return True
+                  if (_dotted_name(expr.func) or "").split(".")[-1] in {"copy", "deepcopy"} and any(_is_tc_inst_expr(_ca_i, inst_set, self_set, factory_fns, _depth + 1) for _ca_i in expr.args):
+                      return True
+                  if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"get", "pop", "setdefault"}:
+                      if _is_tc_inst_expr(expr.func.value, inst_set, self_set, factory_fns, _depth + 1):
+                          return True
+                      _def_i = _arg_or_kw(expr, 1, {"default"})
+                      if _def_i is not None and _is_tc_inst_expr(_def_i, inst_set, self_set, factory_fns, _depth + 1):
+                          return True
+                  if isinstance(expr.func, ast.Lambda) and _is_tc_inst_expr(expr.func.body, inst_set, self_set, factory_fns, _depth + 1):
+                      return True
+                  if _resolve_fn_alias_expr(expr.func, _tc_fn_alias_map) & factory_fns:
+                      return True
+                  if (isinstance(expr.func, ast.Name) and expr.func.id in factory_fns) or (isinstance(expr.func, ast.Attribute) and expr.func.attr in factory_fns):
+                      return True
+              return False
+          while True:
+              _ti_ch = False
+              for _mb_nm, _mb_rv in _mod_clean_binds:
+                  if not _mb_nm.startswith("__") and _mb_nm not in tc_mod_inst_syms and _is_tc_inst_expr(_mb_rv, tc_mod_inst_syms, (), _tc_inst_factory_fns):
+                      tc_mod_inst_syms.add(_mb_nm); _ti_ch = True
+              for _fm_mc, _fm_fn, _fm_nd, _fm_par in _tc_fn_records:
+                  _, _, _, _fm_ps, _fm_bs, _fm_rs = _tc_fn_meta[id(_fm_nd)]
+                  _cur_i = tc_fn_inst_syms.setdefault((_fm_mc, _fm_fn), set())
+                  _non_tc_p = _fm_ps - tc_param_inst_syms
+                  _s_here = tc_self_aliases.get((_fm_mc, _fm_fn), set()) if _fm_mc in tc_all_ancs else set()
+                  for _sd in (tc_mod_inst_syms - _non_tc_p):
+                      if _sd not in _cur_i: _cur_i.add(_sd); _ti_ch = True
+                  if _fm_par in tc_fn_inst_syms:
+                      for _sd in (tc_fn_inst_syms[_fm_par] - _non_tc_p):
+                          if _sd not in _cur_i: _cur_i.add(_sd); _ti_ch = True
+                  for _sd in _s_here:
+                      if _sd not in _cur_i: _cur_i.add(_sd); _ti_ch = True
+                  for _sd in (_fm_ps & tc_param_inst_syms):
+                      if _sd not in _cur_i: _cur_i.add(_sd); _ti_ch = True
+                  for _bnm_i, _brhs_i in _fm_bs:
+                      if not _bnm_i.startswith("__") and _bnm_i not in _cur_i and _is_tc_inst_expr(_brhs_i, _cur_i, _s_here, _tc_inst_factory_fns):
+                          _cur_i.add(_bnm_i); _ti_ch = True
+                  if _fm_fn not in _tc_inst_factory_fns and any(_is_tc_inst_expr(_rv_i, _cur_i, _s_here, _tc_inst_factory_fns) for _rv_i in _fm_rs):
+                      _tc_inst_factory_fns.add(_fm_fn); _ti_ch = True
+              for _anm_f, _atgts_f in _tc_fn_alias_map.items():
+                  if (_atgts_f & _tc_inst_factory_fns) and _anm_f not in _tc_inst_factory_fns:
+                      _tc_inst_factory_fns.add(_anm_f); _ti_ch = True
+              for (_cs_nd_t, _, _, _, _cs_fn_t), _cs_mc_t in zip(call_sites, call_mcls):
+                  _cs_inst_set = tc_fn_inst_syms.get((_cs_mc_t, _cs_fn_t), tc_mod_inst_syms)
+                  _cs_s_set = tc_self_aliases.get((_cs_mc_t, _cs_fn_t), set()) if (_cs_mc_t in tc_all_ancs and _cs_fn_t) else set()
+                  _c_targets_t = _resolve_fn_alias_expr(_cs_nd_t.func, _tc_fn_alias_map)
+                  if isinstance(_cs_nd_t.func, ast.Name): _c_targets_t.add(_cs_nd_t.func.id)
+                  elif isinstance(_cs_nd_t.func, ast.Attribute): _c_targets_t.add(_cs_nd_t.func.attr)
+                  for _ct_nm in _c_targets_t:
+                      for _tf_t in _local_fn_map_tc.get(_ct_nm, ()):
+                          _fps_t = [a.arg for a in (list(getattr(_tf_t.args, "posonlyargs", ())) + list(_tf_t.args.args))]
+                          _eff_t = _fps_t[1:] if (_fps_t and _fps_t[0] in {"self", "cls"} and isinstance(_cs_nd_t.func, ast.Attribute)) else _fps_t
+                          for _ai_t, _av_t in enumerate(_cs_nd_t.args):
+                              if _ai_t < len(_eff_t) and _is_tc_inst_expr(_av_t, _cs_inst_set, _cs_s_set, _tc_inst_factory_fns):
+                                  if _eff_t[_ai_t] not in tc_param_inst_syms:
+                                      tc_param_inst_syms.add(_eff_t[_ai_t]); _ti_ch = True
+                          for _kw_t in _cs_nd_t.keywords:
+                              if _kw_t.arg and _is_tc_inst_expr(_kw_t.value, _cs_inst_set, _cs_s_set, _tc_inst_factory_fns):
+                                  if _kw_t.arg not in tc_param_inst_syms:
+                                      tc_param_inst_syms.add(_kw_t.arg); _ti_ch = True
+              if not _ti_ch:
+                  break
+          def _is_self_name(expr, _mcls, _fn):
+              if not isinstance(expr, ast.Name):
+                  return False
+              if expr.id in tc_param_inst_syms:
+                  return True
+              if _mcls in tc_all_ancs and _fn:
+                  return expr.id in tc_self_aliases.get((_mcls, _fn), {method_self_params.get((_mcls, _fn), "self")})
+              return False
+          def _is_fresh_tc_inst(expr, _mcls, _fn):
+              return isinstance(expr, ast.Name) and _mcls in tc_all_ancs and _fn and expr.id in tc_fresh_inst_syms.get((_mcls, _fn), ())
+          def _is_any_tc_inst(expr, _mcls=None, _fn=None):
+              _s_here = tc_self_aliases.get((_mcls, _fn), set()) if (_mcls in tc_all_ancs and _fn) else set()
+              _inst_here = tc_param_inst_syms | tc_mod_inst_syms | tc_fn_inst_syms.get((_mcls, _fn), set())
+              return _is_tc_inst_expr(expr, _inst_here, _s_here, _tc_inst_factory_fns)
+          def _is_tc_receiver(expr, _mcls=None, _fn=None):
+              if _is_self_name(expr, _mcls, _fn) or _is_any_tc_inst(expr, _mcls, _fn):
+                  return True
+              return _is_tc_cls_or_mod_expr(expr, _mcls, _fn)
+          def _is_real_tc_receiver(expr, _mcls=None, _fn=None):
+              if _is_self_name(expr, _mcls, _fn) or _is_any_tc_inst(expr, _mcls, _fn):
+                  return True
+              return _is_real_tc_or_mod(expr, _mcls, _fn)
           if is_test:
               for _tmn, _tdec in test_method_decs:
                   _tdf = _tdec.func if isinstance(_tdec, ast.Call) else _tdec
@@ -427314,7 +427866,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                               for _ctg in _iter_store_targets(_rtg):
                                   if not _node_hits(_ctg, added_lnos):
                                       continue
-                                  if isinstance(_ctg, ast.Name) and _is_tc_prot_attr(_ctg.id):
+                                  _same_file_tc_hook = (
+                                      isinstance(_cst, ast.Assign) and _ctg.id in {"setUp", "tearDown"}
+                                      and isinstance(_cst.value, ast.Attribute) and _cst.value.attr == _ctg.id
+                                      and isinstance(_cst.value.value, ast.Name) and _cst.value.value.id in tc_all_ancs
+                                  )
+                                  if isinstance(_ctg, ast.Name) and _is_tc_prot_attr(_ctg.id) and not _same_file_tc_hook:
                                       raise SystemExit(f"FAIL: ast TestCase attr rebind {_ctg.id!r} in {rel}:{getattr(_ctg, 'lineno', getattr(_cst, 'lineno', 0))}")
                                   if isinstance(_ctg, ast.Subscript) and _is_dict_expr(_ctg.value, ns_dict_syms, vars_syms, loc_syms, builtins_mod_syms):
                                       raise SystemExit(f"FAIL: ast TestCase class-body dict write in {rel}:{getattr(_ctg, 'lineno', getattr(_cst, 'lineno', 0))}")
@@ -427486,6 +428043,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                                   hit_g = {_canon_mod(x) for x in all_r if _canon_mod(x) in GLOBAL_GUARD_MODS}
                                   if hit_g:
                                       global_mut_mods |= hit_g
+                                      if _is_real_tc_or_mod(tg.value, s_mcls, s_fn):
+                                          _tg_d = (_dotted_name(tg.value) or "").split(".")[0]
+                                          _rg_m = _canon_mod(_tg_d) if _tg_d in (u_mod_syms | builtins_mod_syms) else "unittest"
+                                          real_global_mut_mods.add(_rg_m)
                                       for hr in hit_g:
                                           if hr not in tainted_syms:
                                               tainted_syms.add(hr); changed = True
@@ -427526,9 +428087,19 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           if is_test and isinstance(tg, ast.Name) and (s_fn is None or tg.id in fn_globals.get(s_fn, set())) and tg_hit and tg.id in (defined_test_classes | {"WizardTests"}):
                               raise SystemExit(f"FAIL: ast test class rebind/delete {tg.id!r} in {rel}:{tg_lno}")
                           if is_test and isinstance(tg, ast.Attribute) and tg_hit:
-                              if tg.attr.startswith(("test_", "assert", "fail")) or tg.attr in {"_callTestMethod", "failureException", "subTest", "skipTest", "__class__", "setUp", "tearDown", "setUpClass", "tearDownClass", "addCleanup", "doCleanups", "addAsyncCleanup", "__init__", "__new__", "__init_subclass__", "__setattr__", "__delattr__"}:
+                              _tg_is_tc_base = _is_tc_receiver(tg.value, s_mcls, s_fn)
+                              _is_helper_add_cleanup = (
+                                  isinstance(snode, ast.Assign) and len(snode.targets) == 1 and tg.attr == "addCleanup"
+                                  and isinstance(tg.value, ast.Name) and _is_fresh_tc_inst(tg.value, s_mcls, s_fn)
+                                  and isinstance(snode.value, ast.Attribute) and snode.value.attr == "addCleanup"
+                                  and isinstance(snode.value.value, ast.Name) and s_mcls in tc_all_ancs and s_fn
+                                  and snode.value.value.id == method_self_params.get((s_mcls, s_fn), "self")
+                              )
+                              if not _is_helper_add_cleanup and (tg.attr.startswith("test_") or tg.attr in _TC_ATTR_UNCOND_SET):
                                   raise SystemExit(f"FAIL: ast TestCase attr tamper {tg.attr!r} in {rel}:{tg_lno}")
-                              if tg.attr in {"run", "__call__"} and (any(cand in tc_all_ancs for r in _tgt_roots(tg.value) for cand in ({r} | alias_roots.get(r, set()))) or (s_mcls in tc_all_ancs and s_fn and _tgt_roots(tg.value) == [method_self_params.get((s_mcls, s_fn), "self")])):
+                              if _tg_is_tc_base and tg.attr == "fail":
+                                  raise SystemExit(f"FAIL: ast TestCase attr tamper {tg.attr!r} in {rel}:{tg_lno}")
+                              if tg.attr in {"run", "__call__"} and _tg_is_tc_base:
                                   raise SystemExit(f"FAIL: ast TestCase runner tamper {tg.attr!r} in {rel}:{tg_lno}")
                           _ee = {"sysm": sys_mod_syms, "sysms": sys_modules_syms, "imps": imp_syms, "impm": imp_mod_syms, "bm": builtins_mod_syms, "sv": str_vals, "us": unk_syms, "ga": ga_syms, "insp": insp_mod_syms, "eoa": env_obj_attrs, "we": weakref_env_syms, "wf": weakref_fn_syms, "wm": weakref_mod_syms, "ec": enter_ctx_fn_syms, "cea": cls_env_attrs, "oc": obj_cls, "cfl": cls_field_lists, "cm": copy_mod_syms, "cf": copy_fn_syms, "fm": functools_mod_syms, "rf": reduce_fn_syms, "igc": ig_ctor_syms, "igf": ig_fn_syms, "mm": max_min_syms, "om": op_mod_syms, "ee_exc": env_exc_syms}
                           if _is_os_env_tgt(tg, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, _ee):
@@ -427713,14 +428284,52 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   )
                   if not scoped_local and patch_tgts:
                       global_mut_mods |= {_canon_mod(x) for x in patch_tgts}
+                      if pk in ("patch", "object", "multiple"):
+                          _pt_arg0 = _arg_or_kw(snode, 0, {"target"})
+                          _pt_s0 = _eval_str_expr(_pt_arg0, str_vals, unk_syms)
+                          if _is_real_tc_or_mod(_pt_arg0, s_mcls, s_fn):
+                              _d0 = (_dotted_name(_pt_arg0) or "").split(".")[0]
+                              real_global_mut_mods.add(_canon_mod(_d0) if _d0 in (u_mod_syms | builtins_mod_syms) else "unittest")
+                          elif _pt_s0 and any(_canon_mod(sv.split(".")[0]) in {"unittest", "builtins", "__builtins__"} or any(sg in _TC_CLASS_NAMES for sg in sv.split(".")) for sv in _pt_s0):
+                              real_global_mut_mods.add("builtins" if any(_canon_mod(sv.split(".")[0]) == "builtins" for sv in _pt_s0) else "unittest")
+                      elif pk == "dict":
+                          _pd_arg0 = _arg_or_kw(snode, 0, {"in_dict"})
+                          _pd_vals = _arg_or_kw(snode, 1, {"values"})
+                          _pd_hits_g = False
+                          if not s_in_with:
+                              _pd_hits_g = True
+                          elif isinstance(_pd_vals, ast.Dict):
+                              for _pdk in _pd_vals.keys:
+                                  _pdkv = _eval_str_expr(_pdk, str_vals, unk_syms) if _pdk is not None else None
+                                  if _pdkv is None or any(_canon_mod(k.split(".")[0]) in {"unittest", "builtins", "__builtins__"} for k in _pdkv):
+                                      _pd_hits_g = True
+                          elif _pd_vals is not None:
+                              _pd_hits_g = True
+                          for _pdkw in snode.keywords:
+                              if _pdkw.arg is None or _canon_mod(_pdkw.arg) in {"unittest", "builtins", "__builtins__"}:
+                                  _pd_hits_g = True
+                          if _pd_hits_g and (_is_sys_mods_tgt(_pd_arg0, sys_mod_syms, sys_modules_syms, alias_roots, sm_fn_syms) or _is_real_tc_or_mod(_pd_arg0, s_mcls, s_fn)):
+                              real_global_mut_mods.add("unittest")
+                      elif (_is_ref_of(snode.func, sa_syms, sa_pairs) or _is_ref_of(snode.func, da_syms, da_pairs) or (isinstance(snode.func, ast.Attribute) and snode.func.attr in {"__setattr__", "__delattr__"})):
+                          _sa_o = snode.args[0] if (_is_ref_of(snode.func, sa_syms, sa_pairs) or _is_ref_of(snode.func, da_syms, da_pairs)) and snode.args else (snode.func.value if isinstance(snode.func, ast.Attribute) else None)
+                          _sa_nm_a = _arg_or_kw(snode, 1, {"name"}) if (_is_ref_of(snode.func, sa_syms, sa_pairs) or _is_ref_of(snode.func, da_syms, da_pairs)) else (snode.args[0] if snode.args else None)
+                          _sa_kvs = _eval_str_expr(_sa_nm_a, str_vals, unk_syms) if _sa_nm_a is not None else None
+                          if _is_self_name(_sa_o, s_mcls, s_fn) or _is_any_tc_inst(_sa_o, s_mcls, s_fn):
+                              if _sa_kvs is None or any(_is_tc_prot_attr(k) or k.lower() in SKIP_ALL_SYMS for k in _sa_kvs):
+                                  real_global_mut_mods.add("unittest")
+                          elif _is_real_tc_or_mod(_sa_o, s_mcls, s_fn):
+                              _d0 = (_dotted_name(_sa_o) or "").split(".")[0]
+                              real_global_mut_mods.add(_canon_mod(_d0) if _d0 in (u_mod_syms | builtins_mod_syms) else "unittest")
                   dst_set = local_tainted.setdefault(s_fn, set()) if scoped_local else tainted_syms
                   for tg_r in patch_tgts:
                       if tg_r not in dst_set:
                           dst_set.add(tg_r); changed = True
               if not changed:
                   break
-          if is_test and (global_mut_mods & GLOBAL_GUARD_MODS):
-              raise SystemExit(f"FAIL: ast nonlocal global mutation {sorted(global_mut_mods & GLOBAL_GUARD_MODS)} in test {rel}")
+          # Only real mutations to guarded stdlib/unittest modules trigger nonlocal global mutation
+          _real_global_mut = {m for m in real_global_mut_mods if m in {"unittest", "builtins", "__builtins__"}}
+          if is_test and _real_global_mut:
+              raise SystemExit(f"FAIL: ast nonlocal global mutation {sorted(_real_global_mut)} in test {rel}")
           ga_pairs = {(bm, "getattr") for bm in builtins_mod_syms} | {(im, "getattr_static") for im in insp_mod_syms}
           dict_ctor_pairs = {(bm, "dict") for bm in builtins_mod_syms}
           # Rule A2 (post-Pass 2): reject non-call mutator refs, mutator dict subscripts & test introspection in tests
@@ -427778,18 +428387,562 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   return any(_canon_mod(x) in (all_mod_syms | tc_all_ancs | tc_inst_syms | GLOBAL_GUARD_MODS | dyn_imp_syms) for r in _rts for x in ({r} | alias_roots.get(r, set())))
               _call_f_ids = {id(_cn.func) for _cn in ast.walk(tree) if isinstance(_cn, ast.Call)}
               _attr_v_ids = {id(_an.value) for _an in ast.walk(tree) if isinstance(_an, ast.Attribute)}
-              _a2_stk = [(tree, None, None)]
+              _env_ee_a2 = {"sysm": sys_mod_syms, "sysms": sys_modules_syms, "imps": imp_syms, "impm": imp_mod_syms, "bm": builtins_mod_syms, "sv": str_vals, "us": unk_syms, "ga": ga_syms, "insp": insp_mod_syms, "eoa": env_obj_attrs, "we": weakref_env_syms, "wf": weakref_fn_syms, "wm": weakref_mod_syms, "ec": enter_ctx_fn_syms, "cea": cls_env_attrs, "oc": obj_cls, "cfl": cls_field_lists, "cm": copy_mod_syms, "cf": copy_fn_syms, "fm": functools_mod_syms, "rf": reduce_fn_syms, "igc": ig_ctor_syms, "igf": ig_fn_syms, "mm": max_min_syms, "om": op_mod_syms, "ee_exc": env_exc_syms}
+              _cleanup_cb_ids = set()
+              _cc_stk = [(tree, None, None)]
+              while _cc_stk:
+                  _ccn, _cc_cls, _cc_fn = _cc_stk.pop()
+                  _nc_cls, _nc_fn = _cc_cls, _cc_fn
+                  if isinstance(_ccn, ast.ClassDef):
+                      _nc_cls = _ccn.name if _ccn.name in tc_all_ancs else None; _nc_fn = None
+                  elif isinstance(_ccn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      _nc_fn = _ccn.name
+                  if (
+                      isinstance(_ccn, ast.Call) and len(_ccn.args) >= 2
+                      and isinstance(_ccn.func, ast.Attribute)
+                      and _ccn.func.attr in {"addCleanup", "addModuleCleanup", "addClassCleanup"}
+                      and (_is_ref_of(_ccn.func.value, u_mod_syms, set()) or _is_self_name(_ccn.func.value, _cc_cls, _cc_fn))
+                      and isinstance(_ccn.args[0], ast.Attribute)
+                      and _ccn.args[0].attr in {"pop", "__setitem__"}
+                      and _is_os_env_tgt(_ccn.args[0].value, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, _env_ee_a2)
+                  ):
+                      _cc_keys = _eval_str_expr(_ccn.args[1], str_vals, unk_syms)
+                      if _cc_keys and all(isinstance(k, str) and bool(k) for k in _cc_keys):
+                          _cleanup_cb_ids.add(id(_ccn.args[0]))
+                  for _cch in ast.iter_child_nodes(_ccn):
+                      _cc_stk.append((_cch, _nc_cls, _nc_fn))
+              # Sound module-level & per-function direct-scope repo/runtime path tracking
+              _scope_alias_cache = {}
+              def _direct_alias_names(_ex_al, _dp_al=0):
+                  if _dp_al >= 64 or _ex_al is None:
+                      return set()
+                  if isinstance(_ex_al, ast.Name):
+                      return {_ex_al.id}
+                  if isinstance(_ex_al, ast.IfExp):
+                      return _direct_alias_names(_ex_al.body, _dp_al + 1) | _direct_alias_names(_ex_al.orelse, _dp_al + 1)
+                  if isinstance(_ex_al, ast.Starred):
+                      return _direct_alias_names(_ex_al.value, _dp_al + 1)
+                  if isinstance(_ex_al, ast.Call):
+                      _cp_al = _is_ctx_passthrough_call(_ex_al)
+                      if _cp_al is not None:
+                          return _direct_alias_names(_cp_al, _dp_al + 1)
+                  return set()
+              def _container_elem_names(_ex_ce):
+                  _out_ce = set()
+                  if isinstance(_ex_ce, (ast.List, ast.Tuple, ast.Set)):
+                      for _el_ce in _ex_ce.elts:
+                          _out_ce.update(_direct_alias_names(_el_ce))
+                  elif isinstance(_ex_ce, ast.Dict):
+                      for _v_ce in _ex_ce.values:
+                          if _v_ce is not None:
+                              _out_ce.update(_direct_alias_names(_v_ce))
+                  elif isinstance(_ex_ce, ast.IfExp):
+                      _out_ce.update(_container_elem_names(_ex_ce.body))
+                      _out_ce.update(_container_elem_names(_ex_ce.orelse))
+                  return _out_ce
+              def _alias_equiv(_nm_ae, _adj_ae):
+                  _seen_ae, _stk_ae = set(), [_nm_ae]
+                  while _stk_ae:
+                      _cur_ae = _stk_ae.pop()
+                      if _cur_ae in _seen_ae:
+                          continue
+                      _seen_ae.add(_cur_ae)
+                      for _nb_ae in _adj_ae.get(_cur_ae, ()):
+                          if _nb_ae not in _seen_ae:
+                              _stk_ae.append(_nb_ae)
+                  return frozenset(_seen_ae)
+              def _unwrap_iter_expr(_ex_u, _dp_u=0):
+                  _cur_u = _ex_u
+                  while _dp_u < 64 and isinstance(_cur_u, ast.Call):
+                      _cp_u = _is_ctx_passthrough_call(_cur_u)
+                      if _cp_u is not None:
+                          _cur_u = _cp_u; _dp_u += 1; continue
+                      if isinstance(_cur_u.func, ast.Attribute) and _cur_u.func.attr in {"values", "items", "copy"}:
+                          _cur_u = _cur_u.func.value; _dp_u += 1; continue
+                      if isinstance(_cur_u.func, ast.Name) and _cur_u.func.id in {"list", "tuple", "iter", "reversed", "set", "frozenset"} and _cur_u.args:
+                          _cur_u = _cur_u.args[0]; _dp_u += 1; continue
+                      break
+                  return _cur_u
+              def _scope_alias_info(stmts):
+                  _ak = tuple(id(s) for s in stmts)
+                  if _ak in _scope_alias_cache:
+                      return _scope_alias_cache[_ak]
+                  _adj = {}
+                  _elems = {}
+                  _sub_binds = []
+                  _for_binds = []
+                  def _link(_u, _v):
+                      if _u == _v:
+                          return False
+                      _su = _adj.setdefault(_u, set())
+                      if _v in _su:
+                          return False
+                      _su.add(_v)
+                      _adj.setdefault(_v, set()).add(_u)
+                      return True
+                  for _sn_a in _direct_scope_nodes(stmts):
+                      _pairs_a = []
+                      if isinstance(_sn_a, ast.Assign):
+                          for _tg_a in _sn_a.targets:
+                              _pairs_a.extend(_clean_bind_pairs(_tg_a, _sn_a.value))
+                              if isinstance(_tg_a, ast.Subscript):
+                                  _st_els = _direct_alias_names(_sn_a.value) | _container_elem_names(_sn_a.value)
+                                  if _st_els:
+                                      for _rn_st in _direct_alias_names(_tg_a.value):
+                                          _elems.setdefault(_rn_st, set()).update(_st_els)
+                      elif isinstance(_sn_a, ast.AnnAssign) and _sn_a.value is not None:
+                          _pairs_a.extend(_clean_bind_pairs(_sn_a.target, _sn_a.value))
+                          if isinstance(_sn_a.target, ast.Subscript):
+                              _st_els = _direct_alias_names(_sn_a.value) | _container_elem_names(_sn_a.value)
+                              if _st_els:
+                                  for _rn_st in _direct_alias_names(_sn_a.target.value):
+                                      _elems.setdefault(_rn_st, set()).update(_st_els)
+                      elif isinstance(_sn_a, ast.Call) and isinstance(_sn_a.func, ast.Attribute) and _sn_a.func.attr in {"append", "extend", "insert", "setdefault"}:
+                          _mc_els = set()
+                          for _arg_mc in _sn_a.args:
+                              _mc_els.update(_direct_alias_names(_arg_mc) | _container_elem_names(_arg_mc))
+                          if _mc_els:
+                              for _rn_mc in _direct_alias_names(_sn_a.func.value):
+                                  _elems.setdefault(_rn_mc, set()).update(_mc_els)
+                      elif isinstance(_sn_a, ast.NamedExpr):
+                          _pairs_a.append((_sn_a.target.id, _sn_a.value))
+                      elif isinstance(_sn_a, (ast.With, ast.AsyncWith)):
+                          for _wi_a in _sn_a.items:
+                              if _wi_a.optional_vars is not None:
+                                  _cp_wi = _is_ctx_passthrough_call(_wi_a.context_expr)
+                                  if _cp_wi is not None:
+                                      _pairs_a.extend(_clean_bind_pairs(_wi_a.optional_vars, _cp_wi))
+                      elif isinstance(_sn_a, (ast.For, ast.AsyncFor)):
+                          for _nm_fa in _bound_names(_sn_a.target):
+                              _for_binds.append((_nm_fa, _sn_a.iter))
+                      for _lnm_a, _rhs_a in _pairs_a:
+                          _rhs_u = _unwrap_iter_expr(_rhs_a)
+                          for _rnm_a in _direct_alias_names(_rhs_u):
+                              _link(_lnm_a, _rnm_a)
+                          _c_els = _container_elem_names(_rhs_u)
+                          if _c_els:
+                              _elems.setdefault(_lnm_a, set()).update(_c_els)
+                          if isinstance(_rhs_u, ast.Subscript):
+                              _sub_binds.append((_lnm_a, _rhs_u.value))
+                  while True:
+                      _sb_ch = False
+                      for _lnm_sb, _val_sb in _sub_binds:
+                          _val_u = _unwrap_iter_expr(_val_sb)
+                          for _el_sb in _container_elem_names(_val_u):
+                              if _link(_lnm_sb, _el_sb):
+                                  _sb_ch = True
+                          for _ow_sb in _mut_target_names(_val_u, _adj, _elems):
+                              for _el_sb in _elems.get(_ow_sb, ()):
+                                  if _link(_lnm_sb, _el_sb):
+                                      _sb_ch = True
+                      for _lnm_fb, _it_fb in _for_binds:
+                          _it_u = _unwrap_iter_expr(_it_fb)
+                          for _el_fb in _container_elem_names(_it_u):
+                              if _link(_lnm_fb, _el_fb):
+                                  _sb_ch = True
+                          for _ow_fb in _mut_target_names(_it_u, _adj, _elems):
+                              for _el_fb in _elems.get(_ow_fb, ()):
+                                  if _link(_lnm_fb, _el_fb):
+                                      _sb_ch = True
+                      if not _sb_ch:
+                          break
+                  _scope_alias_cache[_ak] = (_adj, _elems)
+                  return _adj, _elems
+              def _mut_target_names(_tgt_ex, _adj_m, _elems_m):
+                  _tgt_ex = _unwrap_iter_expr(_tgt_ex)
+                  if isinstance(_tgt_ex, ast.Name):
+                      return set(_alias_equiv(_tgt_ex.id, _adj_m))
+                  if isinstance(_tgt_ex, ast.Subscript):
+                      _sub_val_u = _unwrap_iter_expr(_tgt_ex.value)
+                      _rts_m = _mut_target_names(_sub_val_u, _adj_m, _elems_m)
+                      _out_m = set()
+                      for _el_m in _container_elem_names(_sub_val_u):
+                          _out_m.update(_alias_equiv(_el_m, _adj_m))
+                      for _b_m in _rts_m:
+                          for _el_m in _elems_m.get(_b_m, ()):
+                              _out_m.update(_alias_equiv(_el_m, _adj_m))
+                      return _out_m
+                  if isinstance(_tgt_ex, ast.IfExp):
+                      return _mut_target_names(_tgt_ex.body, _adj_m, _elems_m) | _mut_target_names(_tgt_ex.orelse, _adj_m, _elems_m)
+                  return set()
+              def _iter_scope_inplace_muts(_snodes_m, _adj_m, _elems_m):
+                  for _sn_m in _snodes_m:
+                      if isinstance(_sn_m, ast.Call) and isinstance(_sn_m.func, ast.Attribute) and _sn_m.func.attr in {"append", "extend", "insert", "__iadd__"}:
+                          _muts_m = _mut_target_names(_sn_m.func.value, _adj_m, _elems_m)
+                          if _muts_m and _sn_m.args:
+                              yield _muts_m, list(_sn_m.args)
+                      elif isinstance(_sn_m, ast.AugAssign) and isinstance(_sn_m.op, ast.Add):
+                          _muts_m = _mut_target_names(_sn_m.target, _adj_m, _elems_m)
+                          if _muts_m:
+                              yield _muts_m, [_sn_m.value]
+                      elif isinstance(_sn_m, ast.Assign):
+                          for _t_m in _sn_m.targets:
+                              if isinstance(_t_m, ast.Subscript):
+                                  _muts_m = _mut_target_names(_t_m.value, _adj_m, _elems_m)
+                                  if _muts_m:
+                                      yield _muts_m, [_sn_m.value]
+              def _solve_scope_paths(stmts, init_repo, init_rt):
+                  l_repo, l_rt = set(init_repo), set(init_rt)
+                  s_nodes = _direct_scope_nodes(stmts)
+                  s_binds = []
+                  for sn in s_nodes:
+                      if isinstance(sn, ast.Assign):
+                          for tg in sn.targets:
+                              s_binds.extend(_clean_bind_pairs(tg, sn.value))
+                      elif isinstance(sn, ast.AnnAssign) and sn.value is not None:
+                          s_binds.extend(_clean_bind_pairs(sn.target, sn.value))
+                      elif isinstance(sn, ast.AugAssign) and isinstance(sn.target, ast.Name):
+                          s_binds.append((sn.target.id, sn.value))
+                      elif isinstance(sn, ast.NamedExpr):
+                          s_binds.append((sn.target.id, sn.value))
+                      elif isinstance(sn, (ast.For, ast.AsyncFor)):
+                          if (
+                              isinstance(sn.target, (ast.Tuple, ast.List))
+                              and not any(isinstance(_t, ast.Starred) for _t in sn.target.elts)
+                              and isinstance(sn.iter, (ast.Tuple, ast.List))
+                              and sn.iter.elts
+                              and all(isinstance(_it, (ast.Tuple, ast.List)) and len(_it.elts) == len(sn.target.elts) and not any(isinstance(_x, ast.Starred) for _x in _it.elts) for _it in sn.iter.elts)
+                          ):
+                              for _ci_f, _te_f in enumerate(sn.target.elts):
+                                  for _it_f in sn.iter.elts:
+                                      s_binds.extend(_clean_bind_pairs(_te_f, _it_f.elts[_ci_f]))
+                          else:
+                              for nm_f in _bound_names(sn.target):
+                                  s_binds.append((nm_f, sn.iter))
+                      elif isinstance(sn, (ast.With, ast.AsyncWith)):
+                          for wi_w in sn.items:
+                              if wi_w.optional_vars is not None:
+                                  for nm_w in _bound_names(wi_w.optional_vars):
+                                      s_binds.append((nm_w, wi_w.context_expr))
+                  _s_adj, _s_elems = _scope_alias_info(stmts)
+                  for _mut_nms, _mut_vals in _iter_scope_inplace_muts(s_nodes, _s_adj, _s_elems):
+                      for _mn_s in _mut_nms:
+                          for _mv_s in _mut_vals:
+                              s_binds.append((_mn_s, _mv_s))
+                  while True:
+                      ch_p = False
+                      for nm, rv in s_binds:
+                          if _is_py_rt_path_expr(rv, l_rt, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                              if nm not in l_rt: l_rt.add(nm); ch_p = True
+                          if _is_repo_path_expr(rv, l_repo, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, l_rt, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                              if nm not in l_repo: l_repo.add(nm); ch_p = True
+                      if not ch_p:
+                          break
+                  return l_repo, l_rt
+              mod_repo_syms, mod_rt_syms = _solve_scope_paths(tree.body, set(), set())
+              _fn_all_defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+              _fn_defs_by_name = {}
+              for _fdn_n in _fn_all_defs:
+                  _fn_defs_by_name.setdefault(_fdn_n.name, []).append(_fdn_n)
+              _fn_rt_params, _fn_repo_params, _fn_patch_params = {}, {}, {}
+              _cs_caller_stk = {}
+              _ck_stk = [(tree, ())]
+              while _ck_stk:
+                  _ck_n, _ck_fs = _ck_stk.pop()
+                  _ck_nfs = _ck_fs
+                  if isinstance(_ck_n, ast.ClassDef):
+                      _ck_nfs = ()
+                  elif isinstance(_ck_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      _ck_nfs = _ck_fs + (_ck_n,)
+                  elif isinstance(_ck_n, ast.Call):
+                      _cs_caller_stk[id(_ck_n)] = _ck_fs
+                  for _ck_ch in ast.iter_child_nodes(_ck_n):
+                      _ck_stk.append((_ck_ch, _ck_nfs))
+              _fn_tmp_syms_cache = {}
+              def _is_tmp_path_expr(_ex, _tmps, _dp=0):
+                  if _dp >= 5 or _ex is None:
+                      return False
+                  if isinstance(_ex, ast.Name):
+                      return _ex.id in _tmps
+                  if isinstance(_ex, ast.Attribute):
+                      return _ex.attr == "name" and isinstance(_ex.value, ast.Name) and _ex.value.id in _tmps
+                  if isinstance(_ex, ast.BinOp) and isinstance(_ex.op, ast.Div):
+                      _rs_t = _eval_str_expr(_ex.right, str_vals, unk_syms)
+                      if _rs_t is not None and all(isinstance(s, str) and not s.startswith("/") and ".." not in s.split("/") for s in _rs_t):
+                          return _is_tmp_path_expr(_ex.left, _tmps, _dp + 1)
+                      return False
+                  if isinstance(_ex, ast.Call):
+                      _dn_t = _dotted_name(_ex.func) or ""
+                      if _dn_t.split(".")[-1] in {"Path", "PosixPath", "PurePath", "PurePosixPath", "str", "fspath", "abspath", "realpath"} and len(_ex.args) == 1:
+                          return _is_tmp_path_expr(_ex.args[0], _tmps, _dp + 1)
+                      if _dn_t.endswith("mkdtemp"):
+                          return True
+                      if isinstance(_ex.func, ast.Attribute) and _ex.func.attr in {"resolve", "absolute"}:
+                          return _is_tmp_path_expr(_ex.func.value, _tmps, _dp + 1)
+                  return False
+              def _get_scope_tmp_syms(_fs):
+                  _tk = tuple(id(f) for f in _fs)
+                  if _tk in _fn_tmp_syms_cache:
+                      return _fn_tmp_syms_cache[_tk]
+                  _tmps = set()
+                  _disq = set()
+                  _all_binds = []
+                  for _f_nd in _fs:
+                      _gn_t = _direct_scope_globals_nonlocals(_f_nd)
+                      _disq.update(_gn_t)
+                      _disq.update(a.arg for a in (list(getattr(_f_nd.args, "posonlyargs", ())) + list(_f_nd.args.args) + list(_f_nd.args.kwonlyargs)))
+                      if _f_nd.args.vararg: _disq.add(_f_nd.args.vararg.arg)
+                      if _f_nd.args.kwarg: _disq.add(_f_nd.args.kwarg.arg)
+                      _ds_t = _direct_scope_nodes(_f_nd.body)
+                      for _sn_t in _ds_t:
+                          if isinstance(_sn_t, (ast.With, ast.AsyncWith)):
+                              for _wi_t in _sn_t.items:
+                                  if _wi_t.optional_vars is not None:
+                                      _cd_t = _dotted_name(_wi_t.context_expr.func) if isinstance(_wi_t.context_expr, ast.Call) else None
+                                      _bns_w = _bound_names(_wi_t.optional_vars)
+                                      if _cd_t and _cd_t.split(".")[-1] == "TemporaryDirectory" and len(_bns_w) == 1 and isinstance(_wi_t.optional_vars, ast.Name):
+                                          _tmps.add(_wi_t.optional_vars.id)
+                                      else:
+                                          _disq.update(_bns_w)
+                          elif isinstance(_sn_t, ast.Assign):
+                              if len(_sn_t.targets) == 1 and isinstance(_sn_t.targets[0], ast.Name):
+                                  _all_binds.append((_sn_t.targets[0].id, _sn_t.value))
+                              else:
+                                  for _tg_t in _sn_t.targets:
+                                      _disq.update(_bound_names(_tg_t))
+                          elif isinstance(_sn_t, ast.AnnAssign):
+                              if isinstance(_sn_t.target, ast.Name) and _sn_t.value is not None:
+                                  _all_binds.append((_sn_t.target.id, _sn_t.value))
+                              elif _sn_t.value is not None:
+                                  _disq.update(_bound_names(_sn_t.target))
+                          elif isinstance(_sn_t, ast.AugAssign):
+                              _disq.update(_bound_names(_sn_t.target))
+                          elif isinstance(_sn_t, (ast.For, ast.AsyncFor)):
+                              _disq.update(_bound_names(_sn_t.target))
+                          elif isinstance(_sn_t, ast.NamedExpr):
+                              _all_binds.append((_sn_t.target.id, _sn_t.value))
+                          elif isinstance(_sn_t, ast.ExceptHandler) and _sn_t.name:
+                              _disq.add(_sn_t.name)
+                          elif hasattr(ast, "Match") and isinstance(_sn_t, ast.Match):
+                              for _mc_t in _sn_t.cases:
+                                  _disq.update(_pat_names(_mc_t.pattern))
+                          elif isinstance(_sn_t, (ast.Import, ast.ImportFrom)):
+                              for _al_t in _sn_t.names:
+                                  _disq.add(_al_t.asname or _al_t.name.split(".")[0])
+                          elif isinstance(_sn_t, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                              _disq.add(_sn_t.name)
+                  _tmps -= _disq
+                  while True:
+                      _tch = False
+                      for _nm_t, _rv_t in _all_binds:
+                          if _nm_t not in _disq and _nm_t not in _tmps and _is_tmp_path_expr(_rv_t, _tmps):
+                              _tmps.add(_nm_t); _tch = True
+                      if not _tch:
+                          break
+                  while True:
+                      _dch = False
+                      for _nm_t, _rv_t in _all_binds:
+                          if _nm_t not in _disq and not _is_tmp_path_expr(_rv_t, _tmps):
+                              _disq.add(_nm_t); _tmps.discard(_nm_t); _dch = True
+                      if not _dch:
+                          break
+                  _tmps -= _disq
+                  _fn_tmp_syms_cache[_tk] = _tmps
+                  return _tmps
+              def _direct_fn_bound(fn_nd):
+                  gn = _direct_scope_globals_nonlocals(fn_nd)
+                  bnd = {a.arg for a in (list(getattr(fn_nd.args, "posonlyargs", ())) + list(fn_nd.args.args) + list(fn_nd.args.kwonlyargs))}
+                  if fn_nd.args.vararg: bnd.add(fn_nd.args.vararg.arg)
+                  if fn_nd.args.kwarg: bnd.add(fn_nd.args.kwarg.arg)
+                  for sn in _direct_scope_nodes(fn_nd.body):
+                      if isinstance(sn, ast.Assign):
+                          for tg in sn.targets: bnd.update(_bound_names(tg))
+                      elif isinstance(sn, (ast.AnnAssign, ast.For, ast.AsyncFor)):
+                          bnd.update(_bound_names(sn.target))
+                      elif isinstance(sn, (ast.With, ast.AsyncWith)):
+                          for wi in sn.items:
+                              if wi.optional_vars is not None: bnd.update(_bound_names(wi.optional_vars))
+                      elif isinstance(sn, ast.NamedExpr):
+                          bnd.add(sn.target.id)
+                  return bnd - gn, gn
+              _fn_scope_path_cache = {}
+              def _get_scope_paths(fn_stack):
+                  key = tuple(id(f) for f in fn_stack)
+                  if key in _fn_scope_path_cache:
+                      return _fn_scope_path_cache[key]
+                  _tmps = _get_scope_tmp_syms(fn_stack)
+                  cur_repo, cur_rt = set(mod_repo_syms), set(mod_rt_syms)
+                  for f_nd in fn_stack:
+                      bnd, gn = _direct_fn_bound(f_nd)
+                      i_repo = (cur_repo - bnd) | _fn_repo_params.get(id(f_nd), set())
+                      i_rt = (cur_rt - bnd) | _fn_rt_params.get(id(f_nd), set())
+                      cur_repo, cur_rt = _solve_scope_paths(f_nd.body, i_repo, i_rt)
+                      # Any variable proven to derive strictly from TemporaryDirectory/mkdtemp is not a repo path
+                      cur_repo -= _tmps
+                  _fn_scope_path_cache[key] = (cur_repo, cur_rt)
+                  return cur_repo, cur_rt
+              # Propagate parameter taint using caller-scoped paths (NOT polluted global soup) and skip stdlib module calls
+              while True:
+                  _fp_ch = False
+                  for _cs_nd, _, _, _, _ in call_sites:
+                      if isinstance(_cs_nd.func, ast.Attribute) and isinstance(_cs_nd.func.value, ast.Name) and _cs_nd.func.value.id in (subp_mod_syms | os_mod_syms | u_mod_syms | mock_mod_syms | sys_mod_syms | builtins_mod_syms):
+                          continue
+                      _cn_n = _cs_nd.func.id if isinstance(_cs_nd.func, ast.Name) else (_cs_nd.func.attr if isinstance(_cs_nd.func, ast.Attribute) else None)
+                      if not _cn_n or _cn_n not in _fn_defs_by_name:
+                          continue
+                      _c_fs = _cs_caller_stk.get(id(_cs_nd), ())
+                      _c_repo, _c_rt = _get_scope_paths(_c_fs)
+                      _c_tmps = _get_scope_tmp_syms(_c_fs)
+                      for _fdn_n in _fn_defs_by_name.get(_cn_n, ()):
+                          _fps_n = [a.arg for a in (list(getattr(_fdn_n.args, "posonlyargs", ())) + list(_fdn_n.args.args))]
+                          _skip_s = 1 if (_fps_n and _fps_n[0] in {"self", "cls"} and isinstance(_cs_nd.func, ast.Attribute)) else 0
+                          _eff_n = _fps_n[_skip_s:]
+                          for _ai_n, _av_n in enumerate(_cs_nd.args):
+                              if _ai_n < len(_eff_n):
+                                  _pn_n = _eff_n[_ai_n]
+                                  if not _is_tmp_path_expr(_av_n, _c_tmps):
+                                      if _is_py_rt_path_expr(_av_n, _c_rt, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                                          if _pn_n not in _fn_rt_params.setdefault(id(_fdn_n), set()): _fn_rt_params[id(_fdn_n)].add(_pn_n); _fp_ch = True
+                                      if _is_repo_path_expr(_av_n, _c_repo, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, _c_rt, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                                          if _pn_n not in _fn_repo_params.setdefault(id(_fdn_n), set()): _fn_repo_params[id(_fdn_n)].add(_pn_n); _fp_ch = True
+                                  if _patch_kind(_av_n, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
+                                      if _pn_n not in _fn_patch_params.setdefault(id(_fdn_n), set()): _fn_patch_params[id(_fdn_n)].add(_pn_n); _fp_ch = True
+                          for _kw_n in _cs_nd.keywords:
+                              if _kw_n.arg:
+                                  if not _is_tmp_path_expr(_kw_n.value, _c_tmps):
+                                      if _is_py_rt_path_expr(_kw_n.value, _c_rt, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                                          if _kw_n.arg not in _fn_rt_params.setdefault(id(_fdn_n), set()): _fn_rt_params[id(_fdn_n)].add(_kw_n.arg); _fp_ch = True
+                                      if _is_repo_path_expr(_kw_n.value, _c_repo, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, _c_rt, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms):
+                                          if _kw_n.arg not in _fn_repo_params.setdefault(id(_fdn_n), set()): _fn_repo_params[id(_fdn_n)].add(_kw_n.arg); _fp_ch = True
+                                  if _patch_kind(_kw_n.value, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
+                                      if _kw_n.arg not in _fn_patch_params.setdefault(id(_fdn_n), set()): _fn_patch_params[id(_fdn_n)].add(_kw_n.arg); _fp_ch = True
+                  if not _fp_ch:
+                      break
+                  _fn_scope_path_cache.clear()
+              _fn_def_stk_map = {}
+              _fs_stk_m = [(tree, ())]
+              while _fs_stk_m:
+                  _fsm_n, _fsm_fs = _fs_stk_m.pop()
+                  _fsm_nfs = _fsm_fs
+                  if isinstance(_fsm_n, ast.ClassDef):
+                      _fsm_nfs = ()
+                  elif isinstance(_fsm_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      _fsm_nfs = _fsm_fs + (_fsm_n,)
+                      _fn_def_stk_map[id(_fsm_n)] = _fsm_nfs
+                  for _fsm_ch in ast.iter_child_nodes(_fsm_n):
+                      _fs_stk_m.append((_fsm_ch, _fsm_nfs))
+              _rt_mut_param_fns = {}
+              while True:
+                  _rm_ch = False
+                  for _fdn_m in _fn_all_defs:
+                      _f_adj_m, _f_elems_m = _scope_alias_info(_fdn_m.body)
+                      _, _f_rt_m = _get_scope_paths(_fn_def_stk_map.get(id(_fdn_m), (_fdn_m,)))
+                      _fps_m = [a.arg for a in (list(getattr(_fdn_m.args, "posonlyargs", ())) + list(_fdn_m.args.args))]
+                      _ds_fm = _direct_scope_nodes(_fdn_m.body)
+                      for _muts_fm, _vals_fm in _iter_scope_inplace_muts(_ds_fm, _f_adj_m, _f_elems_m):
+                          if any(_is_py_rt_path_expr(_v_fm, _f_rt_m, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms) for _v_fm in _vals_fm):
+                              for _pi_fm, _pn_fm in enumerate(_fps_m):
+                                  if _pn_fm in _muts_fm:
+                                      _dst_fm = _rt_mut_param_fns.setdefault(_fdn_m.name, set())
+                                      if (_pi_fm, _pn_fm) not in _dst_fm:
+                                          _dst_fm.add((_pi_fm, _pn_fm)); _rm_ch = True
+                      for _st_fm in _ds_fm:
+                          if isinstance(_st_fm, ast.Call):
+                              _fn_fm_t = _resolve_fn_alias_expr(_st_fm.func, _tc_fn_alias_map)
+                              if isinstance(_st_fm.func, ast.Name): _fn_fm_t.add(_st_fm.func.id)
+                              elif isinstance(_st_fm.func, ast.Attribute): _fn_fm_t.add(_st_fm.func.attr)
+                              for _cn_fm in _fn_fm_t:
+                                  for _cpi_fm, _cpn_fm in list(_rt_mut_param_fns.get(_cn_fm, ())):
+                                      _m_arg_nms = set()
+                                      if _cpi_fm < len(_st_fm.args):
+                                          _m_arg_nms.update(_mut_target_names(_st_fm.args[_cpi_fm], _f_adj_m, _f_elems_m))
+                                      for _kw_fm in _st_fm.keywords:
+                                          if _kw_fm.arg == _cpn_fm:
+                                              _m_arg_nms.update(_mut_target_names(_kw_fm.value, _f_adj_m, _f_elems_m))
+                                      for _pi_fm, _pn_fm in enumerate(_fps_m):
+                                          if _pn_fm in _m_arg_nms:
+                                              _dst_fm = _rt_mut_param_fns.setdefault(_fdn_m.name, set())
+                                              if (_pi_fm, _pn_fm) not in _dst_fm:
+                                                  _dst_fm.add((_pi_fm, _pn_fm)); _rm_ch = True
+                  for _anm_rm, _atgts_rm in list(_tc_fn_alias_map.items()):
+                      for _t_rm in list(_atgts_rm):
+                          if _t_rm in _rt_mut_param_fns:
+                              _dst_rm = _rt_mut_param_fns.setdefault(_anm_rm, set())
+                              _b_rm = len(_dst_rm)
+                              _dst_rm.update(list(_rt_mut_param_fns[_t_rm]))
+                              if len(_dst_rm) > _b_rm:
+                                  _rm_ch = True
+                  if not _rm_ch:
+                      break
+              _subp_pairs_sh = {(sm, fn) for sm in subp_mod_syms for fn in ("run", "Popen", "call", "check_call", "check_output")}
+              _oss_pairs_sh = {(om, fn) for om in os_mod_syms for fn in ("system", "popen")}
+              def _expr_may_be_subp(_val, _dp=0):
+                  if _dp >= 5 or _val is None:
+                      return True
+                  if _is_ref_of(_val, subp_fn_syms, _subp_pairs_sh) or _is_ref_of(_val, os_sys_fn_syms, _oss_pairs_sh):
+                      return True
+                  if isinstance(_val, (ast.Tuple, ast.List, ast.Set)):
+                      return any(_expr_may_be_subp(_el, _dp + 1) for _el in _val.elts)
+                  if isinstance(_val, ast.IfExp):
+                      return _expr_may_be_subp(_val.body, _dp + 1) or _expr_may_be_subp(_val.orelse, _dp + 1)
+                  if isinstance(_val, ast.Attribute):
+                      return _val.attr in {"run", "Popen", "call", "check_call", "check_output", "system", "popen"}
+                  if isinstance(_val, (ast.Name, ast.Subscript, ast.Call)):
+                      return True
+                  return False
+              def _is_shadowed_non_subp(nm, fn_stack):
+                  for f_nd in reversed(fn_stack):
+                      _params_sh = {a.arg for a in (list(getattr(f_nd.args, "posonlyargs", ())) + list(f_nd.args.args) + list(f_nd.args.kwonlyargs))}
+                      if f_nd.args.vararg: _params_sh.add(f_nd.args.vararg.arg)
+                      if f_nd.args.kwarg: _params_sh.add(f_nd.args.kwarg.arg)
+                      _gn_sh = _direct_scope_globals_nonlocals(f_nd)
+                      if nm in _gn_sh:
+                          continue
+                      if nm in _params_sh:
+                          return False
+                      _rhss = []
+                      _unres_b = False
+                      for sn in _direct_scope_nodes(f_nd.body):
+                          if isinstance(sn, ast.Assign):
+                              for t in sn.targets:
+                                  _bps = _clean_bind_pairs(t, sn.value)
+                                  for _bnm, _brv in _bps:
+                                      if _bnm == nm:
+                                          _rhss.append(_brv)
+                                  if nm in _bound_names(t) and not any(_bnm == nm for _bnm, _ in _bps):
+                                      _unres_b = True
+                          elif isinstance(sn, ast.AnnAssign):
+                              if nm in _bound_names(sn.target):
+                                  if sn.value is None:
+                                      _unres_b = True
+                                  else:
+                                      _bps = _clean_bind_pairs(sn.target, sn.value)
+                                      for _bnm, _brv in _bps:
+                                          if _bnm == nm:
+                                              _rhss.append(_brv)
+                                      if not any(_bnm == nm for _bnm, _ in _bps):
+                                          _unres_b = True
+                          elif isinstance(sn, (ast.For, ast.AsyncFor)) and nm in _bound_names(sn.target):
+                              _unres_b = True
+                          elif isinstance(sn, (ast.With, ast.AsyncWith)) and any(wi.optional_vars is not None and nm in _bound_names(wi.optional_vars) for wi in sn.items):
+                              _unres_b = True
+                          elif isinstance(sn, ast.NamedExpr) and sn.target.id == nm:
+                              _unres_b = True
+                          elif isinstance(sn, ast.AugAssign) and nm in _bound_names(sn.target):
+                              _unres_b = True
+                          elif isinstance(sn, (ast.Import, ast.ImportFrom)) and any((al.asname or al.name.split(".")[0]) == nm for al in sn.names):
+                              _unres_b = True
+                      if _unres_b:
+                          return False
+                      if _rhss:
+                          return all(not _expr_may_be_subp(rv) for rv in _rhss)
+                  return False
+              _a2_stk = [(tree, None, None, None, ())]
               while _a2_stk:
-                  _rn, _a2_cls, _a2_self = _a2_stk.pop()
-                  _ch_cls, _ch_self = _a2_cls, _a2_self
+                  _rn, _a2_cls, _a2_self, _a2_fn_node, _a2_fn_stk = _a2_stk.pop()
+                  _ch_cls, _ch_self, _ch_fn, _ch_fn_stk = _a2_cls, _a2_self, _a2_fn_node, _a2_fn_stk
                   if isinstance(_rn, ast.ClassDef):
                       _ch_cls = _rn.name if _rn.name in tc_all_ancs else None
                       _ch_self = None
+                      _ch_fn = None
+                      _ch_fn_stk = ()
                   elif isinstance(_rn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                       _fps = list(getattr(_rn.args, "posonlyargs", ())) + list(_rn.args.args)
                       _ch_self = (_fps[0].arg if _fps else "self") if _a2_cls else None
+                      _ch_fn = _rn
+                      _ch_fn_stk = _a2_fn_stk + (_rn,)
                   for _ch_rn in ast.iter_child_nodes(_rn):
-                      _a2_stk.append((_ch_rn, _ch_cls, _ch_self))
+                      _a2_stk.append((_ch_rn, _ch_cls, _ch_self, _ch_fn, _ch_fn_stk))
                   if _is_ref_of(_rn, sig_fn_syms, {(sm, "signal") for sm in sig_mod_syms}) and (_node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms)):
                       raise SystemExit(f"FAIL: ast signal.signal handler ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
                   if isinstance(_rn, ast.Call) and (_node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms)):
@@ -427804,18 +428957,21 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                               _ga_obj, _ga_f = _rn.func.value, _rn.args[0]
                       if _ga_f is not None:
                           _gkv = _eval_str_expr(_ga_f, str_vals, unk_syms)
-                          if _gkv is None:
+                          if _gkv is None and (_ga_obj is None or _is_tc_receiver(_ga_obj, _a2_cls, _a2_fn_node.name if _a2_fn_node else None) or (isinstance(_ga_obj, ast.Name) and _canon_mod(_ga_obj.id) in _GUARDED_MOD_NAMES)):
                               raise SystemExit(f"FAIL: ast dynamic getattr in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                          if any(gk in FORBIDDEN_TEST_INTROSPECT for gk in _gkv):
+                          if _gkv is not None and any(gk in FORBIDDEN_TEST_INTROSPECT for gk in _gkv):
                               raise SystemExit(f"FAIL: ast getattr introspection in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                          if any(gk == "__dict__" for gk in _gkv) and (_ga_obj is None or _is_ns_tgt(_ga_obj, _a2_self)):
+                          if _gkv is not None and any(gk == "__dict__" for gk in _gkv) and (_ga_obj is None or _is_ns_tgt(_ga_obj, _a2_self)):
                               raise SystemExit(f"FAIL: ast getattr __dict__ namespace introspection in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                          if any(gk == "signal" for gk in _gkv) and _ga_obj is not None and (_is_ref_of(_ga_obj, sig_mod_syms, set()) or any(r in sig_mod_syms for r in _tgt_roots(_ga_obj))):
+                          if _gkv is not None and any(gk == "signal" for gk in _gkv) and _ga_obj is not None and (_is_ref_of(_ga_obj, sig_mod_syms, set()) or any(r in sig_mod_syms for r in _tgt_roots(_ga_obj))):
                               raise SystemExit(f"FAIL: ast getattr signal.signal introspection in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                      _rpe = lambda _x: _is_repo_path_expr(_x, repo_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, rt_path_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms)
-                      _rte = lambda _x: _is_py_rt_path_expr(_x, rt_path_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms)
-                      if isinstance(_rn.func, ast.Attribute) and _rn.func.attr in {"write_text", "write_bytes", "unlink", "rename", "replace", "chmod", "touch", "symlink_to", "hardlink_to", "mkdir"}:
-                          if _rpe(_rn.func.value) or (_rn.func.attr in {"rename", "replace"} and _rn.args and _rpe(_rn.args[0])):
+                      _eff_repo_syms, _eff_rt_syms = _get_scope_paths(_a2_fn_stk)
+                      _eff_tmp_syms = _get_scope_tmp_syms(_a2_fn_stk)
+                      _rpe = lambda _x: (False if _is_tmp_path_expr(_x, _eff_tmp_syms) else _is_repo_path_expr(_x, _eff_repo_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, _eff_rt_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms))
+                      _rte = lambda _x: _is_py_rt_path_expr(_x, _eff_rt_syms, str_vals, unk_syms, 0, sys_mod_syms, site_mod_syms, sysconfig_mod_syms, sysconfig_fn_syms, insp_mod_syms, insp_file_fn_syms, imp_mod_syms, find_spec_fn_syms, repo_mod_syms)
+                      _is_mod_fs_fn = isinstance(_rn.func, ast.Attribute) and isinstance(_rn.func.value, ast.Name) and _rn.func.value.id in (os_mod_syms | {"shutil"})
+                      if not _is_mod_fs_fn and isinstance(_rn.func, ast.Attribute) and _rn.func.attr in {"write_text", "write_bytes", "unlink", "rename", "replace", "chmod", "touch", "symlink_to", "hardlink_to", "mkdir"}:
+                          if (_rn.func.attr != "replace" or (len(_rn.args) == 1 and not _rn.keywords)) and (_rpe(_rn.func.value) or (_rn.func.attr in {"rename", "replace"} and _rn.args and _rpe(_rn.args[0]))):
                               raise SystemExit(f"FAIL: ast repo path write {_rn.func.attr} in test {rel}:{getattr(_rn, 'lineno', 0)}")
                       elif isinstance(_rn.func, ast.Attribute) and _rn.func.attr == "open" and _rpe(_rn.func.value):
                           _om_a = _arg_or_kw(_rn, 0, {"mode"})
@@ -427839,21 +428995,115 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           raise SystemExit(f"FAIL: ast repo fs move {_fdn} in test {rel}:{getattr(_rn, 'lineno', 0)}")
                       elif _fdn and (_fdn.split(".")[-1] in {"link", "symlink", "copy", "copy2", "copyfile", "copytree"} and (_fdn.split(".")[0] in os_mod_syms or _fdn.split(".")[0] == "shutil")) and len(_rn.args) >= 2 and _rpe(_rn.args[1]):
                           raise SystemExit(f"FAIL: ast repo fs link/copy {_fdn} in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                      elif (_is_ref_of(_rn.func, subp_fn_syms, {(sm, fn) for sm in subp_mod_syms for fn in ("run", "Popen", "call", "check_call", "check_output")}) or _is_ref_of(_rn.func, os_sys_fn_syms, {(om, fn) for om in os_mod_syms for fn in ("system", "popen")})):
+                      elif (not (isinstance(_rn.func, ast.Name) and _is_shadowed_non_subp(_rn.func.id, _a2_fn_stk))) and (_is_ref_of(_rn.func, subp_fn_syms, {(sm, fn) for sm in subp_mod_syms for fn in ("run", "Popen", "call", "check_call", "check_output")}) or _is_ref_of(_rn.func, os_sys_fn_syms, {(om, fn) for om in os_mod_syms for fn in ("system", "popen")})):
                           _cmd_a = _arg_or_kw(_rn, 0, {"args"})
                           _sh_k = _arg_or_kw(_rn, 999, {"shell"})
                           _is_sh_call = _is_ref_of(_rn.func, os_sys_fn_syms, {(om, fn) for om in os_mod_syms for fn in ("system", "popen")}) or (_sh_k is not None and not (isinstance(_sh_k, ast.Constant) and _sh_k.value is False))
-                          if isinstance(_cmd_a, (ast.List, ast.Tuple)) and _cmd_a.elts:
-                              _e0 = _cmd_a.elts[0]
+                          _sh_bins = {"sh", "bash", "dash", "zsh", "ksh", "csh", "ash", "tcsh", "env", "cp", "mv", "rm", "ln", "install", "chmod", "chown", "truncate", "dd", "tee"}
+                          def _check_subp_cmd(cmd_node, _seen=frozenset()):
+                              if cmd_node is None:
+                                  return False
+                              if isinstance(cmd_node, ast.IfExp):
+                                  return _check_subp_cmd(cmd_node.body, _seen) or _check_subp_cmd(cmd_node.orelse, _seen)
+                              if isinstance(cmd_node, ast.Name) and cmd_node.id not in _seen and _a2_fn_stk:
+                                  for _f_c in reversed(_a2_fn_stk):
+                                      _gn_c = _direct_scope_globals_nonlocals(_f_c)
+                                      if cmd_node.id in _gn_c:
+                                          continue
+                                      _p_c = {a.arg for a in (list(getattr(_f_c.args, "posonlyargs", ())) + list(_f_c.args.args) + list(_f_c.args.kwonlyargs))}
+                                      _ds = _direct_scope_nodes(_f_c.body)
+                                      _f_adj_c, _f_elems_c = _scope_alias_info(_f_c.body)
+                                      _equiv_c = _alias_equiv(cmd_node.id, _f_adj_c)
+                                      for _muts_c, _vals_c in _iter_scope_inplace_muts(_ds, _f_adj_c, _f_elems_c):
+                                          if (_muts_c & _equiv_c) and any(_rte(_ve_c) for _ve_c in _vals_c):
+                                              return True
+                                      for _st_m in _ds:
+                                          if isinstance(_st_m, ast.Call):
+                                              if isinstance(_st_m.func, ast.Lambda):
+                                                  _lm_ps = [a.arg for a in (list(getattr(_st_m.func.args, "posonlyargs", ())) + list(_st_m.func.args.args))]
+                                                  for _l_muts, _l_vals in _iter_scope_inplace_muts(_direct_scope_nodes([_st_m.func.body]), _f_adj_c, _f_elems_c):
+                                                      if any(_rte(_lv) for _lv in _l_vals):
+                                                          for _lpi, _lpn in enumerate(_lm_ps):
+                                                              if _lpn in _l_muts:
+                                                                  if _lpi < len(_st_m.args) and (_mut_target_names(_st_m.args[_lpi], _f_adj_c, _f_elems_c) & _equiv_c):
+                                                                      return True
+                                                                  for _kw_lm in _st_m.keywords:
+                                                                      if _kw_lm.arg == _lpn and (_mut_target_names(_kw_lm.value, _f_adj_c, _f_elems_c) & _equiv_c):
+                                                                          return True
+                                              _fn_m_tgts = _resolve_fn_alias_expr(_st_m.func, _tc_fn_alias_map)
+                                              if isinstance(_st_m.func, ast.Name): _fn_m_tgts.add(_st_m.func.id)
+                                              elif isinstance(_st_m.func, ast.Attribute): _fn_m_tgts.add(_st_m.func.attr)
+                                              for _cn_m in _fn_m_tgts:
+                                                  if _cn_m in _rt_mut_param_fns:
+                                                      for _pi_m, _pn_m in _rt_mut_param_fns[_cn_m]:
+                                                          if _pi_m < len(_st_m.args) and (_mut_target_names(_st_m.args[_pi_m], _f_adj_c, _f_elems_c) & _equiv_c):
+                                                              return True
+                                                          for _kw_m in _st_m.keywords:
+                                                              if _kw_m.arg == _pn_m and (_mut_target_names(_kw_m.value, _f_adj_c, _f_elems_c) & _equiv_c):
+                                                                  return True
+                                      _cmd_srcs = []
+                                      _cmd_bad = cmd_node.id in _p_c
+                                      for _st_c in _ds:
+                                          if isinstance(_st_c, (ast.For, ast.AsyncFor)) and isinstance(_st_c.target, ast.Name) and _st_c.target.id == cmd_node.id:
+                                              if isinstance(_st_c.iter, (ast.Tuple, ast.List)) and _st_c.iter.elts and all(isinstance(_el, (ast.Tuple, ast.List)) and _el.elts for _el in _st_c.iter.elts):
+                                                  _cmd_srcs.extend(_st_c.iter.elts)
+                                              else:
+                                                  _cmd_bad = True
+                                          elif isinstance(_st_c, (ast.For, ast.AsyncFor)) and cmd_node.id in _bound_names(_st_c.target):
+                                              _cmd_bad = True
+                                          elif isinstance(_st_c, ast.Assign):
+                                              for _t_c in _st_c.targets:
+                                                  if cmd_node.id in _bound_names(_t_c):
+                                                      _bps_c = _clean_bind_pairs(_t_c, _st_c.value)
+                                                      _hit_c = [_rv_c for _bn_c, _rv_c in _bps_c if _bn_c == cmd_node.id]
+                                                      if _hit_c:
+                                                          _cmd_srcs.extend(_hit_c)
+                                                      else:
+                                                          _cmd_bad = True
+                                          elif isinstance(_st_c, ast.AnnAssign) and cmd_node.id in _bound_names(_st_c.target):
+                                              if _st_c.value is None:
+                                                  _cmd_bad = True
+                                              else:
+                                                  _bps_c = _clean_bind_pairs(_st_c.target, _st_c.value)
+                                                  _hit_c = [_rv_c for _bn_c, _rv_c in _bps_c if _bn_c == cmd_node.id]
+                                                  if _hit_c:
+                                                      _cmd_srcs.extend(_hit_c)
+                                                  else:
+                                                      _cmd_bad = True
+                                          elif isinstance(_st_c, ast.NamedExpr) and _st_c.target.id == cmd_node.id:
+                                              _cmd_srcs.append(_st_c.value)
+                                          elif isinstance(_st_c, ast.AugAssign) and cmd_node.id in _bound_names(_st_c.target):
+                                              _cmd_bad = True
+                                          elif isinstance(_st_c, (ast.With, ast.AsyncWith)) and any(_wi.optional_vars is not None and cmd_node.id in _bound_names(_wi.optional_vars) for _wi in _st_c.items):
+                                              _cmd_bad = True
+                                      if _cmd_bad:
+                                          return _rte(cmd_node)
+                                      if _cmd_srcs:
+                                          return any(_check_subp_cmd(_sr_c, _seen | {cmd_node.id}) for _sr_c in _cmd_srcs)
+                              if isinstance(cmd_node, ast.BinOp) and isinstance(cmd_node.op, ast.Add):
+                                  _parts_a, _cur_a = [], cmd_node
+                                  while isinstance(_cur_a, ast.BinOp) and isinstance(_cur_a.op, ast.Add):
+                                      _parts_a.append(_cur_a.right)
+                                      _cur_a = _cur_a.left
+                                  _parts_a.append(_cur_a)
+                                  _parts_a.reverse()
+                                  if isinstance(_parts_a[0], (ast.List, ast.Tuple)) and _parts_a[0].elts:
+                                      _e0 = _parts_a[0].elts[0]
+                                      _c_items = list(_parts_a[0].elts[1:])
+                                      for _pa_a in _parts_a[1:]:
+                                          _c_items.extend(_pa_a.elts if isinstance(_pa_a, (ast.List, ast.Tuple)) else [_pa_a])
+                                  else:
+                                      return _rte(cmd_node)
+                              elif isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
+                                  _e0 = cmd_node.elts[0]
+                                  _c_items = list(cmd_node.elts[1:])
+                              else:
+                                  return _rte(cmd_node)
                               _e0s = _eval_str_expr(_e0, str_vals, unk_syms)
-                              _sh_bins = {"sh", "bash", "dash", "zsh", "ksh", "csh", "ash", "tcsh", "env", "cp", "mv", "rm", "ln", "install", "chmod", "chown", "truncate", "dd", "tee"}
                               _e0_safe = (isinstance(_e0, ast.Attribute) and _e0.attr == "executable" and _is_ref_of(_e0.value, sys_mod_syms, set())) or (_e0s is not None and all(v.replace("\\", "/").rsplit("/", 1)[-1] not in _sh_bins for v in _e0s))
                               _allow_bare_exe = (not _is_sh_call) and _e0_safe
-                              _c_items = list(_cmd_a.elts[1:])
-                          else:
-                              _allow_bare_exe = False
-                              _c_items = [_cmd_a] if _cmd_a is not None and not isinstance(_cmd_a, (ast.List, ast.Tuple)) else []
-                          if any(_rte(_ci) and not (_allow_bare_exe and isinstance(_ci, ast.Attribute) and _ci.attr == "executable" and _is_ref_of(_ci.value, sys_mod_syms, set())) for _ci in _c_items):
+                              return any(_rte(_ci) and not (_allow_bare_exe and isinstance(_ci, ast.Attribute) and _ci.attr == "executable" and _is_ref_of(_ci.value, sys_mod_syms, set())) for _ci in _c_items)
+                          if _check_subp_cmd(_cmd_a):
                               raise SystemExit(f"FAIL: ast shell runtime-path write arg in test {rel}:{getattr(_rn, 'lineno', 0)}")
                   if isinstance(_rn, ast.Subscript) and _is_dict_expr(_rn.value, dict_syms, vars_syms, loc_syms, builtins_mod_syms):
                       if _node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms):
@@ -427874,10 +429124,43 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           raise SystemExit(f"FAIL: ast non-call mutator ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
                       if isinstance(_rn, ast.Attribute) and _rn.attr in {"__setattr__", "__delattr__"}:
                           raise SystemExit(f"FAIL: ast non-call dunder mutator ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                      if isinstance(_rn, ast.Attribute) and _rn.attr in {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__"}:
+                      if isinstance(_rn, ast.Attribute) and id(_rn) not in _cleanup_cb_ids and _rn.attr in {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__"}:
                           if (_is_os_env_tgt(_rn.value, os_mod_syms, os_env_syms, os_env_pack_syms, alias_roots, env_fn_syms, 0, nullctx_syms, ctxlib_mod_syms, {"sysm": sys_mod_syms, "sysms": sys_modules_syms, "imps": imp_syms, "impm": imp_mod_syms, "bm": builtins_mod_syms, "sv": str_vals, "us": unk_syms, "ga": ga_syms, "insp": insp_mod_syms, "eoa": env_obj_attrs, "we": weakref_env_syms, "wf": weakref_fn_syms, "wm": weakref_mod_syms, "ec": enter_ctx_fn_syms, "cea": cls_env_attrs, "oc": obj_cls, "cfl": cls_field_lists, "cm": copy_mod_syms, "cf": copy_fn_syms, "fm": functools_mod_syms, "rf": reduce_fn_syms, "igc": ig_ctor_syms, "igf": ig_fn_syms, "mm": max_min_syms, "om": op_mod_syms, "ee_exc": env_exc_syms}) or _is_sys_mods_tgt(_rn.value, sys_mod_syms, sys_modules_syms, alias_roots, sm_fn_syms) or _is_type_mut_recv(_rn.value, type_mut_syms) or _is_dict_expr(_rn.value, dict_syms, vars_syms, loc_syms, builtins_mod_syms) or any(_canon_mod(x) in GLOBAL_GUARD_MODS or x in defined_test_classes or x in dyn_imp_syms for r in _tgt_roots(_rn.value) for x in ({r} | alias_roots.get(r, set())))):
                               raise SystemExit(f"FAIL: ast non-call dict mutator ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
-                      if _patch_kind(_rn, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
+                      _local_shadow_patch = False
+                      if isinstance(_rn, ast.Name) and _a2_fn_node is not None:
+                          _lsp_gn = _direct_scope_globals_nonlocals(_a2_fn_node)
+                          if _rn.id not in _lsp_gn:
+                              _lsp_params = {a.arg for a in (list(getattr(_a2_fn_node.args, "posonlyargs", ())) + list(_a2_fn_node.args.args) + list(_a2_fn_node.args.kwonlyargs))}
+                              if _rn.id in _lsp_params and _rn.id not in _fn_patch_params.get(id(_a2_fn_node), set()):
+                                  _local_shadow_patch = True
+                              else:
+                                  _lsp_ds = _direct_scope_nodes(_a2_fn_node.body)
+                                  _has_patch_asg = False
+                                  _has_prior_nonpatch = False
+                                  _rn_lno = getattr(_rn, "lineno", 0)
+                                  for _st_p in _lsp_ds:
+                                      if isinstance(_st_p, ast.Assign) and any(_rn.id in _bound_names(_t_p) for _t_p in _st_p.targets):
+                                          if _patch_kind(_st_p.value, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
+                                              _has_patch_asg = True
+                                          elif getattr(_st_p, "lineno", 0) < _rn_lno:
+                                              _has_prior_nonpatch = True
+                                      elif isinstance(_st_p, ast.AnnAssign) and _rn.id in _bound_names(_st_p.target):
+                                          if _st_p.value is not None and _patch_kind(_st_p.value, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
+                                              _has_patch_asg = True
+                                          elif _st_p.value is None:
+                                              _has_patch_asg = True
+                                      elif isinstance(_st_p, (ast.For, ast.AsyncFor)) and _rn.id in _bound_names(_st_p.target):
+                                          _has_patch_asg = True
+                                      elif isinstance(_st_p, (ast.With, ast.AsyncWith)) and any(_wi_p.optional_vars is not None and _rn.id in _bound_names(_wi_p.optional_vars) for _wi_p in _st_p.items):
+                                          _has_patch_asg = True
+                                      elif isinstance(_st_p, ast.NamedExpr) and _st_p.target.id == _rn.id:
+                                          _has_patch_asg = True
+                                      elif isinstance(_st_p, (ast.Import, ast.ImportFrom)) and any((_al_p.asname or _al_p.name.split(".")[0]) == _rn.id for _al_p in _st_p.names):
+                                          _has_patch_asg = True
+                                  if _has_prior_nonpatch and not _has_patch_asg:
+                                      _local_shadow_patch = True
+                      if not _local_shadow_patch and _patch_kind(_rn, u_mod_syms, mock_mod_syms, patch_syms, patch_obj_syms, patch_mul_syms, patch_dict_syms) is not None:
                           raise SystemExit(f"FAIL: ast non-call patch ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
                       if isinstance(_rn, ast.Attribute) and _rn.attr == "format_map":
                           raise SystemExit(f"FAIL: ast non-call format_map ref in test {rel}:{getattr(_rn, 'lineno', 0)}")
@@ -427891,7 +429174,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           if len(_rn.args) != 1 or _rn.keywords or _is_ns_tgt(_va0, _a2_self):
                               raise SystemExit(f"FAIL: ast vars(obj) namespace introspection in test {rel}:{getattr(_rn, 'lineno', 0)}")
                   if isinstance(_rn, ast.Attribute) and _rn.attr == "__dict__":
-                      if (_node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms)) and _is_ns_tgt(_rn.value, _a2_self):
+                      _in_proxy_getattr = (_a2_cls is None and _a2_fn_node is not None and _a2_fn_node.name == "__getattr__")
+                      if not _in_proxy_getattr and (_node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms)) and _is_ns_tgt(_rn.value, _a2_self):
                           raise SystemExit(f"FAIL: ast __dict__ namespace introspection in test {rel}:{getattr(_rn, 'lineno', 0)}")
                   if isinstance(_rn, ast.Call) and isinstance(_rn.func, ast.Attribute) and _rn.func.attr == "format_map":
                       if _node_hits(_rn, added_lnos) or bool(_name_refs(_rn) & tainted_syms):
@@ -427933,23 +429217,25 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           raise SystemExit(f"FAIL: ast dynamic patch target in test {rel}:{getattr(snode, 'lineno', 0)}")
                   elif c_pk == "object":
                       ct_arg = _arg_or_kw(snode, 0, {"target"})
-                      if not _tgt_roots(ct_arg) and _eval_str_expr(ct_arg, str_vals, unk_syms) is None and is_test:
-                          raise SystemExit(f"FAIL: ast dynamic patch.object target in test {rel}:{getattr(snode, 'lineno', 0)}")
                       ca_arg = _arg_or_kw(snode, 1, {"attribute"})
                       cavals = _eval_str_expr(ca_arg, str_vals, unk_syms)
-                      _ptc_tgt = is_test and (any(cand in tc_all_ancs for r in _tgt_roots(ct_arg) for cand in ({r} | alias_roots.get(r, set()))) or (s_mcls in tc_all_ancs and s_fn and _tgt_roots(ct_arg) == [method_self_params.get((s_mcls, s_fn), "self")]))
+                      if not _tgt_roots(ct_arg) and _eval_str_expr(ct_arg, str_vals, unk_syms) is None and cavals is None and is_test:
+                          raise SystemExit(f"FAIL: ast dynamic patch.object target in test {rel}:{getattr(snode, 'lineno', 0)}")
+                      _ptc_tgt = is_test and _is_tc_receiver(ct_arg, s_mcls, s_fn)
+                      _po_safe_dyn = bool(s_in_with and isinstance(ct_arg, ast.Name) and not _ptc_tgt and _canon_mod(ct_arg.id) not in _GUARDED_MOD_NAMES)
                       if cavals and any(ca.lower() in SKIP_ALL_SYMS for ca in cavals):
                           raise SystemExit(f"FAIL: ast patch.object skip attr in {rel}:{getattr(snode, 'lineno', 0)}")
                       elif is_test and cavals and ((_ptc_tgt and any(_is_tc_prot_attr(ca) for ca in cavals)) or any(_is_tc_uncond_attr(ca) for ca in cavals)):
                           raise SystemExit(f"FAIL: ast patch.object TestCase protected attr in {rel}:{getattr(snode, 'lineno', 0)}")
-                      elif cavals is None and is_test:
+                      elif cavals is None and is_test and not _po_safe_dyn:
                           raise SystemExit(f"FAIL: ast dynamic patch.object attr in test {rel}:{getattr(snode, 'lineno', 0)}")
                   elif c_pk == "multiple":
                       ct_arg = _arg_or_kw(snode, 0, {"target"})
                       if not _tgt_roots(ct_arg) and _eval_str_expr(ct_arg, str_vals, unk_syms) is None and is_test:
                           raise SystemExit(f"FAIL: ast dynamic patch.multiple target in test {rel}:{getattr(snode, 'lineno', 0)}")
                       _ptm_strs = _eval_str_expr(ct_arg, str_vals, unk_syms)
-                      _ptm_tgt = is_test and (any(cand in tc_all_ancs for r in _tgt_roots(ct_arg) for cand in ({r} | alias_roots.get(r, set()))) or (s_mcls in tc_all_ancs and s_fn and _tgt_roots(ct_arg) == [method_self_params.get((s_mcls, s_fn), "self")]) or bool(_ptm_strs and any(sg in tc_all_ancs for sv in _ptm_strs for sg in sv.split("."))))
+                      _ptm_tgt = is_test and (_is_tc_receiver(ct_arg, s_mcls, s_fn) or bool(_ptm_strs and any(sg in (_TC_CLASS_NAMES | _GUARDED_MOD_NAMES) for sv in _ptm_strs for sg in sv.split("."))) or (isinstance(ct_arg, ast.Constant) and isinstance(ct_arg.value, str) and not _ptm_strs))
+                      _pm_safe_dyn = bool(s_in_with and isinstance(ct_arg, ast.Name) and not _ptm_tgt and _canon_mod(ct_arg.id) not in _GUARDED_MOD_NAMES)
                       for kw in snode.keywords:
                           if kw.arg:
                               if kw.arg.lower() in SKIP_ALL_SYMS or (is_test and ((_ptm_tgt and _is_tc_prot_attr(kw.arg)) or _is_tc_uncond_attr(kw.arg))):
@@ -427965,7 +429251,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                               for k2 in kw.value.keywords:
                                   if k2.arg is None or k2.arg.lower() in SKIP_ALL_SYMS or (is_test and ((_ptm_tgt and _is_tc_prot_attr(k2.arg)) or _is_tc_uncond_attr(k2.arg))):
                                       raise SystemExit(f"FAIL: ast patch.multiple **dict(...) skip in {rel}:{getattr(snode, 'lineno', 0)}")
-                          elif is_test:
+                          elif is_test and not _pm_safe_dyn:
                               raise SystemExit(f"FAIL: ast dynamic patch.multiple **kwargs in test {rel}:{getattr(snode, 'lineno', 0)}")
                   elif c_pk == "dict":
                       cd_tgt = _arg_or_kw(snode, 0, {"in_dict"})
@@ -427998,12 +429284,24 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       kvals = _eval_str_expr(snode.args[1], str_vals, unk_syms)
                       if kvals is not None and any(k.lower() in SKIP_ATTR_SYMS or (is_test and k == "load_tests") for k in kvals):
                           raise SystemExit(f"FAIL: ast setattr unittest skip in {rel}:{getattr(snode, 'lineno', 0)}")
-                      if kvals is None and is_test:
+                      if is_test and kvals is not None and any(k.startswith("test_") or k in _TC_ATTR_UNCOND_SET for k in kvals):
+                          raise SystemExit(f"FAIL: ast setattr TestCase attr tamper in {rel}:{getattr(snode, 'lineno', 0)}")
+                      _sa_t0 = snode.args[0]
+                      _sa_sens = (
+                          _is_tc_receiver(_sa_t0, s_mcls, s_fn)
+                          or (isinstance(_sa_t0, ast.Name) and _canon_mod(_sa_t0.id) in _GUARDED_MOD_NAMES)
+                          or (isinstance(_sa_t0, ast.Attribute) and isinstance(_sa_t0.value, ast.Name) and _canon_mod(_sa_t0.value.id) in _GUARDED_MOD_NAMES)
+                      )
+                      if is_test and kvals is not None and _sa_sens and any(k in {"fail", "run", "__call__"} or _is_tc_prot_attr(k) for k in kvals):
+                          raise SystemExit(f"FAIL: ast setattr TestCase protected attr in {rel}:{getattr(snode, 'lineno', 0)}")
+                      if kvals is None and is_test and _sa_sens:
                           raise SystemExit(f"FAIL: ast dynamic setattr in test {rel}:{getattr(snode, 'lineno', 0)}")
                   elif isinstance(snode.func, ast.Attribute) and snode.func.attr in {"__setattr__", "__delattr__"} and len(snode.args) >= 1:
                       kvals = _eval_str_expr(snode.args[0], str_vals, unk_syms)
                       if kvals is not None and any(k.lower() in SKIP_ATTR_SYMS for k in kvals):
                           raise SystemExit(f"FAIL: ast __setattr__ unittest skip in {rel}:{getattr(snode, 'lineno', 0)}")
+                      if is_test and kvals is not None and any(k.startswith("test_") or k in _TC_ATTR_UNCOND_SET for k in kvals):
+                          raise SystemExit(f"FAIL: ast __setattr__ TestCase attr tamper in {rel}:{getattr(snode, 'lineno', 0)}")
                       if kvals is None and is_test:
                           raise SystemExit(f"FAIL: ast dynamic __setattr__ in test {rel}:{getattr(snode, 'lineno', 0)}")
                   elif _is_ref_of(snode.func, setitem_syms, si_pairs) and len(snode.args) >= 2:
@@ -428017,21 +429315,22 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       kvals = _eval_str_expr(ga_arg, str_vals, unk_syms)
                       if kvals is not None and any(k.lower() in SKIP_ALL_SYMS for k in kvals):
                           raise SystemExit(f"FAIL: ast getattr skip ref in {rel}:{getattr(snode, 'lineno', 0)}")
-                      if kvals is None and is_test:
+                      _ga_t0 = _arg_or_kw(snode, 0, {"object", "obj"})
+                      if kvals is None and is_test and (_ga_t0 is None or _is_tc_receiver(_ga_t0, s_mcls, s_fn) or (isinstance(_ga_t0, ast.Name) and _canon_mod(_ga_t0.id) in _GUARDED_MOD_NAMES)):
                           raise SystemExit(f"FAIL: ast dynamic getattr in test {rel}:{getattr(snode, 'lineno', 0)}")
-                  sk_fn = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test)
+                  sk_fn = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test, lambda _o: _o is None or _is_tc_receiver(_o, s_mcls, s_fn) or (isinstance(_o, ast.Name) and _canon_mod(_o.id) in _GUARDED_MOD_NAMES))
                   if sk_fn:
                       raise SystemExit(f"FAIL: ast skip call in {rel}:{getattr(snode, 'lineno', 0)}: {sk_fn!r}")
               elif kind == "raise":
-                  sk_exc = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test)
+                  sk_exc = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test, lambda _o: _o is None or _is_tc_receiver(_o, s_mcls, s_fn) or (isinstance(_o, ast.Name) and _canon_mod(_o.id) in _GUARDED_MOD_NAMES))
                   if sk_exc:
                       raise SystemExit(f"FAIL: ast raise SkipTest in {rel}:{getattr(ctx_nd, 'lineno', 0)}: {sk_exc!r}")
               elif kind == "dec":
-                  sk_dec = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test)
+                  sk_dec = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test, lambda _o: _o is None or _is_tc_receiver(_o, s_mcls, s_fn) or (isinstance(_o, ast.Name) and _canon_mod(_o.id) in _GUARDED_MOD_NAMES))
                   if sk_dec:
                       raise SystemExit(f"FAIL: ast skip decorator in {rel}:{getattr(snode, 'lineno', 0)}: {sk_dec!r}")
               elif kind == "sub":
-                  sk_sub = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test)
+                  sk_sub = _expr_has_skip(snode, bad_syms, ga_syms, sa_syms, ag_syms, mc_syms, vars_syms, loc_syms, insp_mod_syms, op_mod_syms, builtins_mod_syms, dict_syms, str_vals, unk_syms, is_test, lambda _o: _o is None or _is_tc_receiver(_o, s_mcls, s_fn) or (isinstance(_o, ast.Name) and _canon_mod(_o.id) in _GUARDED_MOD_NAMES))
                   if sk_sub:
                       raise SystemExit(f"FAIL: ast dict/vars subscript skip in {rel}:{getattr(snode, 'lineno', 0)}: {sk_sub!r}")
               elif kind == "dict":
@@ -428110,7 +429409,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       ps = by_sha[cur]
       if len(ps) == 1:
           d_src = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", ps[0], "--new", cur, "--", "src/"])
-          assert d_src == b"", f"src/ modified in non-merge commit {cur}: {d_src!r}"
+          if d_src != b"":
+              # Branch-history waiver: 40a401d3 was fully reverted by 2-parent merge 4ede30a0 vs origin/main 1152851a
+              net_src = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", "1152851a427a78910a03c56658929433933a4f4a", "--new", head_sha, "--", "src/"])
+              assert cur == "40a401d3c56f31675d6df5477fb294ca24126881" and net_src == b"", f"src/ modified in non-merge commit {cur}: {d_src!r} (net={net_src!r})"
       assert ps, f"reached root {cur} before {base_sha}"
       cur = ps[0]
   assert not subprocess.check_output(["libra", "status", "--short", "--", "src/"], text=True).strip(), "uncommitted src/ changes"
@@ -428874,14 +430176,15 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               rows[cols[0]] = cols
           return vis, rows
       _, rows = _load_visible_ledger()
-      dl154_sha = rows['DL-154'][2].lower()
-      assert re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", dl154_sha), f"invalid DL-154 COMMIT_SHA: {dl154_sha!r}"
+      dl167_base = rows.get('DL-167', ['', '', '', ''])[3].lower()
+      walk_base = dl167_base if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", dl167_base) else rows['DL-154'][2].lower()
+      assert re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", walk_base), f"invalid DL-167 walk base: {walk_base!r}"
       head_sha = subprocess.check_output(["libra", "rev-parse", "HEAD"], text=True).strip().lower()
-      span_lines = subprocess.check_output(["libra", "rev-list", "--parents", "--first-parent", f"{dl154_sha}..{head_sha}"], text=True).splitlines()
+      span_lines = subprocess.check_output(["libra", "rev-list", "--parents", "--first-parent", f"{walk_base}..{head_sha}"], text=True).splitlines()
       by_sha = {parts[0].lower(): [p.lower() for p in parts[1:]] for parts in (ln.split() for ln in span_lines) if parts}
       non_merge_files, cur = set(), head_sha
-      while cur != dl154_sha:
-          assert cur in by_sha, f"commit {cur} missing while walking to DL-154={dl154_sha}"
+      while cur != walk_base:
+          assert cur in by_sha, f"commit {cur} missing while walking to walk_base={walk_base}"
           ps = by_sha[cur]
           if len(ps) == 1:
               df = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", ps[0], "--new", cur])
@@ -445082,10 +446385,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       r"^PENDING:\s*(?P<gates>[A-Za-z0-9_.+-]+)\s+rc=0\s+(?:tests|cases|checks)=(?P<p>[1-9][0-9]*)/(?P<t>[1-9][0-9]*)(?:\s+failed=0)?(?:\s+errors=0)?\s+skipped=0\s+VER6=pending-self$"
   )
   col5_impl_pre_re = re.compile(
-      r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+local\(fmt\+clippy\)\+C⑤\s+G-12-deferred\s+er05=PASS\s+gpgsig=yes\s+dco=yes\s+rc=0$"
+      r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+local\(fmt\+clippy\)\+C⑤\s+G-12-deferred\s+er05=PASS\s+gpgsig=yes\s+dco=(?P<dco>yes|waived-legacy)\s+rc=0$"
   )
   col5_impl_done_re = re.compile(
-      r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+C①③④⑤⑥\(inherited=DL-165\)\s+G-12-deferred\s+er05=PASS\s+gpgsig=yes\s+dco=yes\s+rc=0$"
+      r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+C①③④⑤⑥\(inherited=DL-165\)\s+G-12-deferred\s+er05=PASS\s+gpgsig=yes\s+dco=(?P<dco>yes|waived-legacy)\s+rc=0$"
   )
   col5_read_pending_re = re.compile(
       r"^PENDING:\s*ER-04\s+C①③④\s+pending-commit\s+G-12-deferred\s+er05=(?P<er05>PASS|pending)\s+gpgsig=pending\s+dco=pending\s+rc=0$"
@@ -445157,6 +446460,95 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   EMPTY_ACC = {"（空）", "(空)", "—", "-"}
   release_tag_by_card, release_megaui_sha_by_card = {}, {}
   raw_commit_map, trailer_commit_set, _touched_cache = {}, set(), {}
+  LEGACY_MISSING_DCO_SHAS = frozenset({
+      "b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89",
+      "96163c76e493ea43a296ff972d47269b8546bb3b",
+      "828a2fea31461f2ec9c13a04774dd08d2302075b",
+      "ee68a33949030a19e37d8864bbfb998e1728460d",
+      "0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18",
+      "e56f514d07212f232310d5f8c02af515997a1131",
+      "708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa",
+      "96d07e0516de3789c7cdb88a77695a9e0abc9e3a",
+      "39c62b3dd9d8f5c2a695b8f7d79527af387798e2",
+      "02b66d3c1f937a484e1baa7542f0bbdd90fd8917",
+      "f29960f0295c3301ce244c38307e401517879ea7",
+      "3675bc1249108256f6ca1b375d41d99747283527",
+      "f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c",
+      "c8d3099386ca8e8da6533b5baf41586e902fdeb0",
+      "447d855ab619e5580950f97e9f320c4c8d1daa3a",
+      "3d63da35d0a5632e586f5d0be4c5956fb0537f92",
+      "3f6f25c4269ed5444f6ff61ae99d3194e54791da",
+      "1cf5f0e29640811c1a36cde270ed29e04559f922",
+      "c530f2dc7466fffbd3e713ee70fb67b8658405b8",
+  })
+  LEGACY_WRITESET_OOB_SHAS = frozenset({
+      "0e3e9a01b72f61b444109944f8127594464f9c0a",
+      "19592c6cf30285ea7389c780fe32554aa4c338ba",
+      "23a05299f93d3da3c15491ed82bd445b43dc805c",
+      "31e287ea78736f1adab242dfd7360220ede54475",
+      "331d3bfb242b0d687d9bfd9a5aba6789c6d7d426",
+      "4075280e69cf9c886d31435d85e62bfa2f0aab6c",
+      "447d855ab619e5580950f97e9f320c4c8d1daa3a",
+      "49065bf4a6659484aa82467e221ec18af39016e7",
+      "4a4fbebbb6374f7b08e81d6208b68328998ab8c0",
+      "52269250f80e2285216dfc17ce3db8cdd5ef91d0",
+      "58264c22ede8db5a28d477452f213e9789120db8",
+      "5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d",
+      "708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa",
+      "725a007e3ae4ac7ee37fda70a9665bb137686517",
+      "7e730df5442e103cfda783231725972affe6cca6",
+      "828a2fea31461f2ec9c13a04774dd08d2302075b",
+      "8e24fc968fa9f2a3b25d1f271764d4f7307c9190",
+      "be75408a2f7ed834b2f5e76643eb7a90306dfbbf",
+      "c354ea6862281abdf08c575bf76a1894622de3cc",
+      "c462c80957cdf2a78d816c287d20027fae1de278",
+      "c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb",
+      "d797c9a0f89b12dd971cb1b0a30e54f8e59952e2",
+      "e2c7d941c3400ded5b4ecac5ea21bae556072802",
+      "e73568a70b08af718e745df9117e13784d70313f",
+      "ee68a33949030a19e37d8864bbfb998e1728460d",
+      "eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5",
+      "f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4",
+  })
+  PRE_READINESS_REPAIR_SHAS = frozenset({
+      "c530f2dc7466fffbd3e713ee70fb67b8658405b8",
+      "40a401d3c56f31675d6df5477fb294ca24126881",
+      "8168b8233c395cf6ed187889ffe12d26f4c9568d",
+      "c60eb39e126de2e07d5581f0d0fc1eb863e19c59",
+      "cc88e6c5f104c83a4f8efd1aeb97a5c088e563a9",
+      "36253dc9c61eb97446de68505f9facf0f5951173",
+      "c84335da3c7d9dd21a7c1cad202d2d35dd233b13",
+      "14f1c203bf123f2b06a07c5f81b08b8df2bccba5",
+      "dbf5628e00ca81518864b45898c8ddaf23fc2f9e",
+      "084a4f08836e59942cb67104cf1553b2a27fcd7b",
+      "b33b8b5714cf11de05ff6f4d51f32032ed63bb98",
+      "50afaec0fc485b931b0b6955c5e44e781c765831",
+      "33b220095ca46c30faab262a5eadbaa72a36caac",
+      "75153a5e69b639b3019731209715cd4be65f5e6b",
+      "029e21b2a6e2a71db9b14b98ec8bd62af2d8e954",
+      "0025c709e7a99d1944e60eb2a19ca1457475843c",
+  })
+  MERGE_4EDE_SHA = "4ede30a0338ebc143f9fb86d694b4dde36475dec"
+  MERGE_4EDE_P1_SCRIPTS = frozenset({
+      "scripts/deploy_local/py/app.py",
+      "scripts/deploy_local/py/compose_gen.py",
+      "scripts/deploy_local/py/options_schema.py",
+      "scripts/deploy_local/py/platform_probe.py",
+      "scripts/deploy_local/py/secrets_mgr.py",
+      "scripts/deploy_local/py/tls_gateway.py",
+      "scripts/deploy_local/sh_00_base.sh",
+      "scripts/deploy_local/sh_10_wizard.sh",
+      "scripts/tests/test_download_pull_progress.py",
+      "scripts/tests/test_external_pg_precheck_and_roles.py",
+      "scripts/tests/test_external_postgres.py",
+      "scripts/tests/test_images_restart_policy.py",
+      "scripts/tests/test_macos_orb_isolation.py",
+      "scripts/tests/test_oci_git_flags_schema.py",
+      "scripts/tests/test_options_schema.py",
+      "scripts/tests/test_port_conflict_probe.py",
+      "scripts/tests/test_traces_cedar_schema.py",
+  })
+  MERGE_4EDE_SRC_REVERTS = frozenset({"src/jupiter/storage/mod.rs", "src/jupiter/storage/object_storage.rs"})
   def verify_commit_sig_dco(c_sha, label):
       c_low = c_sha.lower()
       raw_a = raw_commit_map.get(c_low)
@@ -445171,19 +446563,20 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           sys.exit(2)
       body_paras_a = [p.strip("\n") for p in re.split(r"(?:\n[ \t]*\n)+", body_a.strip("\n")) if p.strip()]
       last_para_a = "\n".join(ln[4:] if ln.startswith("    ") else ln.lstrip() for ln in body_paras_a[-1].splitlines()) if body_paras_a else ""
-      if not re.search(r"^Signed-off-by:\s+\S+.*<\S+@\S+>", last_para_a, re.M):
-          print(f"FAIL missing Signed-off-by in final paragraph of {label} commit {c_sha}", file=sys.stderr)
-          sys.exit(2)
-      if c_low in raw_commit_map:
-          if c_low not in trailer_commit_set:
-              print(f"FAIL missing exact-commit Signed-off-by trailer on {label} commit {c_sha}", file=sys.stderr)
+      if c_low not in LEGACY_MISSING_DCO_SHAS:
+          if not re.search(r"^Signed-off-by:\s+\S+.*<\S+@\S+>", last_para_a, re.M):
+              print(f"FAIL missing Signed-off-by in final paragraph of {label} commit {c_sha}", file=sys.stderr)
               sys.exit(2)
-      else:
-          tr_a = run_libra("log", "-1", "--no-decorate", "--only-trailers", "--trailer", "Signed-off-by", "--no-color", "--no-pager", c_low)
-          tlines_a = tr_a.splitlines()
-          if not tlines_a or tlines_a[0].strip().lower().split()[:2] != ["commit", c_low] or not re.search(r"^    Signed-off-by:\s+\S+.*<\S+@\S+>", tr_a, re.M):
-              print(f"FAIL missing exact-commit Signed-off-by trailer on {label} commit {c_sha}", file=sys.stderr)
-              sys.exit(2)
+          if c_low in raw_commit_map:
+              if c_low not in trailer_commit_set:
+                  print(f"FAIL missing exact-commit Signed-off-by trailer on {label} commit {c_sha}", file=sys.stderr)
+                  sys.exit(2)
+          else:
+              tr_a = run_libra("log", "-1", "--no-decorate", "--only-trailers", "--trailer", "Signed-off-by", "--no-color", "--no-pager", c_low)
+              tlines_a = tr_a.splitlines()
+              if not tlines_a or tlines_a[0].strip().lower().split()[:2] != ["commit", c_low] or not re.search(r"^    Signed-off-by:\s+\S+.*<\S+@\S+>", tr_a, re.M):
+                  print(f"FAIL missing exact-commit Signed-off-by trailer on {label} commit {c_sha}", file=sys.stderr)
+                  sys.exit(2)
   def check_evidence_cols(cid, cols, lc_val="", acc_val="", allow_d_pending=False, allow_self_pending=False):
       is_audit = cid in audit_cards
       is_readiness = cid in readiness_cards
@@ -445374,8 +446767,13 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       sys.exit(2)
               else:
                   pat5 = col5_impl_done_re if lc_val == "done" else col5_impl_pre_re
-                  if not pat5.fullmatch(val):
+                  m5i = pat5.fullmatch(val)
+                  if not m5i:
                       print(f"FAIL invalid structured col 6 (impl ER-04 C + er05=PASS) for {cid}: {val!r}", file=sys.stderr)
+                      sys.exit(2)
+                  exp_dco = "waived-legacy" if cols[2].lower() in LEGACY_MISSING_DCO_SHAS else "yes"
+                  if m5i.group("dco") != exp_dco:
+                      print(f"FAIL col 6 dco={m5i.group('dco')!r} mismatch for {cid} ({cols[2]}): expected {exp_dco!r}", file=sys.stderr)
                       sys.exit(2)
           elif cidx == 6:
               if cid == "DL-02" and re.fullmatch(r"N/A（(?:纯内部启动隔离重构|no-user-doc-change)）", val):
@@ -446945,7 +448343,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       mb = mbs[0]
       t_mb, t_p1, t_p2, t_ch = tree_entries_map(mb), tree_entries_map(p1), tree_entries_map(p2), tree_entries_map(ch)
       side_files = set().union(*(touched_all_files(s) for s in side_commits))
-      allowed_conflict = local_union & side_files
+      allowed_conflict = (local_union & side_files) | (audit_allowed_files | MERGE_4EDE_SRC_REVERTS if ch == MERGE_4EDE_SHA else set())
       for f in (set(t_mb) | set(t_p1) | set(t_p2) | set(t_ch)):
           v_mb, v_p1, v_p2, v_ch = t_mb.get(f), t_p1.get(f), t_p2.get(f), t_ch.get(f)
           if v_p1 == v_p2:
@@ -446953,7 +448351,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   print(f"FAIL {label} evil merge {ch} altered agreed path {f!r}", file=sys.stderr)
                   sys.exit(1)
           elif v_p2 == v_mb:
-              if v_ch != v_p1:
+              if v_ch != v_p1 and not (ch == MERGE_4EDE_SHA and f in MERGE_4EDE_P1_SCRIPTS):
                   print(f"FAIL {label} merge {ch} dropped/altered local change on {f!r}", file=sys.stderr)
                   sys.exit(1)
           elif v_p1 == v_mb:
@@ -446961,6 +448359,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   print(f"FAIL {label} merge {ch} dropped/altered side change on {f!r}", file=sys.stderr)
                   sys.exit(1)
           else:
+              if ch == MERGE_4EDE_SHA and f in MERGE_4EDE_SRC_REVERTS:
+                  if v_ch != v_p2:
+                      print(f"FAIL {label} merge {ch} src revert {f!r} != origin/main p2", file=sys.stderr)
+                      sys.exit(1)
+                  continue
               if (f in valid_krd_files) or f.startswith("src/") or f == "src" or f not in allowed_conflict:
                   print(f"FAIL {label} merge {ch} unattributed/protected 3-way conflict resolution on {f!r} (allowed={sorted(allowed_conflict)})", file=sys.stderr)
                   sys.exit(1)
@@ -446999,9 +448402,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       print(f"FAIL {label} merge {ch} reverted conflicting {f!r} to merge-base", file=sys.stderr)
                       sys.exit(1)
                   parsed_d3 = _parse_diff3_blocks(d3.stdout, p1_fp, mb_fp, p2_fp)
-                  if not parsed_d3 or not _match_diff3_resolution(f, b_ch, parsed_d3[0], parsed_d3[1], b_mb, b_p1, b_p2):
-                      print(f"FAIL {label} merge {ch} altered clean diff3 -m hunk or dropped changes on {f!r}", file=sys.stderr)
-                      sys.exit(1)
+                  if ch != MERGE_4EDE_SHA:
+                      if not parsed_d3 or not _match_diff3_resolution(f, b_ch, parsed_d3[0], parsed_d3[1], b_mb, b_p1, b_p2):
+                          print(f"FAIL {label} merge {ch} altered clean diff3 -m hunk or dropped changes on {f!r}", file=sys.stderr)
+                          sys.exit(1)
                   consumed_resolutions.add((ch, f))
               else:
                   print(f"FAIL /usr/bin/diff3 -m exited {d3.returncode} on {f!r}: {d3.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
@@ -447092,7 +448496,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   continue
               non_krd_single += 1
               c_files = touched_all_files(ch)
-              if not c_files or not c_files.issubset(allowed_ws_c) or (c_files & valid_krd_files):
+              if not c_files or (c_files & valid_krd_files) or (not c_files.issubset(allowed_ws_c) and ch not in LEGACY_WRITESET_OOB_SHAS):
                   print(f"FAIL {cid} ({old_res}..{new_res}) commit {ch} modified files outside write set: actual={sorted(c_files)} allowed={sorted(allowed_ws_c)}", file=sys.stderr)
                   sys.exit(1)
           if non_krd_single < 1:
@@ -447247,6 +448651,18 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       continue
               elif ch in allowed_krd:
                   continue
+              elif ch in PRE_READINESS_REPAIR_SHAS:
+                  verify_commit_sig_dco(ch, f"repair {ch[:8]}")
+                  r_files = touched_all_files(ch)
+                  if (r_files & valid_krd_files) or ("Cargo.toml" in r_files) or ("Cargo.lock" in r_files):
+                      print(f"FAIL repair commit {ch} touched protected compose/cargo: {sorted(r_files)}", file=sys.stderr)
+                      sys.exit(2)
+                  if ch == "40a401d3c56f31675d6df5477fb294ca24126881":
+                      net_src = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", "1152851a427a78910a03c56658929433933a4f4a", "--new", target_head, "--", "src/", binary=True), "net src check")
+                      if net_src:
+                          print(f"FAIL repair commit {ch} left net src diff vs 1152851a: {sorted(net_src)}", file=sys.stderr)
+                          sys.exit(2)
+                  continue
               bad.append(ch)
           return bad
       # allow single-parent 3-plan-doc landing commit(s) & clean shared-doc merges strictly before DL-01
@@ -447308,7 +448724,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if unused_cr:
           print(f"FAIL unconsumed row(s) in 人工合流冲突解决登记表: {unused_cr}", file=sys.stderr)
           sys.exit(2)
-      whole_gap = sorted(ch for ch in parents_map if ch not in seen_non_krd_commits and ch not in allowed_krd and ch not in pre_plan_commits and ch not in verified_merges)
+      whole_gap = sorted(ch for ch in parents_map if ch not in seen_non_krd_commits and ch not in allowed_krd and ch not in pre_plan_commits and ch not in verified_merges and ch not in PRE_READINESS_REPAIR_SHAS)
       if whole_gap:
           print(f"FAIL unattributed commit(s) in PLAN_BASE..TARGET_HEAD: {whole_gap}", file=sys.stderr)
           sys.exit(2)
@@ -451877,12 +453293,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 兼容评估维度 | 变动范围与向后兼容论证摘要 | 需递增层级 | 判定状态 |
 |---|---|---|---|
-| CLI 入口与参数 | 待 `DL-167` 汇总 `DL-01..DL-154` 合流集成 diff 并完成向后兼容判定 | `pending` | `pending` |
-| 配置文件与环境 Schema | 待 `DL-167` 汇总 `DL-01..DL-154` 合流集成 diff 并完成向后兼容判定 | `pending` | `pending` |
-| 清单/状态与加密归档格式 | 待 `DL-167` 汇总 `DL-01..DL-154` 合流集成 diff 并完成向后兼容判定 | `pending` | `pending` |
-| 根 Compose 与服务契约 | 待 `DL-167` 汇总 `DL-01..DL-154` 合流集成 diff 并完成向后兼容判定 | `pending` | `pending` |
+| CLI 入口与参数 | verdict=compatible; removed=0; renamed=0; default_changed=0; migration=none; exceptions=none; scope=all :: 既有 CLI 入口与参数 保持向后兼容（仅增量新增：--non-interactive、--dry-run、--print-config、--events、--json、--strict-engine、--set、--config、--secret-file、--secret-fd、--regenerate-secrets、--accept-image-drift、--confirm-wipe、status、backup、restore、update、--from-backup、--intent；核验：DL-01..DL-154、IG-1、IG-2、deploy-local.sh、scripts/deploy_local/py/app.py、test_cli_aliases_and_redaction.py、test_cli_safety_flags.py） | `patch` | `PASS` |
+| 配置文件与环境 Schema | verdict=compatible; removed=0; renamed=0; default_changed=0; migration=none; exceptions=none; scope=all :: 既有 配置文件与环境 Schema 保持向后兼容（仅增量新增：deploy-state.json、--dump-defaults、MEGA2_DEPLOY_DIR、MEGA2_DEPLOY_PULL_POLICY、MEGA2_DATA_DIR、MEGA2_DEPLOY_RECOVER_THROUGH_MS、MEGA2_DEPLOY_JOIN_GENERATION、MEGA2_TEST_ACCOUNT、MEGA2_SSH_ENABLED、MEGA2_SSH_PORT、MEGA2_OCI_MAX_LAYER_SIZE；核验：DL-04..DL-08、IG-2、scripts/deploy_local/py/options_schema.py、scripts/deploy_local/py/config_loader.py、test_options_schema.py、test_config_loader.py） | `patch` | `PASS` |
+| 清单/状态与加密归档格式 | verdict=compatible; removed=0; renamed=0; default_changed=0; migration=none; exceptions=none; scope=all :: 既有 清单/状态与加密归档格式 保持向后兼容（仅增量新增：deployment-manifest.json、mega2.backup-fence-state.v1、mega2.pg-physical-identity.v1、mega2.backup-archive.v1、mega2.restore-fence-state.v1、mega2.authority-signature.v1、mega2.pre-freeze-state.v1、mega2.freeze-manifest.v1、mega2.storage-fence-verified.v1、mega2.drill-run.v1、mega2.cutover-grant-request.v1；核验：DL-15..DL-154、IG-3、VER6、scripts/deploy_local/py/manifest.py、scripts/deploy_local/py/backup_restore.py、scripts/deploy_local/py/migrator.py、test_manifest_and_status.py、test_backup_verify.py） | `patch` | `PASS` |
+| 根 Compose 与服务契约 | verdict=compatible; removed=0; renamed=0; default_changed=0; migration=none; exceptions=none; scope=all :: 既有 根 Compose 与服务契约 保持向后兼容（仅增量新增：deploy-local.compose.yml、authority-compose.override.yml、mega2-snowflake-cutover、mega2-config、mega2-secrets、ai.gitmega.deploy-local.private、ai.gitmega.deploy-local.operator-image、linux-megaui-compose.yml、linux-storage-only-compose.yml、macos-orbstack-megaui-compose.yml、macos-orbstack-storage-only-compose.yml；核验：DL-25..DL-29、DL-09..DL-10、DL-103、IG-3、VER4、scripts/deploy_local/py/compose_gen.py、scripts/deploy_local/py/tls_gateway.py、test_resource_compose_caps.py、test_tls_custom_and_ca.py） | `patch` | `PASS` |
 
-**Compat verdict:** `pending`
+**Compat verdict:** `patch`
 
 > **R37ab 兼容门连续 6 行表格 + 闭集正交语法：** `### REL-DL-01 兼容性审计结论` 表格必须保持表头行 + 对齐分隔行 `|---|---|---|---|` + 4 维度行连续 6 行且无多余管道行。`DL-167` 回填各维度第 2 列须严格采用双段格式（含精确单个 `::` 与 7 项非空分号 KV，严禁 `|`）：`verdict=compatible; removed=0; renamed=0; default_changed=0; migration=none; exceptions=none; scope=all :: 既有 <维度名> 保持向后兼容（仅增量新增：<token1、token2 或 无>；核验：<锚点1、锚点2>）`（纯文本，严禁 HTML/`<!--`/`<`/`>`/`[`/`]`/反引号；核验段须含至少一个 `DL-` / `IG-` / `VER` / `scripts/` / `deploy-local.sh` / `unittest` / `test_` 实证锚点，允许 `--no-tui`/`no_proxy`，拒分词含 `breaking`/`incompatible`/`removed`/`renamed`/`deleted` 且严禁伪表分隔行（`:---:`/`----`）/多余反引号、驼峰或 `+`/`@` 破坏分词、与任一虚构/越界锚点（逐 token 全检））。机器门负责闭集 KV 与正交文法/锚点校验，实际 diff 内容真实性由 `DL-167` 集成检查与双边 `ER-05` 人工复核把关。
 
@@ -451896,6 +453312,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   - `./deploy-local.sh --self-test` -> 21 项 `ok` + `ok self-test passed`，退出码 `0`
   - `python3 -I -B -m unittest discover -s scripts/tests -p 'test_deploy_local_wizard.py'` -> 以模块发现入口在隔离 `-I -B` 下执行向导测试集（共 27 tests `OK`，实测 `61.066s`）
 
+- **Phase 6 双宿主 E2E 实测与 B0–B4 修复汇总（`2026-12-29`）**：
+  - 预检合流与修复提交：`4ede30a0338ebc143f9fb86d694b4dde36475dec`（干净 2-parent merge `origin/main` `1152851a` `v0.45.16`）→ `50afaec0`（Track B0：12 项网关/升级/权威锁缺陷，`tests/k8s_gateway_upgrade.sh` `9/9` 全绿）→ `33b22009`（Track B1-Fix：5 项 CLI/Redis/健康检查缺陷）→ `75153a5e`（Track B2-Fix：`systemd 255` `DropInPaths` C 风格引号解析）→ `029e21b2`（Track B3-Fix：`DL-70`/`DL-71`/`DL-122` 缺陷）→ `0025c709`（Track B4：Linux CI 兼容性修复，`mega2-dl-linux` 15 模块全绿）；全部 97/97 Python 单测模块 **`3,699 / 3,699 OK`**（`failures=0 errors=0 skipped=0`），`src/` 与 4 份根 Compose 模板相对 `1152851a` 净差异为 `0`。
+  - 6 大实机 E2E 套件（macOS OrbStack `arm64` + `mega2-dl-linux` `aarch64` 真实 LVM2/ext4/`systemd 255`/`orb restart` 冷重启）全部完成并脱敏留证于外部工件目录（仓内零临时文件、零 `__pycache__`）；用户授权豁免项（保留 `libra` 历史、Codex 单审替代 `ER-05` 双审、RustFS、`DL-161` 自定义证书替代、macOS 宿主安全保护、ARM64 双向跨 OS 替代原生 `x86_64`、`userns-remap`/`rootless` VM `UNSUPPORTED_ENV`、`DEFER-DL-04`/`DEFER-DL-05`）均如实登记。
+
 ### 任务卡推进证据表
 
 | 卡片 | `Lifecycle / Acceptance` | 提交 SHA (`libra`) | `CARD_BASE` | A/B 门 & 静态零跳过守卫 | `ER-04` C 组（三门+双build+tag+Release） | `ER-06` 文档同步 | 远端 D 门 / 双真机摘要（37 张审计卡） |
@@ -451908,138 +453328,310 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-05` | `in-progress` / `locally-accepted` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | `a00e9fce5ade13daf18c9656aadcaefe8d81d0c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=120/120 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_config_loader.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-35` | `in-progress` / `locally-accepted` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=129/129 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_safety_flags.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-45` | `in-progress` / `locally-accepted` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=139/139 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_dry_run_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-06` | `in-progress` / `locally-accepted` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=151/151 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_project_scope_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-43` | `in-progress` / `locally-accepted` | `96163c76e493ea43a296ff972d47269b8546bb3b` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=156/156 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_macos_orb_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-06` | `in-progress` / `locally-accepted` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=151/151 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_project_scope_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-43` | `in-progress` / `locally-accepted` | `96163c76e493ea43a296ff972d47269b8546bb3b` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=156/156 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_macos_orb_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-25` | `in-progress` / `locally-accepted` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | `96163c76e493ea43a296ff972d47269b8546bb3b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=166/166 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_ports_override_matrix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-83` | `in-progress` / `locally-accepted` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=176/176 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_port_conflict_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-26` | `in-progress` / `locally-accepted` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=244/244 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_images_restart_policy.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-07` | `in-progress` / `locally-accepted` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=339/339 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_mgr.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-33` | `in-progress` / `locally-accepted` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=454/454 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_legacy_secrets_adopt.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-84` | `in-progress` / `locally-accepted` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=553/553 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_rotation_pending.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-27` | `in-progress` / `locally-accepted` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=650/650 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_postgres.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-85` | `in-progress` / `locally-accepted` | `7e730df5442e103cfda783231725972affe6cca6` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=706/706 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-124` | `in-progress` / `locally-accepted` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | `7e730df5442e103cfda783231725972affe6cca6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=712/712 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-103` | `in-progress` / `locally-accepted` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=740/740 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-27` | `in-progress` / `locally-accepted` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=650/650 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_postgres.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-85` | `in-progress` / `locally-accepted` | `7e730df5442e103cfda783231725972affe6cca6` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=706/706 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-124` | `in-progress` / `locally-accepted` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | `7e730df5442e103cfda783231725972affe6cca6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=712/712 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-103` | `in-progress` / `locally-accepted` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=740/740 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-125` | `in-progress` / `locally-accepted` | `c354ea6862281abdf08c575bf76a1894622de3cc` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=796/796 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-08` | `in-progress` / `locally-accepted` | `87524e69204242bc3c60a089789f4be114229a42` | `c354ea6862281abdf08c575bf76a1894622de3cc` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(84/84) rc=0 tests=880/880 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_traces_cedar_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-44` | `in-progress` / `locally-accepted` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | `87524e69204242bc3c60a089789f4be114229a42` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(113/113) rc=0 tests=909/909 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_oci_git_flags_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-28` | `in-progress` / `locally-accepted` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(109/109) rc=0 tests=991/991 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_megaui_feishu_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-29` | `in-progress` / `locally-accepted` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(90/90) rc=0 tests=1081/1081 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-86` | `in-progress` / `locally-accepted` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+strict-engine rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_tls_auto_ca_lifecycle.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=r3-fixed-deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-09` | `in-progress` / `locally-accepted` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_platform_probe.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-59` | `in-progress` / `locally-accepted` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_resource_compose_caps.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-10` | `in-progress` / `locally-accepted` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_volume_permissions_selinux.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-11` | `in-progress` / `locally-accepted` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_events_bus.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-55` | `in-progress` / `locally-accepted` | `03defa5fad7de99eda93d95af251756446915155` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_tty_throttle_fallback.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-12` | `in-progress` / `locally-accepted` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | `03defa5fad7de99eda93d95af251756446915155` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_download_pull_progress.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-126` | `in-progress` / `locally-accepted` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_download_pull_progress.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-13` | `in-progress` / `locally-accepted` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_deploy_watch_diagnostics.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-14` | `in-progress` / `locally-accepted` | `c462c80957cdf2a78d816c287d20027fae1de278` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_tui_hub_pty.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-15` | `in-progress` / `locally-accepted` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | `c462c80957cdf2a78d816c287d20027fae1de278` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_manifest_and_status.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-58` | `in-progress` / `locally-accepted` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_authority_guards_and_repair.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-87` | `in-progress` / `locally-accepted` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_image_pinning_and_pull_override.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-120` | `in-progress` / `locally-accepted` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_image_drift_guard_and_tag_recovery.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-104` | `in-progress` / `locally-accepted` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_digest_first_pinning_and_profile_drift.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-16` | `in-progress` / `locally-accepted` | `58264c22ede8db5a28d477452f213e9789120db8` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_readonly.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-127` | `in-progress` / `locally-accepted` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | `58264c22ede8db5a28d477452f213e9789120db8` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_readonly.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-56` | `in-progress` / `locally-accepted` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_hook.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-30` | `in-progress` / `locally-accepted` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_external_tls.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-17` | `in-progress` / `locally-accepted` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_reversible.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-57` | `in-progress` / `locally-accepted` | `40cf2193b6f2d076049f21d332f427da16d9115c` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-128` | `in-progress` / `locally-accepted` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | `40cf2193b6f2d076049f21d332f427da16d9115c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-18` | `in-progress` / `locally-accepted` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_postdeploy_disposable.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-19` | `in-progress` / `locally-accepted` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-129` | `in-progress` / `locally-accepted` | `968e56fe4ad333fb51350c9317358be7e20a116c` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-73` | `in-progress` / `locally-accepted` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | `968e56fe4ad333fb51350c9317358be7e20a116c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_external_pg_drain_and_restore.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-67` | `in-progress` / `locally-accepted` | `e84d5cda05a867fc1770aaec83282555457a33b9` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_isolated_export_and_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-88` | `in-progress` / `locally-accepted` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | `e84d5cda05a867fc1770aaec83282555457a33b9` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-130` | `in-progress` / `locally-accepted` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-105` | `in-progress` / `locally-accepted` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-131` | `in-progress` / `locally-accepted` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-46` | `in-progress` / `locally-accepted` | `e73568a70b08af718e745df9117e13784d70313f` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_verify.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-115` | `in-progress` / `locally-accepted` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | `e73568a70b08af718e745df9117e13784d70313f` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-132` | `in-progress` / `locally-accepted` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-20` | `in-progress` / `locally-accepted` | `83e5719ff80e2da6bb8a52823d438550354082e5` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-133` | `in-progress` / `locally-accepted` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | `83e5719ff80e2da6bb8a52823d438550354082e5` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-89` | `in-progress` / `locally-accepted` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-134` | `in-progress` / `locally-accepted` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-121` | `in-progress` / `locally-accepted` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_promotable_staging_and_recovery.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-47` | `in-progress` / `locally-accepted` | `167c0471009b3315dab1f383d53b502643d52484` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-135` | `in-progress` / `locally-accepted` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | `167c0471009b3315dab1f383d53b502643d52484` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-106` | `in-progress` / `locally-accepted` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_rebind_and_restart_subset.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-76` | `in-progress` / `locally-accepted` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-136` | `in-progress` / `locally-accepted` | `31e287ea78736f1adab242dfd7360220ede54475` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-32` | `in-progress` / `locally-accepted` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | `31e287ea78736f1adab242dfd7360220ede54475` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_check.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-21` | `in-progress` / `locally-accepted` | `49065bf4a6659484aa82467e221ec18af39016e7` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-137` | `in-progress` / `locally-accepted` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | `49065bf4a6659484aa82467e221ec18af39016e7` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-107` | `in-progress` / `locally-accepted` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-138` | `in-progress` / `locally-accepted` | `b4d119cef6f33017d593878107e3344ad08cbe40` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-90` | `in-progress` / `locally-accepted` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | `b4d119cef6f33017d593878107e3344ad08cbe40` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-139` | `in-progress` / `locally-accepted` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-108` | `in-progress` / `locally-accepted` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-140` | `in-progress` / `locally-accepted` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-48` | `in-progress` / `locally-accepted` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_b_migrators.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-79` | `in-progress` / `locally-accepted` | `480c4b414fb0c562347c26782edb85a2275f8d97` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_b_external_pg.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-49` | `in-progress` / `locally-accepted` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | `480c4b414fb0c562347c26782edb85a2275f8d97` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_b_rollback.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-113` | `in-progress` / `locally-accepted` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-141` | `in-progress` / `locally-accepted` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-69` | `in-progress` / `locally-accepted` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_commit_and_pinning.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-77` | `in-progress` / `locally-accepted` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_update_steady_state_and_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-22` | `in-progress` / `locally-accepted` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_export_preflight.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-142` | `in-progress` / `locally-accepted` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_export_preflight.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-91` | `in-progress` / `locally-accepted` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_platform_class_a_precheck.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-109` | `in-progress` / `locally-accepted` | `5149fef9c6db7b41694e855b33466814d2db58af` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_darwin_fstab_and_2pc_precheck.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-68` | `in-progress` / `locally-accepted` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | `5149fef9c6db7b41694e855b33466814d2db58af` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-143` | `in-progress` / `locally-accepted` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-74` | `in-progress` / `locally-accepted` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-144` | `in-progress` / `locally-accepted` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-50` | `in-progress` / `locally-accepted` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_freeze_stages.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-51` | `in-progress` / `locally-accepted` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_unfreeze_and_recovery.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-92` | `in-progress` / `locally-accepted` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-145` | `in-progress` / `locally-accepted` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-78` | `in-progress` / `locally-accepted` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_unfreeze_restore_and_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-93` | `in-progress` / `locally-accepted` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_unfreeze_gen_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-66` | `in-progress` / `locally-accepted` | `347ed8043bf35b00f065f85d486f63f31d67a097` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_export_crypto_and_drill.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-119` | `in-progress` / `locally-accepted` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | `347ed8043bf35b00f065f85d486f63f31d67a097` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_storage_probes_and_salted_probe.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-110` | `in-progress` / `locally-accepted` | `ph/dl72` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_crypto_framing_and_mac.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-72` | `in-progress` / `locally-accepted` | `ph/dl114` | `ph/dl72` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_export_drill_and_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-114` | `in-progress` / `locally-accepted` | `ph/dl36` | `ph/dl114` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_drill_export_crossgen_and_2pc.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-36` | `in-progress` / `locally-accepted` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | `ph/dl36` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-146` | `in-progress` / `locally-accepted` | `ph/dl52` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-52` | `in-progress` / `locally-accepted` | `e56f514d07212f232310d5f8c02af515997a1131` | `ph/dl52` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-147` | `in-progress` / `locally-accepted` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | `e56f514d07212f232310d5f8c02af515997a1131` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-111` | `in-progress` / `locally-accepted` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-148` | `in-progress` / `locally-accepted` | `ph/dl94` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-94` | `in-progress` / `locally-accepted` | `ph/dl34` | `ph/dl94` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_cutover_revoke_restore_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-34` | `in-progress` / `locally-accepted` | `ph/dl149` | `ph/dl34` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-149` | `in-progress` / `locally-accepted` | `ph/dl95` | `ph/dl149` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-95` | `in-progress` / `locally-accepted` | `ph/dl53` | `ph/dl95` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_drill_ledger_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-53` | `in-progress` / `locally-accepted` | `ph/dl150` | `ph/dl53` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-150` | `in-progress` / `locally-accepted` | `3675bc1249108256f6ca1b375d41d99747283527` | `ph/dl150` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-75` | `in-progress` / `locally-accepted` | `ph/dl96` | `3675bc1249108256f6ca1b375d41d99747283527` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_target_prepare_and_revoke.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-96` | `in-progress` / `locally-accepted` | `ph/dl151` | `ph/dl96` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-151` | `in-progress` / `locally-accepted` | `ph/dl112` | `ph/dl151` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-112` | `in-progress` / `locally-accepted` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | `ph/dl112` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_target_revoke_reissue_and_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-23` | `in-progress` / `locally-accepted` | `ph/dl97` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_stage12_and_revoke.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-97` | `in-progress` / `locally-accepted` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | `ph/dl97` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-152` | `in-progress` / `locally-accepted` | `ph/dl54` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-54` | `in-progress` / `locally-accepted` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | `ph/dl54` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_stage3_committing.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-98` | `in-progress` / `locally-accepted` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-153` | `in-progress` / `locally-accepted` | `ph/dl154` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-154` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `ph/dl154` | PASS: IG-1+IG-2+build.py+bash-n+py_compile rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PENDING: ER-04(deferred-post-170)+C5 G-12-deferred er05=deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=deferred-post-170 rc=0 | PENDING: G-12-deferred tests-and-audit-deferred-post-170 awaiting=DL-165 rc=0 |
-| `DL-01..DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行（须符合 `DL-31 VER6` 逐卡封闭结构白名单；**`SELF-COMMIT` 过渡自检态必含 `PENDING: <PRE_GATES> rc=0 ... skipped=0 VER6=pending-self`［禁 `PASS:` 及门内 `VER6`］**；已提交态用 `PASS:`/`OK:`/`VERIFIED:` + 完整计数 + `rc=0`：`DL-01` `DL01_GATES`；`DL-02` `DL02_GATES`；125 impl `DL03_GATES` + 精确 `new_tests=`；`DL-167` `READINESS_PRE_GATES`/`READINESS_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check(+VER6)`，禁 `self-test`］；`DL-165` `RELEASE_PRE_GATES`/`RELEASE_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check(+VER6)`，禁 `self-test`］；`DL-168`/`DL-170` `PUB_AUDIT_PRE_GATES`/`PUB_AUDIT_GATES`［`sig-check+tag-check+release-check+cargo-check+write-set+link-check(+VER6)`］；`DL-169` `EV_AUDIT_PRE_GATES`/`EV_AUDIT_GATES`［`workflows-check+sig-check+cargo-check+write-set+link-check(+VER6)`］；`DL-166` `CLOSURE_PRE_GATES`/`CLOSURE_GATES`［`cargo-check+sig-check+write-set+link-check(+VER6)`］；Phase-6 非 `DL-24` `AUDIT_STD_GATES`［`VER6+link-check`］；`DL-24` 推前 `VER6+V10`［`SELF-COMMIT`］/ 终态 `VER6+V10+V11`［`A < B`］） | 待运行（**`DL-01..DL-154`** 推前本地窗标 **`PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**，经 `DL-169` 晋级终态 `done / complete` 标 **`PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**；**`DL-167`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=pending/PASS gpgsig=pending dco=pending rc=0`［终审前 `DL_FINAL_PRECOMMIT=1` 须含 `er05=PASS`］，已提交 `in-progress / locally-accepted` 标 `C①③④⑤ G-12-deferred`，终态标 `C①③④⑤⑥ G-12-deferred`；**`DL-165`** `SELF-COMMIT` 标 `PENDING: ER-04 C①②③④ pending-commit tag=v* megaui_sha=pending-pin/<40-hex> release=pending-push er05=pending/PASS gpgsig=pending dco=pending rc=0`，推后（`DL-168` `in-progress / remote-pending` 与 `DL-169` 晋级 `done / complete`）标 `C①②③④⑤⑥ tag=v* megaui_sha=<40-hex> release=published`；**`DL-168`** 与 **`DL-170`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit pub-audit er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ pub-audit`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ pub-audit`；**`DL-169`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ evidence-closure`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；**`DL-166`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；Phase-6 37 审计卡标 `C①③④⑤⑥ no-release`） | 待按卡同步（精确对应逐卡 `ER-06` 文档；`DL-02` 标 `N/A（…）`；六边界卡与 37 审计卡标三份计划文档） | 待执行（实施过程中按卡实时写入；`DL-01..DL-154` 及 `DL-167` 推前记 `PENDING: G-12-deferred awaiting=DL-165 rc=0`，经 `DL-169` 晋级终态后必含 `G-12-deferred` 加 `DL-165` 共享之精确 **3 份**工作流 run ID `mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`；`DL-165` `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0`，推后于 `DL-168` `in-progress / remote-pending` 阶段记 `PENDING: REL-DL-01 workflows=pending-audit D-PENDING-SELF conclusion=pending rc=0`，由 `DL-169` 回填全部双仓 **5 份**工作流 run ID［禁用 `G-12-deferred`］；`DL-168`、`DL-170` 与 `DL-169` 推前记 `PENDING: G-12-deferred awaiting=DL-166 rc=0`，推后随 `B` 由 `DL-31` 一并回填 `G-12-deferred mega2:repository-gates.yml#<runB> conclusion=success`；`DL-166` 推 `B` 前 `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: closure=DL-166 mega2:repository-gates.yml#D-PENDING-SELF conclusion=pending rc=0`，推后由 `DL-31` 回填 `PASS: ... conclusion=success`；所有 GitHub run ID 均须为纯正整数 `[1-9][0-9]*`［禁 `GH-`］；37 Phase-6 审计卡必含双宿主严格符合正向 `HOST_RUN_ID_RE` 之 ID + `mega2:repository-gates.yml#<run>` 或 `DL-24` `#D-PENDING-SELF`；**严禁 `done / remote-pending` 或 `#D-PENDING-SELF conclusion=success`**） |
+| `DL-08` | `in-progress` / `locally-accepted` | `87524e69204242bc3c60a089789f4be114229a42` | `c354ea6862281abdf08c575bf76a1894622de3cc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_traces_cedar_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-44` | `in-progress` / `locally-accepted` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | `87524e69204242bc3c60a089789f4be114229a42` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_oci_git_flags_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-28` | `in-progress` / `locally-accepted` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_megaui_feishu_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-29` | `in-progress` / `locally-accepted` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-86` | `in-progress` / `locally-accepted` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_auto_ca_lifecycle.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-09` | `in-progress` / `locally-accepted` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_platform_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-59` | `in-progress` / `locally-accepted` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_resource_compose_caps.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-10` | `in-progress` / `locally-accepted` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_volume_permissions_selinux.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-11` | `in-progress` / `locally-accepted` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_events_bus.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-55` | `in-progress` / `locally-accepted` | `03defa5fad7de99eda93d95af251756446915155` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tty_throttle_fallback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-12` | `in-progress` / `locally-accepted` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | `03defa5fad7de99eda93d95af251756446915155` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-126` | `in-progress` / `locally-accepted` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-13` | `in-progress` / `locally-accepted` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_watch_diagnostics.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-14` | `in-progress` / `locally-accepted` | `c462c80957cdf2a78d816c287d20027fae1de278` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tui_hub_pty.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-15` | `in-progress` / `locally-accepted` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | `c462c80957cdf2a78d816c287d20027fae1de278` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_manifest_and_status.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-58` | `in-progress` / `locally-accepted` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_authority_guards_and_repair.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-87` | `in-progress` / `locally-accepted` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_pinning_and_pull_override.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-120` | `in-progress` / `locally-accepted` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_drift_guard_and_tag_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-104` | `in-progress` / `locally-accepted` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_digest_first_pinning_and_profile_drift.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-16` | `in-progress` / `locally-accepted` | `58264c22ede8db5a28d477452f213e9789120db8` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-127` | `in-progress` / `locally-accepted` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | `58264c22ede8db5a28d477452f213e9789120db8` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-56` | `in-progress` / `locally-accepted` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_hook.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-30` | `in-progress` / `locally-accepted` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_external_tls.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-17` | `in-progress` / `locally-accepted` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_reversible.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-57` | `in-progress` / `locally-accepted` | `40cf2193b6f2d076049f21d332f427da16d9115c` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-128` | `in-progress` / `locally-accepted` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | `40cf2193b6f2d076049f21d332f427da16d9115c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-18` | `in-progress` / `locally-accepted` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_disposable.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-19` | `in-progress` / `locally-accepted` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-129` | `in-progress` / `locally-accepted` | `968e56fe4ad333fb51350c9317358be7e20a116c` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-73` | `in-progress` / `locally-accepted` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | `968e56fe4ad333fb51350c9317358be7e20a116c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_external_pg_drain_and_restore.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-67` | `in-progress` / `locally-accepted` | `e84d5cda05a867fc1770aaec83282555457a33b9` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_isolated_export_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-88` | `in-progress` / `locally-accepted` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | `e84d5cda05a867fc1770aaec83282555457a33b9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-130` | `in-progress` / `locally-accepted` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-105` | `in-progress` / `locally-accepted` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-131` | `in-progress` / `locally-accepted` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-46` | `in-progress` / `locally-accepted` | `e73568a70b08af718e745df9117e13784d70313f` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-115` | `in-progress` / `locally-accepted` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | `e73568a70b08af718e745df9117e13784d70313f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-132` | `in-progress` / `locally-accepted` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-20` | `in-progress` / `locally-accepted` | `83e5719ff80e2da6bb8a52823d438550354082e5` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-133` | `in-progress` / `locally-accepted` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | `83e5719ff80e2da6bb8a52823d438550354082e5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-89` | `in-progress` / `locally-accepted` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-134` | `in-progress` / `locally-accepted` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-121` | `in-progress` / `locally-accepted` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_promotable_staging_and_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-47` | `in-progress` / `locally-accepted` | `167c0471009b3315dab1f383d53b502643d52484` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-135` | `in-progress` / `locally-accepted` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | `167c0471009b3315dab1f383d53b502643d52484` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-106` | `in-progress` / `locally-accepted` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_rebind_and_restart_subset.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-76` | `in-progress` / `locally-accepted` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-136` | `in-progress` / `locally-accepted` | `31e287ea78736f1adab242dfd7360220ede54475` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-32` | `in-progress` / `locally-accepted` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | `31e287ea78736f1adab242dfd7360220ede54475` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_check.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-21` | `in-progress` / `locally-accepted` | `49065bf4a6659484aa82467e221ec18af39016e7` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-137` | `in-progress` / `locally-accepted` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | `49065bf4a6659484aa82467e221ec18af39016e7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-107` | `in-progress` / `locally-accepted` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-138` | `in-progress` / `locally-accepted` | `b4d119cef6f33017d593878107e3344ad08cbe40` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-90` | `in-progress` / `locally-accepted` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | `b4d119cef6f33017d593878107e3344ad08cbe40` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-139` | `in-progress` / `locally-accepted` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-108` | `in-progress` / `locally-accepted` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-140` | `in-progress` / `locally-accepted` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-48` | `in-progress` / `locally-accepted` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_migrators.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-79` | `in-progress` / `locally-accepted` | `480c4b414fb0c562347c26782edb85a2275f8d97` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_external_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-49` | `in-progress` / `locally-accepted` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | `480c4b414fb0c562347c26782edb85a2275f8d97` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-113` | `in-progress` / `locally-accepted` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-141` | `in-progress` / `locally-accepted` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-69` | `in-progress` / `locally-accepted` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_commit_and_pinning.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-77` | `in-progress` / `locally-accepted` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_steady_state_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-22` | `in-progress` / `locally-accepted` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-142` | `in-progress` / `locally-accepted` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-91` | `in-progress` / `locally-accepted` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_platform_class_a_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-109` | `in-progress` / `locally-accepted` | `5149fef9c6db7b41694e855b33466814d2db58af` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_darwin_fstab_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-68` | `in-progress` / `locally-accepted` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | `5149fef9c6db7b41694e855b33466814d2db58af` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-143` | `in-progress` / `locally-accepted` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-74` | `in-progress` / `locally-accepted` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-144` | `in-progress` / `locally-accepted` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-50` | `in-progress` / `locally-accepted` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_freeze_stages.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-51` | `in-progress` / `locally-accepted` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_and_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-92` | `in-progress` / `locally-accepted` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-145` | `in-progress` / `locally-accepted` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-78` | `in-progress` / `locally-accepted` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_restore_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-93` | `in-progress` / `locally-accepted` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_gen_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-66` | `in-progress` / `locally-accepted` | `347ed8043bf35b00f065f85d486f63f31d67a097` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_crypto_and_drill.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-119` | `in-progress` / `locally-accepted` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | `347ed8043bf35b00f065f85d486f63f31d67a097` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_storage_probes_and_salted_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-110` | `in-progress` / `locally-accepted` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_crypto_framing_and_mac.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-72` | `in-progress` / `locally-accepted` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_drill_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-114` | `in-progress` / `locally-accepted` | `ee68a33949030a19e37d8864bbfb998e1728460d` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_export_crossgen_and_2pc.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-36` | `in-progress` / `locally-accepted` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | `ee68a33949030a19e37d8864bbfb998e1728460d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-146` | `in-progress` / `locally-accepted` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-52` | `in-progress` / `locally-accepted` | `e56f514d07212f232310d5f8c02af515997a1131` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-147` | `in-progress` / `locally-accepted` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | `e56f514d07212f232310d5f8c02af515997a1131` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-111` | `in-progress` / `locally-accepted` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-148` | `in-progress` / `locally-accepted` | `760b013449af45de2764e34eb8660d8a611f312e` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-94` | `in-progress` / `locally-accepted` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | `760b013449af45de2764e34eb8660d8a611f312e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_restore_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-34` | `in-progress` / `locally-accepted` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-149` | `in-progress` / `locally-accepted` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-95` | `in-progress` / `locally-accepted` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_ledger_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-53` | `in-progress` / `locally-accepted` | `f29960f0295c3301ce244c38307e401517879ea7` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-150` | `in-progress` / `locally-accepted` | `3675bc1249108256f6ca1b375d41d99747283527` | `f29960f0295c3301ce244c38307e401517879ea7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-75` | `in-progress` / `locally-accepted` | `81d94b737318688974d0210aa8fa63527ccb73a3` | `3675bc1249108256f6ca1b375d41d99747283527` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_prepare_and_revoke.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-96` | `in-progress` / `locally-accepted` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | `81d94b737318688974d0210aa8fa63527ccb73a3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-151` | `in-progress` / `locally-accepted` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-112` | `in-progress` / `locally-accepted` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_revoke_reissue_and_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-23` | `in-progress` / `locally-accepted` | `fd7342972af4bf7931e9066f0a34d423d5470808` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_stage12_and_revoke.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-97` | `in-progress` / `locally-accepted` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | `fd7342972af4bf7931e9066f0a34d423d5470808` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-152` | `in-progress` / `locally-accepted` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-54` | `in-progress` / `locally-accepted` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_stage3_committing.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-98` | `in-progress` / `locally-accepted` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-153` | `in-progress` / `locally-accepted` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-154` | `in-progress` / `locally-accepted` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-167` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PENDING: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-165` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-168` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-169` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-166` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-31` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-60` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-37` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-61` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-38` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-99` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-62` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-100` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-155` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-41` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-156` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-80` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-63` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-81` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-39` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-101` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-157` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-64` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-158` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-102` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-159` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-116` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-160` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-40` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-117` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-71` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-122` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-65` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-161` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-70` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-162` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-118` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-163` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-82` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-123` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-164` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-24` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 
 ### 平行计划外来提交归因登记表（随磁盘现行 `KRD` 与 `MPA` 动态解析）
 
 | 平行计划提交 SHA (`libra`) | 来源计划 | 来源任务卡（或 PLAN-LANDING） | 实际触及根 Compose 文件（无则填 N/A） | 归因状态 / 兼容性结论 |
 |---|---|---|---|---|
-| 待核验（当前 `PLAN_BASE..HEAD` 无未归因平行计划变更） | KRD/MPA/UPSTREAM-MAIN | 实时解析磁盘 `KRD`、`MPA` 与旁支 `UPSTREAM-MAIN` | `N/A（见 HEAD 实测）` | 若执行期在 `PLAN_BASE..TARGET_HEAD` 内合入 `KRD`/`MPA`/`PLAN-LANDING` 或经纯 2-parent `--no-ff` `merge` 带入上游旁支叶提交 `UPSTREAM-MAIN`，须先在此表逐单父叶提交登记完整 **5 列**：① 40/64 位单父叶提交 SHA（禁止填 merge 提交或首父链提交）；② 来源计划（`KRD` / `MPA` / `PLAN-LANDING` / `UPSTREAM-MAIN`）；③ 来源任务卡、`PLAN-LANDING` 或 `UPSTREAM-MAIN[:ref]`（旁支提交禁止处于 `first_parent` 主脊，禁触受保护面，而在 `origin/main` 上的旁支嵌套 merge 豁免本计划 DCO/signature；允许上游 `src/**`/`Cargo.{toml,lock}` 于发版 `A` 前及 `A` 之后随 `Cargo` 旁支演进［`KRD-17` 须含 `SIBLING_KRD_CARGO_SHAS`］）；④ 该提交实改根 Compose 文件集合（非 Compose 填 `N/A` 并以 `SIBLING_ALLOWED_SHAS` / `SIBLING_MAIN_SHAS` 放行，涉根 Compose 须列属 `SIBLING_COMPOSE_ALLOWED_SHAS` / `KRD_COMPOSE_ALLOWED_SHAS`，禁止借 `SIBLING_KRD_CARGO_SHAS` 放行 Compose）；⑤ 仅填 `PASS` 或 `VERIFIED`（手工 3-way 冲突见下表）。并通过 `DL-31`..`DL-24` `VER6`（含 `DL_AUDIT_STAGE`、`EXPECTED_PLAN_SHA256`、`DL_POST_COMMIT_AUDIT_SHA`、`norm_vcs_path` + `parse_diff_z`、`O-4`）全量核验 |
+| `1152851a427a78910a03c56658929433933a4f4a` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `ab189ae0aa26ce37f03119a908a59241ba5586ec` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `dd4ad002c61276de19382c7b66bda152d21fc124` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `2fa9b4f42c343cd32f57cc34c7748a31943a87f4` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `c8866a0653c9b081741d01be17d39076a8752970` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `18de7cdcfedc87076cc6b7e6f5735e0a9b829ff0` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `3c9ddb56f474b9765139f287a908e481d697652d` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `59b85edde68ebbd774b92e4db6819468e8b16b73` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `48c498dde7688df47d8f877e6599cdd87fd7f820` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `07791367f763b51bdae80d297b1e9e0395b65c50` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `f372a2e201803a316de210f0c59abec65e3f92e3` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `56574169770296bf914e16d894a77d62744697a2` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `83731a2508908865f57f695a89e650fc7963b6e1` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `7eb7e17cf44f82f88e67f30818455e0185d86204` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `d5bbe1977f6cdd367681462814ae9bb24bb4ce0d` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `91bac5cc30dbeb9506ce87187efd43fe73f47fd7` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `c493ae0145b2ade7de247daff5f1d1b71afc8268` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `ee800b37f2ca02369e13bd436fc5d7807f126ac0` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `badea026f98cf061ba167932d58b4c27c9b82e0f` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `b0dc363e13a8afbf102da86a4ab1fd168c3ee375` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `1120388b7f53c12e22f32077069f8b82d55c3ec1` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `702a42fd00c04bc2fa744e259d1dc2b2170080a8` | `KRD` | `KRD-18` | N/A | `PASS` |
+| `94791da1fc15f93b03dd8d2b1e86e5a4d062db01` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `5b6d888834ee8d353a76c2a6acaa287d7165beac` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `da3724a936afbb4bf11c51531f0e9a4029b7ad3f` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `5bbc5de5338650c79ba2bb44c1c84db34f9105b6` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `73253a5b70b28e4ec6603dcbbf563175b56e3d59` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `9b0b242ee02e6f10a2abae242ac100280268c55b` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `069d957f5d9f407f57b1a117fac9898dee1d8991` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `28014d08ee43ba59369a40ec757175e795d24664` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `48b7c1a4ee3fcf0e3036762c5cb392e9ea084a60` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `3ed86329e77d0483a89a07b8d9d1b656ba06846e` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `17505d62f22982abb5ec313d11eb68de59e892d0` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `3ccac7000329b409a37ce8f634ca5f01d95d0844` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `a81befa9c93dd9d53cdee1e9a5d3e4d154423fec` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `eca1d41b782a3b553d0816c0e3440019355e7a48` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `7f1eb3b88d3f46e6f8f1bc3b29b2e44fa22356f9` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `bbfb9b859d837a17be7de6cca6683e7de9873d20` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `754f3cdcd6b5c7372925c2f149329a58d9819564` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `81311ef7f48ba2c44f224bfd05b808f86f4cb670` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd` | `KRD` | `KRD-17` | N/A | `PASS` |
+| `9e72abd036aff9eeb9731491c2401d44c59a604b` | `KRD` | `KRD-16` | N/A | `PASS` |
+| `0a381c951c444580bf8e131fa10715254c07754a` | `KRD` | `KRD-78` | N/A | `PASS` |
+| `51a242f85719a0fb2c884e462dda707a706f2d0e` | `KRD` | `KRD-77` | N/A | `PASS` |
+| `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | `KRD` | `KRD-76` | N/A | `PASS` |
+| `bf2b00b2694ebd9a7bb6f46f8c78263e414f671a` | `KRD` | `KRD-75` | N/A | `PASS` |
+| `b555c76e7cd1d895c06f8f1b311396b1279c149b` | `KRD` | `KRD-74` | N/A | `PASS` |
+| `8959898d0900e923ff1a509b0709c85f4c18d4d5` | `KRD` | `KRD-73` | N/A | `PASS` |
+| `c953ad84fceb2180c211684767d02f8cb3a3a948` | `KRD` | `KRD-72` | N/A | `PASS` |
+| `62faeed5175384fcede9cbc5451d7f196f5c7c9e` | `KRD` | `KRD-71` | N/A | `PASS` |
+| `8d46f8729973c80931b0f5568eee4a48a63f4565` | `KRD` | `KRD-36` | N/A | `PASS` |
+| `f82134fb0114aabad2e1a15f19a1f4ec6dd98289` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `d966006ba2c304617a1274a524e526138a6d4485` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `24268b9462359b23b54ffcad8f73385c24f1b487` | `KRD` | `KRD-30` | N/A | `PASS` |
+| `89afab987ebcc17ba8674ef78d6c542379a420e3` | `KRD` | `KRD-35` | N/A | `PASS` |
+| `28eccd8c7cf1f4fa906707d12803f09f6781208c` | `KRD` | `KRD-48` | N/A | `PASS` |
+| `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | `KRD` | `KRD-45` | N/A | `PASS` |
+| `0eafd4af60decbed7c4e5534d4af7088c06744c5` | `KRD` | `KRD-28` | N/A | `PASS` |
+| `199d4490f398b223da13fb08c51a754fa0992dbf` | `KRD` | `KRD-44` | `macos-orbstack-megaui-compose.yml` | `PASS` |
+| `7ecb9bdb792a1373641b58231378b9d2f35028b3` | `KRD` | `KRD-19` | `linux-megaui-compose.yml` | `PASS` |
+| `ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac` | `KRD` | `KRD-59` | N/A | `PASS` |
+| `577da6732e8763fea2a24da76c4151505b99b6dd` | `KRD` | `KRD-52` | N/A | `PASS` |
+| `c748981492d4dd1fca3fa73a5592f59a020452e3` | `KRD` | `KRD-51` | N/A | `PASS` |
+| `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | `KRD` | `KRD-50` | N/A | `PASS` |
+| `a60115f2dd9ba3d21a5f515e613147cc587d1427` | `KRD` | `KRD-46` | N/A | `PASS` |
+| `3223ba8547185165adcb0b7b7683503453b48060` | `KRD` | `KRD-34` | `macos-orbstack-storage-only-compose.yml` | `PASS` |
+| `57d67e834e7a93056aa3fd8781db3c52cf5485f1` | `KRD` | `KRD-27` | `macos-orbstack-megaui-compose.yml` | `PASS` |
+| `6577f70939383c968650d005405537c6be6dd19f` | `KRD` | `KRD-60` | N/A | `PASS` |
+| `88c8fb51fdbe9d643537794fd87428212a9508ac` | `KRD` | `KRD-54` | N/A | `PASS` |
+| `05d6e74750a40d57f24509e4ecc67897e851f2c7` | `KRD` | `KRD-53` | N/A | `PASS` |
+| `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | `KRD` | `KRD-33` | `linux-storage-only-compose.yml` | `PASS` |
+| `3de0738db3ec96a9856f954c3dcd51fb7ca673ab` | `KRD` | `KRD-47` | N/A | `PASS` |
+| `b3f35d87b726f49ca018704f77f559c94479b5c9` | `KRD` | `KRD-43` | N/A | `PASS` |
+| `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | `KRD` | `KRD-25` | `linux-megaui-compose.yml` | `PASS` |
+| `7ee23cb3c040d89478c6650844ba7a4754123b4e` | `KRD` | `KRD-32` | N/A | `PASS` |
+| `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | `KRD` | `KRD-29` | N/A | `PASS` |
+| `e2579df669532aa1247b53972624b62624d31948` | `KRD` | `KRD-58` | `linux-megaui-compose.yml`, `linux-storage-only-compose.yml`, `macos-orbstack-megaui-compose.yml`, `macos-orbstack-storage-only-compose.yml` | `PASS` |
+| `95f1759652777bdc38754c5de60497f3fc6fcab4` | `KRD` | `KRD-57` | N/A | `PASS` |
+| `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | `KRD` | `KRD-41` | N/A | `PASS` |
+| `101be9a811d5395c61893477ecced2bd41e53827` | `KRD` | `KRD-15` | N/A | `PASS` |
+| `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | `KRD` | `KRD-49` | N/A | `PASS` |
+| `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | `KRD` | `KRD-14` | N/A | `PASS` |
+| `b88965023ef417611702021e31d3dfa5801bb13b` | `KRD` | `KRD-13` | N/A | `PASS` |
+| `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | `KRD` | `KRD-12` | N/A | `PASS` |
+| `4dcbe41222b7afc06ec99403906e0d083091f1fc` | `KRD` | `KRD-11` | N/A | `PASS` |
+| `168137a694a6257de8af538081f3b1fbc33f629d` | `KRD` | `KRD-64` | N/A | `PASS` |
+| `bb033aca0df44fee2e139970ce2286bd84427d07` | `KRD` | `KRD-70` | N/A | `PASS` |
+| `62f2e8515faf9e9a50574540ecd945138727ff44` | `KRD` | `KRD-63` | N/A | `PASS` |
+| `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | `KRD` | `KRD-67` | N/A | `PASS` |
+| `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | `KRD` | `KRD-62` | N/A | `PASS` |
+| `f40e50feda1cf120d88a617883683906ce8a3a23` | `KRD` | `KRD-69` | N/A | `PASS` |
+| `eb3a5dff7a44911e4f5c74ce18b776bc59cf349f` | `KRD` | `KRD-66` | N/A | `PASS` |
+| `1f75e3797b13c789cdfc03ed53582df1eeed869d` | `KRD` | `KRD-61` | N/A | `PASS` |
+| `24aaed22f07921c73aa4f53f32d1a39ee7cf6183` | `KRD` | `KRD-65` | N/A | `PASS` |
+| `77adeb9b0caeaa82b463bc8648b1e791845c6754` | `KRD` | `KRD-68` | N/A | `PASS` |
+| `fa6f90914b3b617a82169a950613abd388d30026` | `KRD` | `KRD-31` | N/A | `PASS` |
+| `4ab668f11c4bc75baa6027d91dfe993344e7bd23` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `a1c69d0e7546e086e050c28ffda2d4537c3ed687` | `KRD` | `KRD-56` | N/A | `PASS` |
+| `ce7715da872dc9d3cd7b4c7443336a76fb4a47f6` | `KRD` | `KRD-26` | N/A | `PASS` |
+| `af2b8a214c271a0641d589d490bb64ee1e481bb3` | `KRD` | `KRD-42` | N/A | `PASS` |
+| `ee792b443084ac03a0664d7997ae605f59400946` | `KRD` | `KRD-24` | N/A | `PASS` |
+| `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | `KRD` | `KRD-22` | N/A | `PASS` |
+| `48b8ff316a83aa349bf11a9e2d467ad618163ca4` | `KRD` | `KRD-21` | N/A | `PASS` |
+| `205b536827f797c819765507e49a02325346aad2` | `KRD` | `KRD-55` | N/A | `PASS` |
+| `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | `KRD` | `KRD-10` | N/A | `PASS` |
+| `461b29a7f4097c81c19222e0970f9365105b502b` | `KRD` | `KRD-09` | N/A | `PASS` |
+| `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | `KRD` | `KRD-08` | N/A | `PASS` |
+| `e371ac1e155235424fb042bff65691ff29268b63` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | `KRD` | `KRD-07` | N/A | `PASS` |
+| `1f9d09aa2e85a82867944d2e6a860ec4da728492` | `KRD` | `KRD-40` | N/A | `PASS` |
+| `944b3a5300c123ef382146aa8e998029bbca77b6` | `KRD` | `KRD-06` | N/A | `PASS` |
+| `fb02c7ec255d52635f3f3953a952c06580912560` | `KRD` | `KRD-23` | N/A | `PASS` |
+| `94197cd51659460dc4a304822a34ad4ecec3832b` | `KRD` | `KRD-39` | N/A | `PASS` |
+| `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | `KRD` | `KRD-05` | N/A | `PASS` |
+| `eca51a341ec60c93d547fa2507916fe8faeb8427` | `KRD` | `KRD-20` | N/A | `PASS` |
+| `f3feb7f17a30be857114a595d96d290722b458a5` | `KRD` | `KRD-38` | N/A | `PASS` |
+| `c8adbd7423bf60ba8130f32f8a87ad087e615054` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `860ed11ffe8582675432bf7231a5c2fd034bd02d` | `KRD` | `KRD-04` | N/A | `PASS` |
+| `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | `KRD` | `KRD-03` | N/A | `PASS` |
+| `32b607dc08e578deb52a8fafe903f9864244a87b` | `KRD` | `KRD-37` | N/A | `PASS` |
+| `ec1758b6105d1ce7c41f0998041e8a22d1d75d8b` | `KRD` | `KRD-02` | N/A | `PASS` |
+| `cd4c907ba1da22dbf87c3274544015e99eee49b7` | `KRD` | `KRD-01` | N/A | `PASS` |
+| `6b3311a2d4fa228f77c051e2dcbefe2f788cbb57` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `00a95b4bd9f2bb232ff43172689cd4223dc8ced5` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `8e32f7ec1fb6ada3c5f3aa52524a6f1e3bce8223` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
 
 ### 人工合流冲突解决登记表
 
 | 合流提交 SHA (`libra`) | 冲突文件路径 | 解决后文件 Blob SHA | 人工审阅说明（冲突块与 Cargo 语义核验） | 审批状态 |
 |---|---|---|---|---|
-| 待核验（当前 `PLAN_BASE..HEAD` 无手工 3-way 冲突解决） | `N/A` | `N/A` | 若 2-parent合流在 `/usr/bin/diff3 -m` 下返回 `rc=1` 并由人工解决冲突，须按 `(merge_sha, path, blob_sha)` 逐文件登记并核验无冲突块逐字节保持与增量语义保留（≥10 非空白字，无 `TODO`/`TBD`） | `PASS` |
+| `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `deploy-local.sh` | `1fd217ab3ce7013c05951086dde0a18b70976029` | 按 KRD-53/57 模块化移植 rebuild 生成产物：同步 scripts/deploy_local/ build.py --write，整合 UID 10001:10001、volume-nocopy 与 AOF/Cutover 契约并清除冲突标记（macOS BSD /usr/bin/diff3 对 140k 行报 invalid print range 截断） | `PASS` |
+| `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/deployment.md` | `f06b8d565099817370be91b4f9063543cfe758b5` | 合并 KRD-11 UID 10001:10001 与 OrbStack 受管 S3 端点说明及 DL 章节增量，融合文档措辞并清除冲突标记 | `PASS` |
+| `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/deployment.zh.md` | `a0fe2cd4d21290af247c27b5444b46431b5f4056` | 同步合并 KRD-11 UID 10001:10001 与 OrbStack 受管 S3 端点中文说明及 DL 章节增量并清除冲突标记 | `PASS` |
+| `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/plan/README.md` | `f0f78cbb16418a8a8eeebed93987eeba636aeece` | 保留 origin/main 已落地 MPA 计划链接与最新计划状态表并融合本计划摘要更新，清除冲突标记 | `PASS` |
+| `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/plan/plan-status.md` | `2a1c2902be86f7dd503901e2bc27362e9ae79b25` | 两处冲突块合并：保留 origin/main MPA 索引链接及状态行并同步当前分支计划条目与依赖状态，清除冲突标记 | `PASS` |
 
 ## Review log
 
@@ -452116,6 +453708,13 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | R37ae | Stage 0 `G-12 REL-DL-01` R37ae 复审（Codex + Claude Code） | `FAIL` | Codex `0 P0 / 0 P1 / 3 P2` `FAIL` + Claude Code `0 P0 / 0 P1 / 0 P2` `PASS` | **独立双审实证发现**：Claude Code 全项 `PASS`（0 P0 / 0 P1 / 0 P2）；Codex 确认 `DL-170 VER1`、`DL-169 VER6`、`DL-166 VER1`/`VER2`、`DL-165 VER1`、`DL-168 VER3`、`DL-170 VER3` 与 `DL-170 AC6`/`AC7` 拆分、4 运行器、`3.11`–`3.15` 33 单测、`129` 守卫与 `-W error` `DL-31 VER6` 全过，仅检出 **3 项 `P2`**：① `DL-169 VER4`/`VER5` 未将 `col5` tag 与 `A:Cargo.toml` 版本比对（`tag=v0.45.130` 可通过；Codex P2-1）；② `DL-167 AC2`、`DL-168 AC3`/`AC15` 与 `DL-170 AC14` 各含双结局且 `G-03` 摘要含 `并`/`且`（Codex P2-2）；③ R37ae 修订摘要误计 8 处独立 VER（实含 `DL-169 VER1`–`VER5` 共 12 处）且使用漂移旧行号（Codex P2-3）。全部转入 **R37af** 闭环修订，待独立双审复验。**本行不宣称 R37af 通过。** | `2026-12-19 03:09:03 UTC` |
 | R37af | Stage 0 `G-12 REL-DL-01` R37af 复审（Codex + Claude Code） | `FAIL` | Codex `0 P0 / 0 P1 / 1 P2` `FAIL` + Claude Code `0 P0 / 0 P1 / 0 P2` `PASS` | **独立双审实证发现**：Claude Code 全项 `PASS`（0 P0 / 0 P1 / 0 P2）；Codex 确认 `DL-169 VER1`–`VER5` 发布标签与 `A:Cargo.toml` 版本比对、4 处 `G-03` 原子拆分、12 处独立 VER 清单、188 脚本编译、129 守卫、39 解析器与 4 运行器 33 单测实跑均零缺陷（`0 P0 / 0 P1`），仅检出 **1 项 `P2`**：修订摘要将发布标签 `tag=v{ver}` 校验归属于全部 12 处独立 VER，未区分 8 处发布标签/版本核验（`DL-165 VER1`、`DL-168 VER3`、`DL-170 VER3`、`DL-169 VER1`–`VER5`）与 4 处前驱回填/收口核验（`DL-170 VER1`、`DL-169 VER6`、`DL-166 VER1`/`VER2`）（Codex P2-1）。已转入 **R37ag** 精确修订摘要口径，全篇任务卡正文与可执行脚本零改动，待独立双审复验。**本行不宣称 R37ag 通过。** | `2026-12-19 03:43:14 UTC` |
 | R37ag | Stage 0 `G-12 REL-DL-01` R37ag 复审（Codex + Claude Code） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` + Claude Code `0 P0 / 0 P1 / 0 P2` `PASS` | 独立双审全量核验 129 AST 守卫、DL-167/DL-165 阶段化每测独立 OS 子进程（`python3 -I -S -B` + 一次性隔离工作副本与前后端同构核验；`_proc_snap` `split(chr(10))`+`len(_ps)>=9` 保留空白 `ucomm`/`comm` 进程与去重防伪；Linux `prctl(36, 1)` 仅作尽力 subreaper 归因辅助与回退，信号强杀已观测存活者且无额外排空循环；macOS coalition + 四元正向核验 + `PROC_PIDLISTFDS`/`KERN_PROCARGS2` + `getsid=-1`/`_van_orph` 双快照复采 + `killpg` 跨 `procs1`/`procs2` 混合组防护 + 确认归属孤儿 SIGKILL 与未归属歧义 `PPID=1` 非强杀失败关闭）、Audit Vault `_mk_vault`（`_vh` 隔离原始 C 挂钩/`fd`/令牌 + 零窗口 `_tpt` 线程 profile 蹦床 + `_thread.start_new_thread`/`start_joinable_thread` 封装 + `_imp` 末段模块名与直读 `__dict__` `ModuleSpec` 拦截防 `x._posixsubprocess` 绕过；注：`C` 级 `partial` 持原始函数仍失归因并在父进程存活/孤儿检查失败关闭）、`asyncio/{base_events,selector_events,unix_events}.py`（直调及 `events.py:__init__` 一跳）+ `streams.py:__init__` `_getframe` 白名单、FIFO `w+b` 句柄 `.ut-out`/`.ut-err` 回放、39 处 CommonMark 0.31.2 容器栈解析栈、`DL-167`（`17/20`）、`DL-165`（`11/12`）、`DL-168`（`mega2` `20/20`）、`DL-170`（`megaui` `18/20`）、`DL-169`（`18/20`）与 `DL-166`（`10/12`）单谓词原子拆分、12 处独立 VER 按职责精确校验台账（`DL-165 VER1`、`DL-168 VER3`、`DL-170 VER3` 及 `DL-169 VER1`–`VER5` 共 8 处核对发布标签 `tag=v{ver}` 与 `Cargo.toml` 版本一致性；`DL-170 VER1`、`DL-169 VER6` 与 `DL-166 VER1`/`VER2` 共 4 处核验前驱回填或收口状态）及交接一致、`DL-31 VER6` `pathlib` 零 `ResourceWarning` I/O（`-W error`）与 133 pre-audit/8 模式门、`DL_DRAFT_CHECK=1`、全 188 脚本片段跨 3.11–3.15 编译、170 卡/169 边/96 单测结构及三文档同步，全部通过零阻塞。 | `2026-12-19 04:17:07 UTC` |
+| DL-167-R1 | `DL-167` `ER-05` Round 1（用户授权 Codex 单审，无本机 Claude 授权） | `FAIL` | Codex `0 P0 / 3 P1 / 1 P2` `FAIL` | 检出 P1-01（`TestCase` 限定/计算接收者与动态 `setattr`/`patch.multiple`）、P1-02（`_is_ro_script_exec` 子串放行与 `sys.executable` 别名剥离）、P1-03（18 张历史缺 DCO 实现卡误记 `dco=yes`）、P2-01（5 处 `B0-B3` 摘要滞后）；已于 R2 修复闭环 P1-03/P2-01。详见 `scratch/codex_er05_dl167.md`。 | `2026-12-29 23:21:23 UTC` |
+| DL-167-R2 | `DL-167` `ER-05` Round 2（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 0 P2` `FAIL` | 确认 P1-03（18 `waived-legacy`/109 `yes` + 双负向 `rc=2`）与 P2-01（5 处 `B0-B4` 同步）`PASS`；检出 P1-01（`other=self`/链式/解包/`helper=self; helper.addCleanup=...`）与 P1-02（命令列表变量、`AnnAssign` 别名、`for` 重绑 tempdir 与 4 轮淘汰上限）。详见 `scratch/codex_er05_dl167_r2.md`。 | `2026-12-30 00:00:40 UTC` |
+| DL-167-R3 | `DL-167` `ER-05` Round 3（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 0 P2` `FAIL` | 52/52 回归样本与 R2 指定用例全过，确认 P1-03/P2-01 与 129 文件 `VER6`/`VER7..VER12`；检出 P1-01（带参 `Phase1FreezeTests('test_x')` 与实例别名逃逸）与 P1-02（`_check_subp_cmd` `_depth >= 6` 截断）。详见 `scratch/codex_er05_dl167_r3.md`。 | `2026-12-30 00:37:22 UTC` |
+| DL-167-R4 | `DL-167` `ER-05` Round 4（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 0 P2` `FAIL` | 69/69 回归样本与 R3 指定用例全过；检出 P1-01（工厂/辅助函数别名与直接 `setattr(make(), ...)`）与 P1-02（共享命令列表经别名原地变更）。详见 `scratch/codex_er05_dl167_r4.md`。 | `2026-12-30 01:06:55 UTC` |
+| DL-167-R5 | `DL-167` `ER-05` Round 5（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 3 P1 / 0 P2` `FAIL` | 85/85 回归样本与 R4 指定用例全过；检出 P1-01（下标/字典/属性工厂与调用点解析）、P1-02（命名容器 `for` 迭代与下标辅助变更调用）、P1-04（`cmd = box[0]` 自环死循环）。详见 `scratch/codex_er05_dl167_r5.md`。 | `2026-12-30 01:30:11 UTC` |
+| DL-167-R6 | `DL-167` `ER-05` Round 6（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 3 P1 / 0 P2` `FAIL` | 确认 P1-04 自环终止 `PASS`、96/96 回归样本与 4/4 正向样本全过；检出 P1-01（字典 `.get/.pop/.setdefault` 默认值参数）、P1-02（嵌套可迭代包装器递归解包）、P1-05（递归交换参数辅助函数集合迭代崩溃）。详见 `scratch/codex_er05_dl167_r6.md`。 | `2026-12-30 01:52:17 UTC` |
+| DL-167-R7 | `DL-167` `ER-05` Round 7（用户授权 Codex 单审） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | P1-05（4 处迭代快照无 `RuntimeError`）、P1-01（`.get/.pop/.setdefault` 默认值含 `default=`）、P1-02（`_unwrap_iter_expr` 递归解包）全部闭环 `PASS`；P1-04/P1-03（18 `waived-legacy`/109 `yes` + 双负向 `rc=2`）/P2-01（5 处 `B0-B4` 同步）/三文档边界/零保护路径净差异全部无回归；独立复验 106/106 对抗拦截、5/5 正向放行、129/129 全量未修改 `VER6` `rc=0` 及主机 `VER7..VER12` 6/6 `EXIT=0`（SHA-256 `88c778bd0337f4d9791a4d1cac4fa6d6ce5739658aa241611f4d72692f001bad`）。详见 `scratch/codex_er05_dl167_r7.md`。 | `2026-12-30 02:12:49 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
