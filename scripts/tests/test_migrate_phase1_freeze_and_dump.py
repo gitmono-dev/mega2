@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import os
-import platform
 import plistlib
 import shutil
 import stat
@@ -22,6 +21,7 @@ from deploy_local.py import migrator as mg
 from deploy_local.py import updater as upd
 from deploy_local.py import platform_probe as pp
 from deploy_local.py import compose_gen as cg
+from _darwin_fixture import use_fixture_darwin_etc
 
 CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
@@ -419,6 +419,7 @@ class Phase1FreezeTests(unittest.TestCase):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         root = Path(holder.name)
+        use_fixture_darwin_etc(self, mg, root / "darwin-etc")
         # Production layout `<deploy>/secrets/<project>`: each workspace keeps its
         # own `<deploy>/.mega2-local-authority` record.
         authority = root / "secrets" / "mega2"
@@ -1039,7 +1040,6 @@ class Phase1FreezeTests(unittest.TestCase):
         self.assertEqual(recorded[0], ["image", "inspect", "sha256:mega2"])
         self.assertEqual(recorded[1], ["tag", "sha256:mega2", "mega2-rollback/mega2/tx-1:mega2"])
         self.assertEqual(adapter.orphan_freeze_tags(), [])
-        self.assertEqual(platform.system(), "Darwin")
 
     def test_dl68_second_mount_group_is_renamed(self):
         workspace = self.make_workspace()

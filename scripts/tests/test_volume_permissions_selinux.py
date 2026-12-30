@@ -256,7 +256,7 @@ class VolumeTests(unittest.TestCase):
                 return ["docker"]
             def run(self, args, **kwargs):
                 return '[{"Id":"sha256:demo","Config":{"User":"999:1000"}}]'
-            def mutate(self, saved, args):
+            def mutate(self, saved, args, timeout=10):
                 self.check(saved)
                 if "uid_map" in args[-1]:
                     return "0 0 4294967295\nsep\n0 0 4294967295"
@@ -355,7 +355,7 @@ class VolumeTests(unittest.TestCase):
             # Directory swapped during repair's engine check -> VOLUME_DENIED ('bind replaced').
             swap_path = Path(tmp) / "swap_redis"
             class SwapFixture(Fixture):
-                def mutate(self, saved, args):
+                def mutate(self, saved, args, timeout=10):
                     if "repair" in args:
                         decoy = Path(tmp) / "swap_decoy"
                         decoy.mkdir(exist_ok=True)
@@ -363,7 +363,7 @@ class VolumeTests(unittest.TestCase):
                         decoy.rename(swap_path)
                         self.repairs += 1
                         return ""
-                    return super().mutate(saved, args)
+                    return super().mutate(saved, args, timeout=timeout)
             swap_req = dict(engine=p.asdict(snap), services={"redis": dict(image="redis", volumes=[dict(type="bind", source=str(swap_path), target="/data")])})
             err_swap = self.refuse("VOLUME_DENIED", p.volumes, SwapFixture(), swap_req)
             self.assertIn("replaced", str(err_swap))
@@ -382,11 +382,11 @@ class VolumeTests(unittest.TestCase):
                 def run(self, args, **kwargs):
                     pull_calls.append(args)
                     return super().run(args, **kwargs)
-                def mutate(self, saved, args):
+                def mutate(self, saved, args, timeout=10):
                     pull_calls.append(args)
                     if args[:1] == ["pull"]:
                         return ""
-                    return super().mutate(saved, args)
+                    return super().mutate(saved, args, timeout=timeout)
             pull_dir = Path(tmp) / "pull_redis"
             pull_dir.mkdir()
             pull_req = {

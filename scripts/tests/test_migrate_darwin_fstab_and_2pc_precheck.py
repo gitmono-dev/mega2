@@ -18,6 +18,7 @@ from deploy_local.py import migrator as mg
 from deploy_local.py import platform_probe as pp
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_migrate_export_preflight as export_tests
+from _darwin_fixture import use_fixture_darwin_etc
 
 MANAGED_DBS = ("mega2", "views")
 UUID = "11111111-2222-3333-4444-555555555555"
@@ -281,7 +282,7 @@ class DarwinFstabAnd2PCPrecheckTests(unittest.TestCase):
         mount = Path(holder.name) / "mp"
         (mount / "data").mkdir(parents=True)
         etc = Path(holder.name) / "etc"
-        etc.mkdir()
+        use_fixture_darwin_etc(self, mg, etc)
         fstab = Path(holder.name) / "absent-fstab"
         host = self.host_for(etc)
         manifest = {

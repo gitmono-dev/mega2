@@ -2854,14 +2854,16 @@ manifest.sync_manifest_durable(path, doc)
         self.assertEqual(written["project"], "alpha")
 
     def test_dl15_missing_ps_is_unknown(self):
-        real_run = manifest.subprocess.run
+        from unittest.mock import patch
 
-        def missing(argv, **kwargs):
-            raise FileNotFoundError("ps")
-
-        manifest.subprocess.run = missing
-        self.addCleanup(lambda: setattr(manifest.subprocess, "run", real_run))
-        exists, started = manifest.process_state(os.getpid())
+        pid = os.getpid()
+        proc_stat = Path(f"/proc/{pid}/stat")
+        real_exists = Path.exists
+        with (
+            patch.object(Path, "exists", lambda path: path != proc_stat and real_exists(path)),
+            patch.object(manifest.subprocess, "run", side_effect=FileNotFoundError("ps")),
+        ):
+            exists, started = manifest.process_state(pid)
         self.assertTrue(exists)
         self.assertIsNone(started)
 

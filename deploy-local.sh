@@ -649,7 +649,7 @@ check_py_runtime() {
 }
 
 dl_alloc_mktemp_dir() {
-  local parent="$1" prefix="$2" kind="$3" created="" line="" acc="" full="" eof_n=0 base_p="${1%/}" tail=""
+  local prefix="$2" kind="$3" created="" full="" chunk="" status=0 base_p="${1%/}" tail=""
   case "$1" in
     ''|*[[:cntrl:]]*) return 1 ;;
   esac
@@ -659,42 +659,38 @@ dl_alloc_mktemp_dir() {
   if [[ -z "$DL_DEFERRED_SIG" ]]; then
     if [[ "${BASH_VERSINFO[0]:-3}" -lt 4 ]]; then
       full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
-      case "$full" in
-        "${base_p}/${prefix}"*)
-          tail="${full#"${base_p}/"}"
-          if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-            case "$tail" in
-              *[[:cntrl:]]*) ;;
-              *) created="$full" ;;
-            esac
-          fi
-          ;;
-      esac
     else
+      # Read the producer's complete record. A trapped signal can interrupt
+      # read before the path is available or after it has consumed a prefix.
       while :; do
-        line=""
-        if IFS= read -r line; then
-          full="${acc}${line}"
-          acc=""
-          case "$full" in
-            ERR) created=""; break ;;
-            "${base_p}/${prefix}"*)
-              tail="${full#"${base_p}/"}"
-              if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-                case "$tail" in
-                  *[[:cntrl:]]*) ;;
-                  *) created="$full"; break ;;
-                esac
-              fi
-              ;;
-          esac
-        else
-          acc="${acc}${line}"
-          eof_n=$((eof_n + 1))
-          [[ "$eof_n" -lt 64 ]] || break
+        chunk=""
+        status=0
+        IFS= read -r -d '' chunk || status=$?
+        full+="$chunk"
+        if [[ "$status" -eq 0 ]]; then
+          break
+        elif [[ "$status" -le 128 ]]; then
+          full=""
+          break
         fi
-      done < <(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX" || printf 'ERR\n')
+      done < <(
+        trap '' INT TERM
+        umask 077
+        full=$(mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
+        printf '%s\0' "$full"
+      )
     fi
+    case "$full" in
+      "${base_p}/${prefix}"*)
+        tail="${full#"${base_p}/"}"
+        if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+          case "$tail" in
+            *[[:cntrl:]]*) ;;
+            *) created="$full" ;;
+          esac
+        fi
+        ;;
+    esac
   fi
   if [[ -n "$created" ]]; then
     if [[ "$kind" == preview ]]; then
@@ -82486,6 +82482,16 @@ def _assert_protected_parent(parent):
         raise Refusal("VOLUME_DENIED", "refusing exclusive repair under foreign-owned parent directory")
 
 
+def _fresh_directory_listing(dir_fd):
+    # A duplicate fd can share a directory offset with previous scans.
+    # Open the held inode again so an emptiness check always starts at its beginning.
+    scan_fd = os.open(".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=dir_fd)
+    try:
+        return os.listdir(scan_fd)
+    finally:
+        os.close(scan_fd)
+
+
 def _plant_identity(dir_fd, token):
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(_IDENTITY_NAME, flags, 0o600, dir_fd=dir_fd)
@@ -82655,14 +82661,14 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                     ) from exc
                 _assert_protected_parent(path.parent)
                 require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                require(not _fresh_directory_listing(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                 # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
                 # the held inode on the host when the installer is allowed to.
                 try:
                     os.fchown(dir_fd, row["host_uid"], row["host_gid"])
                 except OSError:
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(not _fresh_directory_listing(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     token = secrets.token_hex(16)
                     try:
                         _plant_identity(dir_fd, token)
@@ -82673,7 +82679,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                             f"{row['role']} ownership repair refused (identity token already present). {hint}",
                         ) from plant_exc
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(os.listdir(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(_fresh_directory_listing(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     try:
                         # The container checks the token on the mounted inode before chown.
                         mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])
@@ -82824,6 +82830,8 @@ def parse_mount_dropin(text):
     for raw in str(text).splitlines():
         line = raw.strip()
         if pending_key is not None:
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
             if line.startswith("#") or line.startswith(";"):
                 # A comment line inside a continuation is ignored, exactly as
                 # systemd.syntax documents, so it cannot swallow the next value.
@@ -82832,8 +82840,6 @@ def parse_mount_dropin(text):
             piece = line[:-1].rstrip() if continued else line
             pending_value = (pending_value + " " + piece).strip()
             if continued:
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
                 continue
             values[pending_key] = pending_value
             pending_key = None
@@ -83116,7 +83122,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "df6ecfeafe6656b92933bff19dd89487299807fd76fdeae07eea904ff66ba1f2"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "7703849009baa392151bf7d4dceca1073b93b820eb36dd61a34588ccb731ccc7"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -123346,8 +123352,9 @@ run_py() {
   fi
   local dl_self="${BASH_SOURCE[0]:-}" rc=0
   # A buffered bash -s script can use the same verified payload reader.
-  if [[ -z "$dl_self" && "$-" == *s* && -f /dev/stdin ]]; then
-    dl_self=/dev/stdin
+  if [[ "$-" == *s* && ( -z "$dl_self" || "$dl_self" == "$0" || "$dl_self" -ef "$BASH" ) ]]; then
+    dl_self=""
+    [[ ! -f /dev/stdin ]] || dl_self=/dev/stdin
   fi
   if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != */sh_00_base.sh && "$dl_self" != "main" ]]; then
     python3 -I -B -c '
@@ -123944,6 +123951,11 @@ dl45_canonical_precheck() {
     fi
   fi
   dl_self="${BASH_SOURCE[0]:-}"
+  # BASH_SOURCE may name the Bash executable when it reads from stdin.
+  if [[ "$-" == *s* && ( -z "$dl_self" || "$dl_self" == "$0" || "$dl_self" -ef "$BASH" ) ]]; then
+    dl_self=""
+    [[ ! -f /dev/stdin ]] || dl_self=/dev/stdin
+  fi
   if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != "main" ]]; then
     python3 -I -B -c '
 import hashlib,os,re,sys,types
@@ -123955,7 +123967,7 @@ if sp.name=="sh_00_base.sh":
  pdir=sp.parent/"py"
  mods={f:(pdir/f).read_bytes() for f in targs}
 else:
- txt=sp.read_text(encoding="utf-8")
+ txt=os.pread(0,os.fstat(0).st_size,0).decode("utf-8") if src=="/dev/stdin" else sp.read_text(encoding="utf-8")
  si=txt.find("\ndl_write_payload() {\n")
  if si<0:sys.exit(12 if edry else 0)
  cr=re.compile(r"^\s+cat\s+(>|>>)\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+<<\x27([A-Za-z0-9]+)\x27;?\Z")
@@ -124089,12 +124101,14 @@ dl45_run_dry() {
     fi
   fi
   dl45_canonical_precheck "$resolved_parent" 1 "$@" || rc=$?
+  if [[ "$rc" -ne 12 && "$rc" -ne 13 ]]; then
+    return "$rc"
+  fi
+  dl44_oci_size_precheck "$@" || return $?
   if [[ "$rc" -eq 13 ]]; then
     local lrc=0
     run_py cli "$@" || lrc=$?
     return "$lrc"
-  elif [[ "$rc" -ne 12 ]]; then
-    return "$rc"
   fi
   rc=0
   dl45_validate_preview_parent || rc=$?
@@ -124175,10 +124189,12 @@ dl45_prepare_indirect_dry_run() {
     fi
   fi
   dl45_canonical_precheck "$resolved_parent" 0 "$@" || pre_rc=$?
-  if [[ "$pre_rc" -eq 0 || "$pre_rc" -eq 13 ]]; then
-    return 0
-  elif [[ "$pre_rc" -ne 12 ]]; then
+  if [[ "$pre_rc" -ne 0 && "$pre_rc" -ne 12 && "$pre_rc" -ne 13 ]]; then
     return "$pre_rc"
+  fi
+  dl44_oci_size_precheck "$@" || return $?
+  if [[ "$pre_rc" -ne 12 ]]; then
+    return 0
   fi
   dl45_validate_preview_parent || v_rc=$?
   if [[ "$v_rc" -eq 11 ]]; then
@@ -124750,7 +124766,6 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
-    dl44_oci_size_precheck "$@" || exit $?
     if dl45_has_dry_run "$@" && ! dl_update_invocation "$@" && ! dl_migrate_invocation "$@"; then
       dl45_run_dry "$@"
       exit $?
@@ -124760,6 +124775,8 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     fi
     if dl45_may_be_dry_run "$@" && ! dl_update_invocation "$@" && ! dl_migrate_invocation "$@"; then
       dl45_prepare_indirect_dry_run "$@" || exit $?
+    else
+      dl44_oci_size_precheck "$@" || exit $?
     fi
     dl_cli_rc=0
     run_py cli "$@" || dl_cli_rc=$?

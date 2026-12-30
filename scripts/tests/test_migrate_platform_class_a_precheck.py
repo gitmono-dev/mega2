@@ -17,6 +17,7 @@ from deploy_local.py import migrator as mg
 from deploy_local.py import platform_probe as pp
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_migrate_export_preflight as export_tests
+from _darwin_fixture import use_fixture_darwin_etc
 
 
 
@@ -301,6 +302,7 @@ class ClassAPrecheckTests(unittest.TestCase):
 
     def test_dl91_darwin_precheck_never_calls_findmnt_or_systemctl(self):
         mount = self.make_mount()
+        use_fixture_darwin_etc(self, mg, mount.parent / "darwin-etc")
 
         def host_result(argv):
             text = " ".join(argv)

@@ -499,6 +499,11 @@ check_host
                 os_file = root / "os.name"
                 os_file.write_text(uname, encoding="utf-8")
                 self._wizard_engine_fakes(bin_dir, log_file, daemon_file, os_file=os_file)
+                if uname == "Darwin":
+                    # The shell checks for the OrbStack launcher as well as orbctl.
+                    orb = bin_dir / "orb"
+                    orb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    orb.chmod(0o755)
                 script = self._wizard_harness(tmp_work, state_dir, gw_dir, uname) + 'printf "%s\\n" "$ENGINE_ENDPOINT"\n'
                 env = dict(
                     os.environ,

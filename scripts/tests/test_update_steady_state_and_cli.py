@@ -179,6 +179,8 @@ class EngineWorld:
     def __init__(self, case, topology):
         self.case = case
         self.topology = topology
+        self.postgres_repo = os.environ.get("MEGA2_INSTALLER_TEST_POSTGRES_REPO", "postgres")
+        self.postgres_image = self.postgres_repo + ":16"
         self.project = "w5ctail" + os.urandom(3).hex()
         self.pg_name = self.project + "-pg"
         self.auth = "mega2-auth-" + self.project
@@ -203,7 +205,7 @@ class EngineWorld:
         return proc.stdout.strip()
 
     def dsn(self, role, database, host=None):
-        return "postgresql://%s:probe@%s/%s" % (role, host or "127.0.0.1:%d" % self.port, database)
+        return "postgresql://%s:probe@%s/%s" % (role, host or self.admin_address, database)
 
     def sql(self, database, text):
         return self.docker("exec", "-i", self.pg_name, "psql", "-X", "-q", "-At", "-U", "postgres", "-d", database,
@@ -216,7 +218,15 @@ class EngineWorld:
         self.docker("network", "create", self.project)
         self.docker("run", "-d", "--name", self.pg_name, *labels, "--restart", "unless-stopped",
                     "--network", self.project, "--network-alias", "postgres", "-e", "POSTGRES_PASSWORD=probe",
-                    "-v", self.data + ":/var/lib/postgresql/data", "-p", "127.0.0.1:%d:5432" % self.port, "postgres:16")
+                    "-v", self.data + ":/var/lib/postgresql/data", "-p", "127.0.0.1:%d:5432" % self.port, self.postgres_image)
+        # Real update tools run on the daemon's default bridge. Give them a
+        # direct route to fixture PostgreSQL without relying on Docker Desktop's
+        # host.docker.internal forwarding of a loopback-only published port.
+        self.docker("network", "connect", "bridge", self.pg_name)
+        bridge_ip = self.docker("inspect", "--format",
+                                '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', self.pg_name)
+        self.case.assertTrue(bridge_ip, "PostgreSQL has no Docker bridge address")
+        self.admin_address = bridge_ip + ":5432"
         for _ in range(120):
             # The bootstrap server accepts only Unix sockets before its final restart.
             probe = subprocess.run(["docker", "exec", self.pg_name, "pg_isready", "-h", "127.0.0.1"], capture_output=True)
@@ -234,7 +244,7 @@ class EngineWorld:
         self.docker("volume", "create", *owned, self.auth)
         self.docker("run", "-d", "--name", self.auth, "--restart", "always", *owned,
                     "-v", self.auth + ":" + manifest.PIN_MOUNT_TARGET + ":ro",
-                    "--entrypoint", "sleep", "postgres:16", "3600")
+                    "--entrypoint", "sleep", self.postgres_image, "3600")
         inside = "postgres:5432" if builtin else None
         for service, restart, env, script in (
             ("mega2", "unless-stopped", {"MEGA_DATABASE__DB_URL": self.dsn("mega_app", "mega", "postgres:5432")}, MEGA2_SCRIPT),
@@ -248,7 +258,7 @@ class EngineWorld:
                     "--network", self.project, "--network-alias", service]
             for key, value in env.items():
                 argv += ["-e", "%s=%s" % (key, value)]
-            self.docker(*argv, "postgres:16", "sh", "-c", script)
+            self.docker(*argv, self.postgres_image, "sh", "-c", script)
         self.docker("wait", self.project + "-website-db-init")
         self.wait_for_boot(1)
         local = str(self.home / "local-authority")
@@ -374,7 +384,8 @@ class EngineUpdateTests(unittest.TestCase):
             self.assertEqual(after[key], before[key], key)
         self.assertEqual(after["dump"]["B"], before["dump"]["B"])
         # The local ID of a fixed digest depends on the platform and Docker image store.
-        candidate_id = world.docker("image", "inspect", "postgres@sha256:" + CANDIDATE_DIGEST, "--format", "{{.Id}}")
+        candidate_ref = world.postgres_repo + "@sha256:" + CANDIDATE_DIGEST
+        candidate_id = world.docker("image", "inspect", candidate_ref, "--format", "{{.Id}}")
         for service, old in before["services"].items():
             image = old[0] if service == "megaui-next" else candidate_id
             self.assertEqual(after["services"][service], (image, *old[1:]), service)

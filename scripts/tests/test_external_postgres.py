@@ -5042,7 +5042,7 @@ class External(unittest.TestCase):
             # B. Codex R19 P2-2: fresh-root --dry-run checks psql (PSQL_NOT_FOUND without psql, 1x verify_external with psql, zero writes),
             # and retained-root --dry-run also checks psql once with zero writes across both app.py and standalone sm.cli.
             fresh_dep = tmp / 'fresh-probe-dep'
-            no_psql_env = {'PATH': f'{empty_bin}:/bin', 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(fresh_dep)}
+            no_psql_env = {'PATH': str(empty_bin), 'HOME': str(tmp), 'TMPDIR': str(tmp), 'MEGA2_DEPLOY_DIR': str(fresh_dep)}
             fresh_args = [
                 '--non-interactive', '--mode', 'storage-only',
                 '--set', 'deployment.project_name=freshp',
@@ -5051,7 +5051,7 @@ class External(unittest.TestCase):
                 '--secret-file', f'database.external_mega2_url={app_f}',
                 '--dry-run',
             ]
-            # Without psql on PATH (empty_bin + /bin lacks psql).
+            # Empty PATH fixture regardless of which system directories contain psql.
             with patch.dict(os.environ, no_psql_env, clear=False):
                 out_np, err_np = io.StringIO(), io.StringIO()
                 rc_np = app.cli_main(fresh_args, environ=no_psql_env, stdout=out_np, stderr=err_np)
