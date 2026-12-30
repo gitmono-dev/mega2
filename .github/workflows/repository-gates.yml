@@ -16,8 +16,8 @@ concurrency:
 jobs:
   linux:
     name: Linux repository gates
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 600
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -28,14 +28,19 @@ jobs:
       NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Verify system dependencies on self-hosted runner
+      - name: Verify hosted runner dependencies
         run: |
           command -v pkg-config
           pkg-config --exists openssl
           test -r "$(pkg-config --variable=includedir openssl)/openssl/ssl.h"
           command -v protoc
           protoc --version
+          docker info --format '{{.ServerVersion}}'
+          docker compose version
+          df -h "$GITHUB_WORKSPACE"
 
       - uses: dtolnay/rust-toolchain@nightly
         with:
@@ -47,7 +52,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: "true"
+          prefix-key: mega2-hosted-${{ github.event_name == 'pull_request' && 'pr' || 'trusted' }}
 
       - name: Ensure cargo-nextest
         shell: bash
