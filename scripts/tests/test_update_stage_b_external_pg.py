@@ -265,6 +265,137 @@ class Dl79Tests(unittest.TestCase):
         self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
         self.assertTrue(updater.UPDATE_CHECK_OPEN)
 
+    def test_dl79_public_dsn_preserves_ipv6_brackets_and_loopback_detection(self):
+        dsn = "postgresql://user:s%40cret@[::1]:5432/db?sslmode=require"
+        public, password = updater._public_dsn(dsn)
+        self.assertEqual(public, "postgresql://user@[::1]:5432/db?sslmode=require")
+        self.assertEqual(password, "s@cret")
+        parsed = urlsplit(public)
+        self.assertEqual((parsed.hostname, parsed.port), ("::1", 5432))
+        self.assertTrue(updater._host_loopback(public))
+
+        no_user_public, no_user_pw = updater._public_dsn("postgresql://[::1]/db")
+        self.assertEqual((no_user_public, no_user_pw), ("postgresql://[::1]/db", ""))
+        self.assertEqual(urlsplit(no_user_public).hostname, "::1")
+        self.assertTrue(updater._host_loopback(no_user_public))
+
+        non_loop_public, non_loop_pw = updater._public_dsn("postgresql://user:pw@[2001:db8::1]:5432/db")
+        self.assertEqual((non_loop_public, non_loop_pw), ("postgresql://user@[2001:db8::1]:5432/db", "pw"))
+        self.assertEqual(urlsplit(non_loop_public).hostname, "2001:db8::1")
+        self.assertFalse(updater._host_loopback(non_loop_public))
+
+        self.assertEqual(
+            updater._admin_urls("postgresql://user:pw@[::1]:5432/mega"),
+            {
+                "storage-only": "postgresql://user@[::1]:5432/postgres",
+                "megaui": "postgresql://user@[::1]:5432/postgres",
+            },
+        )
+        self.assertEqual(updater._container_dsn(public, host_network=True), public)
+        self.assertEqual(
+            updater._container_dsn(public, host_network=False),
+            "postgresql://user@host.docker.internal:5432/db?sslmode=require",
+        )
+
+    def test_dl79_cli_pg_ipv6_loopback_host_network_and_bridge_paths(self):
+        dsn = "postgresql://mega_admin:s%40cret@[::1]:5432/mega"
+        public, password = updater._public_dsn(dsn)
+        self.assertEqual((public, password), ("postgresql://mega_admin@[::1]:5432/mega", "s@cret"))
+        spec = {"pg_image": "postgres:16"}
+
+        def _make_cli_pg():
+            with mock.patch.object(updater._CliPg, "_ensure_psql_client"), \
+                    mock.patch.object(updater._CliPg, "_wait_ready"), \
+                    mock.patch.object(updater._CliPg, "refresh_state"):
+                return updater._CliPg(dsn, spec=spec)
+
+        with mock.patch.object(updater.sys, "platform", "linux"), \
+                mock.patch.object(updater.shutil, "which", return_value=None):
+            seen_host = []
+
+            def _fake_docker_ok(argv, **kwargs):
+                seen_host.append(list(argv))
+                return 0, "", ""
+
+            pg_host = _make_cli_pg()
+            with mock.patch.object(updater, "_docker", side_effect=_fake_docker_ok):
+                self.assertTrue(pg_host._use_host_network(public))
+                self.assertEqual(pg_host._tools_dsn(public), "postgresql://mega_admin@[::1]:5432/mega")
+                self.assertEqual(pg_host.tool_dsn("mega"), ("postgresql://mega_admin@[::1]:5432/mega", "s@cret"))
+                cmd_host, env_host = pg_host._client_command(dsn)
+            self.assertEqual(len(seen_host), 1)
+            self.assertIn("--network", seen_host[0])
+            self.assertIn("host", seen_host[0])
+            self.assertEqual(seen_host[0][-7:], ["pg_isready", "-t", "2", "-h", "::1", "-p", "5432"])
+            self.assertIn("--network", cmd_host)
+            self.assertIn("host", cmd_host)
+            self.assertIn("postgresql://mega_admin@[::1]:5432/mega", cmd_host)
+            self.assertEqual(env_host.get("PGPASSWORD"), "s@cret")
+
+            seen_bridge = []
+
+            def _fake_docker_fail(argv, **kwargs):
+                seen_bridge.append(list(argv))
+                return 1, "", "no route"
+
+            pg_bridge = _make_cli_pg()
+            with mock.patch.object(updater, "_docker", side_effect=_fake_docker_fail):
+                self.assertFalse(pg_bridge._use_host_network(public))
+                self.assertEqual(
+                    pg_bridge._tools_dsn(public),
+                    "postgresql://mega_admin@host.docker.internal:5432/mega",
+                )
+                self.assertEqual(
+                    pg_bridge.tool_dsn("mega"),
+                    ("postgresql://mega_admin@host.docker.internal:5432/mega", "s@cret"),
+                )
+                cmd_bridge, env_bridge = pg_bridge._client_command(dsn)
+            self.assertEqual(len(seen_bridge), 1)
+            self.assertNotIn("--network", cmd_bridge)
+            self.assertNotIn("host", cmd_bridge)
+            self.assertIn("postgresql://mega_admin@host.docker.internal:5432/mega", cmd_bridge)
+            self.assertEqual(env_bridge.get("PGPASSWORD"), "s@cret")
+
+        class _StageBCliPg(updater.InMemoryPg, updater._CliPg):
+            postgres_acl = "{=c/postgres}"
+
+            def __init__(self, pg_dsn, pg_spec, template_pg):
+                updater.InMemoryPg.__init__(self)
+                self.__dict__.update(template_pg.__dict__)
+                self.dsn = pg_dsn
+                self.spec = pg_spec
+                self._inside = None
+                self._host_net = None
+
+            def use(self, db, role=None):
+                self.current_db = db
+                self.query_database = db
+                if role:
+                    self.current_role = role
+
+        ipv6_engine = "postgresql://migrator:s%40cret@[::1]:5432/mega?application_name=engine&statement_timeout=5s"
+        ipv6_admin = "postgresql://mega_admin:s%40cret@[::1]:5432/postgres"
+        for probe_rc, expected_net, expected_hostport in (
+            (0, "host", "[::1]:5432"),
+            (1, "bridge", "host.docker.internal:5432"),
+        ):
+            sb_spec, sb_docker, sb_pg = external_world(
+                needs_mega2_migration=True,
+                external_mega2_migrator_url=ipv6_engine,
+                helper_admin_dsn=ipv6_admin,
+                pg_image="postgres:16",
+            )
+            cli_pg = _StageBCliPg(dsn, sb_spec, sb_pg)
+            with tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(updater.sys, "platform", "linux"), \
+                    mock.patch.object(updater, "_docker", return_value=(probe_rc, "", "")):
+                result = updater.enter_stage_b(sb_spec, root, LockGuardDocker(sb_docker, cli_pg, sb_spec), cli_pg)
+            for argv in result["plan"]["helper_argvs"]:
+                idx = argv.index("--network")
+                self.assertEqual(argv[idx + 1], expected_net)
+            self.assertIn(expected_hostport, result["env"]["MEGA_DATABASE__DB_URL"])
+            self.assertIn(expected_hostport, result["env"]["DATABASE_ADMIN_URL"])
+
 
 class ShellEntryPointTests(unittest.TestCase):
     """`sh_40_ops.sh` keeps `update` wired into the updater module."""

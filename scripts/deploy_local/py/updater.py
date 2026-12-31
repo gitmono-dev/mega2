@@ -6758,7 +6758,8 @@ def _public_dsn(dsn):
     password = unquote(parts.password or "")
     user = quote(unquote(parts.username or ""), safe="")
     host = parts.hostname or "127.0.0.1"
-    netloc = "%s@%s" % (user, host) if user else host
+    host_part = "[%s]" % host if ":" in host else host
+    netloc = "%s@%s" % (user, host_part) if user else host_part
     if parts.port:
         netloc += ":%s" % parts.port
     return urlunsplit((parts.scheme or "postgresql", netloc, parts.path, parts.query, parts.fragment)), password

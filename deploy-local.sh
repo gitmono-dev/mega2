@@ -121484,7 +121484,8 @@ def _public_dsn(dsn):
     password = unquote(parts.password or "")
     user = quote(unquote(parts.username or ""), safe="")
     host = parts.hostname or "127.0.0.1"
-    netloc = "%s@%s" % (user, host) if user else host
+    host_part = "[%s]" % host if ":" in host else host
+    netloc = "%s@%s" % (user, host_part) if user else host_part
     if parts.port:
         netloc += ":%s" % parts.port
     return urlunsplit((parts.scheme or "postgresql", netloc, parts.path, parts.query, parts.fragment)), password
@@ -121897,10 +121898,10 @@ class _CliDocker:
         fmt = ""
         if "--format" in parts and parts.index("--format") + 1 < len(parts):
             fmt = parts[parts.index("--format") + 1]
-        rc, out, err = self._client.run(
-            "ps", "-a",
 DL3ebfd7e44ee59939
   cat >> "$root/deploy_local/py/updater.py" <<'DLb74d20e86099951e'
+        rc, out, err = self._client.run(
+            "ps", "-a",
             "--format", "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}",
         )
         if rc != 0:
@@ -122571,9 +122572,9 @@ SELECT 'db:' || current_database();
             return command + [self._inside, "psql", self._tools_dsn(public), *flags], env
         if psql:
             return [psql, public, *flags], env
-        use_host_net = self._use_host_network(public)
 DLb74d20e86099951e
   cat >> "$root/deploy_local/py/updater.py" <<'DLd661953bddd2dbe0'
+        use_host_net = self._use_host_network(public)
         client_dsn = _container_dsn(public, host_network=use_host_net)
         if self._client_name:
             command = ["docker", "exec"]
@@ -123278,9 +123279,9 @@ def _cli_preflight(dry_run):
         raise UpdateError("RESIDUAL_FENCE_STATE", FENCE_NAME)
     _require_no_residue(root, project)
     spec, _document = _cli_spec(root, project, None)
-    pending = mf.pending_sync(path)
 DLd661953bddd2dbe0
   cat >> "$root/deploy_local/py/updater.py" <<'DL84b76f4caf1aeec9'
+    pending = mf.pending_sync(path)
     # Offline preflight can validate disk evidence only. The write path
     # checks live authority and runtime prerequisites under the project lock.
     if pending and (dry_run or not (proven_fence or _rollback_pending(root, project, document))):
@@ -123824,7 +123825,7 @@ def release_all_state_roots(locks):
 if __name__ == "__main__":
     raise SystemExit(main())
 DL84b76f4caf1aeec9
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "43cb02d6937bb2fbe411dd222bb9aa8083a1e051d5574ad51c268b556bccc0c2"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "c439e5f27d524b56c4b47a8b826514d5d181f4306c9de9c159b14e0982134f49"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
