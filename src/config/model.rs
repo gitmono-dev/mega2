@@ -447,8 +447,10 @@ impl TracesProtocolLimits {
     pub const RESPONSE_BYTES_MAX: u64 = 1_048_576;
     /// `limits.candidate_fragments_max` from the traces contract.
     pub const CANDIDATE_FRAGMENTS_MAX: u64 = 2_000;
-    /// `limits.scan_bytes_max` from the traces contract.
-    pub const SCAN_BYTES_MAX: u64 = 8_388_608;
+    /// `limits.scan_bytes_max` from the traces contract. Aligned with Libra's
+    /// capture bound (16 MiB), so any session Libra can capture also fits the
+    /// structured thinking projection.
+    pub const SCAN_BYTES_MAX: u64 = 16_777_216;
 }
 
 /// `[github_sync]` configuration structure (plan-20260916 GS-03 / GS-20 / GS-26).
