@@ -683,6 +683,38 @@ pub struct TranscriptPage {
     pub next_cursor: Option<String>,
 }
 
+/// One complete reasoning block from a Pi session JSONL transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ThinkingBlock {
+    pub turn_key: Option<String>,
+    pub thinking: String,
+    #[serde(rename = "thinkingSignature")]
+    pub thinking_signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted: Option<bool>,
+}
+
+/// A bounded page of Pi reasoning blocks. `block_count` covers the whole
+/// checkpoint, while `items` contains only this page's complete blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ThinkingPage {
+    pub schema_version: u32,
+    pub checkpoint_id: String,
+    pub resource_id: String,
+    pub content_digest: String,
+    pub block_count: u64,
+    pub items: Vec<ThinkingBlock>,
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThinkingQuery {
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptQuery {

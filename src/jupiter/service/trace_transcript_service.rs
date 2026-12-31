@@ -24,7 +24,10 @@ use super::{
 };
 use crate::{
     api_model::{
-        traces::{STREAM_DIRECTORY_SCHEMA_VERSION, TranscriptPage, TranscriptQuery},
+        traces::{
+            STREAM_DIRECTORY_SCHEMA_VERSION, ThinkingBlock, ThinkingPage, ThinkingQuery,
+            TranscriptPage, TranscriptQuery,
+        },
         traces_budget::{ResponseBudget, fit_envelope},
     },
     ceres::traces::cursor::{QuerySnapshot, SnapshotBinding, decode_cursor, encode_cursor},
@@ -37,6 +40,8 @@ use crate::{
 
 const CAPACITY: usize = 128 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_millis(TracesProtocolLimits::QUERY_TIMEOUT_MS);
+const THINKING_PARTS_MAX: usize = 2048;
+const THINKING_PAGE_OVERHEAD: usize = 16 * 1024;
 static CACHE: LazyLock<BlobCache> = LazyLock::new(|| BlobCache::new(CAPACITY));
 
 #[derive(PartialEq, Eq, Clone)]
@@ -197,6 +202,43 @@ async fn read_authorized(
     .map_err(|_| TracesError::QueryTimeout)?
 }
 
+/// Read complete Pi thinking blocks from the same verified transcript blobs.
+pub async fn read_thinking(
+    db: &DatabaseConnection,
+    store: &MegaObjectStorageWrapper,
+    stream: &str,
+    session: &str,
+    checkpoint: &str,
+    query: ThinkingQuery,
+    may_read: bool,
+) -> Result<ThinkingPage, MegaError> {
+    if !may_read {
+        return Err(TracesError::UnknownScope.into());
+    }
+    tokio::time::timeout(DEADLINE, async {
+        let tx = db
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await?;
+        let (generation, watermark) = ready_head(&tx, stream).await.map_err(session_error)?;
+        let session = resolve_session(&tx, stream, session)
+            .await
+            .map_err(session_error)?;
+        let scope = Scope {
+            stream,
+            session: &session,
+            checkpoint,
+            generation,
+            watermark,
+        };
+        let page = scope.thinking(&tx, store, query, &CACHE).await?;
+        fit_envelope(&page, &ResponseBudget::from_protocol_limits())?;
+        tx.commit().await?;
+        Ok(page)
+    })
+    .await
+    .map_err(|_| TracesError::QueryTimeout)?
+}
+
 struct Scope<'a> {
     stream: &'a str,
     session: &'a str,
@@ -206,6 +248,223 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
+    async fn thinking(
+        &self,
+        db: &impl ConnectionTrait,
+        store: &MegaObjectStorageWrapper,
+        query: ThinkingQuery,
+        cache: &BlobCache,
+    ) -> Result<ThinkingPage, MegaError> {
+        let row = db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT s.resource_id,s.status,s.redacted,s.content_digest,s.byte_len,s.agent_kind,
+             t.hash_kind,a.state,p.session_key
+             FROM trace_snapshot s JOIN trace_stream t ON t.id=s.stream_id CROSS JOIN trace_storage_state a
+             LEFT JOIN trace_snapshot_session p
+             ON p.stream_id=s.stream_id AND p.session_id=s.session_id
+             WHERE s.stream_id=$1 AND s.generation=$2 AND s.session_id=$3 AND s.checkpoint_id=$4 AND s.first_seq<=$5",
+            [
+                self.stream.into(),
+                self.generation.into(),
+                self.session.into(),
+                self.checkpoint.into(),
+                self.watermark.into(),
+            ],
+        )).await?.ok_or(TracesError::UnknownScope)?;
+        match row.try_get::<String>("", "status")?.as_str() {
+            "complete" if row.try_get::<bool>("", "redacted")? => {}
+            "invalid" => return Err(TracesError::ObjectIntegrity.into()),
+            "over_budget" => return Err(TracesError::ResponseBudget.into()),
+            _ => return Err(TracesError::UnknownScope.into()),
+        }
+        let hash: String = row.try_get("", "hash_kind")?;
+        let state: String = row.try_get("", "state")?;
+        cache.entries.lock().await.retain(|entry| {
+            !Arc::ptr_eq(&entry.store.inner, &store.inner)
+                || entry.key.stream != self.stream
+                || (entry.key.generation == self.generation && entry.key.state == state)
+        });
+        let resource_id: String = row.try_get("", "resource_id")?;
+        let content_digest: String = row.try_get("", "content_digest")?;
+        let total: i64 = row.try_get("", "byte_len")?;
+        let agent_kind: String = row.try_get("", "agent_kind")?;
+        let session_key: Option<String> = row.try_get("", "session_key")?;
+        // The stored agent kind is authoritative: a pi__ session key alone
+        // must not route other agents through the Pi parser.
+        let is_pi = agent_kind == "pi";
+        let _ = session_key;
+        if !is_pi {
+            return self.thinking_page(resource_id, content_digest, total, &[], query);
+        }
+        if total < 0 || total as u64 > TracesProtocolLimits::SCAN_BYTES_MAX {
+            return Err(TracesError::ResponseBudget.into());
+        }
+        let parts = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT p.oid,p.ordinal,p.byte_start,p.byte_end,
+                o.visible AND ($5 <> 'active' OR (g.object_type='blob'
+                AND g.raw_bytes IS NULL AND g.size_bytes=p.byte_end-p.byte_start)) AS visible
+             FROM trace_snapshot_part p LEFT JOIN trace_object o
+             ON o.stream_id=p.stream_id AND o.hash_kind=$4 AND o.oid=p.oid
+             LEFT JOIN trace_git_object g
+             ON g.stream_id=p.stream_id AND g.hash_kind=$4 AND g.oid=p.oid
+             WHERE p.stream_id=$1 AND p.generation=$2 AND p.checkpoint_id=$3 ORDER BY p.ordinal",
+                [
+                    self.stream.into(),
+                    self.generation.into(),
+                    self.checkpoint.into(),
+                    hash.clone().into(),
+                    state.clone().into(),
+                ],
+            ))
+            .await?;
+        if parts.is_empty() || parts.len() > THINKING_PARTS_MAX {
+            return Err(if parts.is_empty() {
+                TracesError::ObjectIntegrity.into()
+            } else {
+                TracesError::ResponseBudget.into()
+            });
+        }
+        let mut expected = 0;
+        let mut bytes = Vec::with_capacity(total as usize);
+        let mut remaining = parts.len();
+        for (index, part) in parts.iter().enumerate() {
+            let from: i64 = part.try_get("", "byte_start")?;
+            let to: i64 = part.try_get("", "byte_end")?;
+            let oid: String = part.try_get("", "oid")?;
+            let key = Key {
+                stream: self.stream.to_owned(),
+                generation: self.generation,
+                state: state.clone(),
+                hash: hash.clone(),
+                oid: oid.clone(),
+            };
+            if part.try_get::<i32>("", "ordinal")? != index as i32
+                || from != expected
+                || to < from
+                || to > total
+                || part.try_get::<Option<bool>>("", "visible")? != Some(true)
+            {
+                cache
+                    .entries
+                    .lock()
+                    .await
+                    .retain(|entry| !entry.matches(store, &key));
+                return Err(TracesError::ObjectIntegrity.into());
+            }
+            expected = to;
+            let blob = cache
+                .get(store, key, &mut remaining, async {
+                    let raw = read_objects(
+                        db,
+                        store,
+                        &[ObjectRead {
+                            stream_id: self.stream,
+                            hash_kind: &hash,
+                            oid: &oid,
+                        }],
+                        ReadAudience::Public,
+                        MissingObject::Reject,
+                        Instant::now() + DEADLINE,
+                        instance_read_permits(),
+                        &IdleControl,
+                    )
+                    .await?
+                    .pop()
+                    .ok_or(TracesError::ObjectIntegrity)?;
+                    if state != "active"
+                        && raw_object_oid(&hash, RawObjectType::Blob, &raw, &IdleControl).await?
+                            != oid
+                    {
+                        return Err(TracesError::ObjectIntegrity.into());
+                    }
+                    Ok(raw)
+                })
+                .await?
+                .ok_or(TracesError::ObjectIntegrity)?;
+            if blob.len() as i64 != to - from {
+                return Err(TracesError::ObjectIntegrity.into());
+            }
+            bytes.extend_from_slice(&blob);
+        }
+        if expected != total || bytes.len() as i64 != total {
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+        self.thinking_page(resource_id, content_digest, total, &bytes, query)
+    }
+
+    fn thinking_page(
+        &self,
+        resource_id: String,
+        content_digest: String,
+        total: i64,
+        bytes: &[u8],
+        query: ThinkingQuery,
+    ) -> Result<ThinkingPage, MegaError> {
+        let binding = SnapshotBinding {
+            scope: format!(
+                "thinking-v1\0{}\0{}\0{}\0{}",
+                self.stream, self.session, self.checkpoint, resource_id
+            ),
+            filters: format!("{content_digest}:{total}"),
+            index_version: self.generation as u64,
+        };
+        let snapshot = QuerySnapshot::new(0, 0, self.generation as u64);
+        let start = match query.cursor {
+            None => 0,
+            Some(ref cursor) => {
+                let decoded = decode_cursor(cursor, &binding)?;
+                let position = decoded
+                    .after_key
+                    .parse::<u64>()
+                    .map_err(|_| TracesError::InvalidCursor)?;
+                if position == 0 {
+                    return Err(TracesError::InvalidCursor.into());
+                }
+                position
+            }
+        };
+        let item_budget = ResponseBudget::from_protocol_limits().max_bytes as usize;
+        let scan = scan_pi_thinking(
+            bytes,
+            start,
+            TracesProtocolLimits::METADATA_LIMIT_MAX as usize,
+            item_budget,
+        )?;
+        if query.cursor.is_some() && start >= scan.block_count {
+            return Err(TracesError::InvalidCursor.into());
+        }
+        let budget = ResponseBudget::from_protocol_limits();
+        let mut scan = scan;
+        let mut end = scan.next;
+        loop {
+            let truncated = end < scan.block_count;
+            let page = ThinkingPage {
+                schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
+                checkpoint_id: self.checkpoint.to_owned(),
+                resource_id: resource_id.clone(),
+                content_digest: content_digest.clone(),
+                block_count: scan.block_count,
+                items: scan.items.clone(),
+                truncated,
+                next_cursor: truncated
+                    .then(|| encode_cursor(&binding, &snapshot, &end.to_string())),
+            };
+            // The scan budget ignores the response envelope, so drop tail blocks
+            // until the real response fits. A single block that still exceeds the
+            // protocol limit is a genuine 413.
+            if fit_envelope(&page, &budget).is_ok() {
+                return Ok(page);
+            }
+            if scan.items.len() <= 1 {
+                return Err(TracesError::ResponseBudget.into());
+            }
+            scan.items.pop();
+            end -= 1;
+        }
+    }
+
     async fn page(
         &self,
         db: &impl ConnectionTrait,
@@ -405,6 +664,98 @@ impl Scope<'_> {
     }
 }
 
+struct PiThinkingScan {
+    block_count: u64,
+    items: Vec<ThinkingBlock>,
+    next: u64,
+}
+
+/// Stream the session and materialize only the requested page. Blocks before
+/// `start` and beyond the page budgets are counted but never built, and the
+/// current `turn_key` is shared through an `Arc` instead of being cloned into
+/// every block (the previous implementation cloned it for the whole session).
+fn scan_pi_thinking(
+    bytes: &[u8],
+    start: u64,
+    max_items: usize,
+    item_budget: usize,
+) -> Result<PiThinkingScan, MegaError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| TracesError::ObjectIntegrity)?;
+    let mut turn_key: Option<Arc<str>> = None;
+    let mut block_count = 0u64;
+    let mut items = Vec::new();
+    let mut item_bytes = 0usize;
+    let mut next = start;
+    let mut page_full = false;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: serde_json::Value =
+            serde_json::from_str(line).map_err(|_| TracesError::ObjectIntegrity)?;
+        if entry.get("type").and_then(|value| value.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        match message.get("role").and_then(|value| value.as_str()) {
+            Some("user") => {
+                // Reassign on every user entry: a missing or mistyped id must
+                // not keep the previous turn's key.
+                turn_key = entry.get("id").and_then(|value| value.as_str()).map(Arc::from);
+            }
+            Some("assistant") => {
+                let Some(content) = message.get("content").and_then(|value| value.as_array())
+                else {
+                    continue;
+                };
+                for part in content {
+                    if part.get("type").and_then(|value| value.as_str()) != Some("thinking") {
+                        continue;
+                    }
+                    let Some(thinking) = part.get("thinking").and_then(|value| value.as_str())
+                    else {
+                        continue;
+                    };
+                    let index = block_count;
+                    block_count += 1;
+                    if page_full || index < start || items.len() >= max_items {
+                        continue;
+                    }
+                    let block = ThinkingBlock {
+                        turn_key: turn_key.as_ref().map(|key| key.to_string()),
+                        thinking: thinking.to_owned(),
+                        thinking_signature: part
+                            .get("thinkingSignature")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_owned),
+                        redacted: part.get("redacted").and_then(|value| value.as_bool()),
+                    };
+                    let encoded = serde_json::to_vec(&block).map_err(|_| TracesError::ResponseBudget)?;
+                    if item_bytes + encoded.len() + 1 > item_budget {
+                        // Keep the first block so the final envelope check can
+                        // decide between paging it and a real 413; further blocks
+                        // are only counted.
+                        if items.is_empty() {
+                            items.push(block);
+                            next = index + 1;
+                        }
+                        page_full = true;
+                        continue;
+                    }
+                    item_bytes += encoded.len() + 1;
+                    items.push(block);
+                    next = index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(PiThinkingScan {
+        block_count,
+        items,
+        next,
+    })
+}
+
 fn prefix(bytes: &[u8], remaining: i64, start: i64) -> Result<&str, MegaError> {
     match std::str::from_utf8(bytes) {
         Ok("") if remaining != 0 => Err(TracesError::ObjectIntegrity.into()),
@@ -547,6 +898,211 @@ mod tests {
         ));
         assert!(prefix(&[0xe4], 3, 0).is_err());
         assert_eq!(prefix(&[], 0, 0).unwrap(), "");
+    }
+
+    #[test]
+    fn pi_thinking_parser_groups_turns_and_ignores_tool_results() {
+        let transcript = concat!(
+            r#"{"type":"session","id":"session"}"#,
+            "\n",
+            r#"{"type":"message","id":"a0","message":{"role":"assistant","content":[{"type":"thinking","thinking":"before","thinkingSignature":"reasoning_content"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"go"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"t1","message":{"role":"toolResult","content":[{"type":"thinking","thinking":"not reasoning"}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"inside","thinkingSignature":"reasoning_content","redacted":false},{"type":"text","text":"answer"}]}}"#,
+            "\n"
+        );
+        let scan = scan_pi_thinking(transcript.as_bytes(), 0, 200, 1_000_000).unwrap();
+        assert_eq!(scan.block_count, 2);
+        assert_eq!(scan.items.len(), 2);
+        assert_eq!(scan.items[0].turn_key, None);
+        assert_eq!(scan.items[0].thinking, "before");
+        assert_eq!(scan.items[0].redacted, None);
+        assert_eq!(scan.items[1].turn_key.as_deref(), Some("u1"));
+        assert_eq!(scan.items[1].thinking, "inside");
+        assert_eq!(scan.items[1].redacted, Some(false));
+        let encoded = serde_json::to_value(&scan.items[0]).unwrap();
+        assert_eq!(encoded["thinkingSignature"], "reasoning_content");
+        assert!(encoded.get("redacted").is_none());
+        assert!(scan_pi_thinking(b"{not json}\n", 0, 200, 1_000_000).is_err());
+        assert!(scan_pi_thinking(&[0xff], 0, 200, 1_000_000).is_err());
+    }
+
+    #[test]
+    fn scan_pi_thinking_clears_turn_key_on_idless_user() {
+        let transcript = concat!(
+            r#"{"type":"message","id":"u1","message":{"role":"user","content":[]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"first"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":[]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"thinking","thinking":"second"}]}}"#,
+            "\n"
+        );
+        let scan = scan_pi_thinking(transcript.as_bytes(), 0, 200, 1_000_000).unwrap();
+        assert_eq!(scan.items[0].turn_key.as_deref(), Some("u1"));
+        assert_eq!(scan.items[1].turn_key, None);
+    }
+
+    #[test]
+    fn scan_pi_thinking_bounds_materialization_to_the_page() {
+        let user = "u".repeat(64 * 1024);
+        let mut transcript = format!(
+            "{{\"type\":\"message\",\"id\":\"{user}\",\"message\":{{\"role\":\"user\",\"content\":[]}}}}\n"
+        );
+        for index in 0..1000 {
+            transcript.push_str(&format!(
+                "{{\"type\":\"message\",\"id\":\"a{index}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"reasoning {index}\"}}]}}}}\n"
+            ));
+        }
+        let scan = scan_pi_thinking(transcript.as_bytes(), 0, 200, 20_000_000).unwrap();
+        assert_eq!(scan.block_count, 1000);
+        assert_eq!(scan.items.len(), 200);
+        assert_eq!(scan.next, 200);
+        assert!(scan.next < scan.block_count);
+        assert_eq!(
+            scan.items[0].turn_key.as_deref().map(str::len),
+            Some(user.len())
+        );
+        assert!(
+            scan
+                .items
+                .iter()
+                .all(|block| block.turn_key.as_deref() == Some(user.as_str()))
+        );
+        let second = scan_pi_thinking(transcript.as_bytes(), 200, 200, 20_000_000).unwrap();
+        assert_eq!(second.block_count, 1000);
+        assert_eq!(second.items.len(), 200);
+        assert_eq!(second.items[0].thinking, "reasoning 200");
+        assert_eq!(second.next, 400);
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_thinking_ignores_pi_prefix_for_other_agents() {
+        let entries = concat!(
+            r#"{"type":"message","id":"u1","message":{"role":"user","content":[]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret reasoning"}]}}"#,
+            "\n"
+        );
+        let (db, store) = fixture(&[entries.as_bytes()]).await;
+        // agent_kind 是 codex 时，即使 session_key 带 pi__ 前缀也不能走 Pi 解析。
+        db.execute_unprepared(
+            "UPDATE trace_snapshot SET agent_kind='codex';
+             UPDATE trace_snapshot_session SET session_key='pi__example'",
+        )
+        .await
+        .unwrap();
+        let page = read_thinking(&db, &store, STREAM, "session", CP, ThinkingQuery { cursor: None }, true)
+            .await
+            .unwrap();
+        assert_eq!(page.block_count, 0);
+        assert!(page.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_thinking_pages_blocks_near_the_response_limit() {
+        // Two blocks whose raw encodings fill the response budget exactly, so the
+        // response envelope pushes the combined page over the protocol limit. They
+        // must be split across pages, not rejected as a single 413.
+        let thinking = "t".repeat(524_231);
+        let entries = format!(
+            "{{\"type\":\"message\",\"id\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":[]}}}}\n{{\"type\":\"message\",\"id\":\"a1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{thinking}\"}}]}}}}\n{{\"type\":\"message\",\"id\":\"a2\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{thinking}\"}}]}}}}\n"
+        );
+        let (db, store) = fixture(&[entries.as_bytes()]).await;
+        db.execute_unprepared("UPDATE trace_snapshot SET agent_kind='pi'")
+            .await
+            .unwrap();
+        let query = |cursor| ThinkingQuery { cursor };
+        let first = read_thinking(&db, &store, STREAM, "session", CP, query(None), true)
+            .await
+            .unwrap();
+        assert_eq!(first.block_count, 2);
+        assert_eq!(first.items.len(), 1);
+        assert!(first.truncated);
+        assert!(first.next_cursor.is_some());
+        let second = read_thinking(
+            &db,
+            &store,
+            STREAM,
+            "session",
+            CP,
+            query(first.next_cursor.clone()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert!(!second.truncated);
+        assert!(second.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_thinking_pi_only_and_paginates_complete_blocks() {
+        let entries = (0..202)
+            .map(|index| {
+                if index == 0 {
+                    serde_json::json!({"type":"message","id":"u1","message":{"role":"user","content":[]}})
+                } else {
+                    serde_json::json!({"type":"message","id":format!("a{index}"),"message":{"role":"assistant","content":[{"type":"thinking","thinking":format!("reasoning {index}"),"thinkingSignature":"reasoning_content"}]}})
+                }
+            })
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (db, store) = fixture(&[entries.as_bytes()]).await;
+        let query = |cursor| ThinkingQuery { cursor };
+        let unsupported = read_thinking(&db, &store, STREAM, "session", CP, query(None), true)
+            .await
+            .unwrap();
+        assert_eq!(unsupported.block_count, 0);
+        assert!(unsupported.items.is_empty());
+        assert!(!unsupported.truncated);
+
+        db.execute_unprepared("UPDATE trace_snapshot SET agent_kind='pi'")
+            .await
+            .unwrap();
+        let first = read_thinking(&db, &store, STREAM, "session", CP, query(None), true)
+            .await
+            .unwrap();
+        assert_eq!(first.block_count, 201);
+        assert_eq!(first.items.len(), 200);
+        assert_eq!(first.items[0].turn_key.as_deref(), Some("u1"));
+        assert_eq!(first.items[0].thinking, "reasoning 1");
+        assert!(first.truncated);
+        assert!(first.next_cursor.is_some());
+        let second = read_thinking(
+            &db,
+            &store,
+            STREAM,
+            "session",
+            CP,
+            query(first.next_cursor.clone()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.block_count, 201);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].thinking, "reasoning 201");
+        assert!(!second.truncated);
+        assert!(second.next_cursor.is_none());
+        assert!(matches!(
+            read_thinking(
+                &db,
+                &store,
+                STREAM,
+                "session",
+                CP,
+                query(Some("invalid".to_owned())),
+                true,
+            )
+            .await,
+            Err(MegaError::Traces(TracesError::InvalidCursor))
+        ));
     }
 
     #[tokio::test]
