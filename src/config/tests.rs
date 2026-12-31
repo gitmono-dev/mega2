@@ -1064,7 +1064,7 @@ fn protocol_limits_82_constants_match_contract_and_reject_override() {
 fn protocol_limits_83_constants_match_contract_and_reject_override() {
     assert_eq!(super::TracesProtocolLimits::RESPONSE_BYTES_MAX, 1_048_576);
     assert_eq!(super::TracesProtocolLimits::CANDIDATE_FRAGMENTS_MAX, 2_000);
-    assert_eq!(super::TracesProtocolLimits::SCAN_BYTES_MAX, 8_388_608);
+    assert_eq!(super::TracesProtocolLimits::SCAN_BYTES_MAX, 16_777_216);
 
     let value = toml::from_str::<toml::Value>(
         r#"

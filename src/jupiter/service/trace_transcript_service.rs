@@ -1052,6 +1052,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn traces_snapshot_thinking_accepts_transcripts_above_former_8_mib_cap() {
+        // Above the old 8 MiB scan limit but below Libra's 16 MiB capture bound:
+        // many small blocks must project thinking instead of returning 413.
+        let thinking = "t".repeat(160 * 1024);
+        let mut transcript = String::new();
+        transcript.push_str("{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[]}}\n");
+        for index in 0..64 {
+            transcript.push_str(&format!(
+                "{{\"type\":\"message\",\"id\":\"a{index}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{thinking}\"}}]}}}}\n"
+            ));
+        }
+        assert!(transcript.len() > 8 * 1024 * 1024);
+        let (db, store) = fixture(&[transcript.as_bytes()]).await;
+        db.execute_unprepared("UPDATE trace_snapshot SET agent_kind='pi'")
+            .await
+            .unwrap();
+        let page = read_thinking(&db, &store, STREAM, "session", CP, ThinkingQuery { cursor: None }, true)
+            .await
+            .unwrap();
+        assert_eq!(page.block_count, 64);
+        assert!(!page.items.is_empty());
+    }
+
+    #[tokio::test]
     async fn traces_snapshot_thinking_pi_only_and_paginates_complete_blocks() {
         let entries = (0..202)
             .map(|index| {
