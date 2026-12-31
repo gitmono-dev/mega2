@@ -670,6 +670,9 @@ impl PostgresChunkMapRepository {
                 "chunk-map maintenance limit must be 1..64",
             ));
         }
+        // Reconciliation, orphan discovery and authorized deletion refer
+        // to the very same backing store used for receipt publication.
+        let objects = self.receipts(objects);
         // Unsupported enumeration must fail before changing any resident
         // generation. Overquota stores may still replay known deletions.
         match inventory(self, objects).await {
@@ -1047,6 +1050,7 @@ pub(super) async fn inventory(
     repository: &PostgresChunkMapRepository,
     objects: &MegaObjectStorageWrapper,
 ) -> Result<Arc<BackingObservation>, SnapshotError> {
+    let objects = repository.receipts(objects);
     let mut cached = repository.receipt_observation.lock().await;
     if let Some(observation) = cached.as_ref().filter(|observation| {
         Arc::ptr_eq(&observation.backing.inner, &objects.inner)

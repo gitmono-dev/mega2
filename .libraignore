@@ -50,3 +50,6 @@ mega2.itbin
 .junie
 .pi
 .opencode
+
+# Buck2 build output
+/buck-out/

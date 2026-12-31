@@ -401,6 +401,12 @@ enabled = false
 # Review mode requires a non-empty auth_token when enabled.
 # Replace the secret and bump the epoch together when rotating credentials.
 # [mst2]
+# Deployment-token-only, fixed commit views for the optional Orion2 build stack.
+# Requires enabled=true, an auth_token and publication_enabled=false.
+# fixed_build_views = false
+# With fixed_build_views on one S3-compatible host, keep sealed receipts
+# under base_dir on the persistent Mega2 volume. Git blobs stay in S3.
+# local_build_receipts = false
 # Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
 # frame_cache_bytes = 0
 # Optional existing directory for sealed temporary segments instead of RAM.

@@ -1,0 +1,8 @@
+[cells]
+  root = .
+
+[buildfile]
+  name = BUCK
+
+[project]
+  ignore = .git, .libra, target, .env, .env.test

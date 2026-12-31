@@ -26,3 +26,6 @@ mega2.itbin
 **/*.log
 tmp/
 .tmp*/
+
+# Buck2 build output
+buck-out/

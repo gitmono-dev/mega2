@@ -373,8 +373,10 @@ mod tests {
                         s3: S3Config {
                             region: "us-east-1".into(),
                             bucket: "mega2".into(),
-                            access_key_id: "rustfs".into(),
-                            secret_access_key: "rustfs_secret".into(),
+                            access_key_id: std::env::var("MEGA2_IT_RUSTFS_ACCESS_KEY")
+                                .unwrap_or_else(|_| "rustfs".into()),
+                            secret_access_key: std::env::var("MEGA2_IT_RUSTFS_SECRET_KEY")
+                                .unwrap_or_else(|_| "rustfs_secret".into()),
                             endpoint_url: std::env::var("MEGA2_IT_RUSTFS_URL")
                                 .unwrap_or_else(|_| "http://127.0.0.1:19000".into()),
                             public_endpoint_url: String::new(),

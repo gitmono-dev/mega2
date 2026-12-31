@@ -1,0 +1,13 @@
+# The registered primary identity includes PostgreSQL's server-side IP.
+# Keep dynamic addresses out of the part reserved for the database.
+services:
+  postgres:
+    networks:
+      default:
+        ipv4_address: ${MEGA2_PG_ADDRESS:?run scripts/orion-compose.py init}
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${MEGA2_PG_SUBNET:?run scripts/orion-compose.py init}
+          ip_range: ${MEGA2_PG_DYNAMIC:?run scripts/orion-compose.py init}

@@ -96,3 +96,19 @@ pub fn write_full_config_with_append(path: &Path, append: &str) {
     }
     fs::write(path, body).expect("write full config");
 }
+
+#[allow(
+    dead_code,
+    reason = "Only S3 integration tests require isolated credentials"
+)]
+pub fn rustfs_access_key() -> String {
+    std::env::var("MEGA2_IT_RUSTFS_ACCESS_KEY").unwrap_or_else(|_| "rustfs".into())
+}
+
+#[allow(
+    dead_code,
+    reason = "Only S3 integration tests require isolated credentials"
+)]
+pub fn rustfs_secret_key() -> String {
+    std::env::var("MEGA2_IT_RUSTFS_SECRET_KEY").unwrap_or_else(|_| "rustfs_secret".into())
+}

@@ -1561,6 +1561,8 @@ fn integration_git_lfs_storage_events_presigned_gap() {
     let oid = hex::encode(sha2::Sha256::digest(&payload));
 
     let rustfs_endpoint = common::rustfs_endpoint();
+    let access = common::rustfs_access_key();
+    let secret = common::rustfs_secret_key();
     let s3_env: [(&str, &str); 6] = [
         ("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "s3compatible"),
         ("MEGA_OBJECT_STORAGE__S3__REGION", "us-east-1"),
@@ -1569,11 +1571,8 @@ fn integration_git_lfs_storage_events_presigned_gap() {
             "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
             rustfs_endpoint.as_str(),
         ),
-        ("MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", "rustfs"),
-        (
-            "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
-            "rustfs_secret",
-        ),
+        ("MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", &access),
+        ("MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY", &secret),
     ];
     // Boot a probe service on the same DB and ask the batch endpoint for
     // this OID first: the response MUST carry a presigned upload action

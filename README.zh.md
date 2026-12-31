@@ -83,6 +83,8 @@ HTTP：`http://127.0.0.1:9000/`。这是仅限本机的匿名设置（`push_auth
 
 完整的 mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) 工作区（mega2 运行在含 Change List 的 `review` 模式，MegaUI Web 位于 `http://127.0.0.1:7001/en/signin`，包含 Issue、实时协作文档、聊天与 `http://127.0.0.1:7002` 协作服务）在 macOS + OrbStack 上运行 `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait`，或在 Linux 上运行 `docker compose -f linux-megaui-compose.yml up -d --wait`。两种栈都从 Docker Hub 拉取发布镜像（`genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init`、`genedna/megaui-collab`），不再需要同级的 `megaui` 检出。
 
+在 Linux 上通过 Orion2 和 ScorpioFS 构建变更单，请按[源码部署指南](docs/orion-compose.md)为现有 Linux 栈启用构建服务。另见[如何用 Buck2 构建 Mega2](docs/buck2.md)。
+
 ### 停止
 
 在 compose 文件所在目录运行。使用 `down -v` 会删除 Docker 数据卷中的数据。
