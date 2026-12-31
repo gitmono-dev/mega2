@@ -12,6 +12,7 @@ from unittest import mock
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+_SAFE_TMP = "/private/tmp" if os.path.isdir("/private/tmp") else os.path.realpath(tempfile.gettempdir())
 sys.path.insert(0, str(ROOT / "scripts" / "deploy_local" / "py"))
 import test_readonly as ro
 import test_runner as runner
@@ -42,7 +43,7 @@ def seed_manifest(root, project="project", deployment_id="dep-postdeploy", gener
 def isolated_env(**extra):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["TMPDIR"] = extra.pop("TMPDIR", env.get("TMPDIR") or "/private/tmp")
+    env["TMPDIR"] = extra.pop("TMPDIR", env.get("TMPDIR") or _SAFE_TMP)
     env.update(extra)
     return env
 
@@ -595,7 +596,7 @@ class PostDeployHookTests(unittest.TestCase):
 
         server = HttpOnlyServer()
         with mock.patch.object(ro, "snapshot_from_effective", fake_snapshot):
-            result = runner.post_deploy(make_plan(), transport=server, env={}, environ={"HOME": "/private/tmp"})
+            result = runner.post_deploy(make_plan(), transport=server, env={}, environ={"HOME": _SAFE_TMP})
         self.assertEqual(result["status"], "pass")
         self.assertTrue(server.requests)
         self.assertIn("values", attached)

@@ -1433,9 +1433,9 @@ def darwin_class_a_precheck(freeze_manifest, *, host, fstab_path="/private/etc/f
     return {"mounts": mounts, "proof": proof, "fstab": fstab_path}
 
 
-def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, unit_name=None, branch="fstab",
-                     lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None, reader=None,
-                     held_lock=None):
+def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, etc_path=None, unit_name=None,
+                     branch="fstab", lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None,
+                     reader=None, held_lock=None):
     """AC6: the whole Class A preflight; every refusal carries `STORAGE_FENCE_UNPROVABLE`.
 
     `held_lock` is the Darwin fstab handle of an earlier Class A pass. It is
@@ -1459,13 +1459,20 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
                 ))
             platform_proof = {"system": "Linux", "units": [item["unit"] for item in proofs], "checks": proofs}
         elif system == "Darwin":
+            resolved_fstab = fstab_path or DARWIN_FSTAB_PATH
+            resolved_etc = (
+                etc_path
+                if etc_path is not None
+                else (os.path.dirname(str(resolved_fstab)) or "/" if fstab_path is not None else DARWIN_ETC)
+            )
             base_proof = darwin_class_a_precheck(
-                freeze_manifest, host=host, fstab_path=fstab_path or "/private/etc/fstab",
+                freeze_manifest, host=host, fstab_path=resolved_fstab,
             )
             groups = list((freeze_manifest.get("mount_groups") or {}).keys())
             fstab_proof = darwin_fstab_precheck(
                 host,
-                fstab_path=fstab_path or "/private/etc/fstab",
+                fstab_path=resolved_fstab,
+                etc_path=resolved_etc,
                 mounts=groups,
                 held_lock=held_lock,
             )

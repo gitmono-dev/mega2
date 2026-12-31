@@ -5,7 +5,7 @@
 # Bash reads a pipe one byte at a time. For piped configuration exports,
 # buffer the remaining script in an unlinked file, preserving inherited secret
 # descriptors and bash -s semantics without passing the payload through argv.
-if [[ -z "${BASH_SOURCE[0]:-}" && -p /dev/stdin && "$-" == *s* && -d "${TMPDIR:-/tmp}" ]] && command -v python3 >/dev/null 2>&1; then
+if [[ ( -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "main" || "${BASH_SOURCE[0]:-}" == "$0" || "${BASH_SOURCE[0]:-}" == "${BASH:-}" || ( -n "${BASH:-}" && "${BASH_SOURCE[0]:-}" -ef "$BASH" ) ) && -p /dev/stdin && "$-" == *s* && -d "${TMPDIR:-/tmp}" ]] && command -v python3 >/dev/null 2>&1; then
   for dl_arg in "$@"; do
     if [[ "$dl_arg" == --print-config ]]; then
       exec python3 -I -B -c '
@@ -21,6 +21,19 @@ with tempfile.TemporaryFile(dir=sys.argv[2]) as script:
   unset dl_arg
 fi
 set -euo pipefail
+
+# Bash 5.3 sets BASH_SOURCE[0] inside functions invoked via `bash -s` to $0/$BASH.
+dl_resolve_self() {
+  local s="${1:-}"
+  DL_SELF_PATH=""
+  if [[ -z "$s" || "$s" == "main" ]]; then
+    return 0
+  fi
+  if [[ ( "$-" == *s* && "$s" == "$0" ) || "$s" == "${BASH:-}" || ( -n "${BASH:-}" && "$s" -ef "$BASH" ) ]]; then
+    return 0
+  fi
+  DL_SELF_PATH="$s"
+}
 
 
 # Keep translations beside the original text. Only the selected string is printed.
@@ -648,7 +661,7 @@ check_py_runtime() {
 }
 
 dl_alloc_mktemp_dir() {
-  local parent="$1" prefix="$2" kind="$3" created="" line="" acc="" full="" eof_n=0 base_p="${1%/}" tail=""
+  local parent="$1" prefix="$2" kind="$3" created="" full="" base_p="${1%/}" tail=""
   case "$1" in
     ''|*[[:cntrl:]]*) return 1 ;;
   esac
@@ -656,44 +669,18 @@ dl_alloc_mktemp_dir() {
   trap 'DL_DEFERRED_SIG=INT' INT
   trap 'DL_DEFERRED_SIG=TERM' TERM
   if [[ -z "$DL_DEFERRED_SIG" ]]; then
-    if [[ "${BASH_VERSINFO[0]:-3}" -lt 4 ]]; then
-      full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
-      case "$full" in
-        "${base_p}/${prefix}"*)
-          tail="${full#"${base_p}/"}"
-          if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-            case "$tail" in
-              *[[:cntrl:]]*) ;;
-              *) created="$full" ;;
-            esac
-          fi
-          ;;
-      esac
-    else
-      while :; do
-        line=""
-        if IFS= read -r line; then
-          full="${acc}${line}"
-          acc=""
-          case "$full" in
-            ERR) created=""; break ;;
-            "${base_p}/${prefix}"*)
-              tail="${full#"${base_p}/"}"
-              if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-                case "$tail" in
-                  *[[:cntrl:]]*) ;;
-                  *) created="$full"; break ;;
-                esac
-              fi
-              ;;
+    full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
+    case "$full" in
+      "${base_p}/${prefix}"*)
+        tail="${full#"${base_p}/"}"
+        if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+          case "$tail" in
+            *[[:cntrl:]]*) ;;
+            *) created="$full" ;;
           esac
-        else
-          acc="${acc}${line}"
-          eof_n=$((eof_n + 1))
-          [[ "$eof_n" -lt 64 ]] || break
         fi
-      done < <(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX" || printf 'ERR\n')
-    fi
+        ;;
+    esac
   fi
   if [[ -n "$created" ]]; then
     if [[ "$kind" == preview ]]; then
@@ -1040,7 +1027,9 @@ run_py() {
     python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
     return $?
   fi
-  local dl_self="${BASH_SOURCE[0]:-}" rc=0
+  local dl_self="" rc=0
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   # A buffered bash -s script can use the same verified payload reader.
   if [[ -z "$dl_self" && "$-" == *s* && -f /dev/stdin ]]; then
     dl_self=/dev/stdin
@@ -1639,7 +1628,8 @@ dl45_canonical_precheck() {
       fi
     fi
   fi
-  dl_self="${BASH_SOURCE[0]:-}"
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != "main" ]]; then
     python3 -I -B -c '
 import hashlib,os,re,sys,types
@@ -2205,7 +2195,9 @@ dl_sh30_subcommand() {
 }
 
 dl_sh30_handoff() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     return 1
   fi
@@ -2252,7 +2244,9 @@ dl_sh40_subcommand() {
 }
 
 dl_sh40_handoff() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     return 1
   fi
@@ -2269,7 +2263,9 @@ dl_sh40_handoff() {
 # backup_restore or app. sh_40_ops.sh is concatenated after this file and is
 # not defined yet when a direct ./deploy-local.sh invocation dispatches.
 dl_stream_verify() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     printf '%s\n' '{"error":{"code":"BACKUP_ARCHIVE_MISSING","message":"stream-verify needs the deploy-local script path"}}' >&2
     return 2

@@ -421,6 +421,8 @@ else:
         (bin_dir / "docker").chmod(0o755)
         (bin_dir / "orbctl").write_text("#!/bin/sh\necho Running\n", encoding="utf-8")
         (bin_dir / "orbctl").chmod(0o755)
+        (bin_dir / "orb").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "orb").chmod(0o755)
         (bin_dir / "lsof").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (bin_dir / "lsof").chmod(0o755)
 

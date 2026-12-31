@@ -15032,6 +15032,7 @@ def stage_b_helper_plan(
     topology="builtin",
     helper_commands=None,
     pgdata_target="/var/lib/postgresql/data",
+    external_network="bridge",
 ):
     """Isolated builtin migrator: detached ``--network none`` Postgres, helper joins it.
 
@@ -15047,6 +15048,8 @@ def stage_b_helper_plan(
         raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
     if topology not in {"builtin", "external"}:
         raise ValueError("Stage B topology must be builtin or external")
+    if external_network not in {"bridge", "host"}:
+        raise ValueError("Stage B external network must be bridge or host")
     if not helper_env_file:
         raise ValueError("Stage B helper plan needs a helper env file")
     commands = list(helper_commands or [("helper", helper_image, [])])
@@ -15081,7 +15084,7 @@ def stage_b_helper_plan(
         if topology == "builtin":
             helper_argv[2:2] = ["--network", "container:%s" % pg_name]
         else:
-            helper_argv[2:2] = ["--network", "bridge"]
+            helper_argv[2:2] = ["--network", external_network]
         helper_argv.append(image)
         helper_argv.extend(str(part) for part in command)
         helper_names.append(helper_name)

@@ -1267,6 +1267,12 @@ def _held(dir_fd, path, before):
             and os.path.samestat(before, os.fstat(dir_fd)) and os.path.samestat(before, path.lstat()))
 
 
+def _listdir_fd(dir_fd: int) -> list[str]:
+    """Rewind an open directory descriptor before listing so Linux fdopendir does not stay at EOF."""
+    os.lseek(dir_fd, 0, os.SEEK_SET)
+    return os.listdir(dir_fd)
+
+
 def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit_reader=None):
     require(not engine.dry, "dry-run forbids volume probes", "DRY_RUN_FORBIDDEN")
     binds = [(role, svc, mount) for role, svc in request["services"].items()
@@ -1389,14 +1395,14 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                     ) from exc
                 _assert_protected_parent(path.parent)
                 require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                require(not _listdir_fd(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                 # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
                 # the held inode on the host when the installer is allowed to.
                 try:
                     os.fchown(dir_fd, row["host_uid"], row["host_gid"])
                 except OSError:
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(not _listdir_fd(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     token = secrets.token_hex(16)
                     try:
                         _plant_identity(dir_fd, token)
@@ -1407,7 +1413,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                             f"{row['role']} ownership repair refused (identity token already present). {hint}",
                         ) from plant_exc
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(os.listdir(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(_listdir_fd(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     try:
                         # The container checks the token on the mounted inode before chown.
                         mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])

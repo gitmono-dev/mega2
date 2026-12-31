@@ -5046,11 +5046,16 @@ def _wait_stage_b_pg(docker, name, attempts=60):
     raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B postgres did not become ready")
 
 
-def _container_dsn(dsn):
+def _host_loopback(dsn):
+    parts = urlsplit(str(dsn or ""))
+    return (parts.hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+
+def _container_dsn(dsn, *, host_network=False):
     """A host loopback address is not reachable from a helper container."""
-    parts = urlsplit(dsn)
-    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+    if host_network or not _host_loopback(dsn):
         return dsn
+    parts = urlsplit(dsn)
     return rewrite_dsn_host(dsn, "host.docker.internal:%d" % (parts.port or 5432))
 
 
@@ -5190,8 +5195,15 @@ def enter_stage_b(spec, root, docker, pg):
     root = Path(root)
     if not external and not spec.get("pgdata"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "installed PGDATA is not known")
+    loopback_dsn = next((value for value in env.values() if _host_loopback(value)), None)
+    use_host_net = (
+        external
+        and isinstance(pg, _CliPg)
+        and loopback_dsn is not None
+        and pg._use_host_network(loopback_dsn)
+    )
     if external:
-        env = {key: _container_dsn(value) for key, value in env.items()}
+        env = {key: _container_dsn(value, host_network=use_host_net) for key, value in env.items()}
     pg_env = {
         "POSTGRES_PASSWORD": spec.get("stage_b_pg_password") or "stage-b",
         "POSTGRES_HOST_AUTH_METHOD": "scram-sha-256",
@@ -5214,6 +5226,7 @@ def enter_stage_b(spec, root, docker, pg):
         helper_env_file=helper_env_file,
         topology=spec.get("pg_topology") or "builtin",
         helper_commands=commands,
+        external_network="host" if use_host_net else "bridge",
     )
     if plan.get("connect") != ("external" if external else "127.0.0.1:5432"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "builtin helper connect target is not loopback")
@@ -7366,18 +7379,27 @@ class _LiveClone:
         else:
             raise UpdateError("UPDATE_PRECHECK_FAILED", "clone PostgreSQL is not ready")
         # The bootstrap role already exists, so the role script may report it.
-        self._copy("postgres", 'pg_dumpall --roles-only --no-role-passwords -d "$1" -f /tmp/copy.sql && '
-                               'psql -X -q -U postgres -d postgres -f /tmp/copy.sql')
+        self._copy("postgres", ["pg_dumpall", "--roles-only", "--no-role-passwords"], stop_on_error=False)
         for db in self._spec["managed_dbs"]:
-            self._copy(db, 'pg_dump --create -d "$1" -f /tmp/copy.sql && '
-                           'psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/copy.sql')
+            self._copy(db, ["pg_dump", "--create"], stop_on_error=True)
         _docker_ok(["network", "connect", "--alias", "postgres", self._name, pg], "clone PostgreSQL has no network")
         _docker_ok(["network", "disconnect", "bridge", pg], "clone PostgreSQL still reaches production")
 
-    def _copy(self, db, script):
+    def _copy(self, db, dump_argv, *, stop_on_error=True):
         dsn, password = self._pg.tool_dsn(db)
-        _docker_ok(["exec", "-e", "PGPASSWORD", self._name + "-pg", "sh", "-c", script + " && rm /tmp/copy.sql", "sh", dsn],
-                   "clone copy of %s failed" % db, secrets_env={"PGPASSWORD": password})
+        psql_argv = ["exec", "-i", self._name + "-pg", "psql", "-X", "-q"]
+        if stop_on_error:
+            psql_argv += ["-v", "ON_ERROR_STOP=1"]
+        psql_argv += ["-U", "postgres", "-d", "postgres"]
+        with tempfile.TemporaryFile() as sql_buf:
+            _docker_ok(
+                ["exec", "-e", "PGPASSWORD", self._pg._tools(), *dump_argv, "-d", dsn],
+                "clone dump of %s failed" % db,
+                secrets_env={"PGPASSWORD": password},
+                stdout=sql_buf,
+            )
+            sql_buf.seek(0)
+            _docker_ok(psql_argv, "clone restore of %s failed" % db, stdin=sql_buf)
 
     def _sql(self, db, sql):
         return _docker_ok(["exec", self._name + "-pg", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql],
@@ -7516,6 +7538,7 @@ class _CliPg:
         self._controller = dsn_user(dsn)
         self._role_dsns[self._controller] = dsn
         self._tools_name = None
+        self._host_net = None
         # Container name of the bundled server while no network reaches it.
         self._inside = isolated
         self.production_open = False
@@ -7636,14 +7659,37 @@ SELECT 'db:' || current_database();
             return self.spec["pg_image"]
         return "postgres:%d" % (int(rows_value(self._psql("SHOW server_version_num"))) // 10000)
 
+    def _use_host_network(self, dsn=None, *, image=None):
+        """True on native Linux dockerd where --network host reaches host loopback."""
+        target = dsn or self.dsn
+        if not sys.platform.startswith("linux") or not _host_loopback(target):
+            return False
+        cached = getattr(self, "_host_net", None)
+        if cached is None:
+            if getattr(self, "_inside", None) is not None:
+                return False
+            parts = urlsplit(str(target))
+            probe_host = "::1" if parts.hostname == "::1" else "127.0.0.1"
+            probe_port = str(parts.port or 5432)
+            rc, _out, _err = _docker([
+                "run", "--rm", "--network", "host",
+                image or self._client_image(),
+                "pg_isready", "-t", "2", "-h", probe_host, "-p", probe_port,
+            ], timeout=15)
+            self._host_net = (rc == 0)
+            cached = self._host_net
+        return bool(cached)
+
     def _tools(self):
         if self._inside:
             return self._inside
         if self._tools_name is None:
             name = "mega2-upd-tools-" + secrets.token_hex(4)
-            _docker_ok(["run", "-d", "--name", name, "--entrypoint", "sleep",
+            image = self.tool_image()
+            net_args = ["--network", "host"] if self._use_host_network(self.dsn, image=image) else []
+            _docker_ok(["run", "-d", "--name", name, *net_args, "--entrypoint", "sleep",
                         "--label", "mega2.project=%s" % self.spec.get("project"),
-                        "--label", "%s=tools" % VERIFY_CLONE_LABEL, self.tool_image(), "86400"],
+                        "--label", "%s=tools" % VERIFY_CLONE_LABEL, image, "86400"],
                        "PostgreSQL tools did not start")
             self._tools_name = name
         return self._tools_name
@@ -7655,7 +7701,9 @@ SELECT 'db:' || current_database();
 
     def _tools_dsn(self, public):
         """The server address as seen from the container of :meth:`_tools`."""
-        return rewrite_dsn_host(public, "127.0.0.1:5432") if self._inside else _container_dsn(public)
+        if self._inside:
+            return rewrite_dsn_host(public, "127.0.0.1:5432")
+        return _container_dsn(public, host_network=self._use_host_network(public))
 
     def dump_database(self, db, path):
         dsn, password = self.tool_dsn(db)
@@ -7795,15 +7843,8 @@ SELECT 'db:' || current_database();
             return command + [self._inside, "psql", self._tools_dsn(public), *flags], env
         if psql:
             return [psql, public, *flags], env
-        parts = urlsplit(public)
-        host = parts.hostname or "127.0.0.1"
-        if host in {"127.0.0.1", "localhost"}:
-            host = "host.docker.internal"
-        user = quote(unquote(parts.username or ""), safe="")
-        netloc = "%s@%s" % (user, host) if user else host
-        if parts.port:
-            netloc += ":%s" % parts.port
-        client_dsn = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        use_host_net = self._use_host_network(public)
+        client_dsn = _container_dsn(public, host_network=use_host_net)
         if self._client_name:
             command = ["docker", "exec"]
             if interactive:
@@ -7813,6 +7854,8 @@ SELECT 'db:' || current_database();
             command += [self._client_name, "psql", client_dsn, *flags]
             return command, env
         command = ["docker", "run", "--rm"]
+        if use_host_net:
+            command += ["--network", "host"]
         if interactive:
             command.append("-i")
         if password:
@@ -8054,10 +8097,12 @@ SELECT 'db:' || current_database();
         if self._inside or shutil.which("psql") or self._client_name:
             return
         name = os.environ.get("MEGA2_UPDATE_PSQL_CLIENT") or ("mega2-upd-psql-" + os.urandom(4).hex())
+        image = self._client_image()
+        net_args = ["--network", "host"] if self._use_host_network(self.dsn, image=image) else []
         proc = subprocess.run(
-            ["docker", "run", "-d", "--name", name, "--entrypoint", "sleep",
+            ["docker", "run", "-d", "--name", name, *net_args, "--entrypoint", "sleep",
              "--label", "mega2.project=%s" % self.spec.get("project"), "--label", "%s=psql" % VERIFY_CLONE_LABEL,
-             self._client_image(), "86400"],
+             image, "86400"],
             capture_output=True,
             text=True,
         )
@@ -8070,6 +8115,7 @@ SELECT 'db:' || current_database();
         if self._tools_name:
             _docker(["rm", "-fv", self._tools_name])
             self._tools_name = None
+        self._host_net = None
         if not self._client_name:
             return
         subprocess.run(["docker", "rm", "-fv", self._client_name], capture_output=True, text=True)

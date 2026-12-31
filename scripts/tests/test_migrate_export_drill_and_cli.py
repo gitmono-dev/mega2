@@ -23,6 +23,7 @@ from deploy_local.py import migrator as mg
 
 SCRIPT = _ROOT / "deploy-local.sh"
 SECRET = "hunter2SECRET"
+_SAFE_TMP = "/private/tmp" if os.path.isdir("/private/tmp") else os.path.realpath(tempfile.gettempdir())
 
 
 def setUpModule():
@@ -77,7 +78,7 @@ class D72PassphraseTests(unittest.TestCase):
         code = mg.migrate_cli(["export", "--intent=drill", "--unencrypted"], out=io.StringIO(), err=err)
         self.assertEqual(code, 2)
         self.assertIn("UNENCRYPTED_REMOVED", err.getvalue())
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             os.chmod(tmp, 0o700)
             proc = run_public(["migrate", "export", "--intent=drill", "--unencrypted"], tmp)
         self.assertEqual(proc.returncode, 2)
@@ -102,7 +103,7 @@ class D72PassphraseTests(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=_cli_env("/private/tmp"),
+                env=_cli_env(_SAFE_TMP),
             )
             deadline = time.time() + 5
             prompt = b""
@@ -128,7 +129,7 @@ class D72PassphraseTests(unittest.TestCase):
         self.assertNotIn(b"tty-secret", prompt)
 
     def test_dl72_absent_tty_failed_echo_and_signal_registration_are_refused(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             os.chmod(tmp, 0o700)
             probe = (
                 "import sys\n"
@@ -155,7 +156,7 @@ class D72PassphraseTests(unittest.TestCase):
         self.assertIn("PASSPHRASE_TTY_REQUIRED", proc.stderr)
         self.assertNotIn("fixture", proc.stdout + proc.stderr)
         self.assertNotIn("ACCEPTED", proc.stderr)
-        regular = Path(tempfile.mkdtemp(dir="/private/tmp")) / "not-a-tty"
+        regular = Path(tempfile.mkdtemp(dir=_SAFE_TMP)) / "not-a-tty"
         try:
             regular.write_text("fixture\n", encoding="utf-8")
             with self.assertRaises(mg.MigrateError) as caught:
@@ -210,7 +211,7 @@ class D72PassphraseTests(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=_cli_env("/private/tmp"),
+                env=_cli_env(_SAFE_TMP),
             )
             deadline = time.time() + 5
             prompt = b""
@@ -234,7 +235,7 @@ class D72PassphraseTests(unittest.TestCase):
             os.close(slave)
 
     def test_dl72_derived_key_never_reaches_audit_or_logs(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             path = Path(tmp) / "pass.txt"
             path.write_text("log-secret\n", encoding="utf-8")
             os.chmod(path, 0o600)
@@ -264,7 +265,7 @@ class D72PassphraseTests(unittest.TestCase):
         self.assertNotIn(k_enc.hex(), str(caught_key.exception))
 
     def test_dl72_passphrase_file_permissions_are_enforced(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             loose = Path(tmp) / "loose.txt"
             loose.write_text(SECRET + "\n", encoding="utf-8")
             os.chmod(loose, 0o644)
@@ -368,7 +369,7 @@ class D72PassphraseTests(unittest.TestCase):
         with self.assertRaises(mg.MigrateError) as caught_conflict:
             mg.resolve_export_passphrase({"passphrase_file": "/tmp/x", "passphrase_fd": 3})
         self.assertEqual(caught_conflict.exception.code, "PASSPHRASE_SOURCE_CONFLICT")
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             os.chmod(tmp, 0o700)
             read_fd, write_fd = os.pipe()
             try:
@@ -410,7 +411,7 @@ class D72PassphraseTests(unittest.TestCase):
             self.assertIn("migrator export --intent=drill", adapter.stdout)
 
     def test_dl72_sealed_export_failure_leaves_zero_plaintext_residue(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             other = mg.plaintext_staging_dir(tmp, "other-live")
             (other / "keep.txt").write_text("keep", encoding="utf-8")
 
@@ -429,7 +430,7 @@ class D72PassphraseTests(unittest.TestCase):
             self.assertEqual(leftovers, [])
 
     def test_dl72_sealed_export_success_leaves_zero_plaintext_residue(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             observed = {}
             previous = signal.getsignal(signal.SIGTERM)
 
@@ -449,7 +450,7 @@ class D72PassphraseTests(unittest.TestCase):
             self.assertEqual(mg.count_plaintext_residue(tmp), 0)
 
     def test_dl72_sigterm_handler_wipes_the_plaintext_staging_area(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             other = mg.plaintext_staging_dir(tmp, "other-live")
             (other / "keep.txt").write_text("keep", encoding="utf-8")
             staging = mg.plaintext_staging_dir(tmp, "tx-term")
@@ -544,7 +545,7 @@ class D72PassphraseTests(unittest.TestCase):
         self.assertEqual(caught_parse.exception.code, "UNENCRYPTED_REMOVED")
 
     def test_dl72_public_argv_never_contains_passphrase_sources(self):
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             root = Path(tmp)
             os.chmod(root, 0o700)
             shim_dir = root / "bin"
@@ -667,7 +668,7 @@ class D72PassphraseTests(unittest.TestCase):
             closed = io.StringIO()
             self.assertEqual(mg.migrate_cli(["export", "--intent=cutover"], out=out, err=closed), 2)
             self.assertEqual(json.loads(closed.getvalue())["error"]["code"], "MIGRATE_CUTOVER_NOT_YET_ENABLED")
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        with tempfile.TemporaryDirectory(dir=_SAFE_TMP) as tmp:
             os.chmod(tmp, 0o700)
             drill = run_public(["migrate", "export", "--intent=drill"], tmp)
             cutover = run_public(["migrate", "export", "--intent=cutover"], tmp)

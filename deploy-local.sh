@@ -9,7 +9,7 @@
 # Bash reads a pipe one byte at a time. For piped configuration exports,
 # buffer the remaining script in an unlinked file, preserving inherited secret
 # descriptors and bash -s semantics without passing the payload through argv.
-if [[ -z "${BASH_SOURCE[0]:-}" && -p /dev/stdin && "$-" == *s* && -d "${TMPDIR:-/tmp}" ]] && command -v python3 >/dev/null 2>&1; then
+if [[ ( -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "main" || "${BASH_SOURCE[0]:-}" == "$0" || "${BASH_SOURCE[0]:-}" == "${BASH:-}" || ( -n "${BASH:-}" && "${BASH_SOURCE[0]:-}" -ef "$BASH" ) ) && -p /dev/stdin && "$-" == *s* && -d "${TMPDIR:-/tmp}" ]] && command -v python3 >/dev/null 2>&1; then
   for dl_arg in "$@"; do
     if [[ "$dl_arg" == --print-config ]]; then
       exec python3 -I -B -c '
@@ -25,6 +25,19 @@ with tempfile.TemporaryFile(dir=sys.argv[2]) as script:
   unset dl_arg
 fi
 set -euo pipefail
+
+# Bash 5.3 sets BASH_SOURCE[0] inside functions invoked via `bash -s` to $0/$BASH.
+dl_resolve_self() {
+  local s="${1:-}"
+  DL_SELF_PATH=""
+  if [[ -z "$s" || "$s" == "main" ]]; then
+    return 0
+  fi
+  if [[ ( "$-" == *s* && "$s" == "$0" ) || "$s" == "${BASH:-}" || ( -n "${BASH:-}" && "$s" -ef "$BASH" ) ]]; then
+    return 0
+  fi
+  DL_SELF_PATH="$s"
+}
 
 
 # Keep translations beside the original text. Only the selected string is printed.
@@ -652,7 +665,7 @@ check_py_runtime() {
 }
 
 dl_alloc_mktemp_dir() {
-  local parent="$1" prefix="$2" kind="$3" created="" line="" acc="" full="" eof_n=0 base_p="${1%/}" tail=""
+  local parent="$1" prefix="$2" kind="$3" created="" full="" base_p="${1%/}" tail=""
   case "$1" in
     ''|*[[:cntrl:]]*) return 1 ;;
   esac
@@ -660,44 +673,18 @@ dl_alloc_mktemp_dir() {
   trap 'DL_DEFERRED_SIG=INT' INT
   trap 'DL_DEFERRED_SIG=TERM' TERM
   if [[ -z "$DL_DEFERRED_SIG" ]]; then
-    if [[ "${BASH_VERSINFO[0]:-3}" -lt 4 ]]; then
-      full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
-      case "$full" in
-        "${base_p}/${prefix}"*)
-          tail="${full#"${base_p}/"}"
-          if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-            case "$tail" in
-              *[[:cntrl:]]*) ;;
-              *) created="$full" ;;
-            esac
-          fi
-          ;;
-      esac
-    else
-      while :; do
-        line=""
-        if IFS= read -r line; then
-          full="${acc}${line}"
-          acc=""
-          case "$full" in
-            ERR) created=""; break ;;
-            "${base_p}/${prefix}"*)
-              tail="${full#"${base_p}/"}"
-              if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
-                case "$tail" in
-                  *[[:cntrl:]]*) ;;
-                  *) created="$full"; break ;;
-                esac
-              fi
-              ;;
+    full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
+    case "$full" in
+      "${base_p}/${prefix}"*)
+        tail="${full#"${base_p}/"}"
+        if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+          case "$tail" in
+            *[[:cntrl:]]*) ;;
+            *) created="$full" ;;
           esac
-        else
-          acc="${acc}${line}"
-          eof_n=$((eof_n + 1))
-          [[ "$eof_n" -lt 64 ]] || break
         fi
-      done < <(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX" || printf 'ERR\n')
-    fi
+        ;;
+    esac
   fi
   if [[ -n "$created" ]]; then
     if [[ "$kind" == preview ]]; then
@@ -40847,6 +40834,7 @@ def stage_b_helper_plan(
     topology="builtin",
     helper_commands=None,
     pgdata_target="/var/lib/postgresql/data",
+    external_network="bridge",
 ):
     """Isolated builtin migrator: detached ``--network none`` Postgres, helper joins it.
 
@@ -40862,6 +40850,8 @@ def stage_b_helper_plan(
         raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
     if topology not in {"builtin", "external"}:
         raise ValueError("Stage B topology must be builtin or external")
+    if external_network not in {"bridge", "host"}:
+        raise ValueError("Stage B external network must be bridge or host")
     if not helper_env_file:
         raise ValueError("Stage B helper plan needs a helper env file")
     commands = list(helper_commands or [("helper", helper_image, [])])
@@ -40896,7 +40886,7 @@ def stage_b_helper_plan(
         if topology == "builtin":
             helper_argv[2:2] = ["--network", "container:%s" % pg_name]
         else:
-            helper_argv[2:2] = ["--network", "bridge"]
+            helper_argv[2:2] = ["--network", external_network]
         helper_argv.append(image)
         helper_argv.extend(str(part) for part in command)
         helper_names.append(helper_name)
@@ -40970,7 +40960,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL1c1e205fe1446bf6
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "db146d6f4eb25997e6dee7bfd693f722c23138179b3cb4042eb44fe7780ce8b0"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "e4759973208a649dcc9beede437593f7bcde3280c4117dafa8c66071c0728ee6"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -54740,9 +54730,9 @@ def darwin_class_a_precheck(freeze_manifest, *, host, fstab_path="/private/etc/f
     return {"mounts": mounts, "proof": proof, "fstab": fstab_path}
 
 
-def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, unit_name=None, branch="fstab",
-                     lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None, reader=None,
-                     held_lock=None):
+def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, etc_path=None, unit_name=None,
+                     branch="fstab", lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None,
+                     reader=None, held_lock=None):
     """AC6: the whole Class A preflight; every refusal carries `STORAGE_FENCE_UNPROVABLE`.
 
     `held_lock` is the Darwin fstab handle of an earlier Class A pass. It is
@@ -54766,13 +54756,20 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
                 ))
             platform_proof = {"system": "Linux", "units": [item["unit"] for item in proofs], "checks": proofs}
         elif system == "Darwin":
+            resolved_fstab = fstab_path or DARWIN_FSTAB_PATH
+            resolved_etc = (
+                etc_path
+                if etc_path is not None
+                else (os.path.dirname(str(resolved_fstab)) or "/" if fstab_path is not None else DARWIN_ETC)
+            )
             base_proof = darwin_class_a_precheck(
-                freeze_manifest, host=host, fstab_path=fstab_path or "/private/etc/fstab",
+                freeze_manifest, host=host, fstab_path=resolved_fstab,
             )
             groups = list((freeze_manifest.get("mount_groups") or {}).keys())
             fstab_proof = darwin_fstab_precheck(
                 host,
-                fstab_path=fstab_path or "/private/etc/fstab",
+                fstab_path=resolved_fstab,
+                etc_path=resolved_etc,
                 mounts=groups,
                 held_lock=held_lock,
             )
@@ -54789,13 +54786,13 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
         raise
     except Exception as exc:
         raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Class A precheck failed: %s" % exc) from exc
+DLf3dd97e06f4c86fe
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL26923ffd25e5b826'
     return {"stage": "class-a-precheck", "exclusive": exclusive, "platform": platform_proof}
 
 
 # ---------------------------------------------------------------------------
 # DL-109: Darwin fstab / vifs / volume precheck and managed prepared xacts.
-DLf3dd97e06f4c86fe
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL26923ffd25e5b826'
 # ---------------------------------------------------------------------------
 
 DARWIN_ETC = "/private/etc"
@@ -55544,13 +55541,13 @@ def freeze_phase1_renames(freeze_manifest, tx_id, *, planned=None, progress=None
 def _freeze_scope_ok(freeze_manifest, managed_roles, control_roles):
     """Reject narrowed PG scope before any authority or SQL mutation."""
     ext = freeze_manifest.get("external_pg") or {}
+DL26923ffd25e5b826
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL27d305cb41e4bee9'
     lock = ext.get("lock_state") or {}
     no_pg = lock.get("no_external_pg") is True
     dbs = list(ext.get("managed_dbs") or ())
     roles = list(ext.get("managed_roles") or ())
     controls = list(ext.get("control_roles") or ())
-DL26923ffd25e5b826
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL27d305cb41e4bee9'
     order = list(lock.get("apply_order") or ())
     if no_pg:
         if dbs or roles or order or managed_roles:
@@ -56250,6 +56247,8 @@ def frozen_pgdata_dump(docker, image, pgdata, work_root, databases, *, user="pos
             shutil.rmtree(str(copy_dir))
             shutil.rmtree(str(socket_dir), ignore_errors=True)
     if tree_digest(src) != before:
+DL27d305cb41e4bee9
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL377278bcc44cbb9c'
         raise MigrateError("PGDATA_MUTATED", "the source PGDATA changed during the frozen export")
     return {
         "copy": copy,
@@ -56257,8 +56256,6 @@ def frozen_pgdata_dump(docker, image, pgdata, work_root, databases, *, user="pos
         "control": control,
         "network": exported["network"],
         "source_digest": before,
-DL27d305cb41e4bee9
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL377278bcc44cbb9c'
         "source_unchanged": True,
     }
 
@@ -56986,6 +56983,8 @@ def _rewrite_owned_fstab(text, owned_entries):
     seen_owned = set()
     kept = []
     replaced = set()
+DL377278bcc44cbb9c
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7bb63b2d8551bf7'
     for raw in _split_keepends(text):
         body, ending = _line_body_and_ending(raw)
         fields = _fstab_fields(body)
@@ -56994,8 +56993,6 @@ def _rewrite_owned_fstab(text, owned_entries):
             continue
         mount_point = fields[1]
         if mount_point not in owned_by_mount:
-DL377278bcc44cbb9c
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7bb63b2d8551bf7'
             kept.append(raw)
             continue
         if mount_point in seen_owned:
@@ -57732,6 +57729,8 @@ def lvm_group_read_only(lvm, *, host):
     """Stage 2: `lvchange --permission r`, then prove `lv_attr` and `blockdev --getro == 1`."""
     lv = (lvm or {}).get("lv_path")
     if not lv:
+DLf7bb63b2d8551bf7
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLd1663a1a3af3fe4b'
         return None
     rc, out, err = host.run(["lvchange", "--permission", "r", lv])
     if rc != 0:
@@ -57739,8 +57738,6 @@ def lvm_group_read_only(lvm, *, host):
     return lvm_group_verify(lvm, host=host)
 
 
-DLf7bb63b2d8551bf7
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLd1663a1a3af3fe4b'
 def _sync_authority_dir(authority_root, dir_sync):
     if dir_sync is not None:
         dir_sync(str(authority_root))
@@ -58436,13 +58433,13 @@ def unfreeze_lvm_group_rw(lvm_state, *, host):
             "lv_uuid of %s is %s, the freeze state recorded %s" % (lv, before["lv_uuid"], lvm_state.get("lv_uuid")),
         )
     if not before["writable"]:
+DLd1663a1a3af3fe4b
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLbc038bda20698251'
         rc, out, err = host.run(["lvchange", "--permission", "rw", lv])
         if rc != 0:
             raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lvchange --permission rw failed: %s" % err.strip())
     after = lvm_state_read(lv, host=host)
     if after["lv_uuid"] != before["lv_uuid"]:
-DLd1663a1a3af3fe4b
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLbc038bda20698251'
         raise MigrateError("STORAGE_FENCE_UNPROVABLE", "lv_uuid changed across the unfreeze")
     if not after["writable"] or after["getro"] != 0 or after["lv_attr"][1] != "w":
         raise MigrateError(
@@ -59170,6 +59167,8 @@ def _rename_completed(entry):
 def _rename_already_restored(entry):
     if not _rename_completed(entry):
         return False
+DLbc038bda20698251
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLb0a3a6b5ab6a0cda'
     require_recorded_owner_markers(entry, entry["src"])
     return True
 
@@ -59178,8 +59177,6 @@ def reconcile_planned_renames(document):
     """The complete rename set of a freeze, derived from its durable plan and the disk.
 
     Phase 1 persists `planned_renames` before the first rename and one record
-DLbc038bda20698251
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLb0a3a6b5ab6a0cda'
     per completed rename. A crash between a rename and its record leaves a
     frozen tree nothing names, so every planned pair is classified on disk
     before the first unfreeze mutation. A pair with neither path is a loss
@@ -59909,14 +59906,14 @@ def _unlink_freeze_residue(path, authority_root):
         return True
     if path.exists():
         raise MigrateError("STORAGE_FENCE_UNPROVABLE", "freeze residue is not a regular file: %s" % path)
+DLb0a3a6b5ab6a0cda
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe4bae8b2d2044311'
     return False
 
 
 def cleanup_freeze_residue(docker, authority_root, document, tx_id):
     """Drop owned rollback tags, the rollback compose, the fence proof and the freeze state."""
     removed = {"rollback_tags": [], "rollback_compose": False, "pre_freeze_state": False,
-DLb0a3a6b5ab6a0cda
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe4bae8b2d2044311'
                "storage_fence_verified": False}
     tags = owned_rollback_tags(document, tx_id)
     try:
@@ -60675,14 +60672,14 @@ def probe_unrelated_database_rw(connect, unrelated_db, managed_dbs, *, expected_
         raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "unrelated database B was not configured")
     marker = str(unrelated_db)
     sql_identifier(marker)
+DLe4bae8b2d2044311
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL673fbca809dd1f60'
     if marker in {str(db) for db in managed_dbs}:
         raise MigrateError("EXTERNAL_PG_UNRELATED_DB_MISSING", "database %s is managed, not unrelated" % marker)
     session = connect()
     created = False
     try:
         current = session.query(UNRELATED_CURRENT_SQL, ())
-DLe4bae8b2d2044311
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL673fbca809dd1f60'
         if not current or current[0].get("db") != marker:
             raise MigrateError(
                 "EXTERNAL_PG_UNRELATED_DB_READ_FAILED",
@@ -61512,6 +61509,8 @@ def cross_storage_silence_probes(*, redis=None, rustfs=None, mount_groups=None, 
         )
         _recheck()
     if probed_groups:
+DL673fbca809dd1f60
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf4272b407055b14f'
         report["st_rdonly"] = probed_groups
     if not report:
         raise MigrateError("STORAGE_PROBE_UNSUPPORTED", "no storage driver was configured for the freeze probes")
@@ -61520,8 +61519,6 @@ def cross_storage_silence_probes(*, redis=None, rustfs=None, mount_groups=None, 
 
 
 def salted_probe_argv(salt_hex, pass_fd=None):
-DL673fbca809dd1f60
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLf4272b407055b14f'
     """The fixed in-memory `openssl enc -S` probe command (no version parsing).
 
     The probe passphrase travels on a pipe, never on argv.
@@ -62316,13 +62313,13 @@ def grant_key_document(seed):
 
 
 def _require_authority_dir(authority_root, *, create=False, chmod_fn=os.chmod):
+DLf4272b407055b14f
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL00550841faeb6ad8'
     """The authority directory must be a real `0700` directory."""
     root = Path(str(authority_root))
     if not root.exists():
         if not create:
             raise MigrateError("GRANT_KEY_MISSING", "no authority directory at %s" % root)
-DLf4272b407055b14f
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL00550841faeb6ad8'
         root.mkdir(parents=True, exist_ok=True, mode=AUTHORITY_DIR_MODE)
         chmod_fn(str(root), AUTHORITY_DIR_MODE)
     try:
@@ -63138,13 +63135,13 @@ def validate_drill_backup(archive_path, *, project="mega2", expected_generation=
     """Verify a producer backup archive before any drill export output is written."""
     path = Path(str(archive_path))
     if path.is_symlink() or not path.is_file():
+DL00550841faeb6ad8
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL3c1f8184578b2379'
         _backup_invalid("backup archive must be a regular file")
     try:
         record = br.verify_archive(path)
     except br.BackupError as exc:
         raise MigrateError("DRILL_BACKUP_INVALID", "the backup archive failed verification") from exc
-DL00550841faeb6ad8
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL3c1f8184578b2379'
     except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
         raise MigrateError("DRILL_BACKUP_INVALID", "the backup archive could not be verified") from exc
     if record.get("bundle_kind") != br.BUNDLE_KIND_BACKUP:
@@ -63904,12 +63901,12 @@ def _deployment_dsn(authority_root):
 def managed_quiesce_databases(pg, database=None):
     """The business database plus `views` when this instance has it.
 
+DL3c1f8184578b2379
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL96084d1d6b4182e3'
     One resolved set feeds the counters, the identity, the dumps and both
     prepared-transaction checks, so no managed database escapes any of them.
     """
     databases = [str(database or "mega2")]
-DL3c1f8184578b2379
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL96084d1d6b4182e3'
     if pg is not None and "views" not in databases and pg.query(VIEWS_DATABASE_SQL, ("views",)):
         databases.append("views")
     return tuple(databases)
@@ -64631,11 +64628,11 @@ def _clear_grant_receipt_temps(authority_root):
 
 def write_grant_receipt(authority_root, receipt, *, mode=GRANT_RECEIPT_MODE, dir_sync=None):
     """Publish with a pending marker until both file and parent are proven durable."""
+DL96084d1d6b4182e3
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL017f41d60741ed5d'
     path = grant_receipt_path(authority_root)
     pending = grant_receipt_pending_path(authority_root)
     body = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
-DL96084d1d6b4182e3
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL017f41d60741ed5d'
     if len(body) >= GRANT_RECEIPT_LIMIT:
         raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt exceeds the size bound")
     pending.write_bytes(b"pending\n")
@@ -65375,14 +65372,14 @@ def capture_linux_smaps(proc_root="/proc"):
                 chunks.append("# pid %s\n" % pid)
                 chunks.extend(
                     line for line in handle
+DL017f41d60741ed5d
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL54aa0f0dcc8528b9'
                     if line.startswith("VmFlags:") or "-" in line.split(" ", 1)[0]
                 )
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as exc:
             raise MigrateError(
-DL017f41d60741ed5d
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL54aa0f0dcc8528b9'
                 "SOURCE_SMAPS_UNPROVEN", "the mappings of process %s cannot be read: %s" % (pid, exc),
             ) from exc
     return "".join(chunks)
@@ -66119,6 +66116,8 @@ def bind_sealed_modes(document, seal):
             )
         bound[str(root)] = dict(entry)
     document["sealed_modes"] = bound
+DL54aa0f0dcc8528b9
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe6e0b41ee6a8b126'
     return document["sealed_modes"]
 
 
@@ -66127,8 +66126,6 @@ def _recorded_sealed_modes(document):
     if not isinstance(document, dict):
         return {}
     sealed = document.get("sealed_modes")
-DL54aa0f0dcc8528b9
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe6e0b41ee6a8b126'
     if isinstance(sealed, dict) and sealed:
         return {str(root): dict(entry) for root, entry in sealed.items()}
     return {}
@@ -66903,12 +66900,12 @@ def _image_ref_is_qualified(ref):
 
 def guarded_revoke_docker_run(docker, argv):
     """Run one docker argv only after refusing `:latest` and unqualified tag destinations."""
+DLe6e0b41ee6a8b126
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe45175bc4061cb60'
     parts = [str(part) for part in argv]
     if any(MUTATED_LATEST_TOKEN in part for part in parts):
         raise MigrateError("SHARED_LATEST_MUTATION", "a revoke rebuild command named :latest: %s" % parts)
     if parts and parts[0] == "tag":
-DLe6e0b41ee6a8b126
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe45175bc4061cb60'
         if len(parts) < 3 or not _image_ref_is_qualified(parts[2]):
             raise MigrateError(
                 "SHARED_LATEST_MUTATION",
@@ -67662,6 +67659,8 @@ MIGRATE_REVOKE_CUTOVER_ENTRY = "migrate revoke-cutover"
 
 
 GRANT_CLI_ALLOWED_COMMANDS = (
+DLe45175bc4061cb60
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7153c3fba22bd59'
     "export", "unfreeze", "authorize-cutover", "show-grant-pubkey", "import",
     "prepare-target", "revoke-cutover",
 )
@@ -67678,8 +67677,6 @@ PRE_AUTH_CHECKS = (
     "stage3",
     "unit_dropin",
     "external_pg_quiescence",
-DLe45175bc4061cb60
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLf7153c3fba22bd59'
     "pg_controldata",
     "tree_digest",
 )
@@ -68448,6 +68445,8 @@ def _complete_revoke_unfreezing_locked(
 
 
 class HostCommandDriver:
+DLf7153c3fba22bd59
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL71176e83ba082115'
     """Production host adapter: one argv in, `(rc, stdout, stderr)` out."""
 
     def run(self, argv):
@@ -68457,8 +68456,6 @@ class HostCommandDriver:
             text=True,
             stdin=subprocess.DEVNULL,
         )
-DLf7153c3fba22bd59
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL71176e83ba082115'
         return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -69187,11 +69184,11 @@ def run_drill_import(options, *, drivers=None):
             Path(work_root) / ("mega2-drill-restore-%s" % run_id)))
         if restore_root.exists() or restore_root.is_symlink():
             raise MigrateError("DRILL_RESTORE_DESTINATION_EXISTS",
+DL71176e83ba082115
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL36ad233861b3ed57'
                                "refusing to restore over an existing destination: %s" % restore_root)
         restore = restore_drill_workspace(opened["workspace"], target_root=restore_root, created=created)
         restore_owned = True
-DL71176e83ba082115
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL36ad233861b3ed57'
         compose = attach_verify_clone_payload(compose, restore["payload_root"], project=project)
         if not verify_clone_is_isolated(compose):
             raise MigrateError("VERIFY_CLONE_ISOLATION", "the verify-clone is not network isolated")
@@ -69989,12 +69986,12 @@ def record_drill_asset(runs_root, run_id, asset, *, dir_sync=None):
 
 
 def remove_owned_drill_asset(document, asset):
+DL36ad233861b3ed57
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe8e78cfdabd3cc5a'
     """Delete a path only when this run created it: `True` removed, `None` absent, `False` not ours.
 
     A planned path without a recorded inode can be the leftover of a crash right
     after `mkdir`; that directory is still empty, and only an empty one is removed.
-DL36ad233861b3ed57
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe8e78cfdabd3cc5a'
     """
     target = Path(str(asset))
     if not os.path.lexists(str(target)):
@@ -70773,13 +70770,13 @@ def resolve_index_platform(index_document, *, index_digest, recorded_index_diges
         raise MigrateError("MANIFEST_INDEX_MISMATCH", "a valid recorded sha256 index digest is required")
     if index_digest is not None and index_digest != recorded_index_digest:
         raise MigrateError("MANIFEST_INDEX_MISMATCH",
+DLe8e78cfdabd3cc5a
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL930bac7734ba6f6c'
                            "supplied index digest %s is not the recorded immutable index digest %s"
                            % (index_digest, recorded_index_digest))
     raw = canonical_index_bytes(index_document)
     actual = "sha256:" + hashlib.sha256(raw).hexdigest()
     if actual != recorded_index_digest:
-DLe8e78cfdabd3cc5a
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL930bac7734ba6f6c'
         raise MigrateError("MANIFEST_INDEX_MISMATCH",
                            "index bytes hash to %s, not recorded %s" % (actual, recorded_index_digest))
     try:
@@ -71520,6 +71517,8 @@ def _resume_pending_prepare(document, *, secret_path, fingerprint, target_id):
         "challenge": challenge,
         "source_grant_key_sha256": fingerprint,
         "revoke_secret_path": str(secret_path),
+DL930bac7734ba6f6c
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLadf7df1a72019bfb'
         "revoke_commit": revoke_commit_for(stored["revoke_secret"], target_id=paired_target,
                                            target_challenge=challenge),
         "recovered": True,
@@ -71528,8 +71527,6 @@ def _resume_pending_prepare(document, *, secret_path, fingerprint, target_id):
 
 def prepare_target(options, *, drivers=None):
     """AC1-AC4: fingerprint and dual anchors, then the durable `PENDING` and its paired secret."""
-DL930bac7734ba6f6c
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLadf7df1a72019bfb'
     _refuse_target_dry_run(options, "prepare-target")
     if (options or {}).get("abandon"):
         return exit_revoked(options, drivers=drivers)
@@ -72195,11 +72192,11 @@ def reissue_revoke_receipt(manifest_path, authority_root, *, dir_sync=None, lock
                                "a target exit already started; finish it with the same --abandon or --wipe")
         secret = read_revoke_secret(authority_root)
         challenge = str(revoke.get("challenge") or prepare.get("challenge") or secret.get("challenge") or "")
+DLadf7df1a72019bfb
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL0570fdb21c15ba88'
         target_id = str(revoke.get("target_id") or prepare.get("target_id") or secret.get("target_id") or "")
         if str(secret.get("challenge") or "") != challenge or str(secret.get("target_id") or "") != target_id:
             raise MigrateError("REVOKE_SECRET_MISMATCH", "the local revoke secret does not match the REVOKED target")
-DLadf7df1a72019bfb
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL0570fdb21c15ba88'
         source_commit = derive_revoke_commit(target_id, challenge, secret["revoke_secret"])
         receipt = revoke_receipt_document(
             target_id=target_id,
@@ -72868,14 +72865,14 @@ def target_service_images(document, docker):
         return pinned_image_ids(document)
     services = {}
     for service, entry in sorted(pinned.items()):
+DL0570fdb21c15ba88
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL701fb8d65c05a5bd'
         fields = entry if isinstance(entry, dict) else {"reference": entry}
         named = [str(fields.get(key) or "") for key in ("image_id", "id", "reference", "image", "image_ref", "digest")]
         ids = [item for item in named[:3] if IMMUTABLE_IMAGE_ID.match(item)]
         if ids:
             services[service] = ids[0]
             continue
-DL0570fdb21c15ba88
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL701fb8d65c05a5bd'
         references = [item for item in named[2:5] if re.search(r"@sha256:[0-9a-f]{64}$", item)]
         if not references:
             raise MigrateError("PIN_SERVICES_REQUIRED", "pinned_images.%s names no immutable image" % service)
@@ -73522,14 +73519,14 @@ def service_liveness(name, verify_clone_id, *, ssl_reject_handshake=None, driver
         try:
             observed = tg.external_probe(
                 host, int(port), ca_file=clone.get("ca_file"),
+DL701fb8d65c05a5bd
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL9732d25286299038'
                 sni=str(clone.get("gateway_sni") or host), connector=connector,
             )
             verdict = tg.check_external_probe(observed)
         except Exception as exc:
             raise MigrateError("VERIFY_CLONE_LIVENESS", "DL-30 external probe failed: %s" % exc) from exc
         if not verdict.get("wrong_host_421") or not verdict.get("gateway_health_200"):
-DL701fb8d65c05a5bd
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL9732d25286299038'
             raise MigrateError("VERIFY_CLONE_LIVENESS", "DL-30 clone gateway did not answer health 200 and bad Host 421")
         if not all(verdict.values()):
             raise MigrateError("VERIFY_CLONE_LIVENESS", "DL-30 clone gateway matrix is incomplete")
@@ -74260,6 +74257,8 @@ def local_cross_end_record(document, header, authority_root, receipt):
     else:
         secret = read_revoke_secret(authority_root)
         if (str(secret.get("target_id") or "") != str(prepare.get("target_id"))
+DL9732d25286299038
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL0aa378c96d3dff02'
                 or str(secret.get("challenge") or "") != str(prepare.get("challenge"))):
             raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "revoke-secret.json does not match target_prepare")
         commit = revoke_commit_for(
@@ -74267,8 +74266,6 @@ def local_cross_end_record(document, header, authority_root, receipt):
             target_id=prepare.get("target_id"),
             target_challenge=prepare.get("challenge"),
         )
-DL9732d25286299038
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL0aa378c96d3dff02'
     binding = document.get(CUTOVER_BINDING_SECTION) or {}
     if not isinstance(binding, dict):
         raise MigrateError("CUTOVER_BINDING_MALFORMED", "cutover_binding must be an object or null")
@@ -74966,13 +74963,13 @@ def activate_promotable(manifest_path, *, official_address, rebind, start=None, 
             try:
                 _durable_sync(sync_fn, path, intent, dir_sync=dir_sync, replace=replace)
             except (OSError, mf.ManifestSyncError, mf.ManifestError, mf.AuthorityError) as exc:
+DL0aa378c96d3dff02
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL6c04ab3c68dbc76a'
                 raise MigrateError(COMMITTED_SYNC_PENDING,
                                    "intended official address was not durably persisted") from exc
             document = mf.load_manifest(path) or {}
             if str(document.get("challenge_state") or "") != COMMITTING_STATE:
                 raise MigrateError(COMMITTED_SYNC_PENDING, "activation intent left committing")
-DL0aa378c96d3dff02
-  cat >> "$root/deploy_local/py/migrator.py" <<'DL6c04ab3c68dbc76a'
             if str(document.get("official_address") or "").strip() != address:
                 raise MigrateError(COMMITTED_SYNC_PENDING, "intended official address did not land")
         switch_fn = switch or switch_promotable_to_active
@@ -75578,12 +75575,12 @@ def run_cutover_export(options, *, drivers):
             envelope = seal_bundle_to_file(
                 plaintext_path=payload, ciphertext_path=ciphertext, passphrase=passphrase,
                 master_salt=secrets.token_bytes(MASTER_SALT_BYTES), enc_salt=secrets.token_bytes(ENC_SALT_BYTES),
+DL6c04ab3c68dbc76a
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe4c42a7425b42221'
                 header_fields={
                     "bundle_kind": CUTOVER_BUNDLE_KIND, "project": source["project"],
                     "source_deployment_id": source["deployment_id"], "source_generation": mf.current_generation(source),
                     "freeze_seq": document["freeze_seq"], "physical_identity_member": EXPORT_IDENTITY_MEMBER,
-DL6c04ab3c68dbc76a
-  cat >> "$root/deploy_local/py/migrator.py" <<'DLe4c42a7425b42221'
                     "source_grant_pubkey_pem": grant_key["source_grant_pubkey_pem"],
                     "source_grant_key_sha256": grant_key["source_grant_key_sha256"],
                 },
@@ -75847,7 +75844,7 @@ register_manifest_ops()
 if __name__ == "__main__":
     sys.exit(main())
 DLe4c42a7425b42221
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "f18ac37f0b0ca7081ed099fd21cda8b3977ec03ad6e76022ff1857f329d25560"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "02d6a3c34c3674a7a11d26704c3247bd53cbf3e454045a8422c6dfed5afd5064"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -83214,6 +83211,12 @@ def _held(dir_fd, path, before):
             and os.path.samestat(before, os.fstat(dir_fd)) and os.path.samestat(before, path.lstat()))
 
 
+def _listdir_fd(dir_fd: int) -> list[str]:
+    """Rewind an open directory descriptor before listing so Linux fdopendir does not stay at EOF."""
+    os.lseek(dir_fd, 0, os.SEEK_SET)
+    return os.listdir(dir_fd)
+
+
 def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit_reader=None):
     require(not engine.dry, "dry-run forbids volume probes", "DRY_RUN_FORBIDDEN")
     binds = [(role, svc, mount) for role, svc in request["services"].items()
@@ -83336,14 +83339,14 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                     ) from exc
                 _assert_protected_parent(path.parent)
                 require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                require(not _listdir_fd(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                 # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
                 # the held inode on the host when the installer is allowed to.
                 try:
                     os.fchown(dir_fd, row["host_uid"], row["host_gid"])
                 except OSError:
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(not _listdir_fd(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     token = secrets.token_hex(16)
                     try:
                         _plant_identity(dir_fd, token)
@@ -83354,7 +83357,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                             f"{row['role']} ownership repair refused (identity token already present). {hint}",
                         ) from plant_exc
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
-                    require(os.listdir(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
+                    require(_listdir_fd(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     try:
                         # The container checks the token on the mounted inode before chown.
                         mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])
@@ -83456,6 +83459,8 @@ PERSISTENT_SYSTEMD_LAYERS = (
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
 )
+DLfade259801b5bf62
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
 RUN_SYSTEMD_LAYERS = (
     "/run/systemd/system",
     "/run/systemd/system.control",
@@ -83463,8 +83468,6 @@ RUN_SYSTEMD_LAYERS = (
     "/run/systemd/generator",
     "/run/systemd/generator.early",
     "/run/systemd/generator.late",
-DLfade259801b5bf62
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DL7cf333eca658f2fa'
     "/run/systemd/transient",
 )
 MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
@@ -83834,7 +83837,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DL7cf333eca658f2fa
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "953aea8b108962cf5a51c0b2c52d1a6ad418e90af9e4d196424b236ae82d4da6"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "614e0703104b158c198dad637a2b3bfa996a4876acbd0f90a6279aeebc4b6d4a"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -119765,11 +119768,16 @@ def _wait_stage_b_pg(docker, name, attempts=60):
     raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B postgres did not become ready")
 
 
-def _container_dsn(dsn):
+def _host_loopback(dsn):
+    parts = urlsplit(str(dsn or ""))
+    return (parts.hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+
+def _container_dsn(dsn, *, host_network=False):
     """A host loopback address is not reachable from a helper container."""
-    parts = urlsplit(dsn)
-    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+    if host_network or not _host_loopback(dsn):
         return dsn
+    parts = urlsplit(dsn)
     return rewrite_dsn_host(dsn, "host.docker.internal:%d" % (parts.port or 5432))
 
 
@@ -119909,8 +119917,15 @@ def enter_stage_b(spec, root, docker, pg):
     root = Path(root)
     if not external and not spec.get("pgdata"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "installed PGDATA is not known")
+    loopback_dsn = next((value for value in env.values() if _host_loopback(value)), None)
+    use_host_net = (
+        external
+        and isinstance(pg, _CliPg)
+        and loopback_dsn is not None
+        and pg._use_host_network(loopback_dsn)
+    )
     if external:
-        env = {key: _container_dsn(value) for key, value in env.items()}
+        env = {key: _container_dsn(value, host_network=use_host_net) for key, value in env.items()}
     pg_env = {
         "POSTGRES_PASSWORD": spec.get("stage_b_pg_password") or "stage-b",
         "POSTGRES_HOST_AUTH_METHOD": "scram-sha-256",
@@ -119933,6 +119948,7 @@ def enter_stage_b(spec, root, docker, pg):
         helper_env_file=helper_env_file,
         topology=spec.get("pg_topology") or "builtin",
         helper_commands=commands,
+        external_network="host" if use_host_net else "bridge",
     )
     if plan.get("connect") != ("external" if external else "127.0.0.1:5432"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "builtin helper connect target is not loopback")
@@ -120372,6 +120388,8 @@ def unlock_after_writes_open(spec, root, docker, pg):
     document.setdefault("manifest_version", 1)
     document.setdefault("project", spec["project"])
     _sync_update_manifest(mf, path, document)
+DLa116785a6ec98350
+  cat >> "$root/deploy_local/py/updater.py" <<'DL420e6dc66087108d'
     cleanup_transition(spec, root, docker, keep_pin=True)
     return {
         "unlocked": True,
@@ -120388,8 +120406,6 @@ def unlock_after_writes_open(spec, root, docker, pg):
 
 
 def dsn_user(dsn):
-DLa116785a6ec98350
-  cat >> "$root/deploy_local/py/updater.py" <<'DL420e6dc66087108d'
     parts = urlsplit(str(dsn))
     userinfo, sep, _host = parts.netloc.rpartition("@")
     if not sep:
@@ -121113,6 +121129,8 @@ def prepare_commit(spec, root, docker, pg, observations=None):
     if doc.get("subphase") == "stage_b_mutating" and doc.get("website_db_init_completed") is not True and (
         spec.get("needs_mega2_migration") or spec.get("needs_website_db_init_change")
     ):
+DL420e6dc66087108d
+  cat >> "$root/deploy_local/py/updater.py" <<'DL3ebfd7e44ee59939'
         raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass requires a finished migration")
     observed["start"] = _observe_candidate(spec, docker, doc, "start")
     observed.update(observations or {})
@@ -121120,8 +121138,6 @@ def prepare_commit(spec, root, docker, pg, observations=None):
     text = render_steady_pin(spec, candidate=True)
     if spec.get("mode") != "storage-only" and 'command: ["/bin/sh", "-c", "exit 0"]' not in text:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass command is missing")
-DL420e6dc66087108d
-  cat >> "$root/deploy_local/py/updater.py" <<'DL3ebfd7e44ee59939'
     if text.count("  website-db-init:") > 1:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init override is duplicated")
     doc["commit_prepared"] = True
@@ -121883,6 +121899,8 @@ class _CliDocker:
             fmt = parts[parts.index("--format") + 1]
         rc, out, err = self._client.run(
             "ps", "-a",
+DL3ebfd7e44ee59939
+  cat >> "$root/deploy_local/py/updater.py" <<'DLb74d20e86099951e'
             "--format", "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}",
         )
         if rc != 0:
@@ -121895,8 +121913,6 @@ class _CliDocker:
             docker_name, project_label, service = cols[0].strip(), cols[1].strip(), cols[2].strip()
             if project_label != self.project or not service:
                 continue
-DL3ebfd7e44ee59939
-  cat >> "$root/deploy_local/py/updater.py" <<'DLb74d20e86099951e'
             shown = service
             if "Names" in fmt and "com.docker.compose.project" in fmt:
                 lines.append("%s\t%s" % (shown, project_label))
@@ -122091,18 +122107,27 @@ class _LiveClone:
         else:
             raise UpdateError("UPDATE_PRECHECK_FAILED", "clone PostgreSQL is not ready")
         # The bootstrap role already exists, so the role script may report it.
-        self._copy("postgres", 'pg_dumpall --roles-only --no-role-passwords -d "$1" -f /tmp/copy.sql && '
-                               'psql -X -q -U postgres -d postgres -f /tmp/copy.sql')
+        self._copy("postgres", ["pg_dumpall", "--roles-only", "--no-role-passwords"], stop_on_error=False)
         for db in self._spec["managed_dbs"]:
-            self._copy(db, 'pg_dump --create -d "$1" -f /tmp/copy.sql && '
-                           'psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/copy.sql')
+            self._copy(db, ["pg_dump", "--create"], stop_on_error=True)
         _docker_ok(["network", "connect", "--alias", "postgres", self._name, pg], "clone PostgreSQL has no network")
         _docker_ok(["network", "disconnect", "bridge", pg], "clone PostgreSQL still reaches production")
 
-    def _copy(self, db, script):
+    def _copy(self, db, dump_argv, *, stop_on_error=True):
         dsn, password = self._pg.tool_dsn(db)
-        _docker_ok(["exec", "-e", "PGPASSWORD", self._name + "-pg", "sh", "-c", script + " && rm /tmp/copy.sql", "sh", dsn],
-                   "clone copy of %s failed" % db, secrets_env={"PGPASSWORD": password})
+        psql_argv = ["exec", "-i", self._name + "-pg", "psql", "-X", "-q"]
+        if stop_on_error:
+            psql_argv += ["-v", "ON_ERROR_STOP=1"]
+        psql_argv += ["-U", "postgres", "-d", "postgres"]
+        with tempfile.TemporaryFile() as sql_buf:
+            _docker_ok(
+                ["exec", "-e", "PGPASSWORD", self._pg._tools(), *dump_argv, "-d", dsn],
+                "clone dump of %s failed" % db,
+                secrets_env={"PGPASSWORD": password},
+                stdout=sql_buf,
+            )
+            sql_buf.seek(0)
+            _docker_ok(psql_argv, "clone restore of %s failed" % db, stdin=sql_buf)
 
     def _sql(self, db, sql):
         return _docker_ok(["exec", self._name + "-pg", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql],
@@ -122241,6 +122266,7 @@ class _CliPg:
         self._controller = dsn_user(dsn)
         self._role_dsns[self._controller] = dsn
         self._tools_name = None
+        self._host_net = None
         # Container name of the bundled server while no network reaches it.
         self._inside = isolated
         self.production_open = False
@@ -122361,14 +122387,37 @@ SELECT 'db:' || current_database();
             return self.spec["pg_image"]
         return "postgres:%d" % (int(rows_value(self._psql("SHOW server_version_num"))) // 10000)
 
+    def _use_host_network(self, dsn=None, *, image=None):
+        """True on native Linux dockerd where --network host reaches host loopback."""
+        target = dsn or self.dsn
+        if not sys.platform.startswith("linux") or not _host_loopback(target):
+            return False
+        cached = getattr(self, "_host_net", None)
+        if cached is None:
+            if getattr(self, "_inside", None) is not None:
+                return False
+            parts = urlsplit(str(target))
+            probe_host = "::1" if parts.hostname == "::1" else "127.0.0.1"
+            probe_port = str(parts.port or 5432)
+            rc, _out, _err = _docker([
+                "run", "--rm", "--network", "host",
+                image or self._client_image(),
+                "pg_isready", "-t", "2", "-h", probe_host, "-p", probe_port,
+            ], timeout=15)
+            self._host_net = (rc == 0)
+            cached = self._host_net
+        return bool(cached)
+
     def _tools(self):
         if self._inside:
             return self._inside
         if self._tools_name is None:
             name = "mega2-upd-tools-" + secrets.token_hex(4)
-            _docker_ok(["run", "-d", "--name", name, "--entrypoint", "sleep",
+            image = self.tool_image()
+            net_args = ["--network", "host"] if self._use_host_network(self.dsn, image=image) else []
+            _docker_ok(["run", "-d", "--name", name, *net_args, "--entrypoint", "sleep",
                         "--label", "mega2.project=%s" % self.spec.get("project"),
-                        "--label", "%s=tools" % VERIFY_CLONE_LABEL, self.tool_image(), "86400"],
+                        "--label", "%s=tools" % VERIFY_CLONE_LABEL, image, "86400"],
                        "PostgreSQL tools did not start")
             self._tools_name = name
         return self._tools_name
@@ -122380,7 +122429,9 @@ SELECT 'db:' || current_database();
 
     def _tools_dsn(self, public):
         """The server address as seen from the container of :meth:`_tools`."""
-        return rewrite_dsn_host(public, "127.0.0.1:5432") if self._inside else _container_dsn(public)
+        if self._inside:
+            return rewrite_dsn_host(public, "127.0.0.1:5432")
+        return _container_dsn(public, host_network=self._use_host_network(public))
 
     def dump_database(self, db, path):
         dsn, password = self.tool_dsn(db)
@@ -122520,15 +122571,10 @@ SELECT 'db:' || current_database();
             return command + [self._inside, "psql", self._tools_dsn(public), *flags], env
         if psql:
             return [psql, public, *flags], env
-        parts = urlsplit(public)
-        host = parts.hostname or "127.0.0.1"
-        if host in {"127.0.0.1", "localhost"}:
-            host = "host.docker.internal"
-        user = quote(unquote(parts.username or ""), safe="")
-        netloc = "%s@%s" % (user, host) if user else host
-        if parts.port:
-            netloc += ":%s" % parts.port
-        client_dsn = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        use_host_net = self._use_host_network(public)
+DLb74d20e86099951e
+  cat >> "$root/deploy_local/py/updater.py" <<'DLd661953bddd2dbe0'
+        client_dsn = _container_dsn(public, host_network=use_host_net)
         if self._client_name:
             command = ["docker", "exec"]
             if interactive:
@@ -122538,6 +122584,8 @@ SELECT 'db:' || current_database();
             command += [self._client_name, "psql", client_dsn, *flags]
             return command, env
         command = ["docker", "run", "--rm"]
+        if use_host_net:
+            command += ["--network", "host"]
         if interactive:
             command.append("-i")
         if password:
@@ -122578,8 +122626,6 @@ SELECT 'db:' || current_database();
             env=env,
         )
         errors = []
-DLb74d20e86099951e
-  cat >> "$root/deploy_local/py/updater.py" <<'DLd661953bddd2dbe0'
         reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
         reader.start()
         self._sessions[key] = (proc, errors, reader)
@@ -122781,10 +122827,12 @@ DLb74d20e86099951e
         if self._inside or shutil.which("psql") or self._client_name:
             return
         name = os.environ.get("MEGA2_UPDATE_PSQL_CLIENT") or ("mega2-upd-psql-" + os.urandom(4).hex())
+        image = self._client_image()
+        net_args = ["--network", "host"] if self._use_host_network(self.dsn, image=image) else []
         proc = subprocess.run(
-            ["docker", "run", "-d", "--name", name, "--entrypoint", "sleep",
+            ["docker", "run", "-d", "--name", name, *net_args, "--entrypoint", "sleep",
              "--label", "mega2.project=%s" % self.spec.get("project"), "--label", "%s=psql" % VERIFY_CLONE_LABEL,
-             self._client_image(), "86400"],
+             image, "86400"],
             capture_output=True,
             text=True,
         )
@@ -122797,6 +122845,7 @@ DLb74d20e86099951e
         if self._tools_name:
             _docker(["rm", "-fv", self._tools_name])
             self._tools_name = None
+        self._host_net = None
         if not self._client_name:
             return
         subprocess.run(["docker", "rm", "-fv", self._client_name], capture_output=True, text=True)
@@ -123230,6 +123279,8 @@ def _cli_preflight(dry_run):
     _require_no_residue(root, project)
     spec, _document = _cli_spec(root, project, None)
     pending = mf.pending_sync(path)
+DLd661953bddd2dbe0
+  cat >> "$root/deploy_local/py/updater.py" <<'DL84b76f4caf1aeec9'
     # Offline preflight can validate disk evidence only. The write path
     # checks live authority and runtime prerequisites under the project lock.
     if pending and (dry_run or not (proven_fence or _rollback_pending(root, project, document))):
@@ -123277,8 +123328,6 @@ def _digest_text(value):
 def _ensure_candidate_image(spec, docker):
     mapping = _candidate_map()
     single = os.environ.get("MEGA2_UPDATE_CANDIDATE_DIGEST") or spec.get("candidate_digest")
-DLd661953bddd2dbe0
-  cat >> "$root/deploy_local/py/updater.py" <<'DL84b76f4caf1aeec9'
     existed = [svc for svc in spec.get("services") or [] if svc.get("existed", True)]
     if not existed:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "no live update service was found")
@@ -123775,7 +123824,7 @@ def release_all_state_roots(locks):
 if __name__ == "__main__":
     raise SystemExit(main())
 DL84b76f4caf1aeec9
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "a031e99753eeb172cb90b4f1dec6a6ccb90d4e95c7d2fd945fad162766a7f254"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "43cb02d6937bb2fbe411dd222bb9aa8083a1e051d5574ad51c268b556bccc0c2"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -124018,7 +124067,9 @@ run_py() {
     python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
     return $?
   fi
-  local dl_self="${BASH_SOURCE[0]:-}" rc=0
+  local dl_self="" rc=0
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   # A buffered bash -s script can use the same verified payload reader.
   if [[ -z "$dl_self" && "$-" == *s* && -f /dev/stdin ]]; then
     dl_self=/dev/stdin
@@ -124617,7 +124668,8 @@ dl45_canonical_precheck() {
       fi
     fi
   fi
-  dl_self="${BASH_SOURCE[0]:-}"
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != "main" ]]; then
     python3 -I -B -c '
 import hashlib,os,re,sys,types
@@ -125183,7 +125235,9 @@ dl_sh30_subcommand() {
 }
 
 dl_sh30_handoff() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     return 1
   fi
@@ -125230,7 +125284,9 @@ dl_sh40_subcommand() {
 }
 
 dl_sh40_handoff() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     return 1
   fi
@@ -125247,7 +125303,9 @@ dl_sh40_handoff() {
 # backup_restore or app. sh_40_ops.sh is concatenated after this file and is
 # not defined yet when a direct ./deploy-local.sh invocation dispatches.
 dl_stream_verify() {
-  local dl_self="${BASH_SOURCE[0]:-}"
+  local dl_self=""
+  dl_resolve_self "${BASH_SOURCE[0]:-}"
+  dl_self="$DL_SELF_PATH"
   if [[ -z "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
     printf '%s\n' '{"error":{"code":"BACKUP_ARCHIVE_MISSING","message":"stream-verify needs the deploy-local script path"}}' >&2
     return 2
