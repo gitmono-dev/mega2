@@ -2,7 +2,10 @@
 # Run with the two verified KRD32 image pins. Uses only disposable projects.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec python3 -I -u - <<'PY'
+source ./deploy-local.sh
+trap cleanup_tmp EXIT
+dl_ensure_modules
+python3 -I -B -u - "$SCRIPT_RUNTIME_DIR" <<'PY'
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import hashlib
@@ -13,6 +16,7 @@ import secrets
 import signal
 import socket
 import subprocess as sp
+import sys
 import tempfile
 import time
 
@@ -206,13 +210,13 @@ apply_stack
 def data_checks():
     # Exercise the same directory preparation used by the Linux installer.
     assert os.geteuid() != 0, "run the installer test as an ordinary Docker user"
-    code = sp.check_output(["bash", "-c", 'source ./deploy-local.sh; printf %s "$PY_CODE"'], text=True)
-    ns = {"__name__": "installer"}
-    exec(code, ns)
+    sys.path.insert(0, sys.argv[1])
+    from deploy_local.py.upgrade import prepare_data, private_source
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp).resolve() / "new"
         try:
-            ns["prepare_data"](path, image)
+            prepare_data(path, image)
             if os.uname().sysname == "Linux":
                 assert (path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777) == (10001, 10001, 0o700)
         finally:
@@ -223,19 +227,19 @@ def data_checks():
         token.write_text(secrets.token_hex(32))
         token.chmod(0o640)
         try:
-            ns["private_source"](token)
+            private_source(token)
         except ValueError as error:
             assert "0400 or 0600" in str(error)
         else:
             raise AssertionError("accepted a group-readable source")
         token.chmod(0o600)
-        ns["private_source"](token)
+        private_source(token)
         existing = path.parent / "existing"
         existing.mkdir()
         if os.uname().sysname == "Linux" and os.geteuid() != 10001:
             existing.chmod(0o700)
             try:
-                ns["prepare_data"](existing, image)
+                prepare_data(existing, image)
             except sp.CalledProcessError as error:
                 assert error.returncode == 1 and "10001:10001" in error.cmd
             else:
@@ -243,13 +247,13 @@ def data_checks():
             assert existing.stat().st_uid == os.geteuid()
         existing.chmod(0o777)
         old = existing.stat()
-        ns["prepare_data"](existing, image)
+        prepare_data(existing, image)
         assert old.st_uid != 0 and (old.st_uid, old.st_gid, old.st_mode) == (
             existing.stat().st_uid, existing.stat().st_gid, existing.stat().st_mode)
         link = path.parent / "link"
         link.symlink_to(existing)
         try:
-            ns["prepare_data"](link, image)
+            prepare_data(link, image)
         except ValueError as error:
             assert "symlink" in str(error)
         else:

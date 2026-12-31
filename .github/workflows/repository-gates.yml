@@ -133,6 +133,15 @@ jobs:
             > .env.test
           echo "==> isolated CI stack ${MEGA2_IT_PROJECT} ready (pg=${pg_port} redis=${redis_port} rustfs=${rustfs_port})"
 
+      - name: Validate local installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deploy-local.sh
+          ./deploy-local.sh --self-test-gateway
+          ./deploy-local.sh --self-test --strict-engine
+          python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'
+
       - name: Verify traces pg_trgm test prerequisites
         shell: bash
         run: |

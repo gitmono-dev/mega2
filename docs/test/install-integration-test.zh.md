@@ -44,14 +44,14 @@
 
 | 项目 | 本机回环默认（macOS / Linux） | 局域网 HTTPS 默认（Nginx 网关） | 备注 |
 |---|---|---|---|
-| **Compose 项目名** | `mega2-megaui-macos` / `mega2-megaui-linux`（storage-only 为 `mega2-macos` / `mega2-linux`） | 同左 | 影响状态目录 `secrets/<project>/` |
+| **Compose 项目名** | 默认 `mega2`（或显式配置的 `deployment.project_name`；旧版沿用或双栈隔离可能使用 `mega2-megaui-macos` / `mega2-megaui-linux` / `mega2-macos` / `mega2-linux`） | 同左 | 影响状态目录 `$DEPLOY_DIR/secrets/<project>/`（`DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`） |
 | **MegaUI Web** | `http://127.0.0.1:7001/en/signin` | `https://<host>:8443/en/signin` | `megaui-next` 容器 |
 | **MegaUI Collab WS** | `ws://127.0.0.1:7002`（健康检查 `http://127.0.0.1:7002/health`） | `wss://<host>:8443/collab`（同源反代） | 网关仅对 `Upgrade: websocket` 放行，否则返回 `426` |
 | **Mega2 HTTP / Git / OCI** | `http://127.0.0.1:9000` | `https://<host>:9443` | 含 `/api/v1/*`、`/v2/*`、Git Smart HTTP |
 | **Mega2 Git SSH** | `ssh://git@127.0.0.1:2222/project` | `ssh://git@<host>:2222/project`（内部端口自动避让为 `12222` 或 `12223`） | 需在向导中启用 SSH（`megaui` 默认开启，`storage-only` 默认关闭） |
 | **RustFS S3 对象端点** | macOS：`http://mega2-rustfs.orb.local:9000`<br>Linux：`http://127.0.0.1:29000` | `https://<host>:10443` | Artifact 预签名 URL Host 参与 SigV4 签名，**严禁改写** |
 | **Postgres / Redis** | Linux 绑定 `127.0.0.1:15433` / `16380`；macOS 仅容器内网 | 仅回环/内网（不经网关对外暴露） | Mega2 用 `mega2` 库，MegaUI 用同实例 `megaui` 库 |
-| **默认测试账号** | 用户名 `tester` / 邮箱 `tester@mega2.local` | 同左（向导自动生成并打印密码） | 凭据保存于 `~/.mega2/secrets/<project>/test-account.json` |
+| **默认测试账号** | 用户名 `tester` / 邮箱 `tester@mega2.local` | 同左（向导自动生成密码，终端摘要脱敏为 `<redacted>`） | 凭据保存于 `~/.mega2/secrets/<project>/test-account.json` |
 | **Cedar 默认初始管理员** | `MEGA_MONOREPO__ADMIN` 默认用户 `mega2`（默认根组为 `admin`） | 同左（向导可修改） | **重要**：MegaUI 以用户的 Better Auth **Name** 映射到 Mega2 主体；仓库 ACL 的 `admins` 字段填写组名（如 `admin`） |
 
 ---
@@ -66,10 +66,12 @@
 - **执行命令**：
   ```bash
   cd /Volumes/Data/mega2
-  ./deploy-local.sh --self-test
+  ./deploy-local.sh --self-test --strict-engine
   ```
 - **预期结果**：
   - 进程退出码为 `0`，输出全部自测用例通过，无未预期报错；
+  - 在 Docker Compose 主机上，`--strict-engine` 强制实际执行 `compose-override`，引擎不可用时返回非零退出码，输出中不得出现任何匹配 `^skip[ :]` 的行；
+  - 无引擎开发机仍可运行普通 `./deploy-local.sh --self-test`，但 CI 与发布验收必须使用 `--strict-engine`；
   - 不会在 `~/.mega2` 写入任何真实部署状态或启动容器。
 
 ### `T-PRE-02`（P0）：四套 Compose 网关与 TLS 离线自检（`--self-test-gateway`）
@@ -82,7 +84,8 @@
   ```
 - **预期结果**：
   - 进程退出码为 `0`；
-  - 依赖 `docker compose` CLI、`python3` 和 `openssl` 均校验通过，四套网关与 TLS 校验全部绿灯。
+  - 依赖 `docker compose` CLI、`python3` 和 `openssl` 均校验通过，四套网关与 TLS 校验全部绿灯；
+  - Linux 的 `repository-gates.yml` 任务会在 Docker 可用后依次运行 `bash -n deploy-local.sh`、本网关检查、`./deploy-local.sh --self-test --strict-engine` 与 `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'`。
 
 ---
 
@@ -142,26 +145,32 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - 确认应用安装，等待镜像拉取/启动、健康检查与测试账号初始化完成。
 - **预期结果**：
   - 安装进度逐项完成并退出码为 `0`；
-  - 终端最终摘要打印出 Web 地址（`http://127.0.0.1:7001`）、Mega2 API/Git 地址（`http://127.0.0.1:9000`）、SSH 地址（`ssh://git@127.0.0.1:2222/project`）、以及默认测试账号 `tester` / `tester@mega2.local` 的密码与 `http_token`；
+  - 终端最终摘要打印出 Web 地址（`http://127.0.0.1:7001`）、Mega2 API/Git 地址（`http://127.0.0.1:9000`）、SSH 地址（`ssh://git@127.0.0.1:2222/project`）、以及默认测试账号 `tester` / `tester@mega2.local` 的脱敏摘要（密码与令牌均显示为 `<redacted>`，并给出 `~/.mega2/secrets/<project>/test-account.json` 凭据文件路径）；
   - 同阶段向导已在 Mega2 为 `tester` 授予 `/project` push 权限（通过读取 `/.mega_cedar.json` 并合并一条 CL，仅当配置满足条件且未手动禁用测试账号时执行），并记录完整的 `docker compose` 组合命令。
 
 ### `T-INST-02`（P0）：安装后容器健康状态、产物目录与基础就绪核对
 
-- **重要说明**：本仓库使用按平台命名的 Compose 文件（如 `macos-orbstack-megaui-compose.yml`），而 `secrets/<project>/deploy-local.compose.yml` 仅在生成了覆盖项时才存在且只是局部覆盖文件。日常 `ps`、`logs`、`stop`、`start`、`down` **必须传入完整的 `-p`、`--project-directory`、基础 Compose `-f`，以及存在时的覆盖 `-f` 与 `gateway.json`**（与安装器最后打印的查看日志命令前缀保持一致）。
+- **重要说明**：`deploy-local.sh` 生成的 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml`（其中 `DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`，`PROJECT` 为安装器实际选定的项目名——全新安装默认为 `mega2`，或安装器摘要与日志命令中打印的配置/隔离项目名）已是自包含的脱敏私有 Compose 文件（包含各服务 `format: raw` 的 `env_file`，启用外部访问时亦已折叠网关配置）。日常 `ps`、`logs`、`stop`、`start`、`config --quiet`、`down` **必须传入 `-p "$PROJECT"`、`--project-directory` 并只传 `-f "$SECRETS/deploy-local.compose.yml"`**（与安装器最后打印的查看日志命令前缀一致）。切勿在其前方叠加或回退使用基础 Compose 模板（`$BASE_COMPOSE`），也不要重复传入 `gateway.json`，否则模板中的显式 `environment:` 默认值会覆盖 `env_file`。始终强制要求 `"$SECRETS/deploy-local.compose.yml"` 存在且项目证据与 `"$PROJECT"` 一致，缺失或不匹配时必须立即停止。
 - **测试步骤**：
-  1. 组装本次安装对应的 `COMPOSE_ARGS` 并检查容器状态、产物目录与日志：
+  1. 解析 `DEPLOY_DIR` 与实际选定的 `PROJECT`，校验 `"$SECRETS/deploy-local.compose.yml"` 与项目证据，组装本次安装对应的 `COMPOSE_ARGS` 并检查容器状态、产物目录与日志：
      ```bash
-     PROJECT=mega2-megaui-macos   # Linux 为 mega2-megaui-linux
-     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml
-     SECRETS=~/.mega2/secrets/"$PROJECT"
-     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$BASE_COMPOSE")
-     [ -f "$SECRETS/deploy-local.compose.yml" ] && COMPOSE_ARGS+=(-f "$SECRETS/deploy-local.compose.yml")
-     [ -f "$SECRETS/gateway.json" ] && COMPOSE_ARGS+=(-f "$SECRETS/gateway.json")
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     # PROJECT 设为 deploy-local.sh 实际选定/打印的项目名（全新安装默认 mega2）
+     PROJECT="${PROJECT:-mega2}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # Linux 为 linux-megaui-compose.yml
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
 
+     docker compose "${COMPOSE_ARGS[@]}" config --quiet
      docker compose "${COMPOSE_ARGS[@]}" ps -a
-     ls -la ~/.mega2/
+     ls -la "$DEPLOY_DIR"/
      ls -la "$SECRETS"/
-     ls -lt ~/.mega2/logs/ | head -n 5
+     ls -lt "$DEPLOY_DIR/logs/" | head -n 5
      ```
   2. 读取测试账号凭据文件权限与内容结构：
      ```bash
@@ -178,9 +187,42 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      ```
 - **预期结果**：
   - `postgres`、`redis`、`rustfs`、`rustfs-init`、`mega2`、`megaui-collab`、`megaui-next` 全部处于 `Up (healthy)`；`website-db-init` 为一次性任务且状态 `Exited (0)`。
-  - `~/.mega2/secrets/$PROJECT/test-account.json` 权限为 `0600`，`has_password: true`、`has_token: true`、`project_path: "/project"`。
-  - `~/.mega2/logs/deploy-local-*.log` 完整记录安装过程。
+  - `$SECRETS/test-account.json`（`$DEPLOY_DIR/secrets/$PROJECT/test-account.json`）权限为 `0600`，`has_password: true`、`has_token: true`、`project_path: "/project"`。
+  - `$DEPLOY_DIR/logs/deploy-local-*.log` 完整记录安装过程。
   - `:7001/api/health` 返回 `{"status":"healthy", ...}`（HTTP 200）；`:7002/health` 返回 `{"ok":true,"service":"megaui-collab",...}`；`:9000/api/v1/status` 返回 `"http ready"`；`:9000/api/openapi.json` 返回 `200`。
+
+### DL-07 · 凭据验证
+
+核对交互安装（自动生成随机密钥）生成的 `0700` `$DEPLOY_DIR/secrets/$PROJECT/` 目录与 `0600` 分服务 `env_file`，并确认 Redis 和 Nginx 无秘密。含 `$%@` 特殊字符测试口令的验证（DSN 只编码一次、RustFS 保留原值）通过 `scripts/tests/test_secrets_mgr.py`（`test_dl07_encode_once_raw_s3`）执行。确认控制字符和未纳管非空卷（包括模板中的残留绑定目录、解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`（非法或符号链接子路径以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）、自定义具名卷以及 `external: true` 外部卷——`docker compose down -v` 不会删除外部卷，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝且 `create` 会将其视为既有数据）均在写入前被拒绝，同时确认 `wipe` 在 `docker compose down -v` 前校验所有既有在线凭据文件（含 `website-db-init.env`）并私有暂存校验完整候选生成、在删卷成功且校验卷无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时先回滚再清理恢复数据；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份），在 `ensure_project_secrets` 层面从 `storage-only` 切换到 `megaui` 可安全生成新增 Web 凭据且仍保留绑定卷的 PG/RustFS 防护（交互向导本身仍保持 `STACK_MODE_MISMATCH` 模式隔离防护）。同时验证交互安装摘要将测试账号密码与 HTTP 令牌脱敏为 `<redacted>` 并保留私有凭据文件路径。
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_mgr.py' -k '*.test_dl07_*'
+```
+
+### DL-33 · 凭据验证
+
+保留历史基础 Compose 模板、`deploy-local.compose.yml`、`gateway.json`、`test-account.json` 与随机密钥文件（`rustfs-secret`、`rustfs-access`、`postgres-password`、`admin-token`、`auth-secret`、`collab-token`、`mail-token`、`push-token`）。验证 `secrets_mgr.cli` 的 `--dry-run` 与 `--print-config` 不创建项目目录且保持内容不变，验证顶层 `./deploy-local.sh` 接入路径（`./deploy-local.sh --non-interactive --mode=storage-only --regenerate-secrets` 在空卷重新生成 32 字节凭据并在保留卷返回 `ROTATION_REQUIRED` 拒绝；`./deploy-local.sh --non-interactive --dry-run` 在历史探针失败或凭据冲突时 Fail-Closed 并保证 `secrets/` 零写入，同时不阻断无历史产物的纯净预览），并验证 `--dry-run` 在只读认证探针（非回环 PG 口令认证并拒绝 `trust` 绕过与含未验证 `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` 在内的不确定规则、不修改持久别名的 RustFS 候选密钥鉴权，以及含 `test-account.json` 的 `BEGIN READ ONLY` 零持久写入 PostgreSQL 校验——首次纳管 `megaui` 且存在 `test-account.json` 时要求具备完整 `username`/`email`/`password`/`http_token` 记录，并在只读事务中核对 `password`（`megaui` 库 `user`/`account` scrypt）与 `http_token`（`mega2` 库 `access_token` 未过期有效令牌）均解析为同一个未被封禁的用户（优先取 `name`，否则取邮箱 `@` 前的本地部分），且拒绝多用户共享令牌（`LEGACY_AUTH_UNPROVEN`），同时强制校验已保存 `.env`、内联 Compose、`gateway.json` 与运行时 DSN 必须指向服务各自的目标数据库（`mega2`、`megaui` 或 `postgres`）及预期端口（回环地址使用已发布的 Postgres 端口，`postgres` 主机使用 `5432`），否则以 `CREDENTIAL_CONFLICT` 拒绝）的辅助凭据核对前后目录内容不变。模拟正反顺序的相互矛盾 `--dry-run` / `--set deployment.dry_run=false` 参数、混用 `--regenerate-secrets` 与已持久化键 `--unset`（`CONFLICTING_ARGUMENT`）、未知 `secrets_mgr.main` 子命令或越界参数、重复 YAML 映射键、不安全基础模板 `env_file` 条目（`UNSAFE_CREDENTIAL_FILE` / `UNSUPPORTED_LEGACY_FORMAT`）、Compose `environment` 与已验证网站凭据冲突、首次纳管 `megaui` 时残缺 `test-account.json` 记录（`LEGACY_AUTH_UNPROVEN`）、部分 `.env` 写入中断及未完成代际重试时的 saved-vs-legacy `CREDENTIAL_CONFLICT`、`megaui-next.env` 回滚失败保留未完成标记、暂存与提交之间历史凭据源文件消失、基线歧义以及探测失败，确认在发布前 Fail-Closed 中止（并分别验证：已保存 `deploy-state.json` 中保留的已配置宿主机绑定路径 `paths.postgres_dir`/`paths.rustfs_dir` 在创建 `install.lock` 或项目目录前即执行锁前拒绝；而 `--regenerate-secrets` 在遇到未识别/外部卷或带 `driver_opts` 的 Compose 卷（如 `shared_pg`）时先获取 `install.lock` 再在锁内以 `ROTATION_REQUIRED` 拒绝，且保证凭据与数据卷均未被修改）。`keep` 必须复用完整代际，`--regenerate-secrets` 在非 dry-run 默认项目选择遇到 Docker 清单探测失败时以 `PROBE_FAILED` 失败关闭，在 `megaui` 模式下保留非随机 `WEB_SECRETS`，并在排除此前模式模板默认项（如 `x-mega-gateway` 的 `web` 端口差异以及 `MEGA_MONOREPO__PUSH_POLICY`、`MEGA_CONFIG`、`MEGA_OAUTH__WEBSITE_API_BASE_URL`、`MEGA_GIT__PUSH_AUTH` 等模式专属 `mega2` 环境默认值）的前提下从 `megaui-next.env`、`deploy-local.compose.yml` 与 `gateway.json` 保留用户自定义非秘密服务字段和无关 Compose 覆写，使跨模式 `storage-only` ↔ `megaui` 重新生成在双向均能无泄漏地通过（存在冲突、无法无损保留的覆写或 Compose `extends`、`include` 与 YAML `<<` 合并键时返回 `CREDENTIAL_CONFLICT` / `UNSUPPORTED_LEGACY_FORMAT` 失败关闭），`storage-only` 重新生成时原子清理过时的 MegaUI `.env` 文件以确保后续 `keep` 正常通过，且在 `commit-staged` 与 `finalize-staged` 之间中断并使 `.generation.json` 处于 `publication_pending` 状态时，受管 `keep` 重试可通过 `finalize-staged` 完成恢复（未完成纳管或写前中断仍保持拦截直至校验通过）。
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl33_*'
+```
+
+### DL-84 · 凭据验证
+
+在模拟保留的宿主绑定 `PGDATA`（含 `127.0.0.1` 回环 `trust` 与非回环 `scram-sha-256`、区分传输/容器断连错误与显式口令拒绝、从 `deploy-local.compose.yml` 解析保留的 macOS `postgres:5432` 与自定义端口 Linux 端点及 `--set deployment.platform` / `--set ports.postgres` 显式覆盖校验、在写待决前和恢复时核对运行容器实际 `PGDATA` 与挂载一致，以及缺失本地消费 env 文件时的拒绝）与外置 PG 后端（含无 `postgres.env` 时的显式回环端点、当 `postgres.env` 仍存在时在首次轮换和恢复阶段均拒绝拆分的回环外置目标、验证 `external_pg` 固定显式端口/`:5432` 并清除 `PGPORT` 环境变量，以及 `--secret-file database.external_mega2_url=...`、`--secret-file database.external_admin_url=...`）下，验证首次轮换在写待决或发 `ALTER ROLE` 前先核对连通性、旧口令认证、口令认证拦截与外置管理连接（容器停止报 `PROBE_FAILED`、`trust` 后端报 `ROTATION_LOGIN_FAILED`，均零日志零 `ALTER`），验证缺少选项值（如 `--deploy-dir --dry-run`）的畸形参数在创建目录或调用后端前即拒绝，验证未显式传入业务 `--secret-file` 的新外置轮换以 `ROTATION_TARGET_MISSING` 中止，验证含 `password=`/`passfile=` 查询参数的已保存消费 DSN（`mega2.env`、`megaui-next.env`、`megaui-collab.env`、`website-db-init.env`）在首次轮换变更后端前与恢复阶段均以 `INVALID_PG_ADDRESS` 拒绝且保持既有 `secrets-rotation.pending.json` 原封不动，验证 `secrets-rotation.pending.json` 先于 `ALTER ROLE` 完成父目录 `fsync`（SQL 仅传 SCRAM-SHA-256 校验器而非明文口令），`sync_dir` 失败重试时阻止提前执行 `ALTER`，且本地轮换在写待决前拒绝非本地 DSN 目标。验证 `/var/lib/postgresql` 下的兄弟非 `PGDATA` 绑定（如 `PGDATA=/var/lib/postgresql/18/docker` 时的 `/var/lib/postgresql/conf`）、非空父目录绑定下嵌套具名卷 `PGDATA`（显式 `PGDATA=/var/lib/postgresql/data` 与 `postgres:18.7-alpine3.24` 默认 `/var/lib/postgresql/18/docker` 且 `paths.postgres_dir` 指向父目录）、`paths.data_dir`（`MEGA2_DATA_DIR`）及 `paths.postgres_dir` + `paths.rustfs_dir` 下与保留 `PGDATA` 绑定共存的保留非 `PGDATA` 绑定（在线换密与 `--dry-run` 均仅轮换 PostgreSQL 凭据，而具名卷 PostgreSQL 搭配保留 `paths.rustfs_dir` 仍以 `ROTATION_REQUIRED` 拒绝）、未挂载自定义 `PGDATA=/srv/pg` 且保留 `paths.postgres_dir`（拒绝未知挂载回退）以及带具名卷的混合绑定在离线 `--regenerate-secrets` 时仍以 `ROTATION_REQUIRED` 中止，而无 `paths.postgres_dir` 时的独立 PG18 `/var/lib/postgresql/18/docker` 绑定可进入在线换密路径（容器停止时以 `PROBE_FAILED` 中止，运行中且强制口令认证时成功完成在线换密），缺失 `postgres.env` 但存在已保存回环或外置业务 DSN 且未提供业务 `--secret-file` 时以 `ROTATION_TARGET_MISSING` 拒写并保持原文件不变。模拟提交后中断，在仓库根目录保留原 `MEGA2_DEPLOY_DIR`、`-p`、`--mode` 与外置 `--secret-file` 参数恢复轮换（并验证本地与选择性外置代际在无 `postgres.env` 且与未轮换 `@postgres:5432` 消费者共存时于 WAL 清理后的幂等重跑恢复），确认并发恢复（包括仓库检出省略 `--regenerate-secrets` 的恢复，以及单脚本/管道模式通过 `./deploy-local.sh --non-interactive --regenerate-secrets --set deployment.resume_secrets_rotation=true --set deployment.project_name=... --mode ...` 的恢复）在 `install.lock` 锁保护下先获锁者完成清理后次位恢复者只读无操作正常退出且全过程仅 1 次 `ALTER ROLE`、已提交口令不变、绝无第三套口令，确认恢复探测 `PROBE_FAILED` 结果不明时保留待决文件且管理写调用为零，提交前重试遭遇外部改密时以 `CREDENTIAL_CONFLICT` 中止而不重发 `ALTER`，`adopted` 标记在发布中断与后续 `preflight` 中得以保留，口令校验登录通过后文件原子更新、没有生成第三套口令、向导/`prepare`/悬空符号链接均闭锁拦截（且向导报错提示在仓库根目录执行并包含 `-p`/`--mode`/`MEGA2_DEPLOY_DIR` 且不含 `--regenerate-secrets`）、待决 WAL 遇到内联消费者配置时保留待决文件并在恢复规范受控 `.env` 引用（不调用受阻常规向导）后再续跑恢复、CLI `--dry-run` 与 `--print-config` 均对所有秘密值脱敏（且拒绝 `--dry-run --set deployment.dry_run=false`）并保持零落盘，且待决文件已删除。另见[保留数据时的 PostgreSQL 换密](../deployment.zh.md#保留数据时的-postgresql-换密)。
+
+```bash
+# 单元测试套件（在仓库根目录执行）
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_rotation_pending.py' -k '*.test_dl84_*'
+
+# 保留宿主绑定 PGDATA 的崩溃恢复（在仓库根目录执行；复用原 MEGA2_DEPLOY_DIR、-p "$PROJECT"、--mode "$MODE"，恢复时省略 --regenerate-secrets）
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE"
+
+# 外置 PostgreSQL 的崩溃恢复（在仓库根目录执行；复用原 MEGA2_DEPLOY_DIR、-p "$PROJECT"、--mode "$MODE" 与外置 DSN --secret-file 参数）
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" \
+  --secret-file database.external_mega2_url=/private/external-mega2-dsn \
+  --secret-file database.external_admin_url=/private/external-admin-dsn
+```
 
 ### `T-INST-03`（P1）：本地自建镜像双仓联调安装（`MEGA2_DEPLOY_PULL_POLICY=missing`）
 
@@ -245,15 +287,22 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - 域名输入 `-`（直接使用 IP）或自定义域名（需确保客户端 `/etc/hosts` 或 DNS 已指向该 IP）；
      - 核对并保留（或按需调整）默认 HTTPS 端口：Web `8443`、Git/API `9443`、Objects `10443`、SSH `2222`（内部 SSH 默认避让为 `12222`，若 `12222` 与外部 SSH 端口冲突则自动取 `12223`）。
   3. 确认安装并等待网关就绪。
-  4. 从当前生效的 `gateway.json` 解析实际叶子证书挂载路径并校验 CA 与 SAN：
+  4. 从当前生效的 `deploy-local.compose.yml` 解析实际叶子证书挂载路径并校验 CA 与 SAN：
      ```bash
-     SECRETS=~/.mega2/secrets/mega2-megaui-macos
-     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls/server.crt") | .source' "$SECRETS/gateway.json" | head -n 1)
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     PROJECT="${PROJECT:-mega2}"   # deploy-local.sh 实际选定的项目名
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls") | "\(.source)/server.crt"' "$SECRETS/deploy-local.compose.yml" | head -n 1)
      openssl x509 -in "$SECRETS/ca/ca.crt" -noout -subject -dates
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
 - **预期结果**：
-  - 安装成功并额外拉起标注为本项目网关的 Nginx 容器；`$LEAF_CRT`（位于 `$SECRETS/gateway-<id>/tls/server.crt`）有效期约 397 天且 SAN 包含所选 IP 与可选域名。
+  - 安装成功并额外拉起标注为本项目网关的 Nginx 容器；`$LEAF_CRT`（位于 `$SECRETS/tls-releases/<id>/server.crt`）有效期约 397 天且 SAN 包含所选 IP 与可选域名。
   - Nginx 容器仅挂载叶子证书与私钥，**未挂载** `ca/key.pem`。
   - 覆盖配置文件中已自动启用：`MEGA_CEDAR__ENFORCEMENT=enforce`、`MEGA_GIT__ANONYMOUS_ACCESS=false`、`MEGA_COLLAB_BROWSER_URL=/collab`、`MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=0`、`MEGA_COLLAB_AUTHZ_URL=.../api/internal/collab/access`、`S3_PUBLIC_URL=https://<host>:10443/mega2`、`MEGA2_OCI_PUBLIC_URL=https://<host>:9443`。
   - 使用生成的 CA 验证外部 HTTPS 端点（**注意**：若向导中填写了自定义域名，此处 `HOST` 必须使用该域名而不能用 IP，否则 Nginx 会因 `server_name` / SAN 校验返回错误）：
@@ -290,7 +339,14 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WEB=http://127.0.0.1:7001       # LAN HTTPS: https://<host>:8443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-megaui-macos   # Linux 改为 mega2-megaui-linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # deploy-local.sh 实际选定的项目名
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 TEST_EMAIL=$(jq -r '.email' "$SECRETS/test-account.json")
@@ -311,7 +367,14 @@ jq -n --arg email "$TEST_EMAIL" --arg password "$TEST_PASS" '{email:$email,passw
 ```bash
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-macos          # Linux 改为 mega2-linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # deploy-local.sh 实际选定的项目名
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 # 本机回环 push_auth=none（无 push-token 文件）；局域网共享栈使用 secrets/<project>/push-token
@@ -342,7 +405,7 @@ fi
 
 ### `T-M2-02`（P0）：Git Smart HTTP（`review` 模式 — 推送生成/更新 CL）
 
-- **前置条件**：已执行**场景 A** 初始化，处于 `megaui` 栈（`MEGA_MONOREPO__PUSH_POLICY=review`），`tester` 已获 `/project` 写权限。注意将 `"${GIT_AUTH_ARGS[@]}"` 放在子命令之前（确保在关闭匿名访问的 LAN HTTPS 下也能鉴权克隆与 `ls-remote`）。
+- **前置条件**：已执行**场景 A** 初始化，处于 `megaui` 栈（`MEGA_MONOREPO__PUSH_POLICY=review`），持有有效 `TEST_TOKEN`，且 `tester` 已获 `/project` 写权限。注意将 `"${GIT_AUTH_ARGS[@]}"` 放在子命令之前（确保在关闭匿名访问的 LAN HTTPS 下也能鉴权克隆与 `ls-remote`）。
 - **测试步骤**：
   ```bash
   git "${GIT_AUTH_ARGS[@]}" ls-remote "$BASE/project" 'refs/cl/*' | sort > "$WORK/cl-before"
@@ -723,7 +786,7 @@ fi
 > **调用 MegaUI BFF 接口的 `curl` 规则（HSG-03 与 CSRF）：**
 > 1. 浏览器登录后 Cookie 名为 `better-auth.session_token`（HTTPS 下为 `__Secure-better-auth.session_token`）。
 > 2. 向 `/api/mega/*` 发送携带 Cookie 的请求时，**禁止**同时携带 `Authorization`、`Proxy-Authorization`、`x-api-key`、`x-mega-grant-id` 或 `x-mega-service-assertion`，否则会被人类会话解析器 `resolveWebActor` 当作未登录请求拦截并返回 `401`。
-> 3. 所有 BFF 变更请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须带上精确匹配的 `Origin` 头（例如 `-H "Origin: http://127.0.0.1:7001"`），否则触发精确同源保护返回 `403 CSRF_ORIGIN_REJECTED`。
+> 3. 所有 BFF 变更请求（`POST`/`PUT`/`PATCH`/`DELETE`）必须带上与 `APP_BASE_URL` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` 精确匹配的 `Origin` 头（例如 `-H "Origin: http://127.0.0.1:7001"`），否则触发精确同源保护返回 `403 CSRF_ORIGIN_REJECTED`。
 
 ---
 
@@ -844,7 +907,7 @@ fi
 - **Sessions（`/{lang}/workspace/sessions/[threadId]`）**：
   - 访问 `/en/workspace/sessions/sess_demo` 验证演示视图可正常打开，访问其他任意 ID 返回 404 `not-found`（**重要**：该页面当前仅为内置 `sess_demo` 演示夹具，**不展示** Mega2 Agent Traces；同时 `/api/mega/agent/**` 未启用返回 404，真实 Agent Traces 通过 Bot API 读取）。
 - **Upload（`POST /api/upload`）**：
-  - 通过 UI 或 `curl -s -b "$COOKIE_JAR" -F file=@sample.png "$WEB/api/upload?purpose=attachment"` 上传 PNG/JPEG/GIF/WebP/SVG/BMP（附件上限 10 MiB、头像上限 1 MiB），返回 `200` 及 `url`（使用 `S3_PUBLIC_URL`）；上传非图片类型或超大文件应分别返回 `415 UPLOAD_INVALID_TYPE` 与 `413 UPLOAD_FILE_TOO_LARGE`。
+  - 通过 UI 或 `curl -s -b "$COOKIE_JAR" -F file=@sample.png "$WEB/api/upload?purpose=attachment"` 上传 PNG/JPEG/GIF/WebP/SVG/BMP（附件上限 10 MiB、头像上限 1 MiB），返回 `200` 及 `data.url`（位于 `S3_PUBLIC_URL` 之下）；上传非图片类型或超大文件应分别返回 `415 UPLOAD_INVALID_TYPE` 与 `413 UPLOAD_FILE_TOO_LARGE`。
 
 ### `T-UI-09`（P0）：用户设置 8 大分区（`/{lang}/workspace/settings`）
 
@@ -952,7 +1015,7 @@ fi
   2. 在数据卷提示页保持默认的 **保留现有卷**，应用确认重跑。
 - **预期结果**：
   - 所有已有文档、Issue、代码提交及测试账号均完好保留；
-  - 若处于外部 HTTPS 模式，剩余有效期大于 398 天的现有 CA 被自动复用，并重新签发一份新的 397 天服务器叶子证书（用于到期前无损续签）；
+  - 若处于外部 HTTPS 模式，剩余有效期不少于 398 天的现有 CA 被自动复用，并重新签发一份新的 397 天服务器叶子证书（用于到期前无损续签）；
   - 提示：修改已初始化完成的管理员邮箱或 Mega2 根管理员配置，不会回溯抹除已固化的既有权限。
 
 ### `T-OPS-02`（P1）：访问模式切换（外部 HTTPS ↔ 本机回环）
@@ -968,12 +1031,46 @@ fi
 
 - **测试步骤**：
   1. 触发 `wipe` 安全保护测试：重跑 `./deploy-local.sh <compose>`，在数据卷菜单选择清空数据，先输入非 `wipe` 的任意字符串（如 `yes`），验证确认拒绝并将卷动作重置为保留后退回数据卷菜单；随后再次进入清空流程输入精确小写 `wipe`，进入最终确认页时**默认高亮选项为退出**，直接按回车验证不会误删数据。
-  2. 执行测试环境清理（**必须传入包含基础 Compose 文件的完整 `COMPOSE_ARGS`**，切勿只传局部覆盖文件）：
-     - 保留数据停止：`docker compose "${COMPOSE_ARGS[@]}" down`
-     - 完全清除测试实例、网关与具名卷：`docker compose "${COMPOSE_ARGS[@]}" down -v`（或在向导确认页主动选应用 `wipe`），随后检查 `docker compose "${COMPOSE_ARGS[@]}" ps -a` 与 `docker volume ls` 确认已清理干净。
+  2. 使用已通过 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` 单独校验构造的 `COMPOSE_ARGS` 执行保留数据卷的清理（`down`；必须显式提供非空 `PROJECT`，切勿回退或叠加基础 Compose 模板；若 `"$SECRETS/deploy-local.compose.yml"` 缺失或项目证据不匹配，立即停止）：
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?请将 PROJECT 设为 deploy-local.sh 实际选定的项目名}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # 按实际栈模板调整
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     # 保留数据停止：
+     docker compose "${COMPOSE_ARGS[@]}" down
+     docker compose "${COMPOSE_ARGS[@]}" ps -a
+     docker volume ls
+     ```
+  3. 仅当确认需要彻底清除容器、网关与具名卷（`down -v`）时，执行下列独立且自包含的破坏性清理步骤（会重新校验 `PROJECT`、`$SECRETS/deploy-local.compose.yml` 与 `$SECRETS/.mega2-scope.json`，基于当前校验后的 `PROJECT` 重新构造 `COMPOSE_ARGS`，并要求显式输入 `wipe` 确认；或在向导确认页主动选应用 `wipe`）：
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?请将 PROJECT 设为 deploy-local.sh 实际选定的项目名}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # 按实际栈模板调整
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     printf '输入 wipe 以确认删除项目 %s 的具名卷: ' "$PROJECT" && read -r confirm && [ "$confirm" = "wipe" ] && {
+       docker compose "${COMPOSE_ARGS[@]}" down -v
+       docker compose "${COMPOSE_ARGS[@]}" ps -a
+       docker volume ls
+     }
+     ```
 - **预期结果**：
   - 输入 `wipe` 必须完全匹配且二次最终确认才会真正销毁容器与 Docker 具名卷。
-  - **关键注意**：若使用了 `MEGA2_DATA_DIR` 或自定义宿主机绑定目录，`docker compose down -v` **不会**删除宿主机目录内的文件，需手动按需清理。
+  - **关键注意**：若使用了 `MEGA2_DATA_DIR` 或自定义宿主机绑定目录，`docker compose down -v` **不会**删除宿主机目录内的文件，需手动按需清理。同样，`external: true` 外部卷不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝且 `create` 会将其视为既有数据。
 
 ---
 
@@ -993,7 +1090,7 @@ fi
 
 | ID | 优先级 | 用例名称 | 结果 (`PASS`/`FAIL`/`N/A`) | 备注 / 缺陷单 |
 |---|---|---|---|---|
-| `T-PRE-01` | P0 | `./deploy-local.sh --self-test` 离线单元测试 | | |
+| `T-PRE-01` | P0 | `./deploy-local.sh --self-test --strict-engine` 离线单元测试并强制覆盖引擎用例 | | |
 | `T-PRE-02` | P0 | `./deploy-local.sh --self-test-gateway` 四栈网关/TLS 校验 | | |
 | `T-INST-01` | P0 | 交互式三步向导标准安装（`megaui` + 本机） | | |
 | `T-INST-02` | P0 | 容器健康、DB/桶初始化、密钥与日志核对 | | |
@@ -1049,3 +1146,145 @@ fi
 | **重跑向导提示 test account 密码校验失败并跳过更新** | 保留了旧数据库卷，且本次配置的 `MEGA2_TEST_PASSWORD` 与卷内已存账号密码不一致 | 使用首次生成的 `~/.mega2/secrets/<project>/test-account.json` 中的旧密码，或清空卷后重装 |
 | **仓库集成测试（`cargo test`）中 LFS 用例版本报错** | 仓库级 `integration_git_lfs` 测试严格对齐宿主机与 `git-cli` 容器版本（当前钉住 `git-lfs/3.8.1`） | 普通冒烟只需任意可用 `git-lfs`；跑仓库级 `cargo test` 请按 [`../development.md`](../development.md#git-lfs-版本与钉住版本不一致) 统一版本 |
 | **测试过程中查看详细安装与运行日志** | 需要定位安装卡点或容器内部异常 | 安装日志：`~/.mega2/logs/deploy-local-*.log`；容器日志：`docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
+### 只读白名单检查（DL-16）
+
+从源码树运行写集内适配器：
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
+```
+
+公开命令 `./deploy-local.sh test` 默认使用 `--mode=read-only`。`./deploy-local.sh test --mode=read-only --dry-run --json` 只打印矩阵，不发送请求。
+
+| 检查 | 期望 |
+|---|---|
+| `GET /api/v1/status` | HTTP 200，正文为 `http ready` |
+| `GET /api/openapi.json` | HTTP 200，且含 `paths` 对象 |
+| Git v2 `GET /info/refs?service=git-upload-pack` | 恰好一次能力广告，不含 ref 行，并带有最终 flush |
+| `mega_refs` / `mega_ref_tombstones` | 行数与摘要不变，包括第一次 Git 请求时发生的写入 |
+| 用户身份 | `access_token` 与 `ssh_keys` 上的用户名保持不变 |
+| Traces | traces 关闭时为 `SKIP(traces-disabled)`；否则一次带授权的 `GET /api/v1/traces/capabilities` |
+| 方法 | 不出现 `DELETE`、`POST`、`PUT` 或 `PATCH` |
+
+`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。
+
+### 作用域过滤快照检查（DL-127）
+
+默认前缀为 `dltest-`，可通过 `scope_prefix` 设置。只匹配以此前缀开头的用户名、仓库路径中的任一段、`refs/heads/` 或 `refs/tags/` 后的名称。引用和墓碑也检查仓库路径。`fix-dltest-parser` 和无关字段中的子串不匹配。范围内增删行会失败，范围外新增行计入 `ignored`，成功和失败时均见于文本与 JSON 汇总。
+
+检查会读取快照的每一页。丢失 `items` 字段属于无法判定的失败，而不是空列表。
+
+### 默认部署后钩子检查（DL-56）
+
+健康的向导部署完成后，成功摘要以翻译对 `本机访问` / `On this device` 开始。该调用只运行一次部署后钩子。确认矩阵已经运行，失败返回非零，并且容器和数据卷保持原样。
+
+| 开关 | 期望 |
+|---|---|
+| 默认 | 成功摘要开始后运行一次只读检查 |
+| `MEGA2_POST_DEPLOY_TEST=off` | 零次探测，跳过状态写入已有清单 |
+| `SKIP_POST_TEST=1` | 零次探测，跳过状态写入已有清单 |
+| 已 source 的 `dl_run_post_deploy_after_health --skip-post-test` | 零次探测，并记录跳过 |
+| `./deploy-local.sh --skip-post-test` | 接受该参数，跳过探测 |
+
+事件是 NDJSON v1 记录，含 `schema_version` 1，以及 `event` 为 `test.result` 或 `test.summary`。写回使用 `sync_manifest_durable` 和 `load_manifest`。空目录不会变成清单。父目录同步失败会留下 `.manifest-sync-pending` 和 `MANIFEST_DIR_SYNC_PENDING`。失败的 `os.replace` 仍是 `OSError`，不会留下该标记。
+
+### 外部 TLS 网关检查（DL-30）
+
+提供明确的外部目标。计划省略这些字段时，只读运行器从有效部署状态补上网关主机、Web 端口、对象端口、CA 路径和 SNI。当前 `default.conf` 会独立地从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析。
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 8443 /path/to/ca.crt --sni gw.example.test --host-header gw.example.test --web-port 8443 --object-port 10443'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 10443 /path/to/ca.crt --mode storage-only --sni gw.example.test --host-header gw.example.test --object-port 10443'
+```
+
+| 检查 | 期望 |
+|---|---|
+| 无 `ca_file` | 系统信任握手成功 |
+| 有 `ca_file` | 所给 CA 握手成功 |
+| 私有 CA 负向对照 | 系统信任根以 `certificate-verify-failed` 拒绝私有 CA；公信 `ca_file` 仍可能被接受 |
+| SAN | 未列入的主机名以主机名不匹配拒绝 |
+| 错误 Host | 已验证会话返回 `421` |
+| Web `/api/health` | 握手已验证；`/` 可以返回 `302` |
+| Web `/api/internal` | `megaui` 下为 `404`；`storage-only` 下为 `SKIP(storage-only-no-web)` |
+| 对象 `/_mega_gateway_health` | 对象端口返回 `200` |
+| Host 透传 | 报告的 `upstream_host` 与发出的头一致，或当前配置中对象 location 设置了 `proxy_set_header Host $http_host;` |
+| 明文 | 客户端状态为 `400`；报告的上游计数为 `0`；缺少计数表示证据不可用，而不是已验证的零 |
+| `access=local` | 每个外部行都是 `SKIP(access-local)` |
+
+上面的命令必须先 source。子进程 `./deploy-local.sh` 不能把该函数装进父 shell。Nginx 把 `497` 映射为 `400`。
+
+### 可逆写入检查（DL-17）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。加 `--dry-run --json` 可预览矩阵。部署后钩子不会选择该模式。
+
+| 形态 | 认证 | 资源 | 决定 |
+|---|---|---|---|
+| `megaui` | Bearer | 标签 | 运行 |
+| `megaui` | 无 | 标签、Webhook、OCI 上传 | `SKIP(auth-required)` |
+| `megaui` | cookie | 访问令牌 | 运行 |
+| `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
+| `megaui` | 任意 | SSH / GPG | `SKIP(ssh-disabled)`、`SKIP(gpg-disabled)` 或 `SKIP(session-required)`，否则执行 |
+| `storage-only` | 任意 | Webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | 任意 | SSH / GPG | 功能启用时为 `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` |
+| 任意 | `oci` 关闭 | OCI 上传 | `SKIP(oci-disabled)` |
+
+| 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
+|---|---|---|---|---|---|
+| 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
+| 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 数值 id | 200 | cookie |
+| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie |
+| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
+| Webhook | `POST /api/v1/webhooks`（`active: false`，没有 `name`） | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
+| OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+令牌列表按 Mega2 掩码匹配，而不是原始密钥。常量 `******` 和未包装的列表会被拒绝。意图日志是项目目录中的 `test-intents.ndjson`，目录模式 `0700`，文件模式 `0600`，并在创建前写入唯一的 `dltest-` 标记。失败的 `CommonResult` 不能授权删除。
+
+### 独立缺失与信号清理检查（DL-57）
+
+运行可逆写入或用记录替身运行测试后，检查以下各项。
+
+| 检查 | 期望 |
+|---|---|
+| `gpg_key` SQL | 只读 `SELECT count(*)`，按 `gpg_key.rs` 的 `user_id`、`key_id` 和 `fingerprint` 过滤 |
+| `oci_upload` SQL | 只读 `SELECT count(*)`，按 `oci_upload.rs` 的 `uuid` 和 `repo_name` 过滤 |
+| 身份 | 期望的库名、实例和主机独立于 `reader.identity()`；读取器不与自身比较 |
+| 删前可见性 | 同一实例在删除前能看到目标行；否则结果不是 `VERIFIED_ABSENT` |
+| 缺凭据、查询失败、错库、同名异实例或异宿主 | `UNVERIFIED_MANUAL_CHECK` |
+| 标签 / 令牌 / SSH / Webhook 列表 | 精确定位符匹配；标签页发送 `path=/`；游标终止；`MAX_PROBE_PAGES = 100` |
+| 非 2xx、失败的 `req_result`、畸形定位符、截断满页、解码错误 | 拒绝；不得当作缺失 |
+| 报告 | 只有 `VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`；每个可操作资产一行；残留是单独的失败 |
+| `SIGINT` | `dl_test_reversible` 从 `DL_TEST_INTENT_ROOT` 或解析后的状态目录启用清理；待处理的 `dltest-` 资产通过真实契约删除器删除；第二次运行是空操作 |
+| `404` 与 `500` | 只有 HTTP 状态 `404` 算作已经缺失；名称含 `404` 但状态为 `500` 的资产保持未解决 |
+| `--keep-test-data` | 记录留存边界；强制执行仍属 DL-128 |
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+### 缺失与信号清理（DL-57）
+
+非 2xx 的列表页被拒绝。`SKIP` 是报告状态，不是已验证的删除。缺少凭据、查询失败、错库，以及同名不同主机，都保持 `UNVERIFIED_MANUAL_CHECK`。标签列表请求包含 `path=/`。`SIGINT` 清理是幂等的，并把 HTTP 404 视为已经不存在。公开执行仍属于 DL-128。
+
+### 可逆写入适配器（DL-128）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config plan.json --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
+```
+
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。加 `--dry-run --json` 可预览矩阵。部署后钩子不会选择该模式。已 source 的适配器先匹配指纹再按数值 ID 删除 SSH 密钥，并按 `key_id` 删除 GPG 密钥。`--keep-test-data` 不会报告零残留通过。只读探针通过 `database.name`、`database.instance_id` 或 `database.host`，以及 `database.readonly_dsn` 配置。reader 观察当前库名和服务器地址。`database.instance_id` 必须等于该地址；地址为空时等于库名。错库、同名不同主机、查询失败和缺少凭据都保持 `UNVERIFIED_MANUAL_CHECK`。`run-context.json` 不保存 bearer token。运行中的信号保留 `kept: true` 资产；显式 `--signal-cleanup` 再删除它们。
+
+### 全量一次性适配器（DL-18）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
+```
+
+DL-18 的独立命令为 `./deploy-local.sh test --mode=full-disposable`。先用 `--dry-run --json` 验证分派。若收到 `UNKNOWN_SUBCOMMAND`，说明该版本缺少公开分派，请用上面的适配器单独验证运行器。8168b82 仅接通了适配器。已 source 的适配器 dry-run 不创建任何东西。非 dry-run 只删除本次分配的子目录，失败的 `compose up` 仍会拆除，并在销毁之后比较生产文件和外部行。栈接入 `MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、Redis、`dltest` 桶，以及 mega2 在 8000 端口上的 `service http`。评审、OCI 和 schema 用例必须观察到真实操作。残留包括遗留容器和卷。`INT` 和 `TERM` 会转发给 runner。

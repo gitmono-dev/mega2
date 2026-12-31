@@ -44,14 +44,14 @@ This guide is intended for developers performing installation acceptance, releas
 
 | Item | Local Loopback Default (macOS / Linux) | LAN HTTPS Default (Nginx Gateway) | Notes |
 |---|---|---|---|
-| **Compose Project Name** | `mega2-megaui-macos` / `mega2-megaui-linux` (`mega2-macos` / `mega2-linux` for storage-only) | Same | Determines `secrets/<project>/` state directory |
+| **Compose Project Name** | Default `mega2` (or configured `deployment.project_name`; legacy/second-stack isolation may use `mega2-megaui-macos` / `mega2-megaui-linux` / `mega2-macos` / `mega2-linux`) | Same | Determines `$DEPLOY_DIR/secrets/<project>/` state directory (`DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`) |
 | **MegaUI Web** | `http://127.0.0.1:7001/en/signin` | `https://<host>:8443/en/signin` | `megaui-next` container |
 | **MegaUI Collab WS** | `ws://127.0.0.1:7002` (health: `http://127.0.0.1:7002/health`) | `wss://<host>:8443/collab` (same-origin proxy) | Gateway requires `Upgrade: websocket` (returns `426` otherwise) |
 | **Mega2 HTTP / Git / OCI** | `http://127.0.0.1:9000` | `https://<host>:9443` | Serves `/api/v1/*`, `/v2/*`, and Git Smart HTTP |
 | **Mega2 Git SSH** | `ssh://git@127.0.0.1:2222/project` | `ssh://git@<host>:2222/project` (internal port shifts to `12222` or `12223`) | Enabled via wizard (`megaui` defaults enabled; `storage-only` defaults disabled) |
 | **RustFS S3 Endpoint** | macOS: `http://mega2-rustfs.orb.local:9000`<br>Linux: `http://127.0.0.1:29000` | `https://<host>:10443` | Host in artifact presigned URLs is part of the SigV4 signature—**never rewrite it** |
 | **Postgres / Redis** | Linux publishes `127.0.0.1:15433` / `16380`; macOS internal network only | Loopback / internal only (never exposed via gateway) | Mega2 uses DB `mega2`; MegaUI uses DB `megaui` on the same Postgres |
-| **Default Test Account** | Username `tester` / Email `tester@mega2.local` | Same (password auto-generated & printed by wizard) | Credentials saved to `~/.mega2/secrets/<project>/test-account.json` |
+| **Default Test Account** | Username `tester` / Email `tester@mega2.local` | Same (password auto-generated; redacted as `<redacted>` in wizard output) | Credentials saved to `~/.mega2/secrets/<project>/test-account.json` |
 | **Default Cedar Admin** | `MEGA_MONOREPO__ADMIN` default user `mega2` (default root group: `admin`) | Same (editable in wizard) | **Important**: MegaUI maps the user's Better Auth **Name** as the Mega2 actor; repo ACL `admins` expects a group name (such as `admin`) |
 
 ---
@@ -66,10 +66,12 @@ Before launching any containers, run both built-in offline checks from `/Volumes
 - **Command**:
   ```bash
   cd /Volumes/Data/mega2
-  ./deploy-local.sh --self-test
+  ./deploy-local.sh --self-test --strict-engine
   ```
 - **Expected Result**:
   - Exits `0` with all built-in test cases passing and no unexpected errors;
+  - On a Docker Compose host, `--strict-engine` requires `compose-override` to execute and rejects an unavailable engine with a non-zero exit; output must contain zero lines matching `^skip[ :]`;
+  - The plain `./deploy-local.sh --self-test` command remains available for developer machines without an engine, but CI and release qualification must use `--strict-engine`;
   - Does not create real deployment state under `~/.mega2` or start containers.
 
 ### `T-PRE-02` (P0): Offline Gateway & TLS Self-Test for All Four Stacks (`--self-test-gateway`)
@@ -82,7 +84,8 @@ Before launching any containers, run both built-in offline checks from `/Volumes
   ```
 - **Expected Result**:
   - Exits `0`;
-  - All checks using `docker compose` CLI, `python3`, and `openssl` pass across all four stacks.
+  - All checks using `docker compose` CLI, `python3`, and `openssl` pass across all four stacks;
+  - The Linux `repository-gates.yml` job runs `bash -n deploy-local.sh`, this gateway check, `./deploy-local.sh --self-test --strict-engine`, and `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'` after Docker is available.
 
 ---
 
@@ -142,26 +145,32 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - Confirm and apply installation; wait for pulls, container health checks, and test-account provisioning to finish.
 - **Expected Result**:
   - Progress tasks complete cleanly with exit code `0`;
-  - Final stdout summary displays MegaUI Web (`http://127.0.0.1:7001`), Mega2 API/Git (`http://127.0.0.1:9000`), SSH (`ssh://git@127.0.0.1:2222/project`), and `tester` / `tester@mega2.local` password + `http_token`;
+  - Final stdout summary displays MegaUI Web (`http://127.0.0.1:7001`), Mega2 API/Git (`http://127.0.0.1:9000`), SSH (`ssh://git@127.0.0.1:2222/project`), and the `tester` / `tester@mega2.local` summary panel with `<redacted>` password/token plus the private `~/.mega2/secrets/<project>/test-account.json` file path;
   - The installer automatically grants `tester` `/project` push permission in Mega2 by reading `/.mega_cedar.json` and merging a CL (when test-account provisioning is active), and prints the exact full `docker compose` log command.
 
 ### `T-INST-02` (P0): Post-Install Container Health, Artifacts Layout & Readiness Check
 
-- **Important**: This repo uses platform-named Compose files (such as `macos-orbstack-megaui-compose.yml`), and `secrets/<project>/deploy-local.compose.yml` is only an optional partial override (which may not exist). Always pass the full `-p`, `--project-directory`, base `-f`, and any existing override + `gateway.json` `-f` flags (matching the log command printed by the installer) for `ps`, `logs`, `stop`, `start`, and `down`.
+- **Important**: `deploy-local.sh` generates `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` (where `DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"` and `PROJECT` is the actual project selected by the installer—default `mega2` for fresh installs, or the configured/isolated project printed in the installer's summary/log command) as the standalone sanitized private Compose file (with per-service `env_file` `format: raw` entries and any external HTTPS gateway already folded in). Always pass `-p "$PROJECT"`, `--project-directory`, and **only** `-f "$SECRETS/deploy-local.compose.yml"` (matching the log command printed by the installer) for `ps`, `logs`, `stop`, `start`, `config --quiet`, and `down`. Do **not** pass or fall back to the base Compose template (`$BASE_COMPOSE`), and do **not** re-append `gateway.json`, as explicit `environment:` entries in the template would override `env_file`. Always require `"$SECRETS/deploy-local.compose.yml"` and stop immediately if it is missing or its project evidence does not match `"$PROJECT"`.
 - **Steps**:
-  1. Assemble `COMPOSE_ARGS` for your stack and inspect containers, generated files, and install logs:
+  1. Resolve `DEPLOY_DIR` and the actual selected `PROJECT`, verify `"$SECRETS/deploy-local.compose.yml"` and its project evidence, assemble `COMPOSE_ARGS`, and inspect containers, generated files, and install logs:
      ```bash
-     PROJECT=mega2-megaui-macos   # mega2-megaui-linux on Linux
-     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml
-     SECRETS=~/.mega2/secrets/"$PROJECT"
-     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$BASE_COMPOSE")
-     [ -f "$SECRETS/deploy-local.compose.yml" ] && COMPOSE_ARGS+=(-f "$SECRETS/deploy-local.compose.yml")
-     [ -f "$SECRETS/gateway.json" ] && COMPOSE_ARGS+=(-f "$SECRETS/gateway.json")
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     # Set PROJECT to the actual project selected/printed by deploy-local.sh (default: mega2)
+     PROJECT="${PROJECT:-mega2}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # linux-megaui-compose.yml on Linux
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
 
+     docker compose "${COMPOSE_ARGS[@]}" config --quiet
      docker compose "${COMPOSE_ARGS[@]}" ps -a
-     ls -la ~/.mega2/
+     ls -la "$DEPLOY_DIR"/
      ls -la "$SECRETS"/
-     ls -lt ~/.mega2/logs/ | head -n 5
+     ls -lt "$DEPLOY_DIR/logs/" | head -n 5
      ```
   2. Verify test-account secret file permissions and structure:
      ```bash
@@ -178,9 +187,42 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      ```
 - **Expected Result**:
   - `postgres`, `redis`, `rustfs`, `rustfs-init`, `mega2`, `megaui-collab`, and `megaui-next` are all `Up (healthy)`; `website-db-init` completed one-shot with `Exited (0)`.
-  - `~/.mega2/secrets/$PROJECT/test-account.json` has mode `0600`, `has_password: true`, `has_token: true`, and `project_path: "/project"`.
-  - `~/.mega2/logs/deploy-local-*.log` records the full installation output.
+  - `$SECRETS/test-account.json` (`$DEPLOY_DIR/secrets/$PROJECT/test-account.json`) has mode `0600`, `has_password: true`, `has_token: true`, and `project_path: "/project"`.
+  - `$DEPLOY_DIR/logs/deploy-local-*.log` records the full installation output.
   - `:7001/api/health` returns HTTP `200` `{"status":"healthy",...}`; `:7002/health` returns `{"ok":true,"service":"megaui-collab",...}`; `:9000/api/v1/status` returns `"http ready"`; `:9000/api/openapi.json` returns `200`.
+
+### DL-07 · Credential checks
+
+Check `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`) and each service `env_file` (`0600`) generated by interactive install (which auto-generates random secrets), and verify no secrets appear in Redis or Nginx. Exercise the `$%@` special-character credential check (one DSN encoding pass and raw RustFS values) through `scripts/tests/test_secrets_mgr.py` (`test_dl07_encode_once_raw_s3`). Confirm control characters and unmanaged nonempty volumes (including retained template bind mounts, Compose long-form local bind `volume.subpath` resolved to `device/subpath` where invalid or symlinked subpaths fail closed with `UNMANAGED_VOLUME`/`UNSAFE_BIND`, custom named volumes, and `external: true` volumes—which are never removed by `docker compose down -v`, so `wipe` refuses them with `UNMANAGED_VOLUME` and `create` treats them as existing data) fail before writes, while confirmed `wipe` preflights all existing live credential files (including `website-db-init.env`), stages and validates the full generation privately before `docker compose down -v`, verifies volume absence, and then publishes the validated generation via per-file atomic replacement under the installer locks and retires obsolete service files (rolling back on handled errors or `INT`/`TERM` before discarding recovery data; after an abrupt interruption such as power loss or `SIGKILL`, verify the complete generation and any preserved recovery backup before retrying), and `ensure_project_secrets` `storage-only` → `megaui` transitions generate new web credentials without bypassing volume-bound PG/RustFS guards (while the interactive wizard retains its `STACK_MODE_MISMATCH` isolation guard). Also verify interactive summary panels redact test-account password and HTTP token to `<redacted>` while retaining the private credential file path.
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_mgr.py' -k '*.test_dl07_*'
+```
+
+### DL-33 · Credential checks
+
+Preserve the historical base Compose template, `deploy-local.compose.yml`, `gateway.json`, `test-account.json`, and random key files (`rustfs-secret`, `rustfs-access`, `postgres-password`, `admin-token`, `auth-secret`, `collab-token`, `mail-token`, `push-token`). Verify `--dry-run` and `--print-config` in `secrets_mgr.cli` preserve file contents without creating project directories, verify top-level `./deploy-local.sh` wiring (`./deploy-local.sh --non-interactive --mode=storage-only --regenerate-secrets` regenerates 32-byte secrets on empty volumes and refuses retained volumes with `ROTATION_REQUIRED`, while `./deploy-local.sh --non-interactive --dry-run` fails closed with zero writes to `secrets/` on a rejected legacy probe or conflict and keeps clean previews working), and verify `--dry-run` validates before and after the read-only authentication probe (non-loopback PG password auth rejecting `trust` bypass and indeterminate rules including unverified `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` entries, candidate-key RustFS auth without mutating persistent aliases, and auxiliary credentials including `BEGIN READ ONLY` PostgreSQL queries with zero persistent writes for `test-account.json`—requiring a complete `username`/`email`/`password`/`http_token` record when present during first `megaui` adoption and verifying that both `password` (`megaui` `user`/`account` scrypt) and `http_token` (`mega2` `access_token` active non-expired token) resolve to the same non-banned user (`name`, else email local part before `@`) while refusing multi-user shared tokens with `LEGACY_AUTH_UNPROVEN`, and enforcing that saved `.env`, inline Compose, `gateway.json`, and runtime DSNs target the service's own database (`mega2`, `megaui`, or `postgres`) and expected port (published Postgres port for loopback hosts, `5432` for `postgres`) or refuse with `CREDENTIAL_CONFLICT`). Simulate contradictory `--dry-run` / `--set deployment.dry_run=false` arguments in either order, mixed `--regenerate-secrets` + `--unset <persisted key>` (`CONFLICTING_ARGUMENT`), unknown `secrets_mgr.main` subcommands or unscoped flags, duplicate YAML mapping keys, unsafe base-template `env_file` entries (`UNSAFE_CREDENTIAL_FILE` / `UNSUPPORTED_LEGACY_FORMAT`), conflicting Compose `environment` website credentials, partial `test-account.json` records during first `megaui` adoption (`LEGACY_AUTH_UNPROVEN`), partial interrupted `.env` writes and incomplete-generation saved-vs-legacy `CREDENTIAL_CONFLICT` on retry, failed rollback on `megaui-next.env` leaving an incomplete marker, disappeared legacy sources between staging and commit, ambiguous baselines, or failed probes and confirm fail-closed refusal before publication (and verify pre-lock refusal of retained configured host binds—such as `paths.postgres_dir`/`paths.rustfs_dir` in saved `deploy-state.json`—completes before creating `install.lock` or project directories, whereas under-lock `ROTATION_REQUIRED` refusals on unrecognized/external or `driver_opts`-backed Compose volumes such as `shared_pg` under `--regenerate-secrets` acquire `install.lock` first and leave credentials and volumes unchanged). `keep` must reuse complete generations, `--regenerate-secrets` fails closed with `PROBE_FAILED` on Docker inventory failure during non-dry default-project selection, preserves non-random `WEB_SECRETS` (in `megaui` mode) and user-customized non-secret service fields/Compose overrides across `megaui-next.env`, `deploy-local.compose.yml`, and `gateway.json` while excluding prior-mode template defaults (such as `x-mega-gateway` `web` port differences and mode-specific `mega2` environment defaults like `MEGA_MONOREPO__PUSH_POLICY`, `MEGA_CONFIG`, `MEGA_OAUTH__WEBSITE_API_BASE_URL`, or `MEGA_GIT__PUSH_AUTH`) so cross-mode `storage-only` ↔ `megaui` regeneration succeeds cleanly in both directions without leakage (refusing conflicting user overrides, lossy overrides, or Compose `extends`, `include`, and YAML `<<` merge keys with `CREDENTIAL_CONFLICT` / `UNSUPPORTED_LEGACY_FORMAT`), `storage-only` regeneration atomically retires obsolete MegaUI `.env` files so subsequent `keep` succeeds cleanly, and an interrupted publication leaving `.generation.json` with `publication_pending` recovers cleanly via `finalize-staged` on a managed `keep` retry (while keeping incomplete adopted or pre-compose generations gated until verified).
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl33_*'
+```
+
+### DL-84 · Credential checks
+
+On simulated retained host-bind `PGDATA` (including loopback `trust` auth on `127.0.0.1` alongside non-loopback `scram-sha-256`, distinguishing transport/container disconnects vs explicit password rejection, resolving retained macOS `postgres:5432` and custom-port Linux endpoints from `deploy-local.compose.yml` alongside explicit `--set deployment.platform` / `--set ports.postgres` overrides, enforcing running-container `PGDATA`/mount identity before journaling and on resume, and refusing missing local consumer env files) and external PG backends (including explicit loopback endpoints without `postgres.env`, refusing ambiguous loopback external targets when `postgres.env` still exists on fresh rotation or resume, and `--secret-file database.external_mega2_url=...`, `--secret-file database.external_admin_url=...`), verify first-run pre-journal reachability/password-auth/admin checks refuse stopped containers (`PROBE_FAILED`) and `trust` backends (`ROTATION_LOGIN_FAILED`) before creating `secrets-rotation.pending.json` or issuing `ALTER ROLE`, that malformed argv with missing option values (such as `--deploy-dir --dry-run`) refuses before directory creation or backend calls, that fresh external rotation without an explicit business `--secret-file` refuses with `ROTATION_TARGET_MISSING`, that saved consumer DSNs (`mega2.env`, `megaui-next.env`, `megaui-collab.env`, `website-db-init.env`) with `password=`/`passfile=` query parameters refuse with `INVALID_PG_ADDRESS` before backend mutation and on recovery while preserving any pending `secrets-rotation.pending.json`, that `secrets-rotation.pending.json` is parent-directory `fsync`ed before `ALTER ROLE` (sending only a SCRAM-SHA-256 verifier, never plaintext in SQL), that interrupted `sync_dir` retries prevent premature `ALTER`, and that local rotation refuses non-local DSN targets before journaling. Verify sibling non-`PGDATA` binds under `/var/lib/postgresql` (e.g., `/var/lib/postgresql/conf` with `PGDATA=/var/lib/postgresql/18/docker`), nested named-volume `PGDATA` under a nonempty parent bind (`PGDATA=/var/lib/postgresql/data` and implicit `postgres:18.7-alpine3.24` `/var/lib/postgresql/18/docker` with `paths.postgres_dir` pointing to the parent), `paths.data_dir` (`MEGA2_DATA_DIR`) / `paths.postgres_dir` + `paths.rustfs_dir` retained non-`PGDATA` binds alongside a retained `PGDATA` bind (rotating only PostgreSQL credentials cleanly in both live and `--dry-run` runs while named-volume PostgreSQL alongside retained `paths.rustfs_dir` still refuses with `ROTATION_REQUIRED`), unmounted custom `PGDATA=/srv/pg` alongside a retained `paths.postgres_dir` (refusing unknown mount fallback), and mixed binds with named-volume PostgreSQL still refuse offline `--regenerate-secrets` with `ROTATION_REQUIRED`, whereas a sole retained PG18 bind at `/var/lib/postgresql/18/docker` without `paths.postgres_dir` qualifies for live rotation (refusing `PROBE_FAILED` when the container is stopped and rotating cleanly against a running password-authenticated container), and missing `postgres.env` alongside saved loopback or external business DSNs without a business `--secret-file` refuses with `ROTATION_TARGET_MISSING` without overwriting files. Also verify `external_pg` pins explicit port/`:5432` and clears `PGPORT` from the environment, and selective external recovery reruns (after WAL cleanup with `postgres.env` absent and unrotated `@postgres:5432` consumers coexisting) exit cleanly without altering files. Interrupt after commit and repeat from the repository root with the original `MEGA2_DEPLOY_DIR`, `-p`, `--mode`, and external `--secret-file` options (and verify idempotent recovery reruns for both local and external generations after WAL cleanup), confirming concurrent recovery callers (both checkout recovery without `--regenerate-secrets` and bundle/pipe recovery via `./deploy-local.sh --non-interactive --regenerate-secrets --set deployment.resume_secrets_rotation=true --set deployment.project_name=... --mode ...`) where one finishes under `install.lock` before the second acquires it leave `ALTER ROLE` at 1 with the committed password preserved and zero third password, inconclusive `PROBE_FAILED` on resume preserves the journal with zero admin writes, external maintenance password drift before pre-commit retry refuses with `CREDENTIAL_CONFLICT` without re-issuing `ALTER`, `adopted` metadata survives interrupted publication and subsequent `preflight`, atomic publication occurs after password-verified login with no third password, fail-closed blocking of wizard/`prepare`/dangling-symlink bypasses (with wizard error text pointing to the repository root, `-p`/`--mode`/`MEGA2_DEPLOY_DIR`, and without `--regenerate-secrets`), pending-WAL inline-consumer refusal retaining the WAL until canonical managed-`.env` bindings are restored (without running the blocked normal wizard), CLI `--dry-run` and `--print-config` redact all secret values (`--dry-run --set deployment.dry_run=false` rejected) with zero writes, and removal of the pending record. See also [the live rotation procedure](../deployment.md#rotating-postgresql-credentials-with-retained-data).
+
+```bash
+# Unit suite (run from repository root)
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_rotation_pending.py' -k '*.test_dl84_*'
+
+# Crash recovery for retained host-bind PGDATA (run from repository root; reuse original MEGA2_DEPLOY_DIR, -p "$PROJECT", --mode "$MODE"; omit --regenerate-secrets)
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE"
+
+# Crash recovery for external PostgreSQL (run from repository root; reuse original MEGA2_DEPLOY_DIR, -p "$PROJECT", --mode "$MODE", and external DSN --secret-file options)
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" \
+  --secret-file database.external_mega2_url=/private/external-mega2-dsn \
+  --secret-file database.external_admin_url=/private/external-admin-dsn
+```
 
 ### `T-INST-03` (P1): Co-Testing Local-Built Images (`MEGA2_DEPLOY_PULL_POLICY=missing`)
 
@@ -244,15 +286,22 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - Select a discovered host IPv4 interface (e.g., `192.168.1.50`);
      - Enter `-` to use the IP directly, or a domain name (ensure client `/etc/hosts` or DNS resolves to that IP);
      - Review/customize gateway TLS ports: Web `8443`, Git/API `9443`, Objects `10443`, SSH `2222` (internal SSH defaults to `12222`, shifting to `12223` if `12222` conflicts with the external SSH port).
-  3. Confirm and apply; resolve the active leaf certificate path from `gateway.json` and inspect both CA and leaf cert:
+  3. Confirm and apply; resolve the active leaf certificate path from `deploy-local.compose.yml` and inspect both CA and leaf cert:
      ```bash
-     SECRETS=~/.mega2/secrets/mega2-megaui-macos
-     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls/server.crt") | .source' "$SECRETS/gateway.json" | head -n 1)
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     PROJECT="${PROJECT:-mega2}"   # actual selected project from deploy-local.sh
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls") | "\(.source)/server.crt"' "$SECRETS/deploy-local.compose.yml" | head -n 1)
      openssl x509 -in "$SECRETS/ca/ca.crt" -noout -subject -dates
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
 - **Expected Result**:
-  - A project-labeled Nginx gateway container starts alongside the stack; `$LEAF_CRT` (`$SECRETS/gateway-<id>/tls/server.crt`) has a ~397-day validity and SAN matching the chosen IP and optional domain.
+  - A project-labeled Nginx gateway container starts alongside the stack; `$LEAF_CRT` (`$SECRETS/tls-releases/<id>/server.crt`) has a ~397-day validity and SAN matching the chosen IP and optional domain.
   - Nginx mounts only the leaf certificate/key—**not** `ca/key.pem`.
   - Generated overrides enable `MEGA_CEDAR__ENFORCEMENT=enforce`, `MEGA_GIT__ANONYMOUS_ACCESS=false`, `MEGA_COLLAB_BROWSER_URL=/collab`, `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=0`, `MEGA_COLLAB_AUTHZ_URL=.../api/internal/collab/access`, `S3_PUBLIC_URL=https://<host>:10443/mega2`, and `MEGA2_OCI_PUBLIC_URL=https://<host>:9443`.
   - Verify gateway security and CA trust (**note**: if you configured a domain instead of IP, `HOST` must be that domain rather than the IP):
@@ -289,7 +338,14 @@ This phase tests Mega2's protocols, HTTP APIs, and optional service surfaces by 
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WEB=http://127.0.0.1:7001       # LAN HTTPS: https://<host>:8443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-megaui-macos   # mega2-megaui-linux on Linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # actual selected project from deploy-local.sh
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 TEST_EMAIL=$(jq -r '.email' "$SECRETS/test-account.json")
@@ -310,7 +366,14 @@ jq -n --arg email "$TEST_EMAIL" --arg password "$TEST_PASS" '{email:$email,passw
 ```bash
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-macos          # mega2-linux on Linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # actual selected project from deploy-local.sh
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 # Loopback uses push_auth=none (no push-token file); LAN/token stacks use secrets/<project>/push-token
@@ -729,7 +792,7 @@ This phase walks through all MegaUI browser workflows and BFF endpoints. Loopbac
      curl -sI http://127.0.0.1:7001/en/workspace | grep -i location
      curl -s http://127.0.0.1:7001/api/mega/home
      ```
-     Expected: `/` redirects `302` to `/en` or `/zh-CN`; unauthenticated `/en/workspace` redirects `302` to `/en/signin?callbackUrl=%2Fen%2Fworkspace`; unauthenticated API returns `401`.
+     Expected: `/` redirects `302` to `/en` or `/zh-CN`; unauthenticated `/en/workspace` redirects `302` to `/en/signin?callbackUrl=%2Fen%2Fworkspace`; unauthenticated API returns `401` (`errors.auth.unauthorized`).
   2. **Sign In with Default `tester` Account**:
      - Open `http://127.0.0.1:7001/en/signin` (Google/GitHub buttons render only when OAuth env vars are configured).
      - Sign in with email `tester@mega2.local` and the password from `test-account.json` (**email, not username**); verify wrong password displays `Invalid email or password`.
@@ -936,7 +999,7 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
   2. Keep existing volumes (default) and confirm apply.
 - **Expected Result**:
   - All existing data and test accounts remain intact;
-  - In LAN HTTPS mode, an existing CA valid for >398 days is reused and a fresh 397-day leaf certificate is issued (supporting zero-loss cert renewal);
+  - In LAN HTTPS mode, an existing CA valid for at least 398 days is reused and a fresh 397-day leaf certificate is issued (supporting zero-loss cert renewal);
   - Note: modifying admin emails or Mega2 root admin config does not retroactively rewrite already-sealed initial permissions.
 
 ### `T-OPS-02` (P1): Switching Access Mode (LAN HTTPS ↔ Loopback)
@@ -952,12 +1015,46 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 
 - **Steps**:
   1. Verify `wipe` safety: re-run `./deploy-local.sh <compose>`, choose to wipe volumes, enter `yes` (resets selection back to keep and returns to the Volumes menu), then re-open Volumes, choose wipe again, and enter exact lowercase `wipe` → verify the final confirmation screen still defaults selection to **Quit** so pressing Enter accidentally will not wipe data.
-  2. Perform teardown using the **full `COMPOSE_ARGS` (including base Compose `-f`, never an override file alone)**:
-     - Stop while preserving named volumes: `docker compose "${COMPOSE_ARGS[@]}" down`
-     - Completely remove containers, gateway, and named volumes: `docker compose "${COMPOSE_ARGS[@]}" down -v` (or confirm `wipe` in the wizard), then verify via `docker compose "${COMPOSE_ARGS[@]}" ps -a` and `docker volume ls`.
+  2. Perform a preserving teardown (`down`) using `COMPOSE_ARGS` verified against the resolved `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` alone (require an explicit non-empty `PROJECT`, never fall back to or merge the base Compose template, and stop immediately if `"$SECRETS/deploy-local.compose.yml"` is missing or project evidence mismatches):
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?Set PROJECT to the actual selected project from deploy-local.sh}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # adjust to your stack template
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     # Stop while preserving named volumes:
+     docker compose "${COMPOSE_ARGS[@]}" down
+     docker compose "${COMPOSE_ARGS[@]}" ps -a
+     docker volume ls
+     ```
+  3. Only when intentionally deleting containers, gateway, and named volumes (`down -v`), run this separate self-contained destructive teardown block (it re-validates `PROJECT`, `$SECRETS/deploy-local.compose.yml`, and `$SECRETS/.mega2-scope.json`, rebuilds `COMPOSE_ARGS` from the verified `PROJECT`, and requires explicit `wipe` confirmation — or confirm `wipe` in the wizard):
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?Set PROJECT to the actual selected project from deploy-local.sh}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # adjust to your stack template
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     printf 'Type wipe to delete named volumes for %s: ' "$PROJECT" && read -r confirm && [ "$confirm" = "wipe" ] && {
+       docker compose "${COMPOSE_ARGS[@]}" down -v
+       docker compose "${COMPOSE_ARGS[@]}" ps -a
+       docker volume ls
+     }
+     ```
 - **Expected Result**:
   - Data destruction requires typing `wipe` verbatim plus explicit final confirmation.
-  - **Important**: Custom host bind directories (`MEGA2_DATA_DIR` / `MEGA2_*_DIR`) are **not** deleted by `docker compose down -v`; remove them manually if desired.
+  - **Important**: Custom host bind directories (`MEGA2_DATA_DIR` / `MEGA2_*_DIR`) are **not** deleted by `docker compose down -v`; remove them manually if desired. External volumes (`external: true`) are likewise never removed by `docker compose down -v`, so `wipe` refuses them with `UNMANAGED_VOLUME` and `create` treats them as existing data.
 
 ---
 
@@ -977,7 +1074,7 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 
 | ID | Priority | Test Case | Result (`PASS`/`FAIL`/`N/A`) | Notes / Issue Ref |
 |---|---|---|---|---|
-| `T-PRE-01` | P0 | `./deploy-local.sh --self-test` offline unit tests | | |
+| `T-PRE-01` | P0 | `./deploy-local.sh --self-test --strict-engine` offline unit tests with mandatory engine coverage | | |
 | `T-PRE-02` | P0 | `./deploy-local.sh --self-test-gateway` 4-stack gateway/TLS check | | |
 | `T-INST-01` | P0 | Interactive 3-step install (`megaui` + loopback) | | |
 | `T-INST-02` | P0 | Container health, DB/bucket init, secrets & logs check | | |
@@ -1033,3 +1130,145 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 | **Installer skips updating test account due to password mismatch** | Retained database volume already has `tester@mega2.local` with a different password | Use the existing password from `~/.mega2/secrets/<project>/test-account.json` or wipe volumes |
 | **Repository `cargo test` LFS tests fail with version mismatch** | Repo-level `integration_git_lfs` tests pin exact host and `git-cli` versions (currently `git-lfs/3.8.1`) | Ordinary smoke tests only need any working `git-lfs`; for repo `cargo test`, align versions per [`../development.en.md`](../development.en.md) |
 | **Inspecting detailed install and service logs** | Need to diagnose startup or runtime failures | Install logs: `~/.mega2/logs/deploy-local-*.log`; container logs: `docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
+### Read-only whitelist checks (DL-16)
+
+Run the in-set adapter from the source tree:
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
+```
+
+The public command `./deploy-local.sh test` defaults to `--mode=read-only`. Run `./deploy-local.sh test --mode=read-only --dry-run --json` to print the matrix without sending requests.
+
+| Check | Expectation |
+|---|---|
+| `GET /api/v1/status` | HTTP 200 and body `http ready` |
+| `GET /api/openapi.json` | HTTP 200 and a `paths` object |
+| Git v2 `GET /info/refs?service=git-upload-pack` | exactly one capability advertisement, no ref lines, final flush present |
+| `mega_refs` / `mega_ref_tombstones` | row count and digest unchanged, including a write on the first Git request |
+| user identities | unchanged across `access_token` and `ssh_keys` |
+| Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` |
+| Methods | no `DELETE`, `POST`, `PUT`, or `PATCH` |
+
+`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered.
+
+### Scope-filtered snapshot checks (DL-127)
+
+The scope prefix defaults to `dltest-` (configurable via `scope_prefix`). Match the start of a username, a repository path segment or the name immediately after `refs/heads/` or `refs/tags/`. Refs and tombstones also match by repository path. Ignore incidental substrings such as `fix-dltest-parser` and matches in unrelated fields. Added or missing owned rows fail the run. Foreign additions count toward `ignored` in both human and JSON summaries, even on failure.
+
+The check reads every snapshot page. Losing the `items` field is an inconclusive failure, not an empty listing.
+
+### Default post-deploy hook checks (DL-56)
+
+After a healthy wizard deploy, the success summary starts with the translation pair `本机访问` / `On this device`. That call runs the post-deploy hook once. Confirm the matrix ran, a failure returned non-zero, and containers and volumes were left in place.
+
+| Switch | Expectation |
+|---|---|
+| default | one read-only run after the success summary begins |
+| `MEGA2_POST_DEPLOY_TEST=off` | zero probes, skip recorded on the existing manifest |
+| `SKIP_POST_TEST=1` | zero probes, skip recorded on the existing manifest |
+| sourced `dl_run_post_deploy_after_health --skip-post-test` | zero probes, skip recorded |
+| `./deploy-local.sh --skip-post-test` | accepted, probes skipped |
+
+Events are NDJSON v1 records with `schema_version` 1, `event` `test.result` or `test.summary`. Writeback uses `sync_manifest_durable` and `load_manifest`. An empty directory does not become a manifest. Parent-directory sync failure leaves `.manifest-sync-pending` and `MANIFEST_DIR_SYNC_PENDING`. A failed `os.replace` stays an `OSError` and does not leave that marker.
+
+### External TLS gateway checks (DL-30)
+
+Supply an explicit external target. The read-only runner fills the gateway host, Web port, object port, CA path, and SNI from the effective deployment state when the plan omits them. The active `default.conf` is discovered independently from the Compose mount of `/etc/nginx/conf.d/default.conf`, or from `targets.gateway_config`.
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 8443 /path/to/ca.crt --sni gw.example.test --host-header gw.example.test --web-port 8443 --object-port 10443'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 10443 /path/to/ca.crt --mode storage-only --sni gw.example.test --host-header gw.example.test --object-port 10443'
+```
+
+| Check | Expectation |
+|---|---|
+| no `ca_file` | system trust handshake succeeds |
+| `ca_file` | supplied CA handshake succeeds |
+| private CA negative control | system roots refuse a private CA with `certificate-verify-failed`; a public `ca_file` may still be accepted |
+| SAN | unlisted hostname is refused with a hostname mismatch |
+| wrong Host | verified session returns `421` |
+| Web `/api/health` | verified handshake; `/` may return `302` |
+| Web `/api/internal` | `404` in `megaui`; `SKIP(storage-only-no-web)` in `storage-only` |
+| object `/_mega_gateway_health` | `200` on the object port |
+| Host passthrough | reported `upstream_host` matches the sent header, or the object location in the active config sets `proxy_set_header Host $http_host;` |
+| plaintext | client status `400`; reported upstream count is `0`; a missing count is unavailable, not a verified zero |
+| `access=local` | every external row is `SKIP(access-local)` |
+
+The command above must be sourced. A child `./deploy-local.sh` process cannot install the function in its parent. Nginx maps `497` to `400`.
+
+### Reversible-write checks (DL-17)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Add `--dry-run --json` to preview the matrix. The post-deploy hook never selects this mode.
+
+| Shape | Auth | Resource | Decision |
+|---|---|---|---|
+| `megaui` | Bearer | tag | run |
+| `megaui` | none | tag, webhook, OCI upload | `SKIP(auth-required)` |
+| `megaui` | cookie | access token | run |
+| `megaui` | Bearer only | access token | `SKIP(session-required)` |
+| `megaui` | any | SSH / GPG | `SKIP(ssh-disabled)`, `SKIP(gpg-disabled)`, or `SKIP(session-required)`, otherwise run |
+| `storage-only` | any | webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are set; otherwise `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | any | SSH / GPG | `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` when the feature is enabled |
+| any | `oci` disabled | OCI upload | `SKIP(oci-disabled)` |
+
+| Resource | Create | Delete | Locator | Delete status | Auth |
+|---|---|---|---|---|---|
+| tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
+| access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id | 200 | cookie |
+| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie |
+| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
+| webhook | `POST /api/v1/webhooks` (`active: false`, no `name`) | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | Bearer |
+| OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+Token listings are matched with Mega2's mask, not the raw secret. The constant `******` and an unenveloped list are refused. The intent log is `test-intents.ndjson` in the project directory, directory mode `0700`, file mode `0600`, with a unique `dltest-` marker written before create. A failed `CommonResult` does not authorize a delete.
+
+### Independent absence and signal-cleanup checks (DL-57)
+
+Check the following after a reversible run or a runner test with recording doubles.
+
+| Check | Expectation |
+|---|---|
+| `gpg_key` SQL | read-only `SELECT count(*)` filtered by `user_id`, `key_id`, and `fingerprint` from `gpg_key.rs` |
+| `oci_upload` SQL | read-only `SELECT count(*)` filtered by `uuid` and `repo_name` from `oci_upload.rs` |
+| identity | expected database, instance, and host are independent of `reader.identity()`; the reader is not compared with itself |
+| pre-delete visibility | the same instance shows the target row before delete; otherwise the result is not `VERIFIED_ABSENT` |
+| missing credentials, query failure, wrong database, same name on another instance or host | `UNVERIFIED_MANUAL_CHECK` |
+| tag / token / SSH / webhook listing | exact locator match; tag pages send `path=/`; cursor termination; `MAX_PROBE_PAGES = 100` |
+| non-2xx, failed `req_result`, malformed locator, truncated full page, decode error | refused; not treated as absence |
+| report | only `VERIFIED_ABSENT`, `SKIP`, and `UNVERIFIED_MANUAL_CHECK`; one row per operational asset; residue is a separate failure |
+| `SIGINT` | `dl_test_reversible` arms cleanup from `DL_TEST_INTENT_ROOT` or the resolved state directory; pending `dltest-` assets are deleted through a real contract deleter; a second run is a no-op |
+| `404` versus `500` | only HTTP status `404` counts as already absent; a name containing `404` with status `500` stays unresolved |
+| `--keep-test-data` | documented retention boundary; enforcement remains DL-128 |
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+### Absence and signal cleanup (DL-57)
+
+A non-2xx listing page is refused. `SKIP` is a report state, not a verified delete. Missing credentials, query failure, the wrong database, and the same name on another host stay `UNVERIFIED_MANUAL_CHECK`. Tag list requests include `path=/`. `SIGINT` cleanup is idempotent and treats HTTP 404 as already absent. Public execution remains DL-128.
+
+### Reversible-write adapter (DL-128)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config plan.json --json'
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
+```
+
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Add `--dry-run --json` to preview the matrix. The post-deploy hook never selects this mode. The sourced adapter executes SSH deletion by numeric ID after matching the fingerprint and GPG deletion by `key_id`. `--keep-test-data` never reports a zero-residue pass. Configure the read-only probe with `database.name`, `database.instance_id` or `database.host`, and `database.readonly_dsn`. The reader observes the live database name and server address. `database.instance_id` must match that address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and missing credentials each stay `UNVERIFIED_MANUAL_CHECK`. `run-context.json` does not store the bearer token. An in-run signal leaves `kept: true` assets; explicit `--signal-cleanup` removes them.
+
+### Full-disposable adapter (DL-18)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
+```
+
+DL-18 specifies `./deploy-local.sh test --mode=full-disposable` as the standalone command. Check dispatch with `--dry-run --json` first. If the build returns `UNKNOWN_SUBCOMMAND`, it lacks public routing. The adapter above checks the runner separately. In 8168b82 only the adapter is wired. The sourced adapter dry-run creates nothing. A non-dry run deletes only the child directory it allocated, tears down a failed `compose up`, and compares production files and the external row after destroy. The stack wires `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, Redis, the `dltest` bucket, and mega2 `service http` on port 8000. Review, OCI, and schema cases require an observed operation. Residue includes leftover containers and volumes. `INT` and `TERM` are forwarded to the runner.
