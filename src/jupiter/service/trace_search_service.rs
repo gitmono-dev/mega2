@@ -194,7 +194,7 @@ mod tests {
             crate::config::TracesProtocolLimits::QUERY_TIMEOUT_MS
         );
         assert_eq!(budget.candidate_limit, 2_000);
-        assert_eq!(budget.scan_bytes_max, 8_388_608);
+        assert_eq!(budget.scan_bytes_max, 16_777_216);
         assert_eq!(budget.timeout_ms, 2_000);
     }
 

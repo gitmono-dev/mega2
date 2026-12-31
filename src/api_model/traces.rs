@@ -1222,7 +1222,7 @@ mod tests {
         assert_eq!(json["query_bytes_max"], 256);
         assert_eq!(json["response_bytes_max"], 1_048_576);
         assert_eq!(json["candidate_fragments_max"], 2_000);
-        assert_eq!(json["scan_bytes_max"], 8_388_608);
+        assert_eq!(json["scan_bytes_max"], 16_777_216);
         assert_eq!(json["query_timeout_ms"], 2_000);
         let decoded: TracesCapabilityLimits = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, limits);
