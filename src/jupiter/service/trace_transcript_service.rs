@@ -700,7 +700,10 @@ fn scan_pi_thinking(
             Some("user") => {
                 // Reassign on every user entry: a missing or mistyped id must
                 // not keep the previous turn's key.
-                turn_key = entry.get("id").and_then(|value| value.as_str()).map(Arc::from);
+                turn_key = entry
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .map(Arc::from);
             }
             Some("assistant") => {
                 let Some(content) = message.get("content").and_then(|value| value.as_array())
@@ -729,7 +732,8 @@ fn scan_pi_thinking(
                             .map(str::to_owned),
                         redacted: part.get("redacted").and_then(|value| value.as_bool()),
                     };
-                    let encoded = serde_json::to_vec(&block).map_err(|_| TracesError::ResponseBudget)?;
+                    let encoded =
+                        serde_json::to_vec(&block).map_err(|_| TracesError::ResponseBudget)?;
                     if item_bytes + encoded.len() + 1 > item_budget {
                         // Keep the first block so the final envelope check can
                         // decide between paging it and a real 413; further blocks
@@ -968,8 +972,7 @@ mod tests {
             Some(user.len())
         );
         assert!(
-            scan
-                .items
+            scan.items
                 .iter()
                 .all(|block| block.turn_key.as_deref() == Some(user.as_str()))
         );
@@ -996,9 +999,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let page = read_thinking(&db, &store, STREAM, "session", CP, ThinkingQuery { cursor: None }, true)
-            .await
-            .unwrap();
+        let page = read_thinking(
+            &db,
+            &store,
+            STREAM,
+            "session",
+            CP,
+            ThinkingQuery { cursor: None },
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(page.block_count, 0);
         assert!(page.items.is_empty());
     }
