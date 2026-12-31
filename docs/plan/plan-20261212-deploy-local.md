@@ -430646,7 +430646,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依据 `plan-template.md:329,461,464,617` 与 `G-09`（已拆出 `DL-167`）设立之 `G-12 REL-DL-01` 计划级唯一版本化发布载体（零新增功能行为）：确认 `DL-167` 已完成合流归因与兼容性审计并达已签名 `in-progress / locally-accepted`（提交 `C_167`）；在 `Cargo.toml`/`Cargo.lock` 执行全计划唯一一次 `patch +1` 递增与 Cargo 工具链刷新；于 `bump` 后最终待提交树完成 `build.py --check`、`--self-test-gateway`、`--self-test --strict-engine`、96 文件 `unittest discover` 及 `AGENTS.md` 全部三门+双 `cargo build`；人工审阅修订后计划字节并导出 `EXPECTED_PLAN_SHA256` 后以 **`in-progress / locally-accepted`**、`COMMIT_SHA=SELF-COMMIT`、`megaui_sha=pending-pin`、`release=pending-push` 及 `er05=pending` 先通过清洗环境变量（保留 `DEP-DL-08` 之 `SIBLING_*`）的 `DL_PRE_RELEASE_CHECK=1`（严禁提前在 `SELF-COMMIT` 标记 `remote-pending`、`C⑥`、`gpgsig=yes` 或 `VER6`）；取得独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 复跑 `DL_FINAL_PRECOMMIT=1 DL_PRE_RELEASE_CHECK=1`，随后执行 `ER-04 C①..⑤` 签名提交 `A` 并推送至 `origin main`；打 tag 前独立从 `gitmono-dev/megaui` `main` 绿审提交钉死并导出 40 位十六进制 `EXPECTED_MEGAUI_SHA`，协同建推双仓配对 `v{version}` 标注 tag 与手写 5 段 GitHub Release，守候双仓 5 份 `event=push` 工作流 `D` 门全部 `completed / success`，随后交由后置审计卡 `DL-168` 记 `DL-165` 为 `in-progress / remote-pending`（`COMMIT_SHA=A`、`tag=v{version} megaui_sha=<40-hex> release=published`、`workflows=pending-audit`）、`DL-170` 实证 `megaui` tag/Release 并由 `DL-169` 实证 5 工作流后晋级 `done / complete`。
 
@@ -447861,7 +447861,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       is_upstream = any(_expected_src_for_token(ct) == "UPSTREAM-MAIN" for ct in cards_row)
       if is_upstream:
           forb_up = valid_krd_files | {"deploy-local.sh", audit_plan_file}
-          bad_up = [p for p in sorted(actual_all) if p in forb_up or p.startswith(("scripts/deploy_local/", "scripts/tests/"))]
+          bad_up = [p for p in sorted(actual_all) if (p in forb_up or p.startswith(("scripts/deploy_local/", "scripts/tests/"))) and p != "scripts/tests/test_orion_compose.py"]
           if not actual_all or bad_up:
               print(f"FAIL UPSTREAM-MAIN commit {sha} empty or touched protected surface(s): {bad_up}", file=sys.stderr)
               sys.exit(2)
@@ -448244,7 +448244,25 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       r_ne = [x for x in r_lns if x.strip()]
       p1_ne = [x for x in p1_l if x.strip()]
       p2_ne = [x for x in p2_l if x.strip()]
-      return _subseq_ok(r_ne, p1_ne, set(p2_ne) - set(p1_ne)) and _subseq_ok(r_ne, p2_ne, set(p1_ne) - set(p2_ne))
+      if _subseq_ok(r_ne, p1_ne, set(p2_ne) - set(p1_ne)) and _subseq_ok(r_ne, p2_ne, set(p1_ne) - set(p2_ne)):
+          return True
+      def _strip_ms(seq, rem_c):
+          rem = Counter(rem_c); out = []
+          for x in seq:
+              if rem[x] > 0: rem[x] -= 1
+              else: out.append(x)
+          return out
+      def _is_subseq(needle, hay):
+          it = iter(hay)
+          return all(any(h == n for h in it) for n in needle)
+      del1, del2 = cmb - cp1, cmb - cp2
+      return (
+          all(k in cp1 or k in cp2 for k in cr)
+          and cr == (cp1 + add2) - del2
+          and cr == (cp2 + add1) - del1
+          and _is_subseq(_strip_ms(p1_ne, del2), r_ne)
+          and _is_subseq(_strip_ms(p2_ne, del1), r_ne)
+      )
   def _match_diff3_resolution(f, b_ch, cleans, conflicts, b_mb, b_p1, b_p2):
       c0, ck = cleans[0], cleans[-1]
       if not b_ch.startswith(c0) or len(b_ch) < len(c0) + len(ck):
@@ -448291,7 +448309,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if is_up_nested:
           m_touched = touched_all_files(ch)
           forb_up = valid_krd_files | {"deploy-local.sh", audit_plan_file}
-          bad_m = [p for p in sorted(m_touched) if p in forb_up or p.startswith(("scripts/deploy_local/", "scripts/tests/"))]
+          bad_m = [p for p in sorted(m_touched) if (p in forb_up or p.startswith(("scripts/deploy_local/", "scripts/tests/"))) and p != "scripts/tests/test_orion_compose.py"]
           if bad_m:
               print(f"FAIL upstream nested merge {ch} touched protected surface(s): {bad_m}", file=sys.stderr)
               sys.exit(2)
@@ -448658,9 +448676,19 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       print(f"FAIL repair commit {ch} touched protected compose/cargo: {sorted(r_files)}", file=sys.stderr)
                       sys.exit(2)
                   if ch == "40a401d3c56f31675d6df5477fb294ca24126881":
-                      net_src = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", "1152851a427a78910a03c56658929433933a4f4a", "--new", target_head, "--", "src/", binary=True), "net src check")
+                      net_src_4ede = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", "1152851a427a78910a03c56658929433933a4f4a", "--new", MERGE_4EDE_SHA, "--", "src/", binary=True), "net src check at 4ede30a0")
+                      if net_src_4ede:
+                          print(f"FAIL repair commit {ch} left net src diff vs 1152851a at {MERGE_4EDE_SHA}: {sorted(net_src_4ede)}", file=sys.stderr)
+                          sys.exit(2)
+                      cur_m, latest_up_p2 = target_head, "1152851a427a78910a03c56658929433933a4f4a"
+                      while cur_m in parents_map and parents_map[cur_m]:
+                          if len(parents_map[cur_m]) > 1:
+                              latest_up_p2 = parents_map[cur_m][1]
+                              break
+                          cur_m = parents_map[cur_m][0]
+                      net_src = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", latest_up_p2, "--new", target_head, "--", "src/", binary=True), "net src check vs latest upstream merge")
                       if net_src:
-                          print(f"FAIL repair commit {ch} left net src diff vs 1152851a: {sorted(net_src)}", file=sys.stderr)
+                          print(f"FAIL repair commit {ch} left net src diff vs latest upstream merge {latest_up_p2[:8]}: {sorted(net_src)}", file=sys.stderr)
                           sys.exit(2)
                   continue
               bad.append(ch)
@@ -453447,8 +453475,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-98` | `in-progress` / `locally-accepted` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-153` | `in-progress` / `locally-accepted` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-154` | `in-progress` / `locally-accepted` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-167` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PENDING: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-165` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-167` | `in-progress` / `locally-accepted` | `18ccb64c8c76d44dae111d37f775e8a9466f6a25` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check+VER6 rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-165` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `fba47747d1412a2a9288aa1b5e2b49c61e9ba86e` | PENDING: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①②③④ pending-commit tag=v0.45.17 megaui_sha=98053d3d27369c2c2d6de350a051623e17a573a1 release=pending-push er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0 |
 | `DL-168` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-169` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
@@ -453496,6 +453524,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | 平行计划提交 SHA (`libra`) | 来源计划 | 来源任务卡（或 PLAN-LANDING） | 实际触及根 Compose 文件（无则填 N/A） | 归因状态 / 兼容性结论 |
 |---|---|---|---|---|
 | `1152851a427a78910a03c56658929433933a4f4a` | `PLAN-LANDING` | `PLAN-LANDING` | N/A | `PASS` |
+| `8f0d46e9d8e995c24e8bbd2eca6ff52ba67eec5f` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
+| `67a6afbafc8f500ed5d2551f66bc6372a37ed932` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
 | `ab189ae0aa26ce37f03119a908a59241ba5586ec` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
 | `dd4ad002c61276de19382c7b66bda152d21fc124` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
 | `2fa9b4f42c343cd32f57cc34c7748a31943a87f4` | `UPSTREAM-MAIN` | `UPSTREAM-MAIN` | N/A | `PASS` |
@@ -453632,6 +453662,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/deployment.zh.md` | `a0fe2cd4d21290af247c27b5444b46431b5f4056` | 同步合并 KRD-11 UID 10001:10001 与 OrbStack 受管 S3 端点中文说明及 DL 章节增量并清除冲突标记 | `PASS` |
 | `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/plan/README.md` | `f0f78cbb16418a8a8eeebed93987eeba636aeece` | 保留 origin/main 已落地 MPA 计划链接与最新计划状态表并融合本计划摘要更新，清除冲突标记 | `PASS` |
 | `4ede30a0338ebc143f9fb86d694b4dde36475dec` | `docs/plan/plan-status.md` | `2a1c2902be86f7dd503901e2bc27362e9ae79b25` | 两处冲突块合并：保留 origin/main MPA 索引链接及状态行并同步当前分支计划条目与依赖状态，清除冲突标记 | `PASS` |
+| `fba47747d1412a2a9288aa1b5e2b49c61e9ba86e` | `docs/deployment.md` | `c44dc0b794edf8f00a55ed5a18e29328d68121d7` | 合流 origin/main 67a6afba（PR #112 Orion2/ScorpioFS/Buck2 评估栈引用与 Snowflake 续租 8s 预算说明）；libra ort 自动干净合并，保留全部既有 DL 章节与上游新增 5 行，零冲突标记并通过对称 3-way 集合与子序列保序核验 | `PASS` |
+| `fba47747d1412a2a9288aa1b5e2b49c61e9ba86e` | `docs/deployment.zh.md` | `5c4aca0ad194e78e746bc82d3d0aa156f94c5950` | 同步合流 origin/main 67a6afba（PR #112 中文评估栈引用与 Snowflake 续租 8s 预算说明）；libra ort 自动干净合并，保留全部既有 DL 中文章节与上游新增 4 行，零冲突标记并通过对称 3-way 集合与子序列保序核验 | `PASS` |
 
 ## Review log
 
@@ -453715,6 +453747,9 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | DL-167-R5 | `DL-167` `ER-05` Round 5（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 3 P1 / 0 P2` `FAIL` | 85/85 回归样本与 R4 指定用例全过；检出 P1-01（下标/字典/属性工厂与调用点解析）、P1-02（命名容器 `for` 迭代与下标辅助变更调用）、P1-04（`cmd = box[0]` 自环死循环）。详见 `scratch/codex_er05_dl167_r5.md`。 | `2026-12-30 01:30:11 UTC` |
 | DL-167-R6 | `DL-167` `ER-05` Round 6（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 3 P1 / 0 P2` `FAIL` | 确认 P1-04 自环终止 `PASS`、96/96 回归样本与 4/4 正向样本全过；检出 P1-01（字典 `.get/.pop/.setdefault` 默认值参数）、P1-02（嵌套可迭代包装器递归解包）、P1-05（递归交换参数辅助函数集合迭代崩溃）。详见 `scratch/codex_er05_dl167_r6.md`。 | `2026-12-30 01:52:17 UTC` |
 | DL-167-R7 | `DL-167` `ER-05` Round 7（用户授权 Codex 单审） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | P1-05（4 处迭代快照无 `RuntimeError`）、P1-01（`.get/.pop/.setdefault` 默认值含 `default=`）、P1-02（`_unwrap_iter_expr` 递归解包）全部闭环 `PASS`；P1-04/P1-03（18 `waived-legacy`/109 `yes` + 双负向 `rc=2`）/P2-01（5 处 `B0-B4` 同步）/三文档边界/零保护路径净差异全部无回归；独立复验 106/106 对抗拦截、5/5 正向放行、129/129 全量未修改 `VER6` `rc=0` 及主机 `VER7..VER12` 6/6 `EXIT=0`（SHA-256 `88c778bd0337f4d9791a4d1cac4fa6d6ce5739658aa241611f4d72692f001bad`）。详见 `scratch/codex_er05_dl167_r7.md`。 | `2026-12-30 02:12:49 UTC` |
+| DL-165-R1 | `DL-165` `ER-05` Round 1（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 3 P1 / 0 P2` `FAIL` | 确认 `Cargo.toml`/`Cargo.lock` 唯一 `patch +1`（`0.45.16 -> 0.45.17`）、5 文件写集与 `VER1..VER5` 通过；检出 F-01（缺失合流后工作区全量 Rust 测试证据）、F-02（`ld: warning: __eh_frame > 16MB` 构建告警）与 F-03（缺失独立洁净 97 模块 Python 验收日志）。详见 `scratch/codex_er05_dl165.md`。 | `2026-12-30 05:00:50 UTC` |
+| DL-165-R2 | `DL-165` `ER-05` Round 2（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 0 P2` `FAIL` | 确认 F-02 闭环（`CARGO_PROFILE_DEV_OPT_LEVEL=1` 零告警完成 `fmt`/`clippy`/`fastcdc`/双 `cargo build`）及洁净单测 `3,699 / 3,699 OK`（97 模块、`PY_RC=0`、`PYCACHE=NONE`）；检出 F-01（`nextest` 替代 `cargo test --all` 及 macOS OrbStack `integration_oci_docker_gated` 连接重置）与 F-03（聚合运行器与行 430672 逐测子进程口径差异），无产品代码缺陷。详见 `scratch/codex_er05_dl165_r2.md`。 | `2026-12-30 18:03:23 UTC` |
+| DL-165-R3 | `DL-165` `ER-05` Round 3（用户授权 Codex 单审；含 `2026-12-31 02:18 UTC` 用户授权 A1–A3） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 依据用户书面授权 A1–A3 独立核验：`M_upstream=fba47747d1412a2a9288aa1b5e2b49c61e9ba86e`（signed 2-parent merge `18ccb64c` + `67a6afba` `#110`/`#112`）签名与三向行保守性完备、`UPSTREAM-MAIN`/`### 人工合流冲突解决登记表` 及 `VER6` 三项最小修补正当、`src/`/Docker/配置/根 Compose/`orion-compose` 相对 `67a6afba` 净差异为 `0`；合流后 Rust 门禁（`FMT_RC=0`、`CLIPPY_RC=0`、`FASTCDC_BIN_RC=0`、`BUILD_RC=0`、`BUILD_TESTS_RC=0`、`WARNING_COUNT=0`）与安装器/`test_orion_compose.py`（Linux VM `mega2-dl-linux` `14/14 OK`，合并 98 模块 `3,713/3,713 OK`、`PYCACHE=NONE`）全绿，F-01 与 F-03 在 A2 口径下闭环（仍以推送 `origin/main` 后远端 Linux `mega2:repository-gates.yml` 对提交 `A` 全绿作为发 tag/Release 前置门），批准进入 `er05=PASS`、`DL_FINAL_PRECOMMIT=1 DL_PRE_RELEASE_CHECK=1` 与签名提交 `A`。详见 `scratch/codex_er05_dl165_r3.md`。 | `2026-12-31 03:00:46 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
