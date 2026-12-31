@@ -1057,7 +1057,9 @@ mod tests {
         // many small blocks must project thinking instead of returning 413.
         let thinking = "t".repeat(160 * 1024);
         let mut transcript = String::new();
-        transcript.push_str("{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[]}}\n");
+        transcript.push_str(
+            "{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[]}}\n",
+        );
         for index in 0..64 {
             transcript.push_str(&format!(
                 "{{\"type\":\"message\",\"id\":\"a{index}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{thinking}\"}}]}}}}\n"
@@ -1068,9 +1070,17 @@ mod tests {
         db.execute_unprepared("UPDATE trace_snapshot SET agent_kind='pi'")
             .await
             .unwrap();
-        let page = read_thinking(&db, &store, STREAM, "session", CP, ThinkingQuery { cursor: None }, true)
-            .await
-            .unwrap();
+        let page = read_thinking(
+            &db,
+            &store,
+            STREAM,
+            "session",
+            CP,
+            ThinkingQuery { cursor: None },
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(page.block_count, 64);
         assert!(!page.items.is_empty());
     }
