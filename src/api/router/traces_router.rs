@@ -12,8 +12,8 @@ use crate::{
     api_model::traces::{
         CheckpointPage, CheckpointQuery, CheckpointSummary, SearchPage, SearchQuery, SessionDetail,
         SessionPage, SessionQuery, StreamDirectory, StreamDirectoryQuery, TargetResolve,
-        TargetResolveQuery, TracesCapabilities, TranscriptPage, TranscriptQuery,
-        admit_stream_directory_query,
+        TargetResolveQuery, ThinkingPage, ThinkingQuery, TracesCapabilities, TranscriptPage,
+        TranscriptQuery, admit_stream_directory_query,
     },
     ceres::api_service::state::ProtocolApiState,
     common::errors::{ApiError, MegaError, TracesError},
@@ -38,6 +38,7 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
         .routes(routes!(list_session_checkpoints))
         .routes(routes!(read_session_checkpoint))
         .routes(routes!(read_session_checkpoint_transcript))
+        .routes(routes!(read_session_checkpoint_thinking))
         .route_layer(axum::middleware::from_fn(get_only))
 }
 
@@ -295,6 +296,70 @@ pub async fn read_session_checkpoint_transcript(
         Err(error) => return Err(ApiError::from(error)),
     };
     crate::jupiter::service::trace_transcript_service::read(
+        db,
+        &state.storage.git_service.obj_storage,
+        &stream_id,
+        &session_id,
+        &checkpoint_id,
+        query,
+        may_read,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// Structured reasoning blocks from one Pi checkpoint transcript.
+#[utoipa::path(
+    get,
+    path = "/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/thinking",
+    params(
+        ("stream_id" = String, Path, description = "Stream id"),
+        ("session_id" = String, Path, description = "Session id"),
+        ("checkpoint_id" = String, Path, description = "Checkpoint id"),
+        ("cursor" = Option<String>, Query, description = "Continuation cursor for this checkpoint snapshot")
+    ),
+    responses(
+        (status = 200, description = "Pi thinking page; non-Pi sessions return no blocks", body = ThinkingPage),
+        (status = 400, description = "Invalid parameter or cursor"),
+        (status = 401, description = "Missing or rejected credentials"),
+        (status = 404, description = "Unknown or unreadable checkpoint"),
+        (status = 413, description = "Transcript or one thinking block exceeds the fixed budget"),
+        (status = 409, description = "Checkpoint object integrity conflict"),
+        (status = 503, description = "Query timeout or index not yet ready")
+    ),
+    tag = "Traces"
+)]
+pub async fn read_session_checkpoint_thinking(
+    State(state): State<MonoApiServiceState>,
+    Path((stream_id, session_id, checkpoint_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    query: Result<Query<ThinkingQuery>, QueryRejection>,
+) -> Result<Json<ThinkingPage>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
+    let protocol = ProtocolApiState::from_ref(&state);
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
+        .await
+        .map_err(ApiError::from)?;
+    let Query(query) =
+        query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
+    let mono = state.storage.mono_storage();
+    let db = mono.get_connection();
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+        web.as_ref(),
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
+    crate::jupiter::service::trace_transcript_service::read_thinking(
         db,
         &state.storage.git_service.obj_storage,
         &stream_id,
