@@ -430710,6 +430710,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       "550118d951893f891e2c8f37a339211cfd096cf9",
       "d212402eff2a42efe19211b365c1a2ad8afcf795",
       "deaad9cd24dd0321c259168053df440a02b61f58",
+      "4125358faf2782c492d987608b7e30e08745d8c0",
+      "f89ad868a5772bfe7866464f76fc76ad2328ce22",
   }
   cur = pre_ref
   while cur != base_sha:
@@ -430721,6 +430723,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   assert "550118d951893f891e2c8f37a339211cfd096cf9" in by_sha, "paired CI repair revert commit 550118d9 missing"
                   d_net = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", "fba47747d1412a2a9288aa1b5e2b49c61e9ba86e", "--new", "550118d951893f891e2c8f37a339211cfd096cf9", "--", "Cargo.toml", "Cargo.lock", "src/"])
                   assert d_net == b"", f"net Cargo/src drift in pre-release CI repair pair: {d_net!r}"
+              elif cur in {"4125358faf2782c492d987608b7e30e08745d8c0", "f89ad868a5772bfe7866464f76fc76ad2328ce22"}:
+                  assert "f89ad868a5772bfe7866464f76fc76ad2328ce22" in by_sha, "paired CI repair commit f89ad868 missing"
+                  d_cg_net = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", "fba47747d1412a2a9288aa1b5e2b49c61e9ba86e", "--new", "f89ad868a5772bfe7866464f76fc76ad2328ce22", "--", "Cargo.toml", "Cargo.lock"])
+                  assert d_cg_net == b"", f"net Cargo drift at f89ad868: {d_cg_net!r}"
+                  d_src_net = {p for p in subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", "da0091d8e45a279a14f4c64fe3276871ef6088b9", "--new", "f89ad868a5772bfe7866464f76fc76ad2328ce22", "--", "src/"]).split(b"\x00") if p}
+                  assert d_src_net <= {b"src/jupiter/service/trace_transcript_service.rs", b"src/api_model/traces.rs", b"src/jupiter/service/trace_search_service.rs"}, f"unexpected src drift at f89ad868: {d_src_net!r}"
               else:
                   assert "deaad9cd24dd0321c259168053df440a02b61f58" in by_sha, "paired CI repair revert commit deaad9cd missing"
                   d_cg_net = subprocess.check_output(["libra", "diff", "--name-only", "--no-renames", "-z", "--old", "fba47747d1412a2a9288aa1b5e2b49c61e9ba86e", "--new", "deaad9cd24dd0321c259168053df440a02b61f58", "--", "Cargo.toml", "Cargo.lock"])
@@ -446553,9 +446561,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       "d212402eff2a42efe19211b365c1a2ad8afcf795",
       "deaad9cd24dd0321c259168053df440a02b61f58",
       "0461059eaa901f2466a9b160ed64f37ca8beeb9b",
+      "4125358faf2782c492d987608b7e30e08745d8c0",
+      "f89ad868a5772bfe7866464f76fc76ad2328ce22",
   })
   PRE_RELEASE_CI_REPAIR_BASE = "fba47747d1412a2a9288aa1b5e2b49c61e9ba86e"
-  PRE_RELEASE_CI_REPAIR_END = "0461059eaa901f2466a9b160ed64f37ca8beeb9b"
+  PRE_RELEASE_CI_REPAIR_END = "f89ad868a5772bfe7866464f76fc76ad2328ce22"
   PRE_RELEASE_UPSTREAM_FMT_SHAS = frozenset({
       "deaad9cd24dd0321c259168053df440a02b61f58",
       "0461059eaa901f2466a9b160ed64f37ca8beeb9b",
@@ -446563,6 +446573,13 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   PRE_RELEASE_UPSTREAM_FMT_MERGE_SHA = "72c3d9fd551f11c2f2c9d5e9e7c456652b87dd16"
   PRE_RELEASE_UPSTREAM_FMT_UPSTREAM = "da0091d8e45a279a14f4c64fe3276871ef6088b9"
   PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC = frozenset({"src/jupiter/service/trace_transcript_service.rs"})
+  PRE_RELEASE_UPSTREAM_TEST_FIX_SHAS = frozenset({
+      "f89ad868a5772bfe7866464f76fc76ad2328ce22",
+  })
+  PRE_RELEASE_UPSTREAM_TEST_FIX_ALLOWED_SRC = frozenset({
+      "src/api_model/traces.rs",
+      "src/jupiter/service/trace_search_service.rs",
+  })
   MERGE_4EDE_SHA = "4ede30a0338ebc143f9fb86d694b4dde36475dec"
   MERGE_4EDE_P1_SCRIPTS = frozenset({
       "scripts/deploy_local/py/app.py",
@@ -447983,6 +448000,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           p for p in r_files
           if (p.startswith("src/") or p == "src")
           and not (ch_l in PRE_RELEASE_UPSTREAM_FMT_SHAS and p in PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC)
+          and not (ch_l in PRE_RELEASE_UPSTREAM_TEST_FIX_SHAS and p in PRE_RELEASE_UPSTREAM_TEST_FIX_ALLOWED_SRC)
       }
       if (r_files & valid_krd_files) or bad_src:
           print(f"FAIL pre-release CI repair commit {ch_l} touched protected compose/src: {sorted(r_files)}", file=sys.stderr)
@@ -447992,7 +448010,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           print(f"FAIL pre-release CI repair span {PRE_RELEASE_CI_REPAIR_BASE[:8]}..{PRE_RELEASE_CI_REPAIR_END[:8]} left net Cargo diff: {sorted(net_ci_cg)}", file=sys.stderr)
           sys.exit(2)
       net_ci_src = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", PRE_RELEASE_UPSTREAM_FMT_UPSTREAM, "--new", PRE_RELEASE_CI_REPAIR_END, "--", "src/", binary=True), "pre-release ci repair net src vs upstream")
-      if not set(net_ci_src).issubset(PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC):
+      if not set(net_ci_src).issubset(PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC | PRE_RELEASE_UPSTREAM_TEST_FIX_ALLOWED_SRC):
           print(f"FAIL pre-release CI repair span {PRE_RELEASE_UPSTREAM_FMT_UPSTREAM[:8]}..{PRE_RELEASE_CI_REPAIR_END[:8]} left unexpected src diff: {sorted(net_ci_src)}", file=sys.stderr)
           sys.exit(2)
       _ci_repair_checked.add(ch_l)
@@ -448760,7 +448778,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           cur_m = parents_map[cur_m][0]
                       net_src = parse_diff_z(run_libra("diff", "--no-color", "--no-pager", "--name-only", "--no-renames", "-z", "--old", latest_up_p2, "--new", target_head, "--", "src/", binary=True), "net src check vs latest upstream merge")
                       if PRE_RELEASE_UPSTREAM_FMT_SHAS.issubset(parents_map) and latest_up_p2 == PRE_RELEASE_UPSTREAM_FMT_UPSTREAM:
-                          net_src = [p for p in net_src if p not in PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC]
+                          allowed_up_src = set(PRE_RELEASE_UPSTREAM_FMT_ALLOWED_SRC)
+                          if PRE_RELEASE_UPSTREAM_TEST_FIX_SHAS.issubset(parents_map):
+                              allowed_up_src |= set(PRE_RELEASE_UPSTREAM_TEST_FIX_ALLOWED_SRC)
+                          net_src = [p for p in net_src if p not in allowed_up_src]
                       if net_src:
                           print(f"FAIL repair commit {ch} left net src diff vs latest upstream merge {latest_up_p2[:8]}: {sorted(net_src)}", file=sys.stderr)
                           sys.exit(2)
@@ -453553,7 +453574,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-153` | `in-progress` / `locally-accepted` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-154` | `in-progress` / `locally-accepted` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-167` | `in-progress` / `locally-accepted` | `18ccb64c8c76d44dae111d37f775e8a9466f6a25` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check+VER6 rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-165` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `0461059eaa901f2466a9b160ed64f37ca8beeb9b` | PENDING: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①②③④ pending-commit tag=v0.45.17 megaui_sha=deeebd406da933e2218b3d31fcd5d5134eb2fa12 release=pending-push er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0 |
+| `DL-165` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `f89ad868a5772bfe7866464f76fc76ad2328ce22` | PENDING: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①②③④ pending-commit tag=v0.45.17 megaui_sha=deeebd406da933e2218b3d31fcd5d5134eb2fa12 release=pending-push er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0 |
 | `DL-168` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-169` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
@@ -453834,6 +453855,8 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | DL-165-R6 | `DL-165` `ER-05` Round 6（用户授权 Codex 单审；针对 `M_upstream2=dc1b8670` -> `C_ci_fix3=deaad9cd` -> `M_upstream3=72c3d9fd` -> `C_ci_fix4=0461059e` 与 `A3` 工作区） | `FAIL` | Codex `0 P0 / 1 P1 / 1 P2` `FAIL` | 确认 `dc1b8670`/`deaad9cd`/`72c3d9fd`/`0461059e` 签名+DCO 有效、`da0091d8..0461059e` `src/` 仅改 `src/jupiter/service/trace_transcript_service.rs` 且与 `cargo +nightly fmt` 逐字节一致（零语义回归）、`fba47747..0461059e` `Cargo` 净零漂移、`build.py --check` `OK`、`UPSTREAM-MAIN` 归因与 `DL-31 VER6` 单文件格式化例外严格收紧、5 文件 `A3` 写集（`0.45.17`）、`megaui=deeebd406da933e2218b3d31fcd5d5134eb2fa12` 与 `dl165_a3_ver1_5_prereview.txt` `5/5 EXIT=0`（`PLAN_SHA=7d6a6d44b0221305a8628430ee83f9a59072025f023390a30049774f51f862ab`）均通过，且 `dl165_a3_rust_builds.log` 中格式、Clippy 与两项构建均通过、零告警（首轮测试因 `127.0.0.1:15432` 不可达返回 `RUST_TEST_RC=101`，随后隔离 PostgreSQL 复测 `13/13` 通过）；仅检出 **1 项 `P1`**（`dl165_a3_rust_tests.log` 未记录隔离 Postgres 镜像、`15439` 端口与容器销毁前/后生命周期检查，且 Codex `-s read-only` 沙盒无 Docker socket 权限并拦截 `/usr/bin/diff3`）及 **1 项 `P2`**（R6 审查提示词所称“zero token change”与 nightly `rustfmt` 在约 L1002/L1060/L1073 合规新增 3 个尾随逗号字面不符）。已补录完整生命周期日志 `scratch/dl165_a3_rust_tests_r7.log`、独立 `/usr/bin/diff3 -m` 日志 `scratch/dl165_a3_diff3_verify.log` 并对账纯 `cargo +nightly fmt` 口径，转入 Round 7 复审。详见 `scratch/codex_er05_dl165_r6.md`。 | `2026-12-31 11:09:42 UTC` |
 | DL-165-R7 | `DL-165` `ER-05` Round 7（用户授权 Codex 单审；针对 R6 两项闭环与更新后 `A3` 工作区） | `FAIL` | Codex `0 P0 / 0 P1 / 1 P2` `FAIL` | 独立复核确认 R6 两项发现（`P1-01` 隔离 Postgres 完整生命周期日志 `dl165_a3_rust_tests_r7.log` 与 `/usr/bin/diff3 -m` 日志 `dl165_a3_diff3_verify.log` + Python 独立三向重建；`P2-01` 纯 `cargo +nightly fmt` 口径与零语义变动）及全部 `A3` 代码/提交签名/控制门/5 文件工作区/`megaui=deeebd40`/`plan-status.md:1`/`VER1..VER5`（`PLAN_SHA=e1232b2693ea17ed5a49566c8e87271d61e1fb717dd5926a0ff501b12f1135a6`）均通过，仅新检出 **1 项 `P2`**（`DL-165-R6` 行将 `dl165_a3_rust_builds.log` 笼统写作“全部通过”，未区分其中首轮测试因 `127.0.0.1:15432` 不可达导致的 `RUST_TEST_RC=101`）。已按实修正 `DL-165-R6` 行措辞、同步 `plan-status.md:1` 并重跑 `VER1..VER5`，转入 Round 8 复审。详见 `scratch/codex_er05_dl165_r7.md`。 | `2026-12-31 11:15:34 UTC` |
 | DL-165-R8 | `DL-165` `ER-05` Round 8（用户授权 Codex 单审；针对 R7 `P2-01` 闭环与最终 `A3` 工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 R7 `P2-01` 闭环（`DL-165-R6` 与 `plan-status.md:1` 已如实区分 `dl165_a3_rust_builds.log` 的 `FMT/CLIPPY/BUILD/BUILD_FEATURES=0`、`WARNING_COUNT=0` 与因 `127.0.0.1:15432` 不可达导致的 `RUST_TEST_RC=101`，并完整引用 `dl165_a3_rust_tests_r7.log` 隔离 Postgres `15439` `12/12 + 1/1` 与 `dl165_a3_diff3_verify.log` `DIFF3_RC=0`/`BYTE_PARITY=EXACT`），`DL-165-R7`、`DL-165` 台账 `er05=pending`、`PLAN_SHA=45681fddb97a5f1673079a9db0a4b6f4677c3f685171b0bfe4117ff0338998d1`、`VER1..VER5` 5/5 `EXIT=0`、`HEAD=0461059e`、4 笔合流/格式化提交签名与 DCO、零净 Cargo 漂移、`cargo +nightly fmt --all --check`、`build.py --check`、精确 5 文件 `A3` 写集（`0.45.17`）、`PYCACHE=NONE` 与配对 `megaui=deeebd406da933e2218b3d31fcd5d5134eb2fa12` 全部无回归通过，批准进入 `er05=PASS`、`DL_FINAL_PRECOMMIT=1` 与签名提交 `A3`。详见 `scratch/codex_er05_dl165_r8.md`。 | `2026-12-31 11:19:46 UTC` |
+| DL-165-R9 | `DL-165` `ER-05` Round 9（用户授权 Codex 单审；针对 `A3=4125358f` 远端失败 `52955976087` 后前滚 `C_ci_fix5=f89ad868` 与 `A4` 工作区） | `FAIL` | Codex `0 P0 / 1 P1 / 1 P2` `FAIL` | 独立复核确认 `f89ad868` 签名+DCO 有效、5 文件修改 scope 清洁、`0461059e`/`fba47747` 零净 Cargo 漂移、`da0091d8..f89ad868` `src/` 仅涉 3 个 traces 文件、精准 5 文件 `A4` 写集、`0.45.17` 升版、零 `__pycache__`、`cargo +nightly fmt --all --check`、`build.py --check`、`dl165_c_ci_fix5_verify.log`（`4/4` `11.232s`）、`dl165_a4_rust_verify.log`（`4/4` `23.299s`）、`VER1..VER5`（`5/5 EXIT=0`，`PLAN_SHA=62800d29641edd1286d5ef57c99adf6a5a88df7aedef6d96ff2f0bbb458c93c4`）、`DL-31 VER6` 白名单收紧及 `megaui=deeebd40` 全部 `PASS`；检出 **1 项 `P1`**（`plan-status.md:1` 与 `README.md:1058` 将 `k8s_readiness_fence_cost` 断言失败写作未见于日志/源码的 `28.565s > 25s` 超时且定性归因缺失 `@global` 独占调度）与 **1 项 `P2`**（`README.md:1058` 未如 `plan-status.md:1` 显式限定全量 `nextest` 与原生 Linux `dockerd` 待 `A4` 远端 `repository-gates.yml` 验证，且原 `dl165_a3_main_ci_runs.json` 快照滞后于终态）。已刷新 `dl165_a3_main_ci_runs.json` 终态快照、修正 `plan-status.md:1` 与 `README.md:1058` 为“疑因高并发负载干扰且待 `A4` 远端验证确认”及移除 `> 25s` 断言并补齐 `README.md` 远端门禁限定，重跑 `VER1..VER5` 转入 Round 10 复审。详见 `scratch/codex_er05_dl165_r9.md`。 | `2026-12-31 19:56:16 UTC` |
+| DL-165-R10 | `DL-165` `ER-05` Round 10（用户授权 Codex 单审；针对 R9 `P1`/`P2` 闭环与最终 `A4` 工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 R9 `P1`（`plan-status.md:1` 与 `README.md:1058` 移除未见于证据的 `25s` 阈值、准确记述 `28.565s` `id_generator.rs:253` 子进程断言失败并标为疑因高并发负载干扰且待 `A4` 确认）与 `P2`（`README.md:1058` 显式限定全量 `nextest` 与原生 Linux `dockerd` 待 `A4` 远端 `mega2:repository-gates.yml` 通过，且刷新的 `dl165_a3_main_ci_runs.json` 证实 `52955976178` `completed/success`、`52955976087` Steps 1–15 `success` / Step 16 `failure`、`4125358f` / `deeebd40` 主干与双仓 `v0.45.17` `ABSENT_404`）全部闭环，`DL-165-R9` 台账、`DL-165` `er05=pending`、`PLAN_SHA=960e28b7bcc1fab0b41ef180327fd8141660b733e46c9a51468b8df29bd71963`、`dl165_a4_ver1_5_prereview_r10.txt` `5/5 EXIT=0`、精确 5 文件 `A4` 写集（`0.45.17`）、`cargo +nightly fmt --all --check`、`build.py --check`、`PYCACHE=NONE`、`f89ad868` 签名/DCO/范围与 `megaui=deeebd406da933e2218b3d31fcd5d5134eb2fa12` 全部无回归通过，批准进入 `er05=PASS`、`DL_FINAL_PRECOMMIT=1` 与签名提交 `A4`。详见 `scratch/codex_er05_dl165_r10.md`。 | `2026-12-31 20:00:11 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
