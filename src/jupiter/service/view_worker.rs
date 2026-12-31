@@ -398,11 +398,15 @@ mod tests {
         .unwrap();
     }
 
+    // Bound test hangs without treating a PostgreSQL-backed round as a latency assertion.
+    const SIGNAL_ROUND_WATCHDOG: Duration = Duration::from_secs(180);
+
     struct WorkerRoundHook {
         started: AtomicUsize,
         completed: AtomicUsize,
         pause_next: AtomicBool,
-        paused: AtomicBool,
+        paused: Notify,
+        round_completed: Notify,
         release: Notify,
         outcomes: Mutex<Vec<CatchUpOutcome>>,
     }
@@ -413,7 +417,8 @@ mod tests {
                 started: AtomicUsize::new(0),
                 completed: AtomicUsize::new(0),
                 pause_next: AtomicBool::new(false),
-                paused: AtomicBool::new(false),
+                paused: Notify::new(),
+                round_completed: Notify::new(),
                 release: Notify::new(),
                 outcomes: Mutex::new(Vec::new()),
             })
@@ -426,9 +431,8 @@ mod tests {
                 Box::pin(async move {
                     hook.started.fetch_add(1, Ordering::SeqCst);
                     if hook.pause_next.swap(false, Ordering::SeqCst) {
-                        hook.paused.store(true, Ordering::SeqCst);
+                        hook.paused.notify_one();
                         hook.release.notified().await;
-                        hook.paused.store(false, Ordering::SeqCst);
                     }
                     let service = storage.view_projection_service();
                     let outcomes = hook.clone();
@@ -445,19 +449,30 @@ mod tests {
                     });
                     let result = compensation_round(storage, per_candidate).await;
                     hook.completed.fetch_add(1, Ordering::SeqCst);
+                    hook.round_completed.notify_one();
                     result
                 })
             })
         }
 
         async fn wait_paused(&self) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !self.paused.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::timeout(SIGNAL_ROUND_WATCHDOG, self.paused.notified())
+                .await
+                .expect("worker round did not pause");
+        }
+
+        async fn wait_completed(&self, expected: usize) {
+            tokio::time::timeout(SIGNAL_ROUND_WATCHDOG, async {
+                while self.completed.load(Ordering::SeqCst) < expected {
+                    self.round_completed.notified().await;
                 }
             })
             .await
-            .expect("worker round paused");
+            .unwrap_or_else(|_| {
+                let started = self.started.load(Ordering::SeqCst);
+                let completed = self.completed.load(Ordering::SeqCst);
+                panic!("worker did not complete round {expected} (started {started}, completed {completed})")
+            });
         }
     }
 
@@ -1595,13 +1610,12 @@ mod tests {
         let worker = spawn_view_worker_with_round(storage.clone(), token.clone(), hook.round())
             .unwrap()
             .unwrap();
-        wait_for_count(&hook.started, 1, Duration::from_secs(2)).await;
-        wait_for_count(&hook.completed, 1, Duration::from_secs(5)).await;
+        hook.wait_completed(1).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 1);
 
         signal.notify_worker();
-        wait_for_count(&hook.completed, 2, Duration::from_secs(2)).await;
+        hook.wait_completed(2).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 2);
 
@@ -1611,7 +1625,7 @@ mod tests {
         assert_eq!(hook.started.load(Ordering::SeqCst), 3);
         signal.notify_worker();
         hook.release.notify_one();
-        wait_for_count(&hook.completed, 4, Duration::from_secs(2)).await;
+        hook.wait_completed(4).await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 4);
 
         hook.pause_next.store(true, Ordering::SeqCst);
@@ -1622,7 +1636,7 @@ mod tests {
             signal.notify_worker();
         }
         hook.release.notify_one();
-        wait_for_count(&hook.completed, 6, Duration::from_secs(5)).await;
+        hook.wait_completed(6).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 6);
 
@@ -1631,7 +1645,7 @@ mod tests {
         hook.wait_paused().await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 7);
         hook.release.notify_one();
-        wait_for_count(&hook.completed, 7, Duration::from_secs(5)).await;
+        hook.wait_completed(7).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(hook.started.load(Ordering::SeqCst), 7);
         assert_eq!(hook.outcomes.lock().unwrap().len(), 7);

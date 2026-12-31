@@ -1633,6 +1633,84 @@ async fn mst2_capabilities_use_actual_backend_without_inventory_and_preserve_met
 }
 
 #[tokio::test]
+async fn mst2_fixed_build_receipts_survive_reopen_without_copying_git_bytes() {
+    let mut fixture = Fixture::new_without_publication().await;
+    let config = isolated_config(fixture._temp.path().join("local-receipts"));
+    fixture
+        .counts
+        .receipt_retention_unsupported
+        .store(true, Ordering::SeqCst);
+    let mut first = None;
+    for cold in [true, false] {
+        // Reopen the separate store and discard this repository's warm state.
+        // The primary still rejects receipt inventory, but serves Git ranges.
+        let receipts = build_object_storage(&config.object_storage).await.unwrap();
+        fixture.state.storage.native_chunk_maps = Arc::default();
+        fixture.state.storage.local_build_receipts = Some(receipts.clone());
+        fixture.app = Router::new().nest(
+            "/api/v2",
+            routers(fixture.state.clone()).with_state(fixture.state.clone()),
+        );
+        let discovery = success_json(
+            fixture
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v2/snapshots/capabilities")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(discovery["features"]["full_hydration"], true);
+        fixture.counts.reset();
+        let map = fixture.map("/file").await;
+        if cold {
+            fixture.counts.assert(1, fixture.raw.len());
+            first = Some(map["map"].clone());
+        } else {
+            fixture.counts.assert(0, 0);
+            assert_eq!(Some(&map["map"]), first.as_ref());
+        }
+        let inventory = receipts.inner.chunk_map_receipt_inventory().await.unwrap();
+        assert_eq!(inventory.objects.len(), 1);
+        assert!(inventory.bytes > 0 && inventory.bytes < fixture.raw.len() as u64);
+        // Map lookup itself must not read any ranges. Fetch an actual chunk
+        // and check both its bytes and the backend serving it after a reopen.
+        let map_id = map["map"]["map_id"].as_str().unwrap();
+        let body = fixture.chunk_body("/file", map_id, "0").to_string();
+        let response = fixture.send("POST", "chunks", Body::from(body)).await;
+        assert_eq!(response.status(), 200);
+        let wire = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let frames = parse_stream(&wire).unwrap();
+        let [Frame::Chunk(chunk), Frame::End(_)] = frames.as_slice() else {
+            panic!("expected CHUNK and terminal END");
+        };
+        assert_eq!(chunk.chunk_bytes, &fixture.raw[..CHUNK_SIZE as usize]);
+        assert_eq!(chunk.file_content_id, fixture.digest);
+        assert_eq!(fixture.counts.range.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.counts.whole.load(Ordering::SeqCst),
+            usize::from(cold)
+        );
+        assert_eq!(fixture.counts.receipt_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.counts.receipt_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture
+                .counts
+                .receipt_inventory_calls
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn mst2_fixed_head_uses_verified_facts_without_body_reads_and_preserves_raw_bytes() {
     // FIX-OX-26: these assertions concern verified-fact reads and warm map/leaf aliases, not the
     // lease budget; the 600 s default can lapse under a parallel full-suite run, so the call site

@@ -712,6 +712,16 @@ fn collect_static_restart_fields(
     if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
         report.restart_required_fields.push("mst2.writer_epoch");
     }
+    if current.mst2.local_build_receipts != candidate.mst2.local_build_receipts {
+        report
+            .restart_required_fields
+            .push("mst2.local_build_receipts");
+    }
+    if current.mst2.fixed_build_views != candidate.mst2.fixed_build_views {
+        report
+            .restart_required_fields
+            .push("mst2.fixed_build_views");
+    }
     if current.mst2.publication_enabled != candidate.mst2.publication_enabled {
         report
             .restart_required_fields

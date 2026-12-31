@@ -186,10 +186,13 @@ impl FastcdcEnv {
                     .env("MEGA_OBJECT_STORAGE__S3__REGION", "us-east-1")
                     .env("MEGA_OBJECT_STORAGE__S3__BUCKET", "mega2")
                     .env("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", endpoint)
-                    .env("MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", "rustfs")
+                    .env(
+                        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID",
+                        common::rustfs_access_key(),
+                    )
                     .env(
                         "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
-                        "rustfs_secret",
+                        common::rustfs_secret_key(),
                     );
             }
         }
@@ -1241,8 +1244,8 @@ async fn build_publication_store(
                 bucket: "mega2".into(),
                 endpoint_url: common::rustfs_endpoint(),
                 public_endpoint_url: String::new(),
-                access_key_id: "rustfs".into(),
-                secret_access_key: "rustfs_secret".into(),
+                access_key_id: common::rustfs_access_key(),
+                secret_access_key: common::rustfs_secret_key(),
             },
             ..Default::default()
         },

@@ -195,6 +195,9 @@ After the exporter transaction rolls back, separate read-only queries verify bot
 
 ### 2.1 Evaluation stacks (local trial, recommended entry)
 
+For local CL builds on Linux, see [Orion2, ScorpioFS and Buck2](orion-compose.md).
+The optional overlay enables Cedar enforcement. Requiring CI for merges is a separate choice.
+
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
 
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Containers reach RustFS at `http://rustfs:9000` through Compose DNS. Presigned download URLs use `http://mega2-rustfs.orb.local:9000`. Verify that this name resolves on the host.
@@ -676,6 +679,8 @@ The Redis host, port, logical database and fixed `mega2:snowflake:` prefix defin
 Use a single dedicated Redis primary with `appendonly yes`, `appendfsync always` and `maxmemory-policy noeviction`. Persist its data directory and verify backups. Disable automatic failover and never restore snapshots while writers are active. The allocator reads `INFO server` and executes Lua on the same connection. It requires the instance `run_id`, generation and all 64 upper bounds in `mega2:snowflake:hwm:v2`. Missing metadata or mismatched generations prevent admission. After a restart, restore or primary change, stop all writes, prevent rescheduling, drain every writer in the domain and verify backups and the historical issuance bound before repeating cutover. Follow the [domain recovery procedure](#snowflake-id-allocation). Keep the same Redis instance during regular application rebuilds and redeployments. Never delete the high-water marks or fill gaps with zeros.
 
 Each claim or renewal reserves 31 seconds of logical time from the local clock, including up to one second of advance. Graceful release keeps the highest millisecond issued or the previous bound if no IDs were issued. A crash or uncertain outcome retains the full reservation. The next process must advance past this bound even if the lease has expired. Dynamic allocation tries another slot, while a fixed worker waits at most one second. Include clock skew and outstanding reservations in rollout capacity planning. Synchronize clocks across nodes. A detected rollback stops issuance for the current lease.
+
+Renewal uses a single request with a shared budget of at most eight seconds for connection setup, validation and the Redis script. A late wake-up shortens the budget to the earlier of the two existing deadlines. Only the confirmed reply advances the deadline. An uncertain write is never retried. Slow renewals log the elapsed time and budget in milliseconds. Failures also identify the phase.
 
 Each claim or renewal starts a 25-second deadline before the request is sent. Both monotonic and wall clocks must stay below their deadlines, and the wall clock must not go backwards. A failed renewal, timeout or failed ID check permanently stops issuance, cancels the service and causes exit code 1. An independent watchdog terminates a stalled service before the 30-second lease expires. If the entire process or VM is suspended, it must recheck the deadlines on resumption. Let the orchestrator restart the process. Never reclaim a slot in the same process.
 
