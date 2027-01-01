@@ -4805,7 +4805,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 [`.github/workflows/repository-gates.yml`](../../.github/workflows/repository-gates.yml) 的 `linux` job 中补充安装器验证步骤（执行 `bash -n deploy-local.sh`、`./deploy-local.sh --self-test-gateway`、`./deploy-local.sh --self-test --strict-engine` 与 `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'`）；同时在 [`deploy-local.sh`](../../deploy-local.sh) 的 `self_test()`（4622 行起）实现 `--strict-engine` 与受控无 Docker 负向 stub 验证，禁止有引擎宿主上发生静默 `skip compose-override`。按 `ER-06` 同卡成对更新 [`docs/test/install-integration-test.md`](../test/install-integration-test.md) 与 [`docs/test/install-integration-test.zh.md`](../test/install-integration-test.zh.md)。
 
@@ -8094,7 +8094,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 清算 [`deploy-local.sh`](../../deploy-local.sh) 中全部 26 处未带 `-I` 的真实 `python3` 调用（覆盖 13 处 `python3 -c` 如 `:2358` `run_py()`、`:2569`、`:3790` 与 13 处 `python3 -` stdin 内联调用）：运行期统一使用独立私有 `mktemp -d` 创建专属 `0700` 临时运行目录（核实属主为当前 `UID`、绝对禁止复用共享缓存路径以杜绝 TOCTOU），通过 Bash 内部写盘（不消费匿名管道待读 stdin）落地引导文件，一律采用 `python3 -I -B` 执行文件脚本；并在进入交互 TTY 前完成非交互参数预解析；新增单测验证在含恶意 `json.py`/`socket.py` 的不可信工作目录、`curl | bash` 匿名管道及信号中断时均可正常执行并彻底清除临时目录。
 
@@ -11884,7 +11884,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `ADR-DL-01` 建立 `scripts/deploy_local/` 源码包：`build.py`、`sh_00_base.sh`、`sh_10_wizard.sh`、`py/__init__.py`、`py/_bootstrap.py`、`py/app.py`；编写零外部依赖确定性编译器 `build.py`（采用**无压缩、无动态时间/路径、按确定字典序写入的明文 heredoc 标记区块清单 + 模块 SHA-256 校验**生成 `0755` 单文件 [`deploy-local.sh`](../../deploy-local.sh)，确保不同系统上不会因 zlib 压缩差异误报漂移）；运行期通过 `_bootstrap.py` 将已核验私有提取根目录设为 `sys.path[0]` 后执行包入口，令 `curl | bash` 脱离仓库检出环境与开发态 `scripts/tests/` 导入均完美一致；绝不嵌入 crate 版本常数；同步将 `build.py --check` 接入 `deploy-local.sh --self-test`（仓库环境必跑）。按 `ER-06` 同卡同步 [`AGENTS.md`](../../AGENTS.md)、[`docs/contributing.md`](../../docs/contributing.md) 与 [`docs/contributing.zh.md`](../../docs/contributing.zh.md)。
 
@@ -15683,7 +15683,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `scripts/deploy_local/py/options_schema.py` 建立全部安装器选项的单一声明式字典（含点分键、`MEGA2_*` env 映射、类型、静态/派生规则、校验器、`secret` 与 `persist` 标记，并预登记全局布尔标志 `deployment.accept_image_drift` / `--accept-image-drift` 与分阶段 CLI 门控元信息以供后继卡片消费），明确分离每项值状态模式 **`value_states`**（`unset` / `explicit` / `explicit-empty` / `auto`，仅持久化保存 `explicit` 与 `explicit-empty` 手填值，杜绝上次自动派生的 URL 在下次误锁定为手填值）与 6 层胜出数据源标签 **`provenance`**（`"default"` / `"saved"` / `"config"` / `"env"` / `"secret-file"` / `"secret-fd"` / `"cli"` / `"tui"`，解析顺序 `defaults < saved explicit < --config < env < CLI/--set/--secret-* < TUI`）；暴露兼容无子命令与 `config` 子命令的只读 `--dump-defaults` 与 `--print-config` 出口。CLI 未注册子命令/`*_NOT_YET_ENABLED` 桩门控、`--accept-image-drift` CLI 解析、`--print-config` 脱敏及 19 个既有 `usage()` 兼容环境变量别名校验已依 `G-01`/`G-09` 拆至后续独立卡 `DL-42`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -18974,7 +18974,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-04` 拆出独立行为轴，在 `scripts/deploy_local/py/options_schema.py`、`app.py` 与 `sh_00_base.sh` 收紧 CLI 分发边界与输出脱敏契约：严格拒绝任何未注册子命令与未知参数，**并为分阶段生命周期子命令建立中央 `*_NOT_YET_ENABLED` Fail-Closed 门控注册表（完整安装 `ADR-DL-07(-1)` 全部 13 个机器错误码：`REVERSIBLE_WRITE_NOT_YET_ENABLED` [`DL-128`]、`BACKUP_NOT_YET_ENABLED` [`DL-131`]、`BACKUP_VERIFY_NOT_YET_ENABLED` [`DL-115`]、`RESTORE_NOT_YET_ENABLED` [`DL-136`]、`UPDATE_CHECK_NOT_YET_ENABLED` [`DL-32`]、`UPDATE_NOT_YET_ENABLED` [`DL-77`]、`MIGRATE_UNFREEZE_NOT_YET_ENABLED` [`DL-93`]、`MIGRATE_EXPORT_NOT_YET_ENABLED` [`DL-114` `--intent=drill`；`--intent=cutover` 于 `DL-114..DL-97` 切换走 `MIGRATE_CUTOVER_NOT_YET_ENABLED`]、`MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` [`DL-94`]、`MIGRATE_DRILL_NOT_YET_ENABLED` [`DL-95`]、`MIGRATE_TARGET_NOT_YET_ENABLED` [`DL-112`]、`MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` [`DL-112`]、`MIGRATE_CUTOVER_NOT_YET_ENABLED` [`DL-154`]，同时在单测中以可注入阶段配置参数保持初始 13 门全阻断单测在后续版本继续有效、而实机集成测试则按当期发布阶段动态校验已解锁与尚闭锁门控）**；正式在 CLI 分发器解析 `--accept-image-drift`（兼容后续 `DL-104` `UNPINNED_SERVICE_DRIFT` 前置开关）；确保 `--print-config`/`config show` 将全部 `secret=True` 字段脱敏为 `"<redacted>"`；完整收录 `usage()` 列出的全部 19 个用户兼容环境变量至 Schema `aliases`（含标记 `MEGA2_TEST_PASSWORD` 为 `secret=True`，并将原 `deploy-local.sh` `MEGA2_OCI_MAX_LAYER_SIZE` / `oci.max_layer_size` 文本别名明确规范化迁移对接至 `DL-44` `oci.max_upload_chunk_bytes`）并确保未覆盖时 `paths.secrets_dir` 自动解析为 `$DEPLOY_DIR/secrets/$PROJECT`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -22285,7 +22285,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `scripts/deploy_local/py/config_loader.py` 实现非交互配置输入与单键覆写核：`--config {file}`（支持嵌套 JSON 与静态 AST 行解析、绝不 `source` 执行的 `MEGA2_*` dotenv；未知键或非法类型即 Fail-Closed），以及仅面向非秘密键（`secret=False`）的 `--set key=value` 与显式清空 `--unset key`；**对任何 `secret=True` 键调用 `--set` 一律返回结构化错误拒收并指引改用 `--secret-file`/`--secret-fd`/env/TTY**（因 exec 时 `argv` 已由内核生成，程序内拒收负责彻底阻断后续处理、写入或扩散，且全部帮助与文档示例严禁示范明文 `--set` 传密）；默认未传自动化参数时完整保留既有向导体验。带外安全传密、`--non-interactive`、`--confirm-wipe` 与 `--dry-run` 安全护栏已依 `G-01`/`G-09` 拆至后续独立卡 `DL-35`。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -25576,7 +25576,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `--secret-file key={path}` 从指定权限受控文件读入目标秘密
@@ -28877,7 +28877,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-35` 拆出独立行为轴，在 `scripts/deploy_local/py/app.py`、`config_loader.py` 与 `sh_00_base.sh` 实现 `--dry-run` 严格零持久化副作用门控：禁用向真实项目状态目录写入任何配置、清单、锁、随机秘密、自签/复制证书文件或触发镜像拉取及容器起停；仅在受控私有 `mktemp` 预览目录完成校验渲染，并在正常退出或收到 `SIGINT`/`SIGTERM` 中断信号时通过 trap 彻底清理预览目录不留任何残留。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -32165,7 +32165,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `ADR-DL-02` 重排参数与状态初始化顺序，并保护四份根 Compose 模板零修改：**优先唯一解析有效 `MEGA2_DEPLOY_DIR`（`deployment.deploy_dir`）、逻辑项目名与实际 `-p` 标识**，随后定位真实项目目录 `$DEPLOY_DIR/secrets/$PROJECT` 下的独占 `flock`、日志、秘密文件与网关目录（修正现行 `:878,:3555,:5643` 因基础 YAML `name` 与状态目录错位触发拒绝的问题），并在生成 Compose 中向容器、网络与命名卷**仅注入前清单信息性作用域标签 `com.mega2.project` 与 `com.mega2.authority_root`**（不写 `com.mega2.deployment_id` 或 `authority_schema=1`，亦不预先创建 `mega2-auth-*`）；**若配置了宿主 bind 挂载（`postgres`/`redis`/`rustfs`/`mega2`），同步落盘 `0600` `$AUTHORITY_ROOT/.mega2-scope.json`（含 `authority_schema: 0`、`project`、`authority_root` 与各 bind `{role, realpath, dev, ino}`）并在可写 `bind_parent` 下（绝不落入 `PGDATA` 内部以免影响 `initdb`）写入同级归属标记 `{bind_parent}/.mega2-owner-{role}-{sha256(realpath)[:12]}.json`**，确保即使历经 `wipe --confirm-wipe` 删除容器/命名卷后仍保留真实属主证据交由后续 `DL-15` 无缝升级至 `v1` 权威锁定；同时规定首次安装 macOS `.orb.local` DNS 探测只在专门临时探测容器或 RustFS 启动就绪后执行，绝不误把未创建的目标容器当作前置假阻断。macOS `{project}-rustfs.orb.local:9000` 内部端口解耦与双项目并行渲染零串台已依 `G-01`/`G-09` 拆至后续 `DL-43`，全量端口与镜像/重启策略拆至 `DL-25`、`DL-26`。按 `ER-06` 同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -35454,7 +35454,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-06` 拆出独立行为轴，在 `scripts/deploy_local/py/compose_gen.py` 与 `options_schema.py` 实现 macOS OrbStack 项目作用域 S3 内网/公私地址精确改写与并行零冲突渲染：对采用默认项目名的 macOS 单实例保持 `container_name: mega2-rustfs` 后向兼容；对自定义/隔离项目名覆写 `container_name: {project}-rustfs`，保持内部容器服务名访问 `http://rustfs:9000`（`macos-orbstack-megaui-compose.yml:87,124,222`）不变，而将**全部引用 `mega2-rustfs.orb.local:9000` 的内网与公共预签名 URL**（涵盖 `macos-orbstack-storage-only-compose.yml:169` 的 `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL` 与 `macos-orbstack-megaui-compose.yml:125` `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL`、`:223` `S3_PUBLIC_URL`，除非已被显式网关域名覆盖）统一重写为 `http://{project}-rustfs.orb.local:9000`（始终保留容器监听端口 `9000`，不受宿主机 S3 端口重映射干扰）。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -38743,7 +38743,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `compose_gen.py` 与 `options_schema.py` 交付全量 11 个可配置端口角色矩阵（`mega2` HTTP、SSH 内部监听/网关 SSH 映射、`mega2` 内部接口、Postgres、Redis、RustFS S3、RustFS Console、Web、Collab、Gateway Web HTTPS、Gateway Git HTTPS、Gateway Objects HTTPS），逐角色明确绑定接口（loopback/LAN/all）、容器内端口、宿主机暴露端口及不同模式（`megaui` vs `storage-only` / `local` vs `external`）下的激活开关（如 `linux-storage-only-compose.yml:167` 与 `macos-orbstack-megaui-compose.yml:124` 的宿主 vs 容器端口区分）；全部端口序列覆写强制使用 Compose `!override` 标签彻底替代基础 YAML 原端口列表（杜绝默认列表合并导致同时保留 `15433` 与自定义新端口双监听问题）。主动 bind 冲突探测、依赖端口 `auto` URL 重算与显式值保留及现役容器重装豁免已依 `G-01`/`G-09` 拆至后续独立卡 `DL-83`。按 `ER-06` 同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -42033,7 +42033,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-25` 拆出运行时端口探测与派生 URL 联动行为轴：在启动 `docker compose` 前针对全部生效激活宿主 `(bind_ip, port)` 执行真实 TCP bind 可用性探测，外部进程占用时输出含冲突键名的结构化诊断阻断并在交互/避让路径提供空闲端口建议，同时严格豁免本机该现役项目自身已占监听端口的重装/重启误报；更改任一端口映射时仅重算依赖该端口之 `auto` 派生连接 URL 而保持全部无关显式手填字段不变。按 `ER-06` 同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -45321,7 +45321,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 将全部 9 个服务镜像仓库与标签（`mega2`、`postgres`、`redis`、`rustfs`、`rustfs_init`、`megaui_next`、`megaui_collab`、`website_db_init`、`nginx`）、全局 `images.pull_policy`（`always`/`missing`/`never`）以及长驻服务显式重启策略（`runtime.restart_policy` 默认 `unless-stopped`，支持 `no`/`on-failure`/`always`/`unless-stopped`）纳入 `options_schema.py` 与 `compose_gen.py`；渲染覆写精准注入到长驻核心服务并明确豁免一次性初始化任务 `website-db-init`（保持其一次性成功退出模型，见 `linux-megaui-compose.yml:175,182`）。按 `ER-06` 同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -48609,7 +48609,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 新安装未传口令时各项目于 `0700` `$DEPLOY_DIR/secrets/$PROJECT` 生成独立 32B 随机密钥至 `0600` 分服务文件
@@ -51994,7 +51994,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-09` 自 `DL-07` 拆出老旧现存卷与既有部署只读认证纳管行为轴，扩展 `scripts/deploy_local/py/secrets_mgr.py` 与 `sh_10_wizard.sh`：基于现行 `MEGA2_DEPLOY_DIR`（`deployment.deploy_dir`）解析出的项目目录 `$DEPLOY_DIR/secrets/$PROJECT/`（`deploy-local.sh:4114,5643`）读取真实存在的 `deploy-local.compose.yml` 覆写、`gateway.json`、`test-account.json` 与随机凭据（`:1322-1344,:3912,:5700,:5767`）；在写入新 `0600` 分服务文件前通过运行态只读认证探针核对凭据可用性（无唯一可信源或相互冲突时 Fail-Closed 中止而不修改现有卷数据）；`keep` 与未声明默认续跑模式自动复用旧凭据并阻断未声明换密，仅当 `--regenerate-secrets` 用于全新可重建空卷时直接重生成 32B 新密钥。保留非空 `PGDATA` 宿主 bind / 外置 PG 的写前 `secrets-rotation.pending.json` 事务轮换状态机与双端 `ALTER USER`/直连登录验活已依 `G-01`/`G-09` 拆至后续独立卡 `DL-84`。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md) 与 [`docs/test/install-integration-test.md`](../test/install-integration-test.md)、[`docs/test/install-integration-test.zh.md`](../test/install-integration-test.zh.md)。
 
@@ -55295,7 +55295,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-33` 拆出保留非空 `PGDATA` 宿主 bind 与外置 PostgreSQL 后端换密事务状态机：官方 PostgreSQL 容器在非空 `PGDATA` 上会忽略 `POSTGRES_PASSWORD`，因此显式传 `--regenerate-secrets` 时必须先经 `fsync(tmp) -> os.replace -> fsync(parent_dir)` 落盘 `0600` `$PROJECT_DIR/secrets-rotation.pending.json`（含 `tx_id`、目标角色、`old_secret_ref`、`pending_new_secret`、`stage="pre-alter"`），再依次执行实时 `ALTER USER ... PASSWORD`、使用 `pending_new_secret` 直连登录验活、最后原子发布新 `0600` 分服务 env 文件并删待决文件（若后端已提交而发布新 env 前崩溃，新进程在自定义 `MEGA2_DEPLOY_DIR` 重启时直读本项目待决文件续完发布新凭据，不生成第三套口令，不把已提交的后端口令改回旧值）；`--dry-run` 严格禁止写待决日志或改动数据库口令。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md) 与 [`docs/test/install-integration-test.md`](../test/install-integration-test.md)、[`docs/test/install-integration-test.zh.md`](../test/install-integration-test.zh.md)。
 
@@ -58598,7 +58598,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 基于全栈 Compose 存在 **3 条独立数据库连接面**（`mega2` `MEGA_DATABASE__DB_URL`、`website-db-init` `DATABASE_URL` 与 `DATABASE_ADMIN_URL`、`megaui-next` `DATABASE_URL`，见 `linux-megaui-compose.yml:119,156-157,209` 与 `macos-orbstack-megaui-compose.yml:112,151-152,204`；相邻 `../megaui/packages/database/drizzle.config.ts:9` 读 `DATABASE_URL`，而 `KRD-19`/`KRD-44` `migrate-locked.ts` 并行使用 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`）及 `docs/deployment.md:150` 可选独立 **`views` 数据库（`mega2_hp25_views`）** 的实证，在 `options_schema.py`、`secrets_mgr.py` 与 `compose_gen.py` 支持完整的外部 PostgreSQL 模式配置与连接面剥离：明确外置 `database.external_*`（`mega2_url`、**全形态［含 `storage-only` 与 `megaui`］强制必填管理控制与还原 DSN `external_admin_url`［`secret=True`］、可选专职只读导出 `external_export_url`［`secret=True`，缺省回退至 `external_admin_url`］**、`megaui_url`、`external_migrator_url`、`external_mega2_migrator_url`［`CONNECTION LIMIT >= 4` 对齐 `KUI-03` 为兼容前瞻］、`db_init_admin_url`［供 `website-db-init` 容器在 `megaui` 启用时使用］、可选 `views_url` 与可选 `external_object_owner_role`、目标库名、角色、SSL/TLS 参数、以及预建库模式下跳过 `website-db-init` 建库授权策略），允许保留内置口令被彻底清零不生成；在执行阶段从激活起停服务列表中正式剥离 `postgres`（避免现 `:3912` 显式启动名单及 `depends_on` 硬拉起内置数据库容器），同时保持对原始 DSN 已带 query（如 `?sslmode=require`）的合并保留与百分比编码凭据的原样准确注入；`storage-only` 豁免 `megaui` 专属 DSN（`megaui_url`/`external_migrator_url`/`db_init_admin_url`），**但仍强制要求提供 `database.external_admin_url`**。外置 PG 非超户 `CREATEROLE`/`pg_signal_backend`/`REVOKE CONNECT` 施权、`$managed_roles` vs `$control_and_migrator_roles` 互不相交集合与显式 `CONNECT` 预检、非共享库 `B` 证明、逐库全表/序列/RLS/属主预检及 `pg_prepared_xacts` 守卫已依 `G-01`/`G-09` 拆至后续独立卡 `DL-85` 与 `DL-103`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -61888,7 +61888,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前预检严格划定互不相交集合 `$managed_roles`
@@ -65193,7 +65193,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 缺少 `pg_signal_backend` 成员权时 Fail-Closed 报错中止
@@ -68479,7 +68479,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `storage-only` 外置库无网站 DSN 时独立校验 `external_admin_url`
@@ -71786,7 +71786,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 检测到 `$managed_dbs` 存在挂起 2PC 事务时 Fail-Closed 报 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`
@@ -75078,7 +75078,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `traces.enabled` 首次开启时为 `traces.server_id` 生成合法非全零 UUID
@@ -78379,7 +78379,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `options_schema.py` 注册含强类型校验的 `oci.enabled`
@@ -81679,7 +81679,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 原 TUI 专属 MegaUI 配置项经 Schema 登记后生效
@@ -84978,7 +84978,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `scripts/deploy_local/py/tls_gateway.py` 与 Schema 接入自定义 TLS 模式与自备证书健全性体系：新增 `tls.mode`（`auto-ca` | `custom`）、`tls.cert_file`、`tls.key_file` 及可选 `tls.ca_file`；选择 `custom` 模式时完全跳过私有 CA 创建，通过 `openssl` 在不启容器前严格校验证书/私钥文件存在可读、公私钥模数/签名精确配对、证书不过期以及 SAN 覆盖所选外置域名/IP（支持公共 CA 签名系统信任链与用户自备 `ca_file` 两种情景，绝不把系统可信公网证书强绑定假定 `ca.crt` 文件），并将自备证书以 `:ro` 只读挂载至 Nginx。`tls.mode = auto-ca` 私有 CA 目录与 `0600` `ca/ca.crt`+`ca/key.pem`、`>= 398` 天余期预警、`397` 天叶证书签发、双私钥冲突拦截及 `--dry-run` 只读校验已依 `G-01`/`G-09` 拆至后续独立卡 `DL-86`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -88266,7 +88266,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-29` 拆出私有自动 CA 生命周期行为轴，扩展 `scripts/deploy_local/py/tls_gateway.py`：保留并加固 `auto-ca` 模式自动创建及管理 `0700` `ca/` 目录下的 `ca/ca.crt` + `0600` `ca/key.pem` 与 `397` 天叶证书 `tls/server.crt` + `tls/key.pem`（`:1253,1267-1271`），遵循 `:1258,1262` 重跑前先校验既有 `ca/ca.crt` 与 `ca/key.pem` 公私钥模数配对一致，独立核查 CA 剩余寿命 `>= 398` 天（不足时明确输出预警/阻断续签）并基于满足余期之 CA 签发 `397` 天叶证书；检测到目录共存 `ca/ca.key` 与 `ca/key.pem` 双私钥冲突时立即 Fail-Closed 中止；`--dry-run` 下只读校验证书路径而不落盘生成任何新私钥。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -91556,7 +91556,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 通过实际解析活跃 `docker context inspect` 绑定本次操作唯一生效 endpoint
@@ -94854,7 +94854,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-09` 拆出独立行为轴，在 `scripts/deploy_local/py/platform_probe.py` 与 `sh_20_platform.sh` 实现宿主与 Compose 能力预算检查及 `--dry-run` 只读约束：在 `external` 模式下核查 `ip`/`ifconfig`/`ss`/`lsof` 网卡与端口检测工具可用性；读取宿主/OrbStack VM/cgroup 可用内存与目标存储目录磁盘余量（覆盖 `oci.max_upload_chunk_bytes` 与双代升级空间预算）；探测 `docker compose` 版本（**`>= 2.24.4` 列表/映射 `!override` 支持，即写前证实支持 `env_file: !override []` 与 `environment: !override {}` 语义，低于版本或不支持时写前 Fail-Closed 阻断执行**）、`docker compose pull --help` 是否支持 `--policy`、`up --help` 与 `run --help` 是否支持 `--pull never` 与 `--no-start --no-deps`、以及服务级覆写文件中 `pull_policy: never` 可压制基础模板 `pull_policy: always` 而 **CLI `--pull always` 会压过服务级 `pull_policy: never` 因此需要 CLI `--pull never` 下调**（并在具备 Docker Compose CLI 时执行真实非 stub Compose `--pull` 能力与 `!override`/`pull_policy: never` 渲染探测，同时**探测只读不可变摘要解析器链 `docker buildx imagetools inspect` → `docker manifest inspect` → OCI Registry v2 Manifest API［含 Docker `config.json` auth 与 multi-arch index digest vs platform digest 分辨］，全部缺失时 Fail-Closed 拒行在线无解析拉取**）；确保 `--dry-run` 仅允许只读 `docker info`/`context` 探测而绝不启动探测容器。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -98144,7 +98144,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 绑定挂载模式结合渲染后 Compose 按真实有效身份验证 `PGDATA` 可写性
@@ -101441,7 +101441,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 单写者序列器输出的所有 `NDJSON` 事件符合 v1 Schema 必填字段契约
@@ -104825,7 +104825,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-11` 拆出独立行为轴，在 `scripts/deploy_local/py/events.py` 与 `sh_00_base.sh` 交付自动化流抑制、非丢事件终端限频与窄屏兼容渲染器：启用 `--events` 或 `--json` 时禁止向 `stdout` 混入交互转圈、进度条或人类状态文本（一切人类文本与异常定向至 `stderr`/受控 TTY）；UI 屏幕刷新节流在 `<= 10 Hz` 仅合并高频进度中间帧而绝不丢弃终态/阶段/排障 `NDJSON` 事件；终端 `< 60` 列、`TERM=dumb`、`NO_COLOR=1` 或管道无 `/dev/tty` 时移除全部 ANSI 控制序列并按 CJK 多字节字符宽度安全折行（零半字截断乱码）。按 `ER-06` 同卡成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -108115,7 +108115,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 并发多进程下载同一 Compose 模板时通过排他文件锁互不损坏目标文件
@@ -111418,7 +111418,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 命中 `pinned_images` 无漂移状态时经 `--pull never` 旁路起停
@@ -114700,7 +114700,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 并发监视循环非阻塞排空 `up` 子进程输出
@@ -118001,7 +118001,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 单页配置总览 Hub 分区为每一配置项标出来源
@@ -121300,7 +121300,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 清单改写经 `sync_manifest_durable` 完成父目录 `fsync` 原子落盘 `0600` `deployment-manifest.json`
@@ -124598,7 +124598,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `Prefix 0d` 仍挂载无标签卷时误删次数与内容变化次数与未返回 `AUTHORITY_UNPROVEN_VOLUME` 次数与 `Prefix 0e` 孤立无标签卷时误删次数与内容变化次数与未返回 `AUTHORITY_UNPROVEN_VOLUME` 次数之和为 0
@@ -127897,7 +127897,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 首次部署无 `pinned_images` 时先解析 `@sha256` 摘要经 `candidate-compose` 拉取镜像
@@ -131194,7 +131194,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-87` 拆出镜像漂移预检阻断与本地专有标签缺失自愈行为轴，在 `deploy-local.sh`、`scripts/deploy_local/sh_40_ops.sh`、`scripts/deploy_local/py/manifest.py`、`scripts/deploy_local/py/compose_gen.py` 与 `scripts/deploy_local/py/download_pull.py` 交付：
 1. **先于 pull 的 `IMAGE_DRIFT_BLOCKED` 与阶段化文案边界**：未传 `--accept-image-drift` 时若配置 `image_ref` 相对 `manifest.pinned_images` 发生漂移，在任何镜像 `pull` 与容器变更前 Fail-Closed 报 `IMAGE_DRIFT_BLOCKED`；在 `DL-77` 开放 `update` 前错误指引仅提示 `--accept-image-drift`（严禁提前引导未开放之 `update`）；
@@ -134483,7 +134483,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 传入 `--accept-image-drift` 后项目标签 `:current` 指向已解析的远端摘要
@@ -137783,7 +137783,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `./deploy-local.sh test` 默认进入 `--mode=read-only` 按有效配置筛选可执行白名单用例
@@ -141088,7 +141088,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 测试后置快照对比严格按测试专用作用域过滤以避免并发他仓写入触发伪误报
@@ -144370,7 +144370,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `deploy` 健康检查通过后默认自动执行 `test --mode=read-only` 只读验证
@@ -147668,7 +147668,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 无 `ca_file` 时系统信任根握手失败次数与含 `ca_file` 时私有 `ca.crt` 握手失败次数之和为 0
@@ -150966,7 +150966,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 强制白名单仅允许源码核实的 6 类资源执行可逆回归用例
@@ -154265,7 +154265,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `independent_probe` 基于表专属定位过滤字段构造受控只读 SQL 核零目标行
@@ -157568,7 +157568,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 传入 `--keep-test-data` 时严禁宣告零残留通过
@@ -160854,7 +160854,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 隔离栈从空白 Schema 默认值初始化独立测试项目 `dltest-{run_id}`
@@ -164152,7 +164152,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前调按操作索引之 `inspect_local_write_authority(manifest, "backup", read_only=True)` 阻断禁写态
@@ -167461,7 +167461,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 检出遗留 `backup-fence-state.json` 时禁止覆写
@@ -170751,7 +170751,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 外置 PG 按单机制 `REVOKE CONNECT ON DATABASE <managed_db>` 顺序封锁全部受管库新连接
@@ -174052,7 +174052,7 @@ SSH Key 按公钥指纹删除与 GPG Key 按 `key_id` 删除只由 `DL-128` 验�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 内置 PG 自冻结 `PGDATA` 隔离 `0700` 副本经 `--network none` Socket 导出全部启用库
@@ -177348,7 +177348,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `0600` `.tar.gz` 归档完整纳入 Redis 持久化快照
@@ -180655,7 +180655,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 正式导出归档标定为 `bundle_kind="backup"`
@@ -183943,7 +183943,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `backup` 导出从 PG 系统目录采集 `has_mst2_physical_identity_binding` 等字段写入 `pg-physical-identity.json`
@@ -187244,7 +187244,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `backup` 异常恢复仅重启记录为 `was_running == True` 之服务
@@ -190535,7 +190535,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 离线执行 `backup verify` 对 `.tar.gz` 全部成员头完成逐一核验
@@ -193836,7 +193836,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `--trial-restore` 消费物理绑定归档但目标缺 `DEP-DL-07` 原语时立即报错 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`
@@ -197142,7 +197142,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `GC-06` stub 重绑定后再次启动读回与首次启动读回一致
@@ -200430,7 +200430,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 写前调按操作索引之 `inspect_local_write_authority(manifest, "restore", read_only=True)` 阻断禁写态
@@ -203738,7 +203738,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 恶意 Tar 路径穿越成员的拒绝码等于 `RESTORE_ARCHIVE_UNSAFE`
@@ -207024,7 +207024,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 全只读预检通过后落盘含 11 字段旧代元组之 `restore-fence-state.json`
@@ -210333,7 +210333,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `deploy-local.sh restore` CLI 入口在本卡继续保持 `RESTORE_NOT_YET_ENABLED` 拒行直至 `DL-136` 开放
@@ -213624,7 +213624,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-89` 拆出 `restore` `promotable` 暂存落盘与暂存期失败安全复原行为轴，在 `deploy-local.sh`、`scripts/deploy_local/sh_40_ops.sh`、`scripts/deploy_local/py/backup_restore.py` 与 `scripts/deploy_local/py/manifest.py` 交付（**`deploy-local.sh restore` CLI 在本卡继续保持 `RESTORE_NOT_YET_ENABLED` 拒行，待 `DL-136` 正式解锁**）：
 1. **`promotable` 暂存与源锚隔离**：将归档载荷及保留可写 POSIX 权限之 `/var/lib/mega2` 数据目录解包入 `promotable` 暂存集合，严格隔离或排除归档源 `.mega2-authority.json`（禁止覆盖宿主权威锚点）；
@@ -216918,7 +216918,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 独享 `verify-clone` 于 `internal: true` 禁通知隔离下启动就绪跑通 `DL-16` 核心只读探针
@@ -220224,7 +220224,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 切代前旧镜像缺失时的拒绝码等于 `ROLLBACK_IMAGE_MISSING`
@@ -223509,7 +223509,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 待还归档含物理标识绑定但目标缺 `DEP-DL-07` 原语时的拒绝码等于 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`
@@ -226814,7 +226814,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `verify-clone` 全绿后经 `sync_manifest_durable` 提交 `generation + 1` 耐久清单
@@ -230118,7 +230118,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 切代提交重签后清理 fence 残留
@@ -233408,7 +233408,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `update --check` 逐服务比对本地清单记录的 `RepoDigest`
@@ -236707,7 +236707,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前调 `inspect_local_write_authority(manifest, "update", read_only=True)` 阻断禁写态
@@ -240010,7 +240010,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 控制角色缺少 `CREATEROLE` 时 `update` 预检拒绝码等于 `BACKUP_CONSISTENCY_UNPROVABLE`
@@ -243295,7 +243295,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `update` Precheck 独立核实当前全部受控服务本地 `old_image_id` 完整可读
@@ -246600,7 +246600,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `update` Precheck 只读采样含 `orig_managed_db_acl` 之全前像
@@ -249886,7 +249886,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Canonical `(4)` `prepared` 阶段落盘 `update-fence-state.json`
@@ -253197,7 +253197,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `fencing_services_and_db` 踢除后复核 `pg_prepared_xacts == 0` 遇挂起 2PC 报 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`
@@ -256493,7 +256493,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Canonical `(5)` 严格在停服前分界点为现役容器打项目专有 `rollback_tag`
@@ -259802,7 +259802,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Stage A 重绑定真实正例属 `DEFER-DL-04`
@@ -263098,7 +263098,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `needs_mega2_migration` 为真时未落盘 `stage_b_mutating` 次数与 `needs_website_db_init_change` 为真时未落盘 `stage_b_mutating` 次数与两个标志都为假时仍落盘 `stage_b_mutating` 次数之和为 0
@@ -266398,7 +266398,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. Stage B 外置 PG 按 `REVOKE CONNECT` 隔离受管库
@@ -269698,7 +269698,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Stage B 失败重入封锁受管库新连接
@@ -273002,7 +273002,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前预检发现同代路径含物理绑定却缺 `DEP-DL-07` 原语时直报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`
@@ -276315,7 +276315,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 回滚重新原子写出 `$AUTHORITY_ROOT/pinned-images-override.yml` 固定旧镜像版本
@@ -279614,7 +279614,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 跨 Stage A 至启服全三阶段核验候选摘要恒同 `candidate_image_id` 遇漂移报 `IMAGE_DRIFT_BLOCKED`
@@ -282918,7 +282918,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 升级成功更新项目专有 `mega2-active/<project>/<service>:current` 指往 `candidate_image_id`
@@ -286220,7 +286220,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前调 `inspect_local_write_authority(manifest, "migrate_export", read_only=True)` 阻断未决重入
@@ -289527,7 +289527,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 无关库 `B` 读回失败时 `export` 预检拒绝码等于 `BACKUP_CONSISTENCY_UNPROVABLE`
@@ -292812,7 +292812,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前校验全 bind 规范路径归属各 `mount_groups[mp]` `os.listdir(mp)` 独享白名单
@@ -296117,7 +296117,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Darwin 预检核验 `/private/etc` 实目录挂载独立非根 `VolumeUUID` 卷
@@ -299421,7 +299421,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Class A 全过后进入停写冻结
@@ -302729,7 +302729,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate unfreeze` CLI 在本卡维持 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行
@@ -306016,7 +306016,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate` Phase 1 外置 PG 按单机制 `REVOKE CONNECT` 封锁受管库新建连接
@@ -309323,7 +309323,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 冻结导出生成携带 `qualified_metadata_family` 绑定字段之 `pg-physical-identity.json`
@@ -312610,7 +312610,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `evaluate_persistent_systemd_mount` 排除 `/run/systemd/*` 依官方 6 层合并计算持久挂载选项
@@ -315913,7 +315913,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 已授出冻结态被无授权解冻放行次数与 Class B `freezing_failed` 被拒次数之和为 0
@@ -319216,7 +319216,7 @@ Redis 持久化快照只由 `DL-88` 验收。`bundle_kind="backup"` 与 `/var/li
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 5 态 `dropin_unfreeze_phase` 在每次状态跃迁前经 `sync_manifest_durable` 持久化推进
@@ -322521,7 +322521,7 @@ drop-in 卸除后的空目录、上级目录 `fsync`、`daemon-reload` 与 `Drop
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. drop-in 父目录 `fsync` 失败时 `unfreeze` 拒绝码等于 `STORAGE_FENCE_UNPROVABLE`
@@ -325806,7 +325806,7 @@ drop-in 卸除后的空目录、上级目录 `fsync`、`daemon-reload` 与 `Drop
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 解冻按单机制 `REVOKE CONNECT` 至零写者准备外置受管 PG 复原
@@ -329111,7 +329111,7 @@ drop-in 卸除后的空目录、上级目录 `fsync`、`daemon-reload` 与 `Drop
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `unfreeze` 完结严禁改写同宿并发共享浮动 `:latest` 标签
@@ -332414,7 +332414,7 @@ drop-in 卸除后的空目录、上级目录 `fsync`、`daemon-reload` 与 `Drop
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 外置 PG 冻结探针证实受管库含 `views` 于 `t0->t1` `tup_*` 零增量
@@ -335718,7 +335718,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-66` 拆出非 PG 跨存储冻结静默哨兵校验与跨平台 `openssl` 首 16 字节 `Salted__` 行为探针（替代版本号字符串分支）两项独立行为轴，在 `deploy-local.sh`、`scripts/deploy_local/sh_40_ops.sh`、`scripts/deploy_local/py/migrator.py` 与 `scripts/deploy_local/py/manifest.py` 交付（**`deploy-local.sh migrate export` CLI 在本卡继续保持 `MIGRATE_EXPORT_NOT_YET_ENABLED` 拒行，密码学封装由 `DL-110` 承接，直到 `DL-114` 仅开放 `--intent=drill`**）：
 1. **Redis / RustFS / `ST_RDONLY` 绑定组独立静默哨兵 `W` 校验**：冻结探针对 Redis 键值快照、RustFS 对象存储以及 `ST_RDONLY` 只读绑定组分别写入并比对停写后哨兵 `W`（确证零写入与只读围栏生效）；
@@ -339011,7 +339011,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `scripts/deploy_local/py/ed25519_stdlib.py` 纯 Python RFC 8032 实现通过 §7.1 测试向量
@@ -342316,7 +342316,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate export` 彻底移除 `--unencrypted` 参数传入时直接报非零退出码
@@ -345621,7 +345621,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate export` 在归档内采集落盘含 `qualified_metadata_family` 绑定字段之 `pg-physical-identity.json`
@@ -348925,7 +348925,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 写前调 `inspect_local_write_authority(manifest, "migrate_authorize_cutover", read_only=True)` 零写盘核验双锚清单
@@ -352230,7 +352230,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `--dry-run` 的 `show-grant-pubkey` 对密钥路径零写入
@@ -355529,7 +355529,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate unfreeze --revoke-receipt` 核验 `revoke_secret` `SHA256 == revoke_commit` 匹配 `active_grant` 后撤冻
@@ -358837,7 +358837,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 撤冻推进后持宿主锁经 5 态 `dropin_unfreeze_phase` 卸除冷持久只读
@@ -362124,7 +362124,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 解除冷持久只读后逐挂载组执行 `remount,rw` 成功返回
@@ -365437,7 +365437,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 经固定 `rollback-compose-<tx_id>.yml` 重建服务后核验 `.Image == image_id`
@@ -368734,7 +368734,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-52` 拆出 `migrate unfreeze --revoke-receipt` 在 `revoke_unfreezing` 态崩溃前滚防重复递增源端 `generation`、清除冻结围栏恢复洁净活跃可写主态及正式解除 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` 开放 `--revoke-receipt` CLI 行为轴，在 `deploy-local.sh`、`scripts/deploy_local/sh_40_ops.sh`、`scripts/deploy_local/py/migrator.py`、`manifest.py` 与 `app.py` 交付（**本卡维持 `authorize-cutover`/`--intent=cutover` 报 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 及 `import --intent=drill` 报 `MIGRATE_DRILL_NOT_YET_ENABLED`**）：
 1. **`revoke_unfreezing` 崩溃前滚防重复增代与 `consumed_revoke_commit` 校验**：当源端清单已处 **`revoke_unfreezing`** 却在 `DL-52`/`DL-111` 存储、外置 PG 或服务恢复任一断点崩溃时，持同一 `$PROJECT_DIR/revoke-receipt.json` 重入 `migrate unfreeze --revoke-receipt {file}` 经 `inspect_local_write_authority(manifest, "migrate_unfreeze_revoke", read_only=True)` 核实 **`consumed_revoke_commit == supplied_revoke_commit`**（不匹配立即 Fail-Closed 拒行）并先 `sync_manifest_durable` 后，重入收尾满足外置 PG 前像未归还次数与固定镜像容器重建未完成次数之和为 0。正常路径的前像归还在 `DL-111`，正常路径的固定镜像重建在 `DL-148`。**严禁重复递增源端 `generation`**；
@@ -372030,7 +372030,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 归档全覆盖 `HMAC-SHA256` 认证失配时立刻擦除 `0700` 临时工作区
@@ -375341,7 +375341,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 演练恢复排除源 `.mega2-authority.json` 仅入 `provenance/`
@@ -378634,7 +378634,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 演练于创建任何资产前经父目录 `fsync` 在 `--print-config` `paths.drill_runs_dir` 落盘 `0600` 账本
@@ -381934,7 +381934,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. Linux Docker 迁往 macOS OrbStack 时重写 Compose 拓扑为 `{project}-rustfs.orb.local`
@@ -385243,7 +385243,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 目标端 `external` 私有 CA 剩余有效期不足 `398` 天时零写叶证书中止
@@ -388534,7 +388534,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `migrate prepare-target` 要求 `--source-grant-key-sha256` 校验双锚后在 `PENDING` 前拒绝空指纹
@@ -391839,7 +391839,7 @@ Redis/RustFS/`ST_RDONLY` 静默探针与首 16 字节 Salted__ 行为探针只�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `migrate revoke-cutover` 调 `inspect_local_write_authority(manifest, "migrate_revoke_cutover", read_only=True)` 仅放行 `PENDING`
@@ -395146,7 +395146,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `prepare-target --abandon` 结束后 `revoke_history` 含原 `challenge`
@@ -398433,7 +398433,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. `revoke-cutover` 经 `sync_manifest_durable` 提交 `REVOKED` 持久化作为重入判据固定落盘状态
@@ -401735,7 +401735,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. `--intent=cutover` 调 `inspect_local_write_authority(manifest, "migrate_import_cutover", read_only=True)` 阻断 `REVOKED` 报 `TARGET_REVOKED`
@@ -405040,7 +405040,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 首次受理经 `sync_manifest_durable` 落盘 5 元组 `grant_tx_id`、`issued_at_utc`、`expires_at_utc`、`receipt_sha256`、`promotable_id`
@@ -408350,7 +408350,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 同一 `verify_clone_id` 隔离子网跑通 `DL-16` 不依赖 `ssl_reject_handshake` 验活
@@ -411641,7 +411641,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下列编号结果。
 1. 任意 Stage 3 重启进入不可逆动作前先对权威清单执行 `sync_manifest_durable` 二次同步
@@ -414945,7 +414945,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:**
 1. 唯 `committing` 后切换 `promotable` 为现役
@@ -418248,7 +418248,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡只验收下方 Acceptance criteria。本卡不开放切主 CLI。唯一首次解除 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 的发布点是 `DL-154`。
 
@@ -421545,7 +421545,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 本卡是三个切主 CLI 的唯一首次开放点。`DL-98` 不开放这些入口。`DL-153` 不开放这些入口。
 
@@ -424834,7 +424834,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:329,461,464,617` 与 `G-09` 自 `DL-165` 拆出之边界就绪审计卡（`no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-165`、`split-from=DL-165`）：在全部 127 张 `implementation` 成员卡（`DL-01..DL-154`）完成本地 A/B 门、`fmt`+`clippy`、`ER-05` 独立双审 `PASS` 与本地签名提交（`in-progress / locally-accepted`，`local(fmt+clippy)+C⑤ G-12-deferred`）后，负责在发版前如有远端 `origin/main` 前进时严格仅以 `DEP-DL-08` 规范下之干净 2-parent `merge`（严禁 `rebase`，按 `/usr/bin/diff3 -m` 校验无冲突块逐字节保持并在需解决冲突时于 `### 人工合流冲突解决登记表` 按 `(merge_sha, path, blob_sha)` 登记）合流，且按 5 列登记全部旁支外来提交（含 `KRD`/`MPA`/`PLAN-LANDING`/`UPSTREAM-MAIN`，支持导入 `SIBLING_PLANS`/`SIBLING_MAIN_SHAS`/`SIBLING_KRD_CARGO_SHAS`）；按 4 个兼容性维度完成 `### REL-DL-01 兼容性审计结论` 实证填写并由人工复核 `4cf38086bcca92186245d8dcbfa30b21b43063c5..HEAD` 完整 integrated diff 签出唯一 `Compat verdict: patch`；在最终合流树上运行 `build.py --check`、`bash -n`、`--self-test-gateway`、`--self-test --strict-engine`、96 文件 `unittest discover`、含 `4cf38086:deploy-local.sh` 搬迁白名单之 `<LargeFile>`-安全静态零跳过守卫、`src/`/根 Compose/零提前非旁支本地 `Cargo` 递增核验、Markdown-aware 3 计划文档链接核验、以及两阶段清洗环境变量且要求导出 64 位 `EXPECTED_PLAN_SHA256` 之 `DL_READINESS_CHECK=1`（人工审阅计划字节后导出 `EXPECTED_PLAN_SHA256`：独立 `ER-05` 评审前以 `er05=pending` 通过 `DL_READINESS_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 并于含 `AGENTS.md` 三门+双 `cargo build` 之最终待提交树复跑 `DL_FINAL_PRECOMMIT=1 DL_READINESS_CHECK=1`）；依 `ER-04 C①③④⑤`（不推流、不 bump、不建 tag）完成本地 `ER-07` 签名提交 `C_167`，记账 `in-progress / locally-accepted`。
 
@@ -430646,7 +430646,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `remote-pending`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:329,461,464,617` 与 `G-09`（已拆出 `DL-167`）设立之 `G-12 REL-DL-01` 计划级唯一版本化发布载体（零新增功能行为）：确认 `DL-167` 已完成合流归因与兼容性审计并达已签名 `in-progress / locally-accepted`（提交 `C_167`）；在 `Cargo.toml`/`Cargo.lock` 执行全计划唯一一次 `patch +1` 递增与 Cargo 工具链刷新；于 `bump` 后最终待提交树完成 `build.py --check`、`--self-test-gateway`、`--self-test --strict-engine`、96 文件 `unittest discover` 及 `AGENTS.md` 全部三门+双 `cargo build`；人工审阅修订后计划字节并导出 `EXPECTED_PLAN_SHA256` 后以 **`in-progress / locally-accepted`**、`COMMIT_SHA=SELF-COMMIT`、`megaui_sha=pending-pin`、`release=pending-push` 及 `er05=pending` 先通过清洗环境变量（保留 `DEP-DL-08` 之 `SIBLING_*`）的 `DL_PRE_RELEASE_CHECK=1`（严禁提前在 `SELF-COMMIT` 标记 `remote-pending`、`C⑥`、`gpgsig=yes` 或 `VER6`）；取得独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 复跑 `DL_FINAL_PRECOMMIT=1 DL_PRE_RELEASE_CHECK=1`，随后执行 `ER-04 C①..⑤` 签名提交 `A` 并推送至 `origin main`；打 tag 前独立从 `gitmono-dev/megaui` `main` 绿审提交钉死并导出 40 位十六进制 `EXPECTED_MEGAUI_SHA`，协同建推双仓配对 `v{version}` 标注 tag 与手写 5 段 GitHub Release，守候双仓 5 份 `event=push` 工作流 `D` 门全部 `completed / success`，随后交由后置审计卡 `DL-168` 记 `DL-165` 为 `in-progress / remote-pending`（`COMMIT_SHA=A`、`tag=v{version} megaui_sha=<40-hex> release=published`、`workflows=pending-audit`）、`DL-170` 实证 `megaui` tag/Release 并由 `DL-169` 实证 5 工作流后晋级 `done / complete`。
 
@@ -439655,7 +439655,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依据 `plan-template.md:295,329,461,615,617` 与 `G-09` 自 `DL-168` 拆出并衔接 `DL-170` 之推后工作流实证与 129 卡晋级审计卡（组外 `no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-166`、`split-from=DL-168`）：确认前序卡 `DL-168`（`C_168`）与 `DL-170`（`C_170`）均已达已签名 `in-progress / locally-accepted`，并将 `DL-170` 台账 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_170`（`DL-168` 已回填 `C_168`，`DL-168` 与 `DL-170` 均保持 `in-progress / locally-accepted` + `awaiting=DL-166` 且具备 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`）；核对 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地修改（`HEAD >= A`）；逐 token 解析 `DL-165` 列 8 精确 5 个纯正整数 `[1-9][0-9]*` `databaseId`（禁 `GH-` 前缀与重复）经 `gh api` 实测 `mega2:repository-gates.yml`、`mega2:mono-engine-deploy.yml`、`mega2:docker.yml`、`megaui:ci.yml`、`megaui:docker.yml` 五份工作流全部 `event == "push"`、`completed / success`、`head_sha`、`head_branch` 与 `path` 匹配。核验通过后先于最终待提交树完成 `AGENTS.md` 三门+双 `cargo build`（`C①③④`），并在三份计划文档将 `DL-01..DL-154`（记 `C①③④⑤⑥(inherited=DL-165) G-12-deferred` 与共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）、`DL-167`（记 `C①③④⑤⑥ G-12-deferred` 与同组共享 2+1 项 CI run ID）与 `DL-165`（记 `done / complete` 与全部 5 项 run ID）共计 129 卡晋级 `done / complete`；登记本卡为 `in-progress / locally-accepted`（`CARD_BASE=C_170`、`COMMIT_SHA=SELF-COMMIT`、`EV_AUDIT_PRE_GATES`、`C①③④ pending-commit`、`er05=pending`）；导出已审 64 位 `EXPECTED_PLAN_SHA256`（`pre_er05_sha256`）后以清洗环境变量（保留 `SIBLING_*`）先通过 `DL_EVIDENCE_AUDIT_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后仅将 `er05=pending` 改为 `er05=PASS` 并重导出 `EXPECTED_PLAN_SHA256`（`post_er05_sha256`）复跑 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1`，本地 `ER-04 C①③④⑤` 签名提交 `C_169`（不单推，交由收口 `release` 卡 `DL-166` 核对 `C_169` 签名［并经 `DL-31 VER6` 复验 `C_168`/`C_170`/`C_169` 全链］携 `C_168`+`C_170`+`C_169`+`B` 一并推上 `origin/main`）。
 
@@ -453446,138 +453446,138 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 卡片 | `Lifecycle / Acceptance` | 提交 SHA (`libra`) | `CARD_BASE` | A/B 门 & 静态零跳过守卫 | `ER-04` C 组（三门+双build+tag+Release） | `ER-06` 文档同步 | 远端 D 门 / 双真机摘要（37 张审计卡） |
 |---|---|---|---|---|---|---|---|
-| `DL-01` | `in-progress` / `locally-accepted` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | `27f152b4c9670c64ec7950cf95133c3e669e60f4` | PASS: IG-2+IG-4+unittest+strict-engine rc=0 tests=31/31 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-02` | `in-progress` / `locally-accepted` | `b38b81bda1855561a3085e6ec685091d928baac2` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | PASS: IG-2+IG-3-dl02+IG-4+unittest+strict-engine rc=0 tests=44/44 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | N/A（纯内部启动隔离重构） | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-03` | `in-progress` / `locally-accepted` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | `b38b81bda1855561a3085e6ec685091d928baac2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=53/53 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_build_determinism.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=AGENTS.md,docs/contributing.md,docs/contributing.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-04` | `in-progress` / `locally-accepted` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=82/82 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_options_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-42` | `in-progress` / `locally-accepted` | `a00e9fce5ade13daf18c9656aadcaefe8d81d0c7` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=102/102 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_aliases_and_redaction.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-05` | `in-progress` / `locally-accepted` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | `a00e9fce5ade13daf18c9656aadcaefe8d81d0c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=120/120 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_config_loader.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-35` | `in-progress` / `locally-accepted` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=129/129 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_safety_flags.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-45` | `in-progress` / `locally-accepted` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=139/139 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_dry_run_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-06` | `in-progress` / `locally-accepted` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=151/151 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_project_scope_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-43` | `in-progress` / `locally-accepted` | `96163c76e493ea43a296ff972d47269b8546bb3b` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=156/156 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_macos_orb_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-25` | `in-progress` / `locally-accepted` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | `96163c76e493ea43a296ff972d47269b8546bb3b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=166/166 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_ports_override_matrix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-83` | `in-progress` / `locally-accepted` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=176/176 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_port_conflict_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-26` | `in-progress` / `locally-accepted` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=244/244 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_images_restart_policy.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-07` | `in-progress` / `locally-accepted` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=339/339 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_mgr.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-33` | `in-progress` / `locally-accepted` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=454/454 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_legacy_secrets_adopt.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-84` | `in-progress` / `locally-accepted` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=553/553 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_rotation_pending.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-27` | `in-progress` / `locally-accepted` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=650/650 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_postgres.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-85` | `in-progress` / `locally-accepted` | `7e730df5442e103cfda783231725972affe6cca6` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=706/706 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-124` | `in-progress` / `locally-accepted` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | `7e730df5442e103cfda783231725972affe6cca6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=712/712 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-103` | `in-progress` / `locally-accepted` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=740/740 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-125` | `in-progress` / `locally-accepted` | `c354ea6862281abdf08c575bf76a1894622de3cc` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=796/796 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-08` | `in-progress` / `locally-accepted` | `87524e69204242bc3c60a089789f4be114229a42` | `c354ea6862281abdf08c575bf76a1894622de3cc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_traces_cedar_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-44` | `in-progress` / `locally-accepted` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | `87524e69204242bc3c60a089789f4be114229a42` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_oci_git_flags_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-28` | `in-progress` / `locally-accepted` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_megaui_feishu_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-29` | `in-progress` / `locally-accepted` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-86` | `in-progress` / `locally-accepted` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_auto_ca_lifecycle.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-09` | `in-progress` / `locally-accepted` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_platform_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-59` | `in-progress` / `locally-accepted` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_resource_compose_caps.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-10` | `in-progress` / `locally-accepted` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_volume_permissions_selinux.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-11` | `in-progress` / `locally-accepted` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_events_bus.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-55` | `in-progress` / `locally-accepted` | `03defa5fad7de99eda93d95af251756446915155` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tty_throttle_fallback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-12` | `in-progress` / `locally-accepted` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | `03defa5fad7de99eda93d95af251756446915155` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-126` | `in-progress` / `locally-accepted` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-13` | `in-progress` / `locally-accepted` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_watch_diagnostics.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-14` | `in-progress` / `locally-accepted` | `c462c80957cdf2a78d816c287d20027fae1de278` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tui_hub_pty.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-15` | `in-progress` / `locally-accepted` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | `c462c80957cdf2a78d816c287d20027fae1de278` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_manifest_and_status.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-58` | `in-progress` / `locally-accepted` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_authority_guards_and_repair.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-87` | `in-progress` / `locally-accepted` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_pinning_and_pull_override.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-120` | `in-progress` / `locally-accepted` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_drift_guard_and_tag_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-104` | `in-progress` / `locally-accepted` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_digest_first_pinning_and_profile_drift.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-16` | `in-progress` / `locally-accepted` | `58264c22ede8db5a28d477452f213e9789120db8` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-127` | `in-progress` / `locally-accepted` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | `58264c22ede8db5a28d477452f213e9789120db8` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-56` | `in-progress` / `locally-accepted` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_hook.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-30` | `in-progress` / `locally-accepted` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_external_tls.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-17` | `in-progress` / `locally-accepted` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_reversible.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-57` | `in-progress` / `locally-accepted` | `40cf2193b6f2d076049f21d332f427da16d9115c` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-128` | `in-progress` / `locally-accepted` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | `40cf2193b6f2d076049f21d332f427da16d9115c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-18` | `in-progress` / `locally-accepted` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_disposable.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-19` | `in-progress` / `locally-accepted` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-129` | `in-progress` / `locally-accepted` | `968e56fe4ad333fb51350c9317358be7e20a116c` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-73` | `in-progress` / `locally-accepted` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | `968e56fe4ad333fb51350c9317358be7e20a116c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_external_pg_drain_and_restore.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-67` | `in-progress` / `locally-accepted` | `e84d5cda05a867fc1770aaec83282555457a33b9` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_isolated_export_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-88` | `in-progress` / `locally-accepted` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | `e84d5cda05a867fc1770aaec83282555457a33b9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-130` | `in-progress` / `locally-accepted` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-105` | `in-progress` / `locally-accepted` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-131` | `in-progress` / `locally-accepted` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-46` | `in-progress` / `locally-accepted` | `e73568a70b08af718e745df9117e13784d70313f` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-115` | `in-progress` / `locally-accepted` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | `e73568a70b08af718e745df9117e13784d70313f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-132` | `in-progress` / `locally-accepted` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-20` | `in-progress` / `locally-accepted` | `83e5719ff80e2da6bb8a52823d438550354082e5` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-133` | `in-progress` / `locally-accepted` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | `83e5719ff80e2da6bb8a52823d438550354082e5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-89` | `in-progress` / `locally-accepted` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-134` | `in-progress` / `locally-accepted` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-121` | `in-progress` / `locally-accepted` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_promotable_staging_and_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-47` | `in-progress` / `locally-accepted` | `167c0471009b3315dab1f383d53b502643d52484` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-135` | `in-progress` / `locally-accepted` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | `167c0471009b3315dab1f383d53b502643d52484` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-106` | `in-progress` / `locally-accepted` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_rebind_and_restart_subset.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-76` | `in-progress` / `locally-accepted` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-136` | `in-progress` / `locally-accepted` | `31e287ea78736f1adab242dfd7360220ede54475` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-32` | `in-progress` / `locally-accepted` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | `31e287ea78736f1adab242dfd7360220ede54475` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_check.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-21` | `in-progress` / `locally-accepted` | `49065bf4a6659484aa82467e221ec18af39016e7` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-137` | `in-progress` / `locally-accepted` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | `49065bf4a6659484aa82467e221ec18af39016e7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-107` | `in-progress` / `locally-accepted` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-138` | `in-progress` / `locally-accepted` | `b4d119cef6f33017d593878107e3344ad08cbe40` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-90` | `in-progress` / `locally-accepted` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | `b4d119cef6f33017d593878107e3344ad08cbe40` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-139` | `in-progress` / `locally-accepted` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-108` | `in-progress` / `locally-accepted` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-140` | `in-progress` / `locally-accepted` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-48` | `in-progress` / `locally-accepted` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_migrators.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-79` | `in-progress` / `locally-accepted` | `480c4b414fb0c562347c26782edb85a2275f8d97` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_external_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-49` | `in-progress` / `locally-accepted` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | `480c4b414fb0c562347c26782edb85a2275f8d97` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-113` | `in-progress` / `locally-accepted` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-141` | `in-progress` / `locally-accepted` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-69` | `in-progress` / `locally-accepted` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_commit_and_pinning.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-77` | `in-progress` / `locally-accepted` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_steady_state_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-22` | `in-progress` / `locally-accepted` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-142` | `in-progress` / `locally-accepted` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-91` | `in-progress` / `locally-accepted` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_platform_class_a_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-109` | `in-progress` / `locally-accepted` | `5149fef9c6db7b41694e855b33466814d2db58af` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_darwin_fstab_and_2pc_precheck.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-68` | `in-progress` / `locally-accepted` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | `5149fef9c6db7b41694e855b33466814d2db58af` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-143` | `in-progress` / `locally-accepted` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-74` | `in-progress` / `locally-accepted` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-144` | `in-progress` / `locally-accepted` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-50` | `in-progress` / `locally-accepted` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_freeze_stages.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-51` | `in-progress` / `locally-accepted` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_and_recovery.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-92` | `in-progress` / `locally-accepted` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-145` | `in-progress` / `locally-accepted` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-78` | `in-progress` / `locally-accepted` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_restore_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-93` | `in-progress` / `locally-accepted` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_gen_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-66` | `in-progress` / `locally-accepted` | `347ed8043bf35b00f065f85d486f63f31d67a097` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_crypto_and_drill.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-119` | `in-progress` / `locally-accepted` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | `347ed8043bf35b00f065f85d486f63f31d67a097` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_storage_probes_and_salted_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-110` | `in-progress` / `locally-accepted` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_crypto_framing_and_mac.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-72` | `in-progress` / `locally-accepted` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_drill_and_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-114` | `in-progress` / `locally-accepted` | `ee68a33949030a19e37d8864bbfb998e1728460d` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_export_crossgen_and_2pc.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-36` | `in-progress` / `locally-accepted` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | `ee68a33949030a19e37d8864bbfb998e1728460d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-146` | `in-progress` / `locally-accepted` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-52` | `in-progress` / `locally-accepted` | `e56f514d07212f232310d5f8c02af515997a1131` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-147` | `in-progress` / `locally-accepted` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | `e56f514d07212f232310d5f8c02af515997a1131` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-111` | `in-progress` / `locally-accepted` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-148` | `in-progress` / `locally-accepted` | `760b013449af45de2764e34eb8660d8a611f312e` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-94` | `in-progress` / `locally-accepted` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | `760b013449af45de2764e34eb8660d8a611f312e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_restore_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-34` | `in-progress` / `locally-accepted` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-149` | `in-progress` / `locally-accepted` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-95` | `in-progress` / `locally-accepted` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_ledger_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-53` | `in-progress` / `locally-accepted` | `f29960f0295c3301ce244c38307e401517879ea7` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-150` | `in-progress` / `locally-accepted` | `3675bc1249108256f6ca1b375d41d99747283527` | `f29960f0295c3301ce244c38307e401517879ea7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-75` | `in-progress` / `locally-accepted` | `81d94b737318688974d0210aa8fa63527ccb73a3` | `3675bc1249108256f6ca1b375d41d99747283527` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_prepare_and_revoke.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-96` | `in-progress` / `locally-accepted` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | `81d94b737318688974d0210aa8fa63527ccb73a3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-151` | `in-progress` / `locally-accepted` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-112` | `in-progress` / `locally-accepted` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_revoke_reissue_and_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-23` | `in-progress` / `locally-accepted` | `fd7342972af4bf7931e9066f0a34d423d5470808` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_stage12_and_revoke.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-97` | `in-progress` / `locally-accepted` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | `fd7342972af4bf7931e9066f0a34d423d5470808` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-152` | `in-progress` / `locally-accepted` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-54` | `in-progress` / `locally-accepted` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_stage3_committing.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-98` | `in-progress` / `locally-accepted` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-153` | `in-progress` / `locally-accepted` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-154` | `in-progress` / `locally-accepted` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-167` | `in-progress` / `locally-accepted` | `18ccb64c8c76d44dae111d37f775e8a9466f6a25` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check+VER6 rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-165` | `in-progress` / `remote-pending` | `e1c47aa6667a0761d142e21e3a224657d045c565` | `f89ad868a5772bfe7866464f76fc76ad2328ce22` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check+VER6 rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 | PASS: ER-04 C①②③④⑤⑥ tag=v0.45.17 megaui_sha=deeebd406da933e2218b3d31fcd5d5134eb2fa12 release=published er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: REL-DL-01 workflows=pending-audit D-PENDING-SELF conclusion=pending rc=0 |
+| `DL-01` | `done` / `complete` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | `27f152b4c9670c64ec7950cf95133c3e669e60f4` | PASS: IG-2+IG-4+unittest+strict-engine rc=0 tests=31/31 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-02` | `done` / `complete` | `b38b81bda1855561a3085e6ec685091d928baac2` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | PASS: IG-2+IG-3-dl02+IG-4+unittest+strict-engine rc=0 tests=44/44 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | N/A（纯内部启动隔离重构） | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-03` | `done` / `complete` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | `b38b81bda1855561a3085e6ec685091d928baac2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=53/53 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_build_determinism.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=AGENTS.md,docs/contributing.md,docs/contributing.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-04` | `done` / `complete` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=82/82 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_options_schema.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-42` | `done` / `complete` | `a00e9fce5ade13daf18c9656aadcaefe8d81d0c7` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=102/102 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_aliases_and_redaction.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-05` | `done` / `complete` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | `a00e9fce5ade13daf18c9656aadcaefe8d81d0c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=120/120 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_config_loader.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-35` | `done` / `complete` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | `0039794d37cc0f21d892c5822cfde6a321397bbc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=129/129 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_safety_flags.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-45` | `done` / `complete` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=139/139 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_dry_run_isolation.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-06` | `done` / `complete` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=151/151 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_project_scope_isolation.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-43` | `done` / `complete` | `96163c76e493ea43a296ff972d47269b8546bb3b` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=156/156 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_macos_orb_isolation.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-25` | `done` / `complete` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | `96163c76e493ea43a296ff972d47269b8546bb3b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=166/166 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_ports_override_matrix.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-83` | `done` / `complete` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=176/176 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_port_conflict_probe.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-26` | `done` / `complete` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | `ca0961f1f063eb3fa69443608d41e0dbf5c9d225` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=244/244 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_images_restart_policy.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-07` | `done` / `complete` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | `f9339ad064035cd12fb48546bd218003ca96b0b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=339/339 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_mgr.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-33` | `done` / `complete` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | `725a007e3ae4ac7ee37fda70a9665bb137686517` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=454/454 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_legacy_secrets_adopt.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-84` | `done` / `complete` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | `26cc70dff07175650bbae9344255f7ea5e3cab64` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=553/553 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_secrets_rotation_pending.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-27` | `done` / `complete` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | `2bd56a7fcc1f7dfe594cd7218c955a80afce7db4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=650/650 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_postgres.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-85` | `done` / `complete` | `7e730df5442e103cfda783231725972affe6cca6` | `4075280e69cf9c886d31435d85e62bfa2f0aab6c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=706/706 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-124` | `done` / `complete` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | `7e730df5442e103cfda783231725972affe6cca6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=712/712 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_precheck_and_roles.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-103` | `done` / `complete` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | `a4fefd7625a2d3798d4d154cb54a0cab12938a37` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=740/740 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-125` | `done` / `complete` | `c354ea6862281abdf08c575bf76a1894622de3cc` | `5bc9d8d7b60c5293cc5173ee9a462cca29c1c88d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=796/796 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_external_pg_export_and_2pc_precheck.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-08` | `done` / `complete` | `87524e69204242bc3c60a089789f4be114229a42` | `c354ea6862281abdf08c575bf76a1894622de3cc` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_traces_cedar_schema.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-44` | `done` / `complete` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | `87524e69204242bc3c60a089789f4be114229a42` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_oci_git_flags_schema.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-28` | `done` / `complete` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_megaui_feishu_schema.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-29` | `done` / `complete` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-86` | `done` / `complete` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_auto_ca_lifecycle.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-09` | `done` / `complete` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | `db99ba0eaa23ef4325d0eacdeecdbc7b908a901e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_platform_probe.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-59` | `done` / `complete` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | `0e3e9a01b72f61b444109944f8127594464f9c0a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_resource_compose_caps.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-10` | `done` / `complete` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | `331d3bfb242b0d687d9bfd9a5aba6789c6d7d426` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_volume_permissions_selinux.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-11` | `done` / `complete` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | `e2c7d941c3400ded5b4ecac5ea21bae556072802` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_events_bus.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-55` | `done` / `complete` | `03defa5fad7de99eda93d95af251756446915155` | `7b224067f816362bcf3bbe277f7caf3b4c0c5a60` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tty_throttle_fallback.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-12` | `done` / `complete` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | `03defa5fad7de99eda93d95af251756446915155` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-126` | `done` / `complete` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | `fdd357a9fe037c470abb3aeba156dc0b036d3634` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_download_pull_progress.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-13` | `done` / `complete` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | `a900612fb0cac1d4454bf3d94ecf122dccf2c255` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_watch_diagnostics.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-14` | `done` / `complete` | `c462c80957cdf2a78d816c287d20027fae1de278` | `52269250f80e2285216dfc17ce3db8cdd5ef91d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tui_hub_pty.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-15` | `done` / `complete` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | `c462c80957cdf2a78d816c287d20027fae1de278` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_manifest_and_status.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-58` | `done` / `complete` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | `1d39cb95cc343c2bfb5de60074abf59a205a339f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_authority_guards_and_repair.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-87` | `done` / `complete` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | `2b364b72116f9de16dd5572af3d1d1bd108c8e39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_pinning_and_pull_override.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-120` | `done` / `complete` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | `9502c401b4457a6a66a5188b823ffb6d5077ec93` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_image_drift_guard_and_tag_recovery.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-104` | `done` / `complete` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | `b82e4437889cb5dd3717aea8a761e06b55a84114` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_digest_first_pinning_and_profile_drift.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-16` | `done` / `complete` | `58264c22ede8db5a28d477452f213e9789120db8` | `ed0ea9233d4cb2ef668d3d6a49a2f55b4db608cf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-127` | `done` / `complete` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | `58264c22ede8db5a28d477452f213e9789120db8` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_readonly.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-56` | `done` / `complete` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | `b6209139bf41cd045689e7c4ea75a649750a96fd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_hook.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-30` | `done` / `complete` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | `eecc9fe2e7964bc6ba9d1bf16f0986ba77f481c5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_external_tls.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-17` | `done` / `complete` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | `85c338806fb7ef86d9a2f79d903c20ce90f1272f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_reversible.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-57` | `done` / `complete` | `40cf2193b6f2d076049f21d332f427da16d9115c` | `780f9d08bdb77cc6a6f62ea31ccc754c10959eef` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-128` | `done` / `complete` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | `40cf2193b6f2d076049f21d332f427da16d9115c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_reversible_absence_and_cleanup.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-18` | `done` / `complete` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | `ee3ad92a4c9a652d6ddcd836477befb8446a4cc1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_postdeploy_disposable.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-19` | `done` / `complete` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | `b9db6ec029c1f8f6f8b58cb4345316b952bdd639` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-129` | `done` / `complete` | `968e56fe4ad333fb51350c9317358be7e20a116c` | `23a05299f93d3da3c15491ed82bd445b43dc805c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_fence_and_isolation.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-73` | `done` / `complete` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | `968e56fe4ad333fb51350c9317358be7e20a116c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_external_pg_drain_and_restore.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-67` | `done` / `complete` | `e84d5cda05a867fc1770aaec83282555457a33b9` | `7011d0553ac1b6fbed02b312bb420ed3b4eecbfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_isolated_export_and_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-88` | `done` / `complete` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | `e84d5cda05a867fc1770aaec83282555457a33b9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-130` | `done` / `complete` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | `8c98d45b23593562152c9b55b5c0fa0d37fbdfc6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_consistency_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-105` | `done` / `complete` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | `ff4137ad4015b9aa2ed85f3bc2fbbb7094eea89b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-131` | `done` / `complete` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | `fe6ace758dcfcc21d9da9f96541d8550f12dbc39` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_2pc_and_physical_identity.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-46` | `done` / `complete` | `e73568a70b08af718e745df9117e13784d70313f` | `c83b04de14d53dfb14f4bd221e9d3ab1edcdc9eb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-115` | `done` / `complete` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | `e73568a70b08af718e745df9117e13784d70313f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-132` | `done` / `complete` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | `19592c6cf30285ea7389c780fe32554aa4c338ba` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_backup_verify_physical_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-20` | `done` / `complete` | `83e5719ff80e2da6bb8a52823d438550354082e5` | `f6cc1741acc39b0993471762f6d1ecd1e090b4b5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-133` | `done` / `complete` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | `83e5719ff80e2da6bb8a52823d438550354082e5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_preflight_and_staging.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-89` | `done` / `complete` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | `5b55c565c1f6e74d869f3f4b3c03a2fa9134c1d3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-134` | `done` / `complete` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | `e7e8596cf8a3c890b90dfa4313f63d0146a17766` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_fence_drain_and_rollback.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-121` | `done` / `complete` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | `e9c11f1c7c549e07a4675b260e9151d4d5303173` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_promotable_staging_and_recovery.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-47` | `done` / `complete` | `167c0471009b3315dab1f383d53b502643d52484` | `d80fa121580d37151e728c23f7d97b9c37624e4d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-135` | `done` / `complete` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | `167c0471009b3315dab1f383d53b502643d52484` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_clone_and_cutover.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-106` | `done` / `complete` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | `59a6cca6a9117b0d4f21ececa7a62efc8b5bdde9` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_rebind_and_restart_subset.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-76` | `done` / `complete` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | `be75408a2f7ed834b2f5e76643eb7a90306dfbbf` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-136` | `done` / `complete` | `31e287ea78736f1adab242dfd7360220ede54475` | `ef2db461c94e88b45aa933ecdf07d210976cb9d4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_restore_pinning_and_commit_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-32` | `done` / `complete` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | `31e287ea78736f1adab242dfd7360220ede54475` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_check.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-21` | `done` / `complete` | `49065bf4a6659484aa82467e221ec18af39016e7` | `4a4fbebbb6374f7b08e81d6208b68328998ab8c0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-137` | `done` / `complete` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | `49065bf4a6659484aa82467e221ec18af39016e7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_preflight_and_stage_a.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-107` | `done` / `complete` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | `a76d94fe4bc980738fc234fd2add3e7093f4221b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-138` | `done` / `complete` | `b4d119cef6f33017d593878107e3344ad08cbe40` | `4d5419e7a2a1493decaa6649d2a7a63fea6299b6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_precheck_2pc_and_roles.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-90` | `done` / `complete` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | `b4d119cef6f33017d593878107e3344ad08cbe40` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-139` | `done` / `complete` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | `4c339485cdd370a613eeb5ff7ded383b462a70da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_matrix_and_digest_pull.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-108` | `done` / `complete` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | `f6997dc7b7b8ac51f7fff2b1668db6ec73ad705b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-140` | `done` / `complete` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | `8739d3ff04be5f403b263917959cae0e597ae2ee` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_a_fencing_and_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-48` | `done` / `complete` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | `d42a3c829c0cc33d5432a87715fbad7f4820b7c7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_migrators.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-79` | `done` / `complete` | `480c4b414fb0c562347c26782edb85a2275f8d97` | `ac46baf9d6dfce13857ca01d7ae5676d9a98721c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_external_pg.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-49` | `done` / `complete` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | `480c4b414fb0c562347c26782edb85a2275f8d97` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-113` | `done` / `complete` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | `b4ee7986f4dd3254f379330d8b2b6876672c4723` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-141` | `done` / `complete` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | `c784c6bf4bcaba9bf4f9c46b5cac194149287986` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_stage_b_rollback_rebind.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-69` | `done` / `complete` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | `0cdd481ace4ac283613a879109e5e6d3d805baa5` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_commit_and_pinning.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-77` | `done` / `complete` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | `06bff89a94f84774abb8a444a322ecc56e2b1fd1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_update_steady_state_and_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-22` | `done` / `complete` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | `8e24fc968fa9f2a3b25d1f271764d4f7307c9190` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-142` | `done` / `complete` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | `64b2616c2e08bb2e014edac4c691dee7eba87701` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_preflight.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-91` | `done` / `complete` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | `51c9313a92f9c18489c37c7271e77dbba4a9aa1c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_platform_class_a_precheck.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-109` | `done` / `complete` | `5149fef9c6db7b41694e855b33466814d2db58af` | `72379f2f9ab3e7d42157a93bbff445b4c2d4ae28` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_darwin_fstab_and_2pc_precheck.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-68` | `done` / `complete` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | `5149fef9c6db7b41694e855b33466814d2db58af` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-143` | `done` / `complete` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | `cf441fdc56e61018ce6a472e16dfe2b0ace0b397` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_freeze_and_dump.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-74` | `done` / `complete` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | `80bc76a3537a0022e526d884f8113c3dc3a0fd5b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-144` | `done` / `complete` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | `1af64576fd485df5e562bc9aefb0213e32b5c765` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_phase1_pg_drain_and_dump.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-50` | `done` / `complete` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | `3b93faeb8048c30a00ce6d4e5be7ca0f65afebcb` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_freeze_stages.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-51` | `done` / `complete` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | `17ec407975ad35862af0e57382ca8ea5f197bcf1` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_and_recovery.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-92` | `done` / `complete` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | `f4c8237687c3d66f9bebbaa5c983ad51075caa48` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-145` | `done` / `complete` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | `ada7da1111c46ecc65ca603496f25ecfff6b76d0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_dropin_and_posix.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-78` | `done` / `complete` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | `e80d1a0fcf4dea477973271d34fcc00ef7ed129c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_restore_and_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-93` | `done` / `complete` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | `e9f1e4b8f1949b7fe61d1ab28091e9cca75b871a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_unfreeze_gen_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-66` | `done` / `complete` | `347ed8043bf35b00f065f85d486f63f31d67a097` | `f28e6c7ea2160f3b5e00810b4b99af3a69dc9bb4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_crypto_and_drill.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-119` | `done` / `complete` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | `347ed8043bf35b00f065f85d486f63f31d67a097` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_storage_probes_and_salted_probe.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-110` | `done` / `complete` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | `aeb1feea919d40450aa25ed19daa314bb51bc4b3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_crypto_framing_and_mac.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-72` | `done` / `complete` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | `61fb9978ab4fed8093ebb64f30c8b1508eadbb13` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_export_drill_and_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-114` | `done` / `complete` | `ee68a33949030a19e37d8864bbfb998e1728460d` | `828a2fea31461f2ec9c13a04774dd08d2302075b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_export_crossgen_and_2pc.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-36` | `done` / `complete` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | `ee68a33949030a19e37d8864bbfb998e1728460d` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-146` | `done` / `complete` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | `0164d32bc74a333c7ad6d8eaed76d5dc4b6edc18` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_authorize_and_lock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-52` | `done` / `complete` | `e56f514d07212f232310d5f8c02af515997a1131` | `e9e46f075e78fea537a1f6eaf26161684a9bd91f` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-147` | `done` / `complete` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | `e56f514d07212f232310d5f8c02af515997a1131` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_unfreeze.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-111` | `done` / `complete` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | `1fd4f45330f61017cf26f431a48406425e0bfdfd` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-148` | `done` / `complete` | `760b013449af45de2764e34eb8660d8a611f312e` | `36acd251178408918940ce74b0d7ed5f7bc1ec94` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_unfreeze_storage_and_pg.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-94` | `done` / `complete` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | `760b013449af45de2764e34eb8660d8a611f312e` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cutover_revoke_restore_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-34` | `done` / `complete` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | `708cddfbefbc3bfeaa5f667edd7b3aadd5f1f7fa` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-149` | `done` / `complete` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | `96d07e0516de3789c7cdb88a77695a9e0abc9e3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_prepare_and_drill_ledger.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-95` | `done` / `complete` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | `39c62b3dd9d8f5c2a695b8f7d79527af387798e2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_drill_ledger_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-53` | `done` / `complete` | `f29960f0295c3301ce244c38307e401517879ea7` | `02b66d3c1f937a484e1baa7542f0bbdd90fd8917` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-150` | `done` / `complete` | `3675bc1249108256f6ca1b375d41d99747283527` | `f29960f0295c3301ce244c38307e401517879ea7` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_remap_drill_and_ca.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-75` | `done` / `complete` | `81d94b737318688974d0210aa8fa63527ccb73a3` | `3675bc1249108256f6ca1b375d41d99747283527` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_prepare_and_revoke.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-96` | `done` / `complete` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | `81d94b737318688974d0210aa8fa63527ccb73a3` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-151` | `done` / `complete` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | `f2ae2585eb41e2cf0558598de9e677e0c7e2ef2c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_revoke_abandon_and_paired_cli.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-112` | `done` / `complete` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | `c8d3099386ca8e8da6533b5baf41586e902fdeb0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_target_revoke_reissue_and_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-23` | `done` / `complete` | `fd7342972af4bf7931e9066f0a34d423d5470808` | `447d855ab619e5580950f97e9f320c4c8d1daa3a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_stage12_and_revoke.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-97` | `done` / `complete` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | `fd7342972af4bf7931e9066f0a34d423d5470808` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-152` | `done` / `complete` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | `3d63da35d0a5632e586f5d0be4c5956fb0537f92` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_binding_and_stage12.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-54` | `done` / `complete` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | `2d26d0859c0c89da397b5c6e003f54ce6e34f6e0` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_stage3_committing.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-98` | `done` / `complete` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | `3f6f25c4269ed5444f6ff61ae99d3194e54791da` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-153` | `done` / `complete` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | `deb359abcaf6d89d8cb629889fba86418d08b9b4` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-154` | `done` / `complete` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-167` | `done` / `complete` | `18ccb64c8c76d44dae111d37f775e8a9466f6a25` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check+VER6 rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
+| `DL-165` | `done` / `complete` | `e1c47aa6667a0761d142e21e3a224657d045c565` | `f89ad868a5772bfe7866464f76fc76ad2328ce22` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check+VER6 rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 | PASS: ER-04 C①②③④⑤⑥ tag=v0.45.17 megaui_sha=deeebd406da933e2218b3d31fcd5d5134eb2fa12 release=published er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 mega2:docker.yml#53088548434 megaui:ci.yml#52933181573 megaui:docker.yml#53088564896 conclusion=success rc=0 |
 | `DL-168` | `in-progress` / `locally-accepted` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | `e1c47aa6667a0761d142e21e3a224657d045c565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
-| `DL-170` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | PENDING: sig-check+tag-check+release-check+cargo-check+write-set+link-check rc=0 checks=6/6 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit pub-audit er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
-| `DL-169` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-170` | `in-progress` / `locally-accepted` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
+| `DL-169` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | PENDING: workflows-check+sig-check+cargo-check+write-set+link-check rc=0 checks=5/5 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit evidence-closure er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
 | `DL-166` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-31` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-60` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
@@ -453859,6 +453859,7 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | DL-165-R10 | `DL-165` `ER-05` Round 10（用户授权 Codex 单审；针对 R9 `P1`/`P2` 闭环与最终 `A4` 工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 R9 `P1`（`plan-status.md:1` 与 `README.md:1058` 移除未见于证据的 `25s` 阈值、准确记述 `28.565s` `id_generator.rs:253` 子进程断言失败并标为疑因高并发负载干扰且待 `A4` 确认）与 `P2`（`README.md:1058` 显式限定全量 `nextest` 与原生 Linux `dockerd` 待 `A4` 远端 `mega2:repository-gates.yml` 通过，且刷新的 `dl165_a3_main_ci_runs.json` 证实 `52955976178` `completed/success`、`52955976087` Steps 1–15 `success` / Step 16 `failure`、`4125358f` / `deeebd40` 主干与双仓 `v0.45.17` `ABSENT_404`）全部闭环，`DL-165-R9` 台账、`DL-165` `er05=pending`、`PLAN_SHA=960e28b7bcc1fab0b41ef180327fd8141660b733e46c9a51468b8df29bd71963`、`dl165_a4_ver1_5_prereview_r10.txt` `5/5 EXIT=0`、精确 5 文件 `A4` 写集（`0.45.17`）、`cargo +nightly fmt --all --check`、`build.py --check`、`PYCACHE=NONE`、`f89ad868` 签名/DCO/范围与 `megaui=deeebd406da933e2218b3d31fcd5d5134eb2fa12` 全部无回归通过，批准进入 `er05=PASS`、`DL_FINAL_PRECOMMIT=1` 与签名提交 `A4`。详见 `scratch/codex_er05_dl165_r10.md`。 | `2026-12-31 20:00:11 UTC` |
 | DL-168-R1 | `DL-168` `ER-05` Round 1（用户授权 Codex 单审；针对 `mega2 v0.45.17` 推后实证审计候选与 3 文档工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（`Cargo`/源码/脚本/根 Compose 零改动、`__pycache__=0`）、`DL-165` 转记 `in-progress / remote-pending`（`COMMIT_SHA=e1c47aa6`、`+VER6`、`3713/3713`、`release=published`、`workflows=pending-audit`）、`DL-168` 记账（`CARD_BASE=e1c47aa6`、`SELF-COMMIT`、`PUB_AUDIT_PRE_GATES` `checks=6/6`、`er05=pending`、`awaiting=DL-166`）、170 卡表头与台账一致、`HEAD` 签名/DCO、`Cargo 0.45.17`、`build.py --check` `OK`、`dl168_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl168_ver1_8_prereview.txt` `8/8 EXIT=0` 与 `task-9314` `VER6..VER8` `3/3 EXIT=0`、`dl165_v04517_releases.json` 与 `dl165_all5_workflows.json`/`dl165_all5_workflow_jobs.json`（5/5 工作流 15 jobs 223 steps `success`）及 `plan-status.md:1`/`README.md:1058` 事实一致，批准回填 `er05=PASS`、复跑 `VER9` 并签名本地提交 `C_168`（不单推）。详见 `scratch/codex_er05_dl168_r1.md`。 | `2027-01-01 05:23:58 UTC` |
 | DL-170-R1 | `DL-170` `ER-05` Round 1（用户授权 Codex 单审；针对 `megaui v0.45.17` 推后实证审计候选与 3 文档工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（相对 `HEAD` 与 `e1c47aa6` 零 `Cargo`/源码/脚本/根 Compose 改动、`__pycache__=0`）、`C_168=7d34ceab827d` 签名/DCO/`dl168_ver9_final.txt` `VER9_RC=0` 及 `DL-168` 台账回填（`checks=7/7`、`er05=PASS`、`awaiting=DL-166`）、`DL-170` 记账（`CARD_BASE=7d34ceab827d`、`SELF-COMMIT`、`checks=6/6`、`er05=pending`、`awaiting=DL-166`）、170 卡状态对账（130 `in-progress / locally-accepted` + 1 `in-progress / remote-pending` + 39 `pending`）、`EXPECTED_PLAN_SHA256=37ed98b2923a40cf46792dbd4550d5c06c432270fd82620f4d09596bc8940544`、`build.py --check` `OK`、`dl170_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl170_ver1_7_prereview.txt` `7/7 EXIT=0`、双仓标注 tag/5 段 Release 及 5/5 工作流 15 jobs 223 steps `success` 与 `plan-status.md:1`/`README.md:1058` 一致，批准回填 `er05=PASS`、复跑 `VER8` 并签名本地提交 `C_170`（不单推）。详见 `scratch/codex_er05_dl170_r1.md`。 | `2027-01-01 05:29:38 UTC` |
+| DL-169-R1 | `DL-169` `ER-05` Round 1（用户授权 Codex 单审；针对 5 工作流实证、129 卡晋级 `done / complete` 候选与 3 文档工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（相对 `HEAD`/`C_168`/`A4` 零 `Cargo`/源码/脚本/根 Compose 改动、`__pycache__=0`）、`C_170=ecfd070d423b` 签名/DCO/`dl170_ver8_final.txt` `DL170_VER8_RC=0` 及 `DL-170` 回填（`checks=7/7`、`er05=PASS`、`awaiting=DL-166`）、129 卡晋级 `done / complete` 表头与台账完全对齐（127 实现卡保留 `109 dco=yes / 18 dco=waived-legacy` 与 `C①③④⑤⑥(inherited=DL-165)` + 3 工作流、`DL-167` `C①③④⑤⑥ G-12-deferred` + 3 工作流、`DL-165` 无 `G-12-deferred` + 全 5 工作流 `53030136536`/`53030136516`/`53088548434`/`52933181573`/`53088564896`）、`DL-168`/`DL-170`/`DL-169` 保持 `in-progress / locally-accepted` + `awaiting=DL-166`、`DL-166` 与 Phase 6 37 卡保持 `pending`、`EXPECTED_PLAN_SHA256=69e38bf89d696b37a27ca197ea3cc3b6d54f1634029a4e52bf5c24164e2fb251`、`build.py --check` `OK`、`dl169_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl169_ver1_8_prereview.txt` `8/8 EXIT=0`、GitHub 5 工作流（15 jobs / 223 steps）实证 `success` 与 `plan-status.md:1`/`README.md:1058` 一致，批准回填 `er05=PASS`、复跑 `VER9` 并签名本地提交 `C_169`（不单推）。详见 `scratch/codex_er05_dl169_r1.md`。 | `2027-01-01 05:35:51 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
