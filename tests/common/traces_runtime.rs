@@ -89,6 +89,7 @@ impl TracesRuntime {
                 "MEGA_TRACES__SERVER_ID",
                 "11111111-1111-4111-8111-111111111111",
             );
+            init.env("MEGA_TRACES__PUBLIC_READ", "false");
             init.env("MEGA_CEDAR__ENFORCEMENT", "off");
             init.env("MEGA_DATABASE__DB_URL", &database_url);
             init.env("MEGA_REDIS__URL", crate::snowflake::redis_url());
@@ -120,6 +121,7 @@ impl TracesRuntime {
                 "MEGA_TRACES__SERVER_ID",
                 "11111111-1111-4111-8111-111111111111",
             )
+            .env("MEGA_TRACES__PUBLIC_READ", "false")
             .env("MEGA_CEDAR__ENFORCEMENT", "off")
             .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
             .env(

@@ -2734,7 +2734,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "lfs_paths",
             "include_unscoped_lfs",
         ]),
-        "traces" => Some(&["enabled", "server_id", "scope"]),
+        "traces" => Some(&["enabled", "server_id", "scope", "public_read"]),
         "github_sync" => Some(&[
             "enabled",
             "ssh_host",

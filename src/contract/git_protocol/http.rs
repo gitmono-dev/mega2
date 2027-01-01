@@ -354,12 +354,18 @@ impl TraceHttpAuth {
 
 /// Resolve a website user once per GET. Only the configured session cookie
 /// goes to the website. Git transports never call this function.
+///
+/// Public reads skip credentials only for non-bot callers. Delegated bots
+/// still require enforced scope checks here and full grant checks per target.
 pub(crate) async fn authenticate_trace_api(
     state: &ProtocolApiState,
     headers: &http::HeaderMap,
     bot_ctx: Option<&DelegatedBotContext>,
     store: &BrowserSessionStore,
 ) -> Result<Option<LoginUser>, MegaError> {
+    if bot_ctx.is_none() && state.storage.config().traces.public_read {
+        return Ok(None);
+    }
     if let Some(cookie) = headers.get(http::header::COOKIE) {
         if bot_ctx.is_some()
             || headers.contains_key(AUTHORIZATION)
@@ -417,6 +423,10 @@ pub(crate) async fn authenticate_trace_api(
 /// `trace_credential_binding`; PAT / static-push-token callers keep their
 /// existing active-binding path. Unknown and unreadable targets return the
 /// identical `404` (`TracesError::UnknownScope`).
+///
+/// Even with `[traces] public_read`, delegated bots must satisfy their request
+/// scope and the delegator's Cedar permissions for the target. Only non-bot
+/// callers can read active targets as `public`.
 pub(crate) async fn authorize_trace_api_read(
     state: &ProtocolApiState,
     headers: &http::HeaderMap,
@@ -491,6 +501,9 @@ pub(crate) async fn authorize_trace_api_read(
         };
     }
 
+    if state.storage.config().traces.public_read {
+        return Ok("public".to_owned());
+    }
     let auth = trace_http_auth(state, headers).await?;
     match authorize_traces(
         state.storage.mono_storage().get_connection(),
@@ -1807,6 +1820,34 @@ mod tests {
         assert!(presented_git_http_token(&http::HeaderMap::new()).is_none());
     }
 
+    fn seed_bot_acl(storage: &Storage) {
+        let acl_json = serde_json::json!({
+            "users": {
+                r#"User::"app-reader""#: { "euid": r#"User::"app-reader""#, "parents": [r#"UserGroup::"app_reader""#] }
+            },
+            "user_groups": {
+                r#"UserGroup::"root_admin""#: { "euid": r#"UserGroup::"root_admin""#, "parents": [r#"UserGroup::"root_maint""#] },
+                r#"UserGroup::"root_maint""#: { "euid": r#"UserGroup::"root_maint""#, "parents": [r#"UserGroup::"root_reader""#] },
+                r#"UserGroup::"root_reader""#: { "euid": r#"UserGroup::"root_reader""#, "parents": [] },
+                r#"UserGroup::"app_admin""#: { "euid": r#"UserGroup::"app_admin""#, "parents": [r#"UserGroup::"app_maint""#] },
+                r#"UserGroup::"app_maint""#: { "euid": r#"UserGroup::"app_maint""#, "parents": [r#"UserGroup::"app_reader""#] },
+                r#"UserGroup::"app_reader""#: { "euid": r#"UserGroup::"app_reader""#, "parents": [] }
+            },
+            "repos": {
+                r#"Repository::"/""#: { "euid": r#"Repository::"/""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"root_admin""#, "maintainers": r#"UserGroup::"root_maint""#, "readers": r#"UserGroup::"root_reader""# },
+                r#"Repository::"/project/app""#: { "euid": r#"Repository::"/project/app""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"app_admin""#, "maintainers": r#"UserGroup::"app_maint""#, "readers": r#"UserGroup::"app_reader""# },
+                r#"Repository::"/project/secret""#: { "euid": r#"Repository::"/project/secret""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"root_admin""#, "maintainers": r#"UserGroup::"root_maint""#, "readers": r#"UserGroup::"root_reader""# }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        storage
+            .entity_store
+            .ensure(&acl_json)
+            .expect("ensure entity store");
+    }
+
     #[tokio::test]
     async fn spb05_trace_api_auth_delegated_bot_and_pat_mutual_exclusion() {
         use std::collections::HashSet;
@@ -1826,6 +1867,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = isolated_config(dir.path().join("config"));
         config.traces.enabled = true;
+        config.traces.public_read = false;
         config.cedar.enforcement = "enforce".to_string();
         config.git.push_auth = Some(PushAuth::Token);
         config.git.push_tokens = vec![PushTokenConfig {
@@ -1835,30 +1877,7 @@ mod tests {
         }];
         let storage = test_storage_with_config(dir.path(), config).await;
 
-        let acl_json = serde_json::json!({
-            "users": {
-                r#"User::"app-reader""#: { "euid": r#"User::"app-reader""#, "parents": [r#"UserGroup::"app_reader""#] }
-            },
-            "user_groups": {
-                r#"UserGroup::"root_admin""#: { "euid": r#"UserGroup::"root_admin""#, "parents": [r#"UserGroup::"root_maint""#] },
-                r#"UserGroup::"root_maint""#: { "euid": r#"UserGroup::"root_maint""#, "parents": [r#"UserGroup::"root_reader""#] },
-                r#"UserGroup::"root_reader""#: { "euid": r#"UserGroup::"root_reader""#, "parents": [] },
-                r#"UserGroup::"app_admin""#: { "euid": r#"UserGroup::"app_admin""#, "parents": [r#"UserGroup::"app_maint""#] },
-                r#"UserGroup::"app_maint""#: { "euid": r#"UserGroup::"app_maint""#, "parents": [r#"UserGroup::"app_reader""#] },
-                r#"UserGroup::"app_reader""#: { "euid": r#"UserGroup::"app_reader""#, "parents": [] }
-            },
-            "repos": {
-                r#"Repository::"/""#: { "euid": r#"Repository::"/""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"root_admin""#, "maintainers": r#"UserGroup::"root_maint""#, "readers": r#"UserGroup::"root_reader""# },
-                r#"Repository::"/project/app""#: { "euid": r#"Repository::"/project/app""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"app_admin""#, "maintainers": r#"UserGroup::"app_maint""#, "readers": r#"UserGroup::"app_reader""# }
-            },
-            "changelists": {},
-            "issues": {}
-        })
-        .to_string();
-        storage
-            .entity_store
-            .ensure(&acl_json)
-            .expect("ensure entity store");
+        seed_bot_acl(&storage);
 
         // Bind static push token so PAT path works alongside Bot path.
         let db = storage.mono_storage().get_connection().clone();
@@ -2009,5 +2028,105 @@ mod tests {
         authorize_trace_api_read(&state, &pat_headers, None, "/project/app", None)
             .await
             .expect("PAT read /project/app");
+    }
+
+    #[tokio::test]
+    async fn public_read_opens_the_read_api_but_not_traces_git() {
+        use std::collections::HashSet;
+
+        use crate::{
+            config::testing::isolated_config,
+            contract::policy::{
+                ActionEnum,
+                scope::{CanonicalPathPrefix, RequestScope},
+            },
+            jupiter::tests::test_storage_with_config,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = isolated_config(dir.path().join("config"));
+        config.traces.enabled = true;
+        config.cedar.enforcement = "enforce".to_string();
+        assert!(config.traces.public_read);
+        let storage = test_storage_with_config(dir.path(), config).await;
+        seed_bot_acl(&storage);
+        let state = ProtocolApiState {
+            entity_store: storage.entity_store.clone(),
+            storage,
+            git_object_cache: Arc::new(crate::ceres::api_service::cache::GitObjectCache {
+                connection: crate::jupiter::tests::test_redis_manager().await,
+                prefix: String::new(),
+            }),
+        };
+        let store = BrowserSessionStore::Anonymous;
+        let headers = http::HeaderMap::new();
+
+        assert!(
+            authenticate_trace_api(&state, &headers, None, &store)
+                .await
+                .expect("anonymous authenticate")
+                .is_none()
+        );
+        for path in ["/project/app", "/project/secret"] {
+            assert_eq!(
+                authorize_trace_api_read(&state, &headers, None, path, None)
+                    .await
+                    .expect("anonymous read"),
+                "public"
+            );
+        }
+
+        let prefixes = vec![CanonicalPathPrefix::new("/project/app").expect("prefix")];
+        let mut bot = DelegatedBotContext {
+            jti: "jti-http-2".to_string(),
+            bot_id: "bot-http-2".to_string(),
+            bot_slug: "trace-bot".to_string(),
+            delegator_username: "app-reader".to_string(),
+            grant_id: "grant-2".to_string(),
+            scopes: HashSet::from([BotScope::CodeRead]),
+            path_prefixes: prefixes.clone(),
+            request_scope: RequestScope::restricted(
+                HashSet::from([ActionEnum::ViewRepo]),
+                prefixes,
+            ),
+            iat: 1_796_400_000,
+            exp: 1_796_400_060,
+            kid: "k1".to_string(),
+        };
+        assert!(matches!(
+            authenticate_trace_api(&state, &headers, Some(&bot), &store).await,
+            Err(MegaError::Traces(TracesError::UnknownScope))
+        ));
+        assert!(matches!(
+            authorize_trace_api_read(&state, &headers, Some(&bot), "/project/app", None).await,
+            Err(MegaError::Traces(TracesError::UnknownScope))
+        ));
+        bot.scopes = HashSet::from([BotScope::TracesRead]);
+        authenticate_trace_api(&state, &headers, Some(&bot), &store)
+            .await
+            .expect("scoped bot authenticate");
+        assert_eq!(
+            authorize_trace_api_read(&state, &headers, Some(&bot), "/project/app", None)
+                .await
+                .expect("scoped bot read"),
+            "service-principal:bot-http-2"
+        );
+        assert!(matches!(
+            authorize_trace_api_read(&state, &headers, Some(&bot), "/project/secret", None).await,
+            Err(MegaError::Traces(TracesError::UnknownScope))
+        ));
+
+        // Traces Git keeps requiring a credential for both directions.
+        let locator = trace_http_locator(std::path::Path::new(
+            "/.traces/by-scope/22222222-2222-4222-8222-222222222222.git",
+        ))
+        .expect("locator parses")
+        .expect("traces locator");
+        for service in [ServiceType::UploadPack, ServiceType::ReceivePack] {
+            assert!(matches!(
+                trace_info_refs(&state, &locator, service, &headers).await,
+                Err(MegaError::Traces(TracesError::Unauthenticated))
+            ));
+        }
     }
 }

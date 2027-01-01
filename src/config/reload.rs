@@ -162,6 +162,10 @@ impl ConfigHandle {
             next.mst2.region_hints_enabled = candidate.mst2.region_hints_enabled;
             report.applied_fields.push("mst2.region_hints_enabled");
         }
+        if current.traces.public_read != candidate.traces.public_read {
+            next.traces.public_read = candidate.traces.public_read;
+            report.applied_fields.push("traces.public_read");
+        }
         if current.mst2.prefetch_streams != candidate.mst2.prefetch_streams {
             report.restart_required_fields.push("mst2.prefetch_streams");
         }

@@ -1221,6 +1221,93 @@ fn server_identity_stability_credential_rotation_keeps_server_id() {
 }
 
 #[test]
+fn traces_public_read_defaults_true_and_parses_explicit_values() {
+    use super::{Config, TracesConfig, testing::EnvVarGuard};
+
+    let defaults = TracesConfig::default();
+    assert!(defaults.public_read);
+    assert!(!defaults.enabled);
+    assert_eq!(defaults.server_id, None);
+    assert_eq!(defaults.scope, None);
+    assert_eq!(toml::from_str::<TracesConfig>("").unwrap(), defaults);
+
+    let parse = |body: &str| {
+        let value = toml::from_str::<toml::Value>(body).unwrap();
+        crate::config::validate::reject_unknown_fields(&value).expect("known traces fields");
+        value["traces"].clone().try_into::<TracesConfig>()
+    };
+    let enabled = parse("[traces]\nenabled = true").unwrap();
+    assert!(enabled.enabled && enabled.public_read);
+    assert!(!parse("[traces]\npublic_read = false").unwrap().public_read);
+    assert!(parse("[traces]\npublic_read = true").unwrap().public_read);
+    parse("[traces]\npublic_read = \"sometimes\"").expect_err("public_read is a boolean");
+
+    // Full loads accept the key and the matching environment override.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let body = traces_identity_toml(
+        dir.path(),
+        "postgres://mega:one@127.0.0.1/mega",
+        "ssh-ed25519 AAAAONE",
+    );
+    let lock = super::testing::env_lock();
+    let _db = EnvVarGuard::remove(&lock, "MEGA_DATABASE__DB_URL");
+    let _unset = EnvVarGuard::remove(&lock, "MEGA_TRACES__PUBLIC_READ");
+    assert!(Config::load_str(&body).unwrap().traces.public_read);
+    let strict = format!("{body}public_read = false\n");
+    assert!(!Config::load_str(&strict).unwrap().traces.public_read);
+    let _strict = EnvVarGuard::set(&lock, "MEGA_TRACES__PUBLIC_READ", "false");
+    assert!(!Config::load_str(&body).unwrap().traces.public_read);
+}
+
+#[test]
+fn traces_public_read_is_documented_in_sample_profiles() {
+    for (name, body) in [
+        ("config.toml", include_str!("../../config/config.toml")),
+        (
+            "config-review.toml",
+            include_str!("../../config/config-review.toml"),
+        ),
+        (
+            "config-storage-only.toml",
+            include_str!("../../config/config-storage-only.toml"),
+        ),
+    ] {
+        let value = toml::from_str::<toml::Value>(body).unwrap();
+        let traces = &value["traces"];
+        assert_eq!(traces["enabled"].as_bool(), Some(false), "{name}");
+        assert_eq!(traces["public_read"].as_bool(), Some(true), "{name}");
+    }
+}
+
+#[test]
+fn traces_public_read_reloads_without_restart() {
+    let mut config = valid_config();
+    assert!(config.traces.public_read);
+    let handle = ConfigHandle::new(config.clone());
+    for public_read in [false, true] {
+        config.traces.public_read = public_read;
+        let report = handle.reload(config.clone()).expect("reload");
+        assert_eq!(report.applied_fields, vec!["traces.public_read"]);
+        assert!(!report.requires_restart(), "{report:?}");
+        assert_eq!(handle.snapshot().unwrap().traces.public_read, public_read);
+    }
+
+    // A restart-required change beside it still waits for the restart.
+    config.traces.public_read = false;
+    config.traces.enabled = true;
+    config.traces.server_id = Some(STABLE_SERVER_ID.to_owned());
+    let report = handle.reload(config).expect("mixed reload");
+    assert_eq!(report.applied_fields, vec!["traces.public_read"]);
+    assert_eq!(
+        report.restart_required_fields,
+        vec!["traces.enabled", "traces.server_id"]
+    );
+    let after = handle.snapshot().unwrap();
+    assert!(!after.traces.public_read);
+    assert!(!after.traces.enabled);
+}
+
+#[test]
 fn operator_tokens_syntax_and_scope_defaults() {
     use crate::config::{Config, GithubSyncOperatorAction};
     let dir = tempfile::tempdir().expect("temp dir");

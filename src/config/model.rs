@@ -373,9 +373,14 @@ impl Default for BotAuthConfig {
     }
 }
 
-/// `[traces]` enablement and identity. Scope is an optional operator label.
-/// Protocol budgets stay out of config and are rejected as unknown fields.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+fn default_traces_public_read() -> bool {
+    true
+}
+
+/// `[traces]` enablement, identity, and read visibility. Scope is an optional
+/// operator label. Protocol budgets stay out of config and are rejected as
+/// unknown fields.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TracesConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -385,6 +390,22 @@ pub struct TracesConfig {
     /// Optional operator scope label. Not an authorization decision.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Serve the `/api/v1/traces` read API to every caller, without a
+    /// credential, a binding, or `viewRepo`. Traces Git and every write path
+    /// ignore this field and keep their own authorization.
+    #[serde(default = "default_traces_public_read")]
+    pub public_read: bool,
+}
+
+impl Default for TracesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_id: None,
+            scope: None,
+            public_read: default_traces_public_read(),
+        }
+    }
 }
 
 impl TracesConfig {
