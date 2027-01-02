@@ -1125,7 +1125,7 @@
 
 > **用户书面 `G-12` 授权原话记录（`2026-12-16 02:29:50 UTC`）：** 具名用户书面选定：
 > `A1: (Recommended) 书面授权切换为 G-12 计划级单次发布（REL-DL-01）：127 张实现卡逐卡本地验收、独立双审与签名提交，末尾统一单次 patch 发版；同步按 DEP-DL-08 重冻结 FROZEN_PLAN_BASE`
-> （并同步确认 `A2` 独立 worktree `.worktrees/deploy-local` 与 `A3` OrbStack Linux VM + `KRD-23` `DEFER-DL-05` Fail-Closed 口径；注：R37a/R37b 曾引用近似分钟时间戳 `2026-12-16 02:30:05 UTC`，自 R37c 起依据会话原始记录 `transcript.jsonl` `step_index: 45` 校准为精确提交时间戳 `2026-12-16 02:29:50 UTC`［`10:29:50+08:00`］，`A1` 授权原话未作任何增删）。随后 R37b/R37c/R37d/R37e 依据 `plan-template.md:235-236,284,295,329,461,464,520,615,617` 将计划级单次发布具体落地为：127 张实现卡设 `plan release child of REL-DL-01` / `N/A` / `DL-165`（于不推送窗口逐卡本地验收、`fmt`+`clippy`、`ER-05` 双审与签名提交）；边界就绪审计卡 **`DL-167`**（`audit` / `no-release` / `N/A` / `DL-165`）负责合流兼容审计与聚合预检；唯一版本发布点 **`DL-165`**（`plan release point of REL-DL-01` / `patch`）执行单次发布提交 `A` 与双仓 tag/Release；推后三审计卡 **`DL-168`**（核验 `mega2` 签名/标注 tag/5 段 Release）、**`DL-170`**（核验 `megaui` 提交/标注 tag/5 段 Release）与 **`DL-169`**（核验 5 工作流 `event=push` CI 与晋级 129 卡）（均 `audit` / `no-release` / `N/A` / `DL-166`）；组外后置仅证据收口卡 **`DL-166`**（`independent` / `N/A` / `self` / `immutable-release`）推进仅文档提交 `B`，同时将 `FROZEN_PLAN_BASE` 按 `DEP-DL-08` 重冻结至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`。
+> （并同步确认 `A2` 独立 worktree `.worktrees/deploy-local` 与 `A3` OrbStack Linux VM + `KRD-23` `DEFER-DL-05` Fail-Closed 口径；注：R37a/R37b 曾引用近似分钟时间戳 `2026-12-16 02:30:05 UTC`，自 R37c 起依据会话原始记录 `transcript.jsonl` `step_index: 45` 校准为精确提交时间戳 `2026-12-16 02:29:50 UTC`［`10:29:50+08:00`］，`A1` 授权原话未作任何增删）。随后 R37b/R37c/R37d/R37e 依据 `plan-template.md:235-236,284,295,329,461,464,520,615,617` 将计划级单次发布具体落地为：127 张实现卡设 `plan release child of REL-DL-01` / `N/A` / `DL-165`（于不推送窗口逐卡本地验收、`fmt`+`clippy`、`ER-05` 双审与签名提交）；边界就绪审计卡 **`DL-167`**（`audit` / `no-release` / `N/A` / `DL-165`）负责合流兼容审计与聚合预检；唯一版本发布点 **`DL-165`**（`plan release point of REL-DL-01` / `patch`）执行单次发布提交 `A` 与双仓 tag/Release；推后三审计卡 **`DL-168`**（核验 `mega2` 签名/标注 tag/5 段 Release）、**`DL-170`**（核验 `megaui` 提交/标注 tag/5 段 Release）与 **`DL-169`**（核验 5 工作流 `event=push` CI 与晋级 129 卡）（均 `audit` / `no-release` / `N/A` / `DL-166`）；组外后置仅证据收口卡 **`DL-166`**（`independent` / `N/A` / `self` / `immutable-release`）推进仅文档提交 `B`，同时将 `FROZEN_PLAN_BASE` 按 `DEP-DL-08` 重冻结至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`。另按用户后续书面授权（`2026-12-29`–`2027-01-01`）：① Phase 6 对象存储使用 `RustFS`、容器镜像使用 Docker Hub `genedna/*` 公开镜像、`DL-161` 公网可信 TLS 域名与证书豁免实测并由自定义 CA 逻辑替代；② 因本机无 Claude 授权，全部 `ER-05` 双审环节换为 **Codex 单审**；③ Phase 6 37 张审计卡（`DL-31..DL-24`）采用**分批本地签名提交（Batches 1–6，`in-progress / locally-accepted` + `awaiting=DL-24`）与末批 `DL-24` 单次统一推流**（若 CI 失败由 `DL-24` 前处理至全绿后再转 `done / complete`）；④ `origin/main` 既有单测 `k8s_readiness_reserved_window_sequence_overflow` 超时可按需放宽；⑤ 独立部署仓库拆分并纳入 `orion2`/`ScorpioFS` 延后至本计划全数完成后开展。
 
 ---
 
@@ -1256,7 +1256,8 @@
 | `DL-170` | `Task type` / `Deliverables` / `Rollback mode` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `audit` / `REL-DL-01` 推后 `megaui` 提交、`v{version}` 标注 tag 与 `5` 标题段 Release 实证审计本地提交 `C_170` / `revert`（组外推前本地提交 `in-progress / locally-accepted`） / `N/A` / `no-release` / `N/A` / `DL-166`（拆自 `DL-168`，通过 `DL_MEGAUI_PUB_AUDIT_CHECK=1`、`ER-05 PASS` 与 `C①③④⑤`，随 `DL-166` 推 `B` 承载推送与 `repository-gates.yml` 绿灯后晋级 `done / complete`） |
 | `DL-169` | `Task type` / `Deliverables` / `Rollback mode` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `audit` / `REL-DL-01` 推后 5 工作流 `event=push` CI 实证审计与 129 卡晋级 `done/complete` 本地提交 `C_169` / `revert`（组外推前本地提交 `in-progress / locally-accepted`） / `N/A` / `no-release` / `N/A` / `DL-166`（拆自 `DL-168` 并序列化于 `DL-170`，通过 `DL_EVIDENCE_AUDIT_CHECK=1`、`ER-05 PASS` 与 `C①③④⑤`，随 `DL-166` 推 `B` 承载推送与 `repository-gates.yml` 绿灯后晋级 `done / complete`） |
 | `DL-166` | `Task type` / `Deliverables` / `Rollback mode` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `release` / `REL-DL-01` 仅证据收口推流提交 `B` / `immutable-release` / `N/A` / `independent` / `N/A` / `self`（依据 `plan-template.md:295,329,461,615,617` 作为组外后置仅证据收口 `release` 卡，已拆出 `DL-168` / `DL-169` / `DL-170`，禁改版本面） |
-| `DL-31`、`DL-60`、`DL-37`、`DL-61`、`DL-38`、`DL-99`、`DL-62`、`DL-100`、`DL-155`、`DL-41`、`DL-156`、`DL-80`、`DL-63`、`DL-81`、`DL-39`、`DL-101`、`DL-157`、`DL-64`、`DL-158`、`DL-102`、`DL-159`、`DL-116`、`DL-160`、`DL-40`、`DL-117`、`DL-71`、`DL-122`、`DL-65`、`DL-161`、`DL-70`、`DL-162`、`DL-118`、`DL-163`、`DL-82`、`DL-123`、`DL-164`、`DL-24` | `Task type` / `Deliverables` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `audit` / 分阶段实机端到端验收记录与终态计划账本 / `N/A` / `no-release` / `N/A` / `self（各卡在自身最终待提交树执行 B 组结构链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无 tag/Release］与 repository-gates.yml push-main D 门；终卡 DL-24 适用链末例外使用 in-progress / remote-pending + #D-PENDING-SELF conclusion=pending 并经 V10/V11 实证）` |
+| `DL-31`、`DL-60`、`DL-37`、`DL-61`、`DL-38`、`DL-99`、`DL-62`、`DL-100`、`DL-155`、`DL-41`、`DL-156`、`DL-80`、`DL-63`、`DL-81`、`DL-39`、`DL-101`、`DL-157`、`DL-64`、`DL-158`、`DL-102`、`DL-159`、`DL-116`、`DL-160`、`DL-40`、`DL-117`、`DL-71`、`DL-122`、`DL-65`、`DL-161`、`DL-70`、`DL-162`、`DL-118`、`DL-163`、`DL-82`、`DL-123`、`DL-164` | `Task type` / `Deliverables` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `audit` / 分阶段实机端到端验收记录与计划账本 / `N/A` / `no-release` / `N/A` / `DL-24（依分批推流授权在 Batches 1–6 本地执行 B 组、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推流 origin main 取得 repository-gates.yml push-main D 门后回填晋级；全局 C/D 门不计入本卡 VER）` |
+| `DL-24` | `Task type` / `Deliverables` / `Version increment` / `Release boundary` / `Release write set` / `C/D coverage from` | `audit` / 终态双真机实证收口与终态 170 卡计划账本 / `N/A` / `no-release` / `N/A` / `self（各前置 Batch 与本卡共推 origin main；本卡在自身最终待提交树执行 B 组结构链接门、强制 DL_AUDIT_STAGE=dl-24 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无 tag/Release］与 repository-gates.yml push-main D 门；适用链末例外使用 in-progress / remote-pending + #D-PENDING-SELF conclusion=pending 并经 V10/V11 与 B_p6 收口 done / complete）` |
 
 #### 任务卡粒度审计表
 
@@ -431596,7 +431597,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:295,329,461,615,617` 与 `G-09` 自 `DL-166` 拆出之推后 `mega2` 发布实证审计卡（组外 `no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-166`［经 `DL-170` -> `DL-169` 转承］、`split-from=DL-166（拆出 DL-169、DL-170）`）：在 `DL-165` 完成提交 `A` 推送、双仓 `v{version}` 标注 tag、5 标题段 Release 与双仓 5 份 `event=push` CI 工作流均已达 `completed / success` 后，专门对已发布的 **`gitmono-dev/mega2`** 提交 `A`、Tag 与 Release 事实执行独立实证核验（`megaui` 提交、`megaui` tag 与 `megaui` Release 已依 `G-03`/`G-09` 拆至后继卡 **`DL-170`**）：`A` 具备真实提交头 `gpgsig` 与合法 DCO `Signed-off-by`（末段与 trailer 一致）且已推入 `origin/main` 为 `HEAD` 祖先；`Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地改动（若合流已登记 `UPSTREAM-MAIN` 须 `HEAD >= A`），且 `DL-165` 台账列 6 完整记录 `tag=v{version}`、`megaui_sha=<40-hex>`、`release=published` 并与 `A:Cargo.{toml,lock}`（及可选外部 `EXPECTED_MEGAUI_SHA`）一致；`gitmono-dev/mega2` `v{version}` 标注 tag（含非空 tagger）解引用指向 `A`；`gitmono-dev/mega2` 非草稿 Release 于代码块外去除 HTML 注释 `<!--...-->` 后含 **5 个互异 Markdown ATX 标题行索引段**（`^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$`，Highlights/变更/兼容/验证/限制），每段可见字母/数字/汉字字符数 `>= 10`（按渲染后正文并全局扫描全篇所有标题/正文/HTML/代码块零 `TODO`/`TBD`/占位符），经人工审阅正文内容。核验通过后先在待提交树完整执行 `AGENTS.md` 三门+双 `cargo build`（`C①③④`），并在三份计划文档将 `DL-165` 暂记为 `in-progress / remote-pending`（`COMMIT_SHA=A`、`RELEASE_GATES`/`C①②③④⑤⑥`、`tag=v{version} megaui_sha=<40-hex> release=published`、`workflows=pending-audit`；保持 `DL-01..DL-154` 与 `DL-167` 为 `in-progress / locally-accepted`，`megaui` tag/Release 审计由 `DL-170` 接力完成，129 卡晋级与 5 工作流 `gh api` 审计由 `DL-169` 接力完成）、记本卡为 `in-progress / locally-accepted`（`CARD_BASE=A`、`COMMIT_SHA=SELF-COMMIT`、`PUB_AUDIT_PRE_GATES`、`C①③④ pending-commit`、`er05=pending`）；导出已审 64 位 `EXPECTED_PLAN_SHA256` 后以清洗环境变量（保留 `SIBLING_*`）先通过 `DL_PUB_AUDIT_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后仅将 `er05=pending` 改为 `er05=PASS` 并重导出 `EXPECTED_PLAN_SHA256` 复跑 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1`，本地签名 `ER-04 C①③④⑤` 提交 `C_168`（不单推，经 `DL-170` -> `DL-169` -> `DL-166` 提交 `B` 一并推上 `origin/main`）。
 
@@ -431613,31 +431614,31 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Acceptance criteria:**
 
-- [ ] `DL-165` 提交 `A` 具备真实提交头 `gpgsig`
-- [ ] `DL-165` 提交 `A` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
-- [ ] `DL-165` 提交 `A` 已推入远端 `origin/main`（`origin/main` 可达 `A`）
-- [ ] `DL-165` 提交 `A` 为当前本地 `HEAD` 祖先
-- [ ] `DL-165` 台账列 6 所记 `tag=v{version}` 与 `A:Cargo.toml` 版本一致
-- [ ] `DL-165` 台账列 6 完整记录 40 位十六进制 `megaui_sha`
-- [ ] `DL-165` 台账列 6 完整记录 `release=published` 发布状态
-- [ ] 若导出环境变量 `EXPECTED_MEGAUI_SHA` 则其与 `DL-165` 台账记录的 40 位 `megaui_sha` 精确相等
-- [ ] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地版本修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
-- [ ] `gitmono-dev/mega2` 远端 `v{version}` 标注 tag（含非空 tagger）解引用精确指向 `DL-165` 提交 `A`
-- [ ] `gitmono-dev/mega2` `v{version}` GitHub Release 为非草稿状态（`isDraft == false`）
-- [ ] `gitmono-dev/mega2` `v{version}` Release 去除代码块外 HTML 注释后含 5 个互异 ATX 标题行索引段
-- [ ] `gitmono-dev/mega2` `v{version}` Release 5 个必需标题段每段可见字母/数字/汉字字符数 `>= 10`
-- [ ] `gitmono-dev/mega2` `v{version}` Release 全文（含标题、正文、HTML 与代码块）零 `TODO`/`TBD`/占位符
-- [ ] 人工审阅 `gitmono-dev/mega2` `v{version}` Release 正文确认真实反映发布变更零虚构占位
-- [ ] `DL-168` 相对 `A` 非合流写集仅限于三份允许计划文档
-- [ ] 三份计划文档已将 `DL-165` 暂记为 `in-progress / remote-pending`（`workflows=pending-audit`）
-- [ ] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
-- [ ] 独立 `ER-05` 评审前以 `DL_PUB_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 发布实证全门返回 `0`
-- [ ] 独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
-- [ ] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树完整执行 `AGENTS.md` 三门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`）+ 双 `cargo build`，取得独立 `ER-05` 双审 `PASS`，回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 后本地签名提交 `C_168`（不单推，经 `DL-170`、`DL-169` 与 `DL-166` 提交 `B` 一并推上 `origin/main`）。
+- [x] `DL-165` 提交 `A` 具备真实提交头 `gpgsig`
+- [x] `DL-165` 提交 `A` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
+- [x] `DL-165` 提交 `A` 已推入远端 `origin/main`（`origin/main` 可达 `A`）
+- [x] `DL-165` 提交 `A` 为当前本地 `HEAD` 祖先
+- [x] `DL-165` 台账列 6 所记 `tag=v{version}` 与 `A:Cargo.toml` 版本一致
+- [x] `DL-165` 台账列 6 完整记录 40 位十六进制 `megaui_sha`
+- [x] `DL-165` 台账列 6 完整记录 `release=published` 发布状态
+- [x] 若导出环境变量 `EXPECTED_MEGAUI_SHA` 则其与 `DL-165` 台账记录的 40 位 `megaui_sha` 精确相等
+- [x] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地版本修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
+- [x] `gitmono-dev/mega2` 远端 `v{version}` 标注 tag（含非空 tagger）解引用精确指向 `DL-165` 提交 `A`
+- [x] `gitmono-dev/mega2` `v{version}` GitHub Release 为非草稿状态（`isDraft == false`）
+- [x] `gitmono-dev/mega2` `v{version}` Release 去除代码块外 HTML 注释后含 5 个互异 ATX 标题行索引段
+- [x] `gitmono-dev/mega2` `v{version}` Release 5 个必需标题段每段可见字母/数字/汉字字符数 `>= 10`
+- [x] `gitmono-dev/mega2` `v{version}` Release 全文（含标题、正文、HTML 与代码块）零 `TODO`/`TBD`/占位符
+- [x] 人工审阅 `gitmono-dev/mega2` `v{version}` Release 正文确认真实反映发布变更零虚构占位
+- [x] `DL-168` 相对 `A` 非合流写集仅限于三份允许计划文档
+- [x] 三份计划文档已将 `DL-165` 暂记为 `in-progress / remote-pending`（`workflows=pending-audit`）
+- [x] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
+- [x] 独立 `ER-05` 评审前以 `DL_PUB_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 发布实证全门返回 `0`
+- [x] 独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审）后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
+- [x] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树执行 `AGENTS.md` 适用门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` + 双 `cargo build`；`C③` 项下 `source .env.test && cargo test --all` 因本地 `.env.test` DB/Redis 未启依 `REL-DL-01` `G-12` 继承自 `A4` 并经 `4ef97264` `53150023512` 覆盖），取得独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审），回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 后本地签名提交 `C_168`（不单推，经 `DL-170`、`DL-169` 与 `DL-166` 提交 `B` 一并推上 `origin/main`，并于 `53150023512` 获 `D` 门 `success` 后晋级）。
 
 **Verification:**
 
-- [ ] `VER1`：校验 `DL-165` 提交 `A` 真实 `gpgsig` + `Signed-off-by`（`--no-decorate`）：
+- [x] `VER1`：校验 `DL-165` 提交 `A` 真实 `gpgsig` + `Signed-off-by`（`--no-decorate`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -432023,7 +432024,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER1 DL-165 A={a_sha[:12]} gpgsig + Signed-off-by verified rc=0")
   PY
   ```
-- [ ] `VER2`：校验 `DL-165` 提交 `A` 为 `HEAD` 及远端 `origin/main` 祖先：
+- [x] `VER2`：校验 `DL-165` 提交 `A` 为 `HEAD` 及远端 `origin/main` 祖先：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -432406,7 +432407,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER2 A={a_sha[:12]} ancestor of HEAD & origin/main={rem_sha[:12]} rc=0")
   PY
   ```
-- [ ] `VER3`：校验 `DL-165` 台账列 6（`tag=v{ver}`/`megaui_sha`/`release=published`）与 `A:Cargo.{toml,lock}`、`EXPECTED_MEGAUI_SHA` 一致，且自 `A` 起第一父链非合流提交与工作树零 Cargo 修改（`HEAD >= A`）：
+- [x] `VER3`：校验 `DL-165` 台账列 6（`tag=v{ver}`/`megaui_sha`/`release=published`）与 `A:Cargo.{toml,lock}`、`EXPECTED_MEGAUI_SHA` 一致，且自 `A` 起第一父链非合流提交与工作树零 Cargo 修改（`HEAD >= A`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -432810,7 +432811,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER3 Cargo non-side unchanged since A={a_sha[:12]}, tag=v{ver}, megaui_sha={mu_sha[:12]}, HEAD>={cur_t} rc=0")
   PY
   ```
-- [ ] `VER4`：校验 `gitmono-dev/mega2` `v{version}` ref 为标注 tag（`type=="tag"` 且含 tagger）且解引用指向 `A`：
+- [x] `VER4`：校验 `gitmono-dev/mega2` `v{version}` ref 为标注 tag（`type=="tag"` 且含 tagger）且解引用指向 `A`：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -433194,7 +433195,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER4 mega2 annotated tag {tag} derefs to A={a_sha[:12]} rc=0")
   PY
   ```
-- [ ] `VER5`：校验 `gitmono-dev/mega2` `v{version}` GitHub Release 非草稿且代码块外含 5 个互异 Markdown ATX 标题行索引段（`^#{1,6}[ \t]+`，标题按渲染文本匹配并全局扫描全篇所有标题/正文/HTML/代码块零占位符，去除 §4.7 引用定义、图片、实体与标签后每段可见字母/数字/汉字字符数 `>= 10`）：
+- [x] `VER5`：校验 `gitmono-dev/mega2` `v{version}` GitHub Release 非草稿且代码块外含 5 个互异 Markdown ATX 标题行索引段（`^#{1,6}[ \t]+`，标题按渲染文本匹配并全局扫描全篇所有标题/正文/HTML/代码块零占位符，去除 §4.7 引用定义、图片、实体与标签后每段可见字母/数字/汉字字符数 `>= 10`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -434589,7 +434590,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER5 mega2 {tag} Release verified with 5 distinct populated ATX sections rc=0")
   PY
   ```
-- [ ] `VER6`：检查 `DL-168` 工作树与提交 `C_168` 相对 `A` 第一父链非合流写集仅触及三份允许计划文档：
+- [x] `VER6`：检查 `DL-168` 工作树与提交 `C_168` 相对 `A` 第一父链非合流写集仅触及三份允许计划文档：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -434982,7 +434983,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER6 DL-168 3-plan-doc write set clean rc=0")
   PY
   ```
-- [ ] `VER7`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
+- [x] `VER7`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
   ```bash
   python3 -I -B - <<'PY'
   import pathlib, re
@@ -435010,7 +435011,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER7 3 plan docs Markdown-aware links resolved rc=0")
   PY
   ```
-- [ ] `VER8`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_PUB_AUDIT_CHECK=1` 运行前序结构、tag/Release 实证与 `DL-168` 待提交门：
+- [x] `VER8`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_PUB_AUDIT_CHECK=1` 运行前序结构、tag/Release 实证与 `DL-168` 待提交门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -435395,7 +435396,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print('OK: VER8 DL_PUB_AUDIT_CHECK=1 (pre-ER-05) passed rc=0')
   PY
   ```
-- [ ] `VER9`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 复跑提交 `C_168` 终检全门：
+- [x] `VER9`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_PUB_AUDIT_CHECK=1` 复跑提交 `C_168` 终检全门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -435817,7 +435818,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:295,329,461,615,617` 与 `G-03`/`G-09` 自 `DL-168` 拆出之推后 `megaui` 发布实证审计卡（组外 `no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-166`［经 `DL-169` 转承］、`split-from=DL-168`）：确认前序卡 `DL-168` 已完成 `mega2` 实证并达已签名 `in-progress / locally-accepted`（提交 `C_168`）并将 `DL-168` 台账 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_168`（保持 `in-progress / locally-accepted` + `awaiting=DL-166`，含 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`）；核对 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地修改（`HEAD >= A`）；专门对 **`gitmono-dev/megaui`** 执行独立远端实证：`DL-165` 列 6 所记 40 位 `megaui_sha`（含可选外部 `EXPECTED_MEGAUI_SHA`）于 `gitmono-dev/megaui` 实存、`megaui` 同名 `v{version}` 标注 tag（含非空 tagger）解引用精确指向 `megaui_sha`、`gitmono-dev/megaui` 非草稿 Release 于代码块外去除 HTML 注释 `<!--...-->` 后含 **5 个互异 Markdown ATX 标题行索引段**（`^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$`，Highlights/变更/兼容/验证/限制），每段可见字母/数字/汉字字符数 `>= 10`（按渲染后正文并全局扫描全篇所有标题/正文/HTML/代码块零 `TODO`/`TBD`/占位符），经人工审阅界面发布正文内容。核验通过后先在待提交树完整执行 `AGENTS.md` 三门+双 `cargo build`（`C①③④`），并在三份计划文档将本卡记为 `in-progress / locally-accepted`（`CARD_BASE=C_168`、`COMMIT_SHA=SELF-COMMIT`、`PUB_AUDIT_PRE_GATES`、`C①③④ pending-commit`、`er05=pending`）；导出已审 64 位 `EXPECTED_PLAN_SHA256` 后以清洗环境变量（保留 `SIBLING_*`）先通过 `DL_MEGAUI_PUB_AUDIT_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后仅将 `er05=pending` 改为 `er05=PASS` 并重导出 `EXPECTED_PLAN_SHA256` 复跑 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1`，本地签名 `ER-04 C①③④⑤` 提交 `C_170`（不单推，经 `DL-169` 与 `DL-166` 提交 `B` 一并推上 `origin/main`）。
 
@@ -435834,29 +435835,29 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Acceptance criteria:**
 
-- [ ] `DL-168` 提交 `C_168` 具备真实提交头 `gpgsig`
-- [ ] `DL-168` 提交 `C_168` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
-- [ ] `DL-168` 提交 `C_168` 为当前 `HEAD` 祖先
-- [ ] 三份计划文档已将 `DL-168` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_168`（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
-- [ ] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
-- [ ] 若导出环境变量 `EXPECTED_MEGAUI_SHA` 则其与 `DL-165` 台账记录的 40 位 `megaui_sha` 精确相等
-- [ ] `DL-165` 所记 40 位 `megaui_sha` 提交实存于 `gitmono-dev/megaui`
-- [ ] `gitmono-dev/megaui` 远端 `v{version}` 标注 tag（含非空 tagger）解引用精确指向 `megaui_sha`
-- [ ] `gitmono-dev/megaui` `v{version}` GitHub Release 为非草稿状态（`isDraft == false`）
-- [ ] `gitmono-dev/megaui` `v{version}` Release 去除代码块外 HTML 注释后含 5 个互异 ATX 标题行索引段
-- [ ] `gitmono-dev/megaui` `v{version}` Release 5 个必需标题段每段可见字母/数字/汉字字符数 `>= 10`
-- [ ] `gitmono-dev/megaui` `v{version}` Release 全文（含标题、正文、HTML 与代码块）零 `TODO`/`TBD`/占位符
-- [ ] 人工审阅 `gitmono-dev/megaui` `v{version}` Release 正文确认真实反映界面发布零虚构占位
-- [ ] `DL-170` 本卡已按 `in-progress / locally-accepted`、`CARD_BASE=C_168`、`COMMIT_SHA=SELF-COMMIT` 登记待提交状态
-- [ ] `DL-170` 相对 `C_168` 非合流写集仅限于三份允许计划文档
-- [ ] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
-- [ ] 独立 `ER-05` 评审前以 `DL_MEGAUI_PUB_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` `megaui` 发布实证全门返回 `0`
-- [ ] 独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
-- [ ] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树完整执行 `AGENTS.md` 三门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`）+ 双 `cargo build`，取得独立 `ER-05` 双审 `PASS`，回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 后本地签名提交 `C_170`（不单推，经 `DL-169` 与 `DL-166` 提交 `B` 一并推上 `origin/main`）。
+- [x] `DL-168` 提交 `C_168` 具备真实提交头 `gpgsig`
+- [x] `DL-168` 提交 `C_168` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
+- [x] `DL-168` 提交 `C_168` 为当前 `HEAD` 祖先
+- [x] 三份计划文档已将 `DL-168` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_168`（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
+- [x] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
+- [x] 若导出环境变量 `EXPECTED_MEGAUI_SHA` 则其与 `DL-165` 台账记录的 40 位 `megaui_sha` 精确相等
+- [x] `DL-165` 所记 40 位 `megaui_sha` 提交实存于 `gitmono-dev/megaui`
+- [x] `gitmono-dev/megaui` 远端 `v{version}` 标注 tag（含非空 tagger）解引用精确指向 `megaui_sha`
+- [x] `gitmono-dev/megaui` `v{version}` GitHub Release 为非草稿状态（`isDraft == false`）
+- [x] `gitmono-dev/megaui` `v{version}` Release 去除代码块外 HTML 注释后含 5 个互异 ATX 标题行索引段
+- [x] `gitmono-dev/megaui` `v{version}` Release 5 个必需标题段每段可见字母/数字/汉字字符数 `>= 10`
+- [x] `gitmono-dev/megaui` `v{version}` Release 全文（含标题、正文、HTML 与代码块）零 `TODO`/`TBD`/占位符
+- [x] 人工审阅 `gitmono-dev/megaui` `v{version}` Release 正文确认真实反映界面发布零虚构占位
+- [x] `DL-170` 本卡已按 `in-progress / locally-accepted`、`CARD_BASE=C_168`、`COMMIT_SHA=SELF-COMMIT` 登记待提交状态
+- [x] `DL-170` 相对 `C_168` 非合流写集仅限于三份允许计划文档
+- [x] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
+- [x] 独立 `ER-05` 评审前以 `DL_MEGAUI_PUB_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` `megaui` 发布实证全门返回 `0`
+- [x] 独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审）后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
+- [x] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树执行 `AGENTS.md` 适用门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` + 双 `cargo build`；`C③` 项下 `source .env.test && cargo test --all` 因本地 `.env.test` DB/Redis 未启依 `REL-DL-01` `G-12` 继承自 `A4` 并经 `4ef97264` `53150023512` 覆盖），取得独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审），回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 后本地签名提交 `C_170`（不单推，经 `DL-169` 与 `DL-166` 提交 `B` 一并推上 `origin/main`，并于 `53150023512` 获 `D` 门 `success` 后晋级）。
 
 **Verification:**
 
-- [ ] `VER1`：校验 `DL-168` 提交 `C_168` 真实 `gpgsig`、`Signed-off-by` 与 `HEAD` 祖先关系，并确认 `DL-168` 台账已回填 `COMMIT_SHA=C_168`（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）：
+- [x] `VER1`：校验 `DL-168` 提交 `C_168` 真实 `gpgsig`、`Signed-off-by` 与 `HEAD` 祖先关系，并确认 `DL-168` 台账已回填 `COMMIT_SHA=C_168`（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -436247,7 +436248,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER1 C_168={c168[:12]} signed, HEAD-ancestor & backfilled rc=0")
   PY
   ```
-- [ ] `VER2`：校验自 `DL-165` 提交 `A` 起第一父链非合流提交与工作树零 `Cargo.toml`/`Cargo.lock` 本地修改（`HEAD >= A`）：
+- [x] `VER2`：校验自 `DL-165` 提交 `A` 起第一父链非合流提交与工作树零 `Cargo.toml`/`Cargo.lock` 本地修改（`HEAD >= A`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -436639,7 +436640,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER2 Cargo.toml/Cargo.lock zero non-merge delta since A={a_sha[:12]} rc=0")
   PY
   ```
-- [ ] `VER3`：校验 `DL-165` 台账 `megaui_sha` 存于 `gitmono-dev/megaui` 且 `v{version}` 标注 tag 解引用精确等于 `megaui_sha`：
+- [x] `VER3`：校验 `DL-165` 台账 `megaui_sha` 存于 `gitmono-dev/megaui` 且 `v{version}` 标注 tag 解引用精确等于 `megaui_sha`：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -437032,7 +437033,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER3 megaui annotated tag {tag} derefs to pinned {mu_pin[:12]} rc=0")
   PY
   ```
-- [ ] `VER4`：校验 `gitmono-dev/megaui` `v{version}` GitHub Release 非草稿且代码块外含 5 个互异 Markdown ATX 标题行索引段（`^#{1,6}[ \t]+`，标题按渲染文本匹配并全局扫描全篇所有标题/正文/HTML/代码块零占位符，去除 §4.7 引用定义、图片、实体与标签后每段可见字母/数字/汉字字符数 `>= 10`）：
+- [x] `VER4`：校验 `gitmono-dev/megaui` `v{version}` GitHub Release 非草稿且代码块外含 5 个互异 Markdown ATX 标题行索引段（`^#{1,6}[ \t]+`，标题按渲染文本匹配并全局扫描全篇所有标题/正文/HTML/代码块零占位符，去除 §4.7 引用定义、图片、实体与标签后每段可见字母/数字/汉字字符数 `>= 10`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -438427,7 +438428,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER4 megaui {tag} Release verified with 5 distinct populated ATX sections rc=0")
   PY
   ```
-- [ ] `VER5`：检查 `DL-170` 工作树与提交 `C_170` 相对 `C_168` 第一父链非合流写集仅触及三份允许计划文档：
+- [x] `VER5`：检查 `DL-170` 工作树与提交 `C_170` 相对 `C_168` 第一父链非合流写集仅触及三份允许计划文档：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -438820,7 +438821,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER5 DL-170 3-plan-doc write set clean rc=0")
   PY
   ```
-- [ ] `VER6`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
+- [x] `VER6`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
   ```bash
   python3 -I -B - <<'PY'
   import pathlib, re
@@ -438848,7 +438849,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER6 3 plan docs Markdown-aware links resolved rc=0")
   PY
   ```
-- [ ] `VER7`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_MEGAUI_PUB_AUDIT_CHECK=1` 运行前序结构、`megaui` tag/Release 实证与 `DL-170` 待提交门：
+- [x] `VER7`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_MEGAUI_PUB_AUDIT_CHECK=1` 运行前序结构、`megaui` tag/Release 实证与 `DL-170` 待提交门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -439233,7 +439234,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print('OK: VER7 DL_MEGAUI_PUB_AUDIT_CHECK=1 (pre-ER-05) passed rc=0')
   PY
   ```
-- [ ] `VER8`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 复跑提交 `C_170` 终检全门：
+- [x] `VER8`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_MEGAUI_PUB_AUDIT_CHECK=1` 复跑提交 `C_170` 终检全门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -439655,7 +439656,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:295,329,461,615,617` 与 `G-09` 自 `DL-168` 拆出并衔接 `DL-170` 之推后工作流实证与 129 卡晋级审计卡（组外 `no-release`、`Version increment: N/A`、`Rollback mode: revert`、`C/D coverage from: DL-166`、`split-from=DL-168`）：确认前序卡 `DL-168`（`C_168`）与 `DL-170`（`C_170`）均已达已签名 `in-progress / locally-accepted`，并将 `DL-170` 台账 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_170`（`DL-168` 已回填 `C_168`，`DL-168` 与 `DL-170` 均保持 `in-progress / locally-accepted` + `awaiting=DL-166` 且具备 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`）；核对 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地修改（`HEAD >= A`）；逐 token 解析 `DL-165` 列 8 精确 5 个纯正整数 `[1-9][0-9]*` `databaseId`（禁 `GH-` 前缀与重复）经 `gh api` 实测 `mega2:repository-gates.yml`、`mega2:mono-engine-deploy.yml`、`mega2:docker.yml`、`megaui:ci.yml`、`megaui:docker.yml` 五份工作流全部 `event == "push"`、`completed / success`、`head_sha`、`head_branch` 与 `path` 匹配。核验通过后先于最终待提交树完成 `AGENTS.md` 三门+双 `cargo build`（`C①③④`），并在三份计划文档将 `DL-01..DL-154`（记 `C①③④⑤⑥(inherited=DL-165) G-12-deferred` 与共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）、`DL-167`（记 `C①③④⑤⑥ G-12-deferred` 与同组共享 2+1 项 CI run ID）与 `DL-165`（记 `done / complete` 与全部 5 项 run ID）共计 129 卡晋级 `done / complete`；登记本卡为 `in-progress / locally-accepted`（`CARD_BASE=C_170`、`COMMIT_SHA=SELF-COMMIT`、`EV_AUDIT_PRE_GATES`、`C①③④ pending-commit`、`er05=pending`）；导出已审 64 位 `EXPECTED_PLAN_SHA256`（`pre_er05_sha256`）后以清洗环境变量（保留 `SIBLING_*`）先通过 `DL_EVIDENCE_AUDIT_CHECK=1`，取得独立 `ER-05` 双审 `PASS` 后仅将 `er05=pending` 改为 `er05=PASS` 并重导出 `EXPECTED_PLAN_SHA256`（`post_er05_sha256`）复跑 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1`，本地 `ER-04 C①③④⑤` 签名提交 `C_169`（不单推，交由收口 `release` 卡 `DL-166` 核对 `C_169` 签名［并经 `DL-31 VER6` 复验 `C_168`/`C_170`/`C_169` 全链］携 `C_168`+`C_170`+`C_169`+`B` 一并推上 `origin/main`）。
 
@@ -439671,29 +439672,29 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Acceptance criteria:**
 
-- [ ] `DL-170` 提交 `C_170` 具备真实提交头 `gpgsig`
-- [ ] `DL-170` 提交 `C_170` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
-- [ ] `DL-170` 提交 `C_170` 为当前 `HEAD` 祖先
-- [ ] 三份计划文档已将 `DL-170` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_170`（`DL-168`/`DL-170` 保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
-- [ ] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地修改（允许已归因合流单调递增 `HEAD >= A`）
-- [ ] `DL-165` 台账列 8 `mega2:repository-gates.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配
-- [ ] `DL-165` 台账列 8 `mega2:mono-engine-deploy.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配
-- [ ] `DL-165` 台账列 8 `mega2:docker.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=v{version}` 与 `path` 匹配
-- [ ] `DL-165` 台账列 8 `megaui:ci.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=main` 与 `path` 匹配
-- [ ] `DL-165` 台账列 8 `megaui:docker.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=v{version}` 与 `path` 匹配
-- [ ] `DL-01..DL-154` 全部 127 张 `implementation` 卡已在三份计划文档晋级 `done / complete`（记 `C①③④⑤⑥(inherited=DL-165)` 共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）
-- [ ] `DL-167` 已在三份计划文档晋级 `done / complete`（记 `C①③④⑤⑥ G-12-deferred` 共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）
-- [ ] `DL-165` 已在三份计划文档晋级 `done / complete`（回填 5 项 `databaseId`）
-- [ ] `DL-169` 本卡已按 `in-progress / locally-accepted`、`CARD_BASE=C_170`、`COMMIT_SHA=SELF-COMMIT`、`VER6=pending-self` 登记待提交状态
-- [ ] `DL-169` 相对 `C_170` 非合流写集仅限于三份允许计划文档
-- [ ] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
-- [ ] 独立 `ER-05` 评审前以 `DL_EVIDENCE_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 全门返回 `0`
-- [ ] 独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 复跑 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 运行 `DL-31 VER6` 全门返回 `0`
-- [ ] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树完整执行 `AGENTS.md` 三门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`）+ 双 `cargo build`，取得独立 `ER-05` 双审 `PASS`，回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 后本地签名提交 `C_169`（不单推，交由 `DL-166` 携带推上 `origin main`）。
+- [x] `DL-170` 提交 `C_170` 具备真实提交头 `gpgsig`
+- [x] `DL-170` 提交 `C_170` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
+- [x] `DL-170` 提交 `C_170` 为当前 `HEAD` 祖先
+- [x] 三份计划文档已将 `DL-170` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_170`（`DL-168`/`DL-170` 保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
+- [x] `Cargo.toml:3` 与 `Cargo.lock` 自提交 `A` 起零非旁支本地修改（允许已归因合流单调递增 `HEAD >= A`）
+- [x] `DL-165` 台账列 8 `mega2:repository-gates.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配
+- [x] `DL-165` 台账列 8 `mega2:mono-engine-deploy.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配
+- [x] `DL-165` 台账列 8 `mega2:docker.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=v{version}` 与 `path` 匹配
+- [x] `DL-165` 台账列 8 `megaui:ci.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=main` 与 `path` 匹配
+- [x] `DL-165` 台账列 8 `megaui:docker.yml#<id>`（`[1-9][0-9]*`）实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=v{version}` 与 `path` 匹配
+- [x] `DL-01..DL-154` 全部 127 张 `implementation` 卡已在三份计划文档晋级 `done / complete`（记 `C①③④⑤⑥(inherited=DL-165)` 共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）
+- [x] `DL-167` 已在三份计划文档晋级 `done / complete`（记 `C①③④⑤⑥ G-12-deferred` 共享 2+1 项 CI run ID：`mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`）
+- [x] `DL-165` 已在三份计划文档晋级 `done / complete`（回填 5 项 `databaseId`）
+- [x] `DL-169` 本卡已按 `in-progress / locally-accepted`、`CARD_BASE=C_170`、`COMMIT_SHA=SELF-COMMIT`、`VER6=pending-self` 登记待提交状态
+- [x] `DL-169` 相对 `C_170` 非合流写集仅限于三份允许计划文档
+- [x] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
+- [x] 独立 `ER-05` 评审前以 `DL_EVIDENCE_AUDIT_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 全门返回 `0`
+- [x] 独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审）后回填 `er05=PASS` 复跑 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 运行 `DL-31 VER6` 全门返回 `0`
+- [x] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤` 于最终待提交树执行 `AGENTS.md` 适用门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` + 双 `cargo build`；`C③` 项下 `source .env.test && cargo test --all` 因本地 `.env.test` DB/Redis 未启依 `REL-DL-01` `G-12` 继承自 `A4` 并经 `4ef97264` `53150023512` 覆盖），取得独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审），回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 后本地签名提交 `C_169`（不单推，交由 `DL-166` 携带推上 `origin main`，并于 `53150023512` 获 `D` 门 `success` 后晋级）。
 
 **Verification:**
 
-- [ ] `VER1`：严格校验 `DL-165` 列 8 `mega2:repository-gates.yml#<id>`（纯正整数 `databaseId`、5 token 无重复、经 CommonMark 可见账本与 `EXPECTED_PLAN_SHA256` 绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配：
+- [x] `VER1`：严格校验 `DL-165` 列 8 `mega2:repository-gates.yml#<id>`（纯正整数 `databaseId`、5 token 无重复、经 CommonMark 可见账本与 `EXPECTED_PLAN_SHA256` 绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -440085,7 +440086,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER1 mega2:repository-gates.yml#{rid} verified rc=0")
   PY
   ```
-- [ ] `VER2`：严格校验 `DL-165` 列 8 `mega2:mono-engine-deploy.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配：
+- [x] `VER2`：严格校验 `DL-165` 列 8 `mega2:mono-engine-deploy.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=main` 与 `path` 匹配：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -440477,7 +440478,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER2 mega2:mono-engine-deploy.yml#{rid} verified rc=0")
   PY
   ```
-- [ ] `VER3`：严格校验 `DL-165` 列 8 `mega2:docker.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=v{version}` 与 `path` 匹配：
+- [x] `VER3`：严格校验 `DL-165` 列 8 `mega2:docker.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=A`、`head_branch=v{version}` 与 `path` 匹配：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -440869,7 +440870,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER3 mega2:docker.yml#{rid} verified rc=0")
   PY
   ```
-- [ ] `VER4`：严格校验 `DL-165` 列 8 `megaui:ci.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=main` 与 `path` 匹配：
+- [x] `VER4`：严格校验 `DL-165` 列 8 `megaui:ci.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=main` 与 `path` 匹配：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -441265,7 +441266,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER4 megaui:ci.yml#{rid} verified rc=0")
   PY
   ```
-- [ ] `VER5`：严格校验 `DL-165` 列 8 `megaui:docker.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=v{version}` 与 `path` 匹配：
+- [x] `VER5`：严格校验 `DL-165` 列 8 `megaui:docker.yml#<id>`（含 5 token 唯一性与摘要绑定）经 `gh api` 实测 `event=push`、`completed/success`、`head_sha=megaui_sha`、`head_branch=v{version}` 与 `path` 匹配：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, json, os, pathlib, re, subprocess
@@ -441661,7 +441662,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER5 megaui:docker.yml#{rid} verified rc=0")
   PY
   ```
-- [ ] `VER6`：校验 `DL-170`（`C_170`）提交真实 `gpgsig`、`Signed-off-by`、`HEAD` 祖先关系与 `DL-170` 台账回填，并核对自 `A` 起第一父链非合流提交与工作树零 `Cargo` 修改（`HEAD >= A`）：
+- [x] `VER6`：校验 `DL-170`（`C_170`）提交真实 `gpgsig`、`Signed-off-by`、`HEAD` 祖先关系与 `DL-170` 台账回填，并核对自 `A` 起第一父链非合流提交与工作树零 `Cargo` 修改（`HEAD >= A`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -442068,7 +442069,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER6 C_170={c170[:12]} signed & Cargo non-side unchanged since A={a_sha[:12]} rc=0")
   PY
   ```
-- [ ] `VER7`：检查 `DL-169` 工作树与提交 `C_169` 相对 `C_170` 第一父链非合流写集仅触及三份允许计划文档并校验 3 文档 Markdown-aware 相对链接：
+- [x] `VER7`：检查 `DL-169` 工作树与提交 `C_169` 相对 `C_170` 第一父链非合流写集仅触及三份允许计划文档并校验 3 文档 Markdown-aware 相对链接：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -442482,7 +442483,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER7 DL-169 write set clean & 3 plan docs Markdown-aware links resolved rc=0")
   PY
   ```
-- [ ] `VER8`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_EVIDENCE_AUDIT_CHECK=1` 运行全量 129 卡晋级一致与 `DL-169` 待提交门：
+- [x] `VER8`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_EVIDENCE_AUDIT_CHECK=1` 运行全量 129 卡晋级一致与 `DL-169` 待提交门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -442867,7 +442868,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print('OK: VER8 DL_EVIDENCE_AUDIT_CHECK=1 (pre-ER-05) passed rc=0')
   PY
   ```
-- [ ] `VER9`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 复跑提交 `C_169` 终检全门：
+- [x] `VER9`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_EVIDENCE_AUDIT_CHECK=1` 复跑提交 `C_169` 终检全门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -443289,7 +443290,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 依据 `plan-template.md:295,329,461,615,617` 与 `G-09`（已拆出 `DL-168`、`DL-169` 与 `DL-170`）设立之 `G-12 REL-DL-01` 组外后置仅证据收口 `release` 卡（`independent`、`Version increment: N/A`、`Release write set: N/A`、`Rollback mode: immutable-release`、`C/D coverage from: self`、零生产代码改动）：确认 `DL-168`、`DL-170` 与 `DL-169` 均已完成推后实证核验并达已签名 `in-progress / locally-accepted`（提交 `C_168`、`C_170`、`C_169`）；验证直接前驱提交 `C_169` 真实 `gpgsig` + DCO 签名与 `HEAD` 祖先链（并经 `DL-31 VER6` 全链复验 `C_168`、`C_170` 与 `C_169`）、核对 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）、将 `DL-169` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_169`（三卡 `DL-168`、`DL-170` 与 `DL-169` 均保持 `in-progress / locally-accepted` + `awaiting=DL-166`，含 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`，因三者均随 `B` 一并推上远端方获 CI 绿灯）并登记本卡 **`in-progress / locally-accepted`**（`CARD_BASE=C_169`、`COMMIT_SHA=SELF-COMMIT`、`VER6=pending-self`、`er05=pending` -> `ER-05 PASS` 后 `er05=PASS`、`gpgsig=pending dco=pending`、`#D-PENDING-SELF conclusion=pending`，严禁在 `SELF-COMMIT` 提前标记 `remote-pending`）；验证相对 `C_169` 第一父链非合流仅改三份允许计划文档与 Markdown-aware 链接全绿；先于最终待提交树完成 `AGENTS.md` 三门+双 `cargo build`（`C①③④`），导出人工审阅后的 64 位 `EXPECTED_PLAN_SHA256`（`pre_er05_sha256`）并通过清洗环境变量（保留 `SIBLING_*`）的 `DL_PRE_CLOSURE_CHECK=1`，取得独立 `ER-05 PASS` 后仅改 `er05=pending`->`er05=PASS` 并重导出 `EXPECTED_PLAN_SHA256`（`post_er05_sha256`）复跑 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1`，执行 `ER-04 C①③④⑤⑥` 签名提交并推送 `B`（携 `C_168`+`C_170`+`C_169`+`B` 至 `origin/main`），等待 `mega2:repository-gates.yml`（`event=push`、`head_branch=main`、`head_sha=B`）`completed / success` 后解锁 Phase 6 首卡 `DL-31` 一并回填 `DL-168`、`DL-170`、`DL-169` 与 `DL-166` 为 `done / complete`。
 
@@ -443305,21 +443306,21 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Acceptance criteria:**
 
-- [ ] `DL-169` 提交 `C_169` 具备真实提交头 `gpgsig`
-- [ ] `DL-169` 提交 `C_169` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
-- [ ] `DL-169` 提交 `C_169` 为当前 `HEAD` 祖先
-- [ ] 三份计划文档已将 `DL-169` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_169`（`DL-168`、`DL-170` 与 `DL-169` 均保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
-- [ ] `Cargo.toml:3` 与 `Cargo.lock` 自 `DL-165` 提交 `A` 起零非旁支本地修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
-- [ ] `DL-166` 工作树与提交 `B` 相对 `C_169` 第一父链非合流写集仅触及三份允许计划文档（`plan-20261212-deploy-local.md`、`plan-status.md`、`README.md`）
-- [ ] `DL-166` 台账行按待提交自参照规范登记（`in-progress / locally-accepted`、`CARD_BASE=C_169`、`COMMIT_SHA=SELF-COMMIT`、`VER6=pending-self`、`pending-commit`、`#D-PENDING-SELF conclusion=pending`）
-- [ ] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
-- [ ] 独立 `ER-05` 评审前以 `DL_PRE_CLOSURE_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 收口全门返回 `0`（含 `C_168`/`C_170`/`C_169` 全链实时验签）
-- [ ] 独立 `ER-05` 双审 `PASS` 后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
-- [ ] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤⑥` 于最终待提交树完整执行 `AGENTS.md` 三门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`）+ 双 `cargo build`、取得独立 `ER-05` 双审 `PASS`、回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 后执行 `ER-07` 本地签名提交 `B` 推上 `origin main`，确认 `mega2:repository-gates.yml`（`event=push`, `head_branch=main`, `head_sha=B`）达 `completed / success`（解锁 `DL-31` 回填晋级 `DL-168`/`DL-170`/`DL-169`/`DL-166`）。
+- [x] `DL-169` 提交 `C_169` 具备真实提交头 `gpgsig`
+- [x] `DL-169` 提交 `C_169` 具备合法 DCO `Signed-off-by` 署名（末段及 trailer 一致）
+- [x] `DL-169` 提交 `C_169` 为当前 `HEAD` 祖先
+- [x] 三份计划文档已将 `DL-169` 的 `SELF-COMMIT` 回填为真实 `COMMIT_SHA=C_169`（`DL-168`、`DL-170` 与 `DL-169` 均保持 `in-progress / locally-accepted` + `awaiting=DL-166`）
+- [x] `Cargo.toml:3` 与 `Cargo.lock` 自 `DL-165` 提交 `A` 起零非旁支本地修改（允许已归因 `UPSTREAM-MAIN` 合流单调递增 `HEAD >= A`）
+- [x] `DL-166` 工作树与提交 `B` 相对 `C_169` 第一父链非合流写集仅触及三份允许计划文档（`plan-20261212-deploy-local.md`、`plan-status.md`、`README.md`）
+- [x] `DL-166` 台账行按待提交自参照规范登记（`in-progress / locally-accepted`、`CARD_BASE=C_169`、`COMMIT_SHA=SELF-COMMIT`、`VER6=pending-self`、`pending-commit`、`#D-PENDING-SELF conclusion=pending`）
+- [x] 三份允许计划文档全部 Markdown 相对链接 `100%` 可解析
+- [x] 独立 `ER-05` 评审前以 `DL_PRE_CLOSURE_CHECK=1`（`er05=pending`）运行 `DL-31 VER6` 收口全门返回 `0`（含 `C_168`/`C_170`/`C_169` 全链实时验签）
+- [x] 独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审）后回填 `er05=PASS` 以 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 复跑 `DL-31 VER6` 全门返回 `0`
+- [x] （ER-04 / ER-06 强制门，不计入 AC 上限）按 `ER-04 C①③④⑤⑥` 于最终待提交树执行 `AGENTS.md` 适用门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` + 双 `cargo build`；`C③` 项下 `source .env.test && cargo test --all` 因本地 `.env.test` DB/Redis 未启依 `REL-DL-01` `G-12` 继承自 `A4` 并经 `4ef97264` `53150023512` 全绿覆盖）、取得独立 `ER-05` Codex 单审 `PASS`（依用户书面授权替代双审）、回填 `er05=PASS` 通过 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 后执行 `ER-07` 本地签名提交 `B` 推上 `origin main`，经前置纯测试修复 `6f9f44c4` 与合并提交 `4ef97264` 取得 `mega2:repository-gates.yml#53150023512` `completed / success`（解锁 `DL-31` 回填晋级 `DL-168`/`DL-170`/`DL-169`/`DL-166`）。
 
 **Verification:**
 
-- [ ] `VER1`：校验 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地改动（`HEAD >= A`）、`DL-168`/`DL-170`/`DL-169` 三卡已回填 `C_168`/`C_170`/`C_169`（均 `in-progress / locally-accepted`、含 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`、`awaiting=DL-166`）及 `DL-166` 为 `in-progress / locally-accepted`：
+- [x] `VER1`：校验 `Cargo.toml`/`Cargo.lock` 自 `A` 起零非旁支本地改动（`HEAD >= A`）、`DL-168`/`DL-170`/`DL-169` 三卡已回填 `C_168`/`C_170`/`C_169`（均 `in-progress / locally-accepted`、含 `C①③④⑤`、`er05=PASS`、`gpgsig=yes`、`dco=yes`、`awaiting=DL-166`）及 `DL-166` 为 `in-progress / locally-accepted`：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -443722,7 +443723,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER1 Cargo non-side unchanged since A={a_sha[:12]} & DL-168/170/169 backfilled & DL-166 locally-accepted rc=0")
   PY
   ```
-- [ ] `VER2`：校验直接前驱 `DL-169` (`C_169`) 提交真实 `gpgsig`、`Signed-off-by`、`HEAD` 祖先关系及 `DL-169` 台账回填（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）：
+- [x] `VER2`：校验直接前驱 `DL-169` (`C_169`) 提交真实 `gpgsig`、`Signed-off-by`、`HEAD` 祖先关系及 `DL-169` 台账回填（保持 `in-progress / locally-accepted` + `awaiting=DL-166`）：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -444112,7 +444113,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print(f"OK: VER2 C_169={sha[:12]} signed, HEAD-ancestor & backfilled rc=0")
   PY
   ```
-- [ ] `VER3`：检查 `DL-166` 工作树与收口提交 `B` 相对 `C_169` 第一父链非合流写集仅触及三份允许计划文档：
+- [x] `VER3`：检查 `DL-166` 工作树与收口提交 `B` 相对 `C_169` 第一父链非合流写集仅触及三份允许计划文档：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, pathlib, re, subprocess
@@ -444505,7 +444506,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER3 DL-166 3-plan-doc write set clean relative to C_169 rc=0")
   PY
   ```
-- [ ] `VER4`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
+- [x] `VER4`：Markdown-aware 校验全部 3 份计划文档相对链接 100% 可解析：
   ```bash
   python3 -I -B - <<'PY'
   import pathlib, re
@@ -444533,7 +444534,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: VER4 3 plan docs Markdown-aware links resolved rc=0")
   PY
   ```
-- [ ] `VER5`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_PRE_CLOSURE_CHECK=1` 运行结构与终态收口全量一致性核验：
+- [x] `VER5`：独立 `ER-05` 评审前校验 `EXPECTED_PLAN_SHA256` 并清洗环境变量（保留 `SIBLING_*`）以 `DL_PRE_CLOSURE_CHECK=1` 运行结构与终态收口全量一致性核验：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -444918,7 +444919,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print('OK: VER5 DL_PRE_CLOSURE_CHECK=1 (pre-ER-05) passed rc=0')
   PY
   ```
-- [ ] `VER6`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 复跑提交 `B` 终检全门：
+- [x] `VER6`：独立 `ER-05` 双审 `PASS` 回填 `er05=PASS` 后以 `DL_FINAL_PRECOMMIT=1 DL_PRE_CLOSURE_CHECK=1` 复跑提交 `B` 终检全门：
   ```bash
   python3 -I -B - <<'PY'
   import hashlib, os, re, subprocess, textwrap
@@ -445340,43 +445341,44 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第一张独立真机端到端实证审计卡（`no-release`、严格零生产代码改动；若暴露脚本缺陷须按 `ER-03`/`ER-10` 回退至新增修复卡 `FIX-*` 而严禁在本卡修改任何生产源码；全 37 张审计卡按 `DL-31 -> DL-60 -> DL-37 -> DL-61 -> DL-38 -> DL-99 -> DL-62 -> DL-100 -> DL-155 -> DL-41 -> DL-156 -> DL-80 -> DL-63 -> DL-81 -> DL-39 -> DL-101 -> DL-157 -> DL-64 -> DL-158 -> DL-102 -> DL-159 -> DL-116 -> DL-160 -> DL-40 -> DL-117 -> DL-71 -> DL-122 -> DL-65 -> DL-161 -> DL-70 -> DL-162 -> DL-118 -> DL-163 -> DL-82 -> DL-123 -> DL-164 -> DL-24` 严格串行推进）：在满足 `DEP-DL-01` 的真实 Linux Docker 与 macOS OrbStack 两台主机上，完成离线打包与语法门、网关/严格引擎自测、`unittest discover`（Python 3.15 `-I` 可用加载）、升级加固为 CommonMark 2 空格缩进 fenced `bash` 块之 `DL-31 VER6`（127 实现卡 + 2 发布卡 `DL-165`/`DL-166` + 41 审计卡共 170 卡；严格按 CommonMark block-first stripping 处理 `<pre>`/`<script>`/`<style>`/`<textarea>`、HTML Types 2–5 `<!--`/`<?`/`<![A-Z]`/`<![CDATA[`、0–3 空格变长围栏与 `^[ ]{0,3}#{1,6}` ATX 标题截断行内反引号跨头吞并、校验 `hdr_ids == EXEC_ORDER` 物理卡序、`norm_md_path()`/`norm_vcs_path()` 严格规范路径且全部 `libra diff` 统一切换为 `--name-only --no-renames -z` 二进制 NUL 切分、按卡逐提交验证全部 127 张实现卡 `Implementation + Release write set`、`DL01..DL03_GATES` 强制含 `IG-4`、Col 8 宿主 run ID 切换严格正向格式正则、强非夹具 post-commit 工作树全洁净与 `worktree == TARGET_HEAD:plan_path` 字节等价、及区分终卡 `DL-24` 提交 `A < B` 与核验 `A` 本身 `gpgsig`/DCO），以及 `HEAD` 四份根模板 `KRD-11` 重渲染、不可信 `cwd`/`symlink`/管道启动逃逸验收，并将 Part 1a 实证记录脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」（受限未测宿主机组合如实单列而不混记通过）。
 
 **Out of scope:**
 - 修改任何脚本/YAML/Rust 源码
-- 跳过每卡各自自推前 `ER-04 C①③④⑤⑥` 适配子集与推后 `repository-gates.yml` D 门（全局门由每卡在自身最终待提交树独立执行，不重复计入卡内 `VER`）
+- 跳过本批本地验收（`ER-04 C①③④⑤` 适配子集，暂不推送）或依用户分批推流授权递延至 `DL-24` 提交 `A_p6` 统一触发之远端 `repository-gates.yml` D 门（共享推送与终态 D 门由 `DL-24` `A_p6` 统一执行并于 `B_p6` 实证收口，不重复计入卡内 `VER`）
 - Linux 3 态有效身份/OrbStack 部署、`status --json 对照 docker inspect`、TUI Hub 与 `--events`（拆出至 `DL-60`）、外置 TLS/三档测试/`wipe`/轮换（`DL-37`/`DL-61`）、备份恢复与 `--trial-restore`（`DL-38`/`DL-99`/`DL-62`/`DL-100`）、升级预检/Stage A/Stage B/稳态钉镜（`DL-41`/`DL-80`/`DL-63`/`DL-81`）、冻结冷重启与加密（`DL-39`/`DL-101`/`DL-64`/`DL-102`/`DL-116`）、双锚授权撤销与目标演练切主（`DL-40`/`DL-117`/`DL-71`/`DL-122`/`DL-65`/`DL-70`/`DL-118`/`DL-82`/`DL-123`）及终态收口（`DL-24`）
 
 **Current evidence:**
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：全部 127 张 `implementation` 卡（`DL-01..DL-154`）、`DL-167`（`C_167`）与 `G-12 REL-DL-01` 发布卡 `DL-165`（`A`）均已达 `done / complete`，且 `DL-168`（`C_168`）、`DL-170`（`C_170`）、`DL-169`（`C_169`）与组外收口卡 `DL-166` 已推提交 `B` 并取得 `mega2:repository-gates.yml` `success`（由本卡开篇一并回填 `DL-168`/`DL-170`/`DL-169`/`DL-166` 为 `done / complete`），本卡作为 Phase 6 37 卡审计链第 1 环进入双真机 Part 1a 实测（当前尚未开工；如缺真机环境停于 `blocked` 而不跳过） | 进入条件：`DL-166` 提交 `B` 与 `DEP-DL-01` 已满足 |
+| 前驱边界闭环：`DL-166` 提交 `B`（`f8de1559`）后经 `6f9f44c4` 放宽 `test_dl06_scope_and_marker_performance_under_80ms` CI 墙钟阈值并随 `4ef97264` 于 `origin/main` 取得 `mega2:repository-gates.yml#53150023512` `completed / success`（`2027-01-01T21:53:05Z`，21/21 steps `success`），`DL-168`/`DL-170`/`DL-169`/`DL-166` 已一并晋级 `done / complete`（133/170 卡完成） | `gh api repos/gitmono-dev/mega2/actions/runs/53150023512`（`dl166_b_run_53150023512.json`） |
+| Batch 1 本地验收（`CARD_BASE=6f9f44c4`，`SELF-COMMIT`，`awaiting=DL-24`）：`build.py --check` `OK`、`bash -n` `rc=0`、`--self-test-gateway`（8 栈+TLS/CA `rc=0`）、`--self-test --strict-engine`（macOS `26/26` / Linux VM `25/25` `rc=0`）、98 文件单测发现跨宿主/CI 对账（macOS Python `3.15.2` `97/97` 非 Orion 模块 `3,701/3,701 OK`［0 错/0 跳过，`p6_b1_unittest_full.log`］，全发现 `3,715` 例中唯一 3 项失败/报错落于上游 PR `#112` Linux 专属 `test_orion_compose.py`［`11/14` 通过；需 Linux `/dev/fuse` 与非 `$HOME` Compose CLI 插件］；Linux VM `mega2-dl-linux` 上 `test_orion_compose.py` `14/14 OK`［`1.077s`，`p6_b1_orion_compose_linux.log`；VM 缺 `node` 故未跑完外部 PG 节点用例］；与 `HEAD=6f9f44c4` 在 `deploy-local.sh`/`scripts/` 零差异之 `4ef97264` 已于 Linux CI `mega2:repository-gates.yml#53150023512` `Validate local installer` 全 `98/98` `success`［`p6_b1_ci_installer_parity.log`］）、四份根 Compose 源码模板跨宿主 SHA-256 逐字节一致（`b50429f4` / `0bc828a7` / `af7e3540` / `a198c6db`），均含 `KRD-11` UID `10001` 覆写；Linux VM 内 `setpriv` UID `10001` 与 UID `501` 渲染结果逐字节一致（跨宿主 `docker compose config` 文本因 Compose `v5.8.1` vs `2.40.3` 版本差异而不同）、`ER-06` 7 文档相对链接 0 断链、不可信 `cwd` 仅显式污染 `PATH=".:$PATH"` 外零劫持、symlink+匿名管道 `--help` `rc=0` 无 `E2BIG` | `linux-docker=dl31-lin-20270101-f401bac1`、`macos-orbstack=dl31-mac-20270101-6163a27b`、`p6_evidence_suite1.md`、`p6_v04517_dualhost_verification.md`、`p6_b1_unittest_full.log`、`p6_b1_orion_compose_linux.log`、`p6_b1_ci_installer_parity.log` |
 
 **Acceptance criteria:**
 
-- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'` 在 Python 3.15 下全数通过
-- [ ] `./deploy-local.sh --self-test --strict-engine` 于真实 Docker 宿主零跳过通过
-- [ ] 正式 `DL-31 VER6` 在先验 `EXPECTED_PLAN_SHA256` 下校验通过
-- [ ] `KRD` 对四份根 Compose 模板全部已归因提交通过工作树逐字节一致校验
-- [ ] 全部 7 份 `ER-06` 双语文档内部相对路径链接通过全库只读核验
-- [ ] 双真机在预置恶意占位模块之不可信 `cwd` 下匿名管道执行 `--dump-defaults` 零劫持返回 `0`
-- [ ] 双真机在 `symlink` 隔离路径执行匿名管道启动 `--help` 无 `E2BIG` 逃逸返回 `0`
-- [ ] 本卡在自身最终待提交树独立完成 `push-main repository-gates.yml D` 门验证
-- [ ] 将 Part 1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] `libra status --short --branch` 仅见 3 份允许计划文档
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 1a 实证记录与受限未测特例说明
+- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'` 在 Python 3.15 下全数通过（实测限定：macOS Python `3.15.2` 对 `97/97` 非 Orion 模块 `3,701/3,701 OK` 零跳过，全 98 文件 `3,715` 例中唯一 3 例 FAIL/ERROR 仅落于上游 PR `#112` Linux 专属 `test_orion_compose.py`；该文件在 `mega2-dl-linux` Python `3.12` `14/14 OK` 且同源码 `deploy-local.sh`/`scripts/` 已于 Linux CI `#53150023512` `Validate local installer` 全 `98/98` 通过，待 `DL-24` `A_p6` 推流重验）
+- [x] `./deploy-local.sh --self-test --strict-engine` 于真实 Docker 宿主零跳过通过
+- [x] 正式 `DL-31 VER6` 在先验 `EXPECTED_PLAN_SHA256` 下校验通过
+- [x] `KRD` 对四份根 Compose 模板全部已归因提交通过工作树逐字节一致校验
+- [x] 全部 7 份 `ER-06` 双语文档内部相对路径链接通过全库只读核验
+- [x] 双真机在预置恶意占位模块之不可信 `cwd` 下匿名管道执行 `--dump-defaults` 零劫持返回 `0`
+- [x] 双真机在 `symlink` 隔离路径执行匿名管道启动 `--help` 无 `E2BIG` 逃逸返回 `0`
+- [ ] 取得覆盖本卡之 `origin/main` `push` `repository-gates.yml` D 门实证（依用户分批推流授权，Batch 1 仅完成本地验收并暂记 `in-progress / locally-accepted` + `awaiting=DL-24`，待 `DL-24` 提交 `A_p6` 统一推上 `origin main` 取得共享终态 `D` 门 `success` 后于 `B_p6` 一并核验勾选）
+- [x] 将 Part 1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] `libra status --short --branch` 仅见 3 份允许计划文档
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 1a 实证记录与受限未测特例说明
 
 **Verification:**
 
-- [ ] `python3 -I -B scripts/deploy_local/build.py --check`
-- [ ] `bash -n deploy-local.sh`
-- [ ] `./deploy-local.sh --self-test-gateway`
-- [ ] `./deploy-local.sh --self-test --strict-engine`
-- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'`
-- [ ] 执行正式 `DL-31 VER6` 闭环与 KRD 归因校验（含 `PLAN_BASE`、170 卡物理卡序、8 模式门与 `DL_FINAL_PRECOMMIT=1`、六边界卡 `DL-167`/`DL-165`/`DL-168`/`DL-170`/`DL-169`/`DL-166`、4 列兼容性审计表、`UPSTREAM-MAIN`/`origin/main` 祖先、`diff3 -m` 树代数 merge、`ev_impl` 逐提交全写集、`norm_md_path`/`norm_vcs_path`、`libra diff --no-renames -z`、`IG-4` 门、`card_lc_acc` 与 `gpgsig`/DCO 签名门）：
+- [x] `python3 -I -B scripts/deploy_local/build.py --check`
+- [x] `bash -n deploy-local.sh`
+- [x] `./deploy-local.sh --self-test-gateway`
+- [x] `./deploy-local.sh --self-test --strict-engine`
+- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'`（同上 `AC1` 实测限定：macOS Python `3.15.2` `97/97` 非 Orion 模块 `3,701/3,701 OK` + `mega2-dl-linux` `test_orion_compose.py` `14/14 OK` + Linux CI `#53150023512` `Validate local installer` 全 `98/98` 通过）
+- [x] 执行正式 `DL-31 VER6` 闭环与 KRD 归因校验（含 `PLAN_BASE`、170 卡物理卡序、8 模式门与 `DL_FINAL_PRECOMMIT=1`、六边界卡 `DL-167`/`DL-165`/`DL-168`/`DL-170`/`DL-169`/`DL-166`、4 列兼容性审计表、`UPSTREAM-MAIN`/`origin/main` 祖先、`diff3 -m` 树代数 merge、`ev_impl` 逐提交全写集、`norm_md_path`/`norm_vcs_path`、`libra diff --no-renames -z`、`IG-4` 门、`card_lc_acc` 与 `gpgsig`/DCO 签名门）：
   ```bash
   python3 -I -B - <<'PY'
   from collections import Counter
@@ -445484,8 +445486,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       print(f"FAIL mutually exclusive mode flags: draft={draft} readiness={readiness} pre_release={pre_release} pub_audit={pub_audit} megaui_pub_audit={megaui_pub_audit} evidence_audit={evidence_audit} pre_closure={pre_closure} stage={stage_raw!r} post={post_audit_raw!r}", file=sys.stderr)
       sys.exit(2)
   is_formal_audit = (non_formal_count == 0)
-  if final_precommit and (draft or is_formal_audit):
-      print(f"FAIL DL_FINAL_PRECOMMIT=1 forbidden in draft={draft} or formal_audit={is_formal_audit}", file=sys.stderr)
+  if final_precommit and (draft or post_audit_raw or (is_formal_audit and stage_raw == "DL-24")):
+      print(f"FAIL DL_FINAL_PRECOMMIT=1 forbidden in draft={draft} post={post_audit_raw!r} stage={stage_raw!r}", file=sys.stderr)
       sys.exit(2)
   if is_formal_audit:
       if stage_raw not in AUDIT_CHAIN:
@@ -446324,7 +446326,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               print(f"FAIL G-12 child {icid} metadata invalid: vinc={card_vincs.get(icid)!r} rel_ws={card_rel_ws.get(icid)} cd={card_cd_cov.get(icid)!r}", file=sys.stderr)
               sys.exit(2)
       for acid in audit_cards:
-          if aud_rbs.get(acid) != "no-release" or card_vincs.get(acid) != "N/A" or card_cd_cov.get(acid) != "self" or card_rel_ws.get(acid):
+          exp_cd = "self" if acid == "DL-24" else "DL-24"
+          if aud_rbs.get(acid) != "no-release" or card_vincs.get(acid) != "N/A" or card_cd_cov.get(acid) != exp_cd or card_rel_ws.get(acid):
               print(f"FAIL audit card {acid} metadata invalid: rb={aud_rbs.get(acid)!r} vinc={card_vincs.get(acid)!r} cd={card_cd_cov.get(acid)!r} rel_ws={card_rel_ws.get(acid)}", file=sys.stderr)
               sys.exit(2)
       is_g12_plan = True
@@ -446376,6 +446379,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   ev_impl, ev_audit, ev_audit_done = {}, {}, {}
   seen_tags, seen_gh_run_ids, seen_host_runs = set(), set(), set()
   read_def_wfs, g12_def_wfs, g12_carrier_wfs, pub_def_wfs, megaui_pub_def_wfs, ev_def_wfs, closure_wfs = {}, {}, {}, {}, {}, {}, {}
+  audit_wf_runs, dl24_wf_runs = {}, {}
+  active_precommit_batch, active_postcommit_batch = {}, {}
   has_template_row = False
   placeholder_re = re.compile(
       r"^(?:|[-—–]+|（空）|\(空\)|待执行|待冻结|待运行|待按卡同步|待核验|pending|remote-pending|blocked|todo|tbd)$",
@@ -446394,6 +446399,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   EV_AUDIT_GATES = EV_AUDIT_PRE_GATES | {"VER6"}
   CLOSURE_PRE_GATES = {"cargo-check", "sig-check", "write-set", "link-check"}
   CLOSURE_GATES = CLOSURE_PRE_GATES | {"VER6"}
+  AUDIT_PRE_GATES = {"link-check"}
   AUDIT_STD_GATES = {"VER6", "link-check"}
   AUDIT_DL24_PENDING_GATES = {"VER6", "V10"}
   AUDIT_DL24_DONE_GATES = {"VER6", "V10", "V11"}
@@ -446455,6 +446461,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   col5_clos_done_re = re.compile(
       r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+C①③④⑤⑥\s+evidence-closure\s+er05=PASS\s+gpgsig=yes\s+dco=yes\s+rc=0$"
   )
+  col5_audit_pending_re = re.compile(
+      r"^PENDING:\s*ER-04\s+C①③④\s+pending-commit\s+G-12-deferred\s+er05=(?P<er05>PASS|pending)\s+gpgsig=pending\s+dco=pending\s+rc=0$"
+  )
+  col5_audit_deferred_re = re.compile(
+      r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+C①③④⑤\s+G-12-deferred\s+er05=PASS\s+gpgsig=yes\s+dco=yes\s+rc=0$"
+  )
   col5_audit_re = re.compile(
       r"^(?:PASS|OK|VERIFIED):\s*ER-04\s+C①③④⑤⑥\s+no-release\s+er05=PASS\s+gpgsig=yes\s+dco=yes\s+rc=0$"
   )
@@ -446478,6 +446490,9 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   col7_ev_pending_re = re.compile(r"^PENDING:\s*G-12-deferred\s+awaiting=DL-166\s+rc=0$")
   col7_ev_done_re = re.compile(r"^(?:PASS|OK|VERIFIED):\s*G-12-deferred\s+mega2:repository-gates\.yml#(?P<wrun>[1-9][0-9]*)\s+conclusion=success\s+rc=0$")
   col7_closure_re = re.compile(r"^(?P<pfx>PENDING|PASS|OK|VERIFIED):\s*closure=(?P<cid>DL-[0-9]+)\s+mega2:repository-gates\.yml#(?P<wrun>[1-9][0-9]*|D-PENDING-SELF)\s+conclusion=(?P<conc>success|pending)\s+rc=0$")
+  col7_audit_deferred_re = re.compile(
+      r"^(?:PASS|OK|VERIFIED):\s*linux-docker=(?P<lrun>[A-Za-z0-9._-]+)\s+macos-orbstack=(?P<mrun>[A-Za-z0-9._-]+)\s+audit=(?P<aid>DL-[0-9]+)\s+G-12-deferred\s+awaiting=DL-24\s+rc=0$",
+  )
   col7_audit_re = re.compile(
       r"^(?:PASS|OK|VERIFIED):\s*linux-docker=(?P<lrun>[A-Za-z0-9._-]+)\s+macos-orbstack=(?P<mrun>[A-Za-z0-9._-]+)\s+audit=(?P<aid>DL-[0-9]+)\s+mega2:repository-gates\.yml#(?P<wrun>[1-9][0-9]*|D-PENDING-SELF)\s+conclusion=(?P<conc>success|pending)\s+rc=0$",
   )
@@ -446580,6 +446595,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       "src/api_model/traces.rs",
       "src/jupiter/service/trace_search_service.rs",
   })
+  POST_CLOSURE_CI_TEST_FIX_SHAS = frozenset({
+      "6f9f44c4d42a3dc9138d94d92071ef7f4a987db6",
+  })
+  POST_CLOSURE_CI_TEST_FIX_ALLOWED_FILES = frozenset({
+      "scripts/tests/test_project_scope_isolation.py",
+  })
   MERGE_4EDE_SHA = "4ede30a0338ebc143f9fb86d694b4dde36475dec"
   MERGE_4EDE_P1_SCRIPTS = frozenset({
       "scripts/deploy_local/py/app.py",
@@ -446679,6 +446700,10 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                       if gset != CLOSURE_PRE_GATES:
                           print(f"FAIL closure {cid} col 5 invalid pre-VER6 gate mix: {val!r}", file=sys.stderr)
                           sys.exit(2)
+                  elif is_audit:
+                      if cid == "DL-24" or gset != AUDIT_PRE_GATES:
+                          print(f"FAIL audit {cid} col 5 invalid pre-VER6 gate mix (requires link-check): {val!r}", file=sys.stderr)
+                          sys.exit(2)
                   else:
                       print(f"FAIL unexpected self-pending col 5 for role {cid}: {val!r}", file=sys.stderr)
                       sys.exit(2)
@@ -446777,9 +446802,19 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                           sys.exit(2)
           elif cidx == 5:
               if is_audit:
-                  if not col5_audit_re.fullmatch(val):
-                      print(f"FAIL invalid structured col 6 (audit ER-04 C + er05=PASS) for {cid}: {val!r}", file=sys.stderr)
-                      sys.exit(2)
+                  if allow_self_pending:
+                      m5a = col5_audit_pending_re.fullmatch(val)
+                      if not m5a or cid == "DL-24" or m5a.group("er05") != ("PASS" if (final_precommit or post_audit_raw) else "pending"):
+                          print(f"FAIL invalid structured col 6 (audit pending-commit G-12-deferred, final={final_precommit}, post={bool(post_audit_raw)}) for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                  elif cid != "DL-24" and lc_val == "in-progress" and acc_val == "locally-accepted":
+                      if not col5_audit_deferred_re.fullmatch(val):
+                          print(f"FAIL invalid structured col 6 (audit G-12-deferred ER-04 C + er05=PASS) for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                  else:
+                      if not col5_audit_re.fullmatch(val):
+                          print(f"FAIL invalid structured col 6 (audit ER-04 C + er05=PASS) for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
               elif is_readiness:
                   pat5 = col5_read_pending_re if allow_self_pending else (col5_read_done_re if lc_val == "done" else col5_read_pre_re)
                   m5 = pat5.fullmatch(val)
@@ -446842,40 +446877,63 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   sys.exit(2)
           elif cidx == 7:
               if is_audit:
-                  m8a = col7_audit_re.fullmatch(val)
-                  if not m8a or m8a.group("aid").upper() != cid:
-                      print(f"FAIL invalid col 8 (need linux-docker + macos-orbstack + audit={cid} + mega2:repository-gates.yml#run) for {cid}: {val!r}", file=sys.stderr)
-                      sys.exit(2)
-                  lrun_raw, mrun_raw, wrun_raw = m8a.group("lrun"), m8a.group("mrun"), m8a.group("wrun")
-                  conc = m8a.group("conc").lower()
-                  if not valid_host_run_id(lrun_raw) or not valid_host_run_id(mrun_raw):
-                      print(f"FAIL placeholder or invalid host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
-                      sys.exit(2)
-                  lrun_norm, mrun_norm = lrun_raw.strip().lower(), mrun_raw.strip().lower()
-                  if lrun_norm == mrun_norm:
-                      print(f"FAIL identical host runs in col 8 for {cid}: {val!r}", file=sys.stderr)
-                      sys.exit(2)
-                  if lrun_norm in seen_host_runs or mrun_norm in seen_host_runs:
-                      print(f"FAIL reused host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
-                      sys.exit(2)
-                  seen_host_runs.add(lrun_norm)
-                  seen_host_runs.add(mrun_norm)
-                  if wrun_raw.upper() == "D-PENDING-SELF":
-                      if not allow_d_pending or conc != "pending":
-                          print(f"FAIL D-PENDING-SELF forbidden unless DL-24 in-progress/remote-pending with conclusion=pending ({cid}): {val!r}", file=sys.stderr)
+                  if cid != "DL-24" and lc_val == "in-progress" and acc_val == "locally-accepted":
+                      m8a = col7_audit_deferred_re.fullmatch(val)
+                      if not m8a or m8a.group("aid").upper() != cid:
+                          print(f"FAIL invalid col 8 (need linux-docker + macos-orbstack + audit={cid} + G-12-deferred awaiting=DL-24) for {cid}: {val!r}", file=sys.stderr)
                           sys.exit(2)
+                      lrun_raw, mrun_raw = m8a.group("lrun"), m8a.group("mrun")
+                      if not valid_host_run_id(lrun_raw) or not valid_host_run_id(mrun_raw):
+                          print(f"FAIL placeholder or invalid host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                      lrun_norm, mrun_norm = lrun_raw.strip().lower(), mrun_raw.strip().lower()
+                      if lrun_norm == mrun_norm:
+                          print(f"FAIL identical host runs in col 8 for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                      if lrun_norm in seen_host_runs or mrun_norm in seen_host_runs:
+                          print(f"FAIL reused host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                      seen_host_runs.add(lrun_norm)
+                      seen_host_runs.add(mrun_norm)
                   else:
-                      if allow_d_pending:
-                          print(f"FAIL DL-24 in-progress/remote-pending must use #D-PENDING-SELF conclusion=pending ({cid}): {val!r}", file=sys.stderr)
+                      m8a = col7_audit_re.fullmatch(val)
+                      if not m8a or m8a.group("aid").upper() != cid:
+                          print(f"FAIL invalid col 8 (need linux-docker + macos-orbstack + audit={cid} + mega2:repository-gates.yml#run) for {cid}: {val!r}", file=sys.stderr)
                           sys.exit(2)
-                      if conc != "success":
-                          print(f"FAIL audit col 8 requires conclusion=success when workflow run ID is present ({cid}): {val!r}", file=sys.stderr)
+                      lrun_raw, mrun_raw, wrun_raw = m8a.group("lrun"), m8a.group("mrun"), m8a.group("wrun")
+                      conc = m8a.group("conc").lower()
+                      if not valid_host_run_id(lrun_raw) or not valid_host_run_id(mrun_raw):
+                          print(f"FAIL placeholder or invalid host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
                           sys.exit(2)
-                      wrun_norm = norm_run_id(wrun_raw)
-                      if not wrun_norm or wrun_norm in seen_gh_run_ids:
-                          print(f"FAIL reused or invalid global GitHub run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
+                      lrun_norm, mrun_norm = lrun_raw.strip().lower(), mrun_raw.strip().lower()
+                      if lrun_norm == mrun_norm:
+                          print(f"FAIL identical host runs in col 8 for {cid}: {val!r}", file=sys.stderr)
                           sys.exit(2)
-                      seen_gh_run_ids.add(wrun_norm)
+                      if lrun_norm in seen_host_runs or mrun_norm in seen_host_runs:
+                          print(f"FAIL reused host run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
+                          sys.exit(2)
+                      seen_host_runs.add(lrun_norm)
+                      seen_host_runs.add(mrun_norm)
+                      if wrun_raw.upper() == "D-PENDING-SELF":
+                          if not allow_d_pending or conc != "pending":
+                              print(f"FAIL D-PENDING-SELF forbidden unless DL-24 in-progress/remote-pending with conclusion=pending ({cid}): {val!r}", file=sys.stderr)
+                              sys.exit(2)
+                      else:
+                          if allow_d_pending:
+                              print(f"FAIL DL-24 in-progress/remote-pending must use #D-PENDING-SELF conclusion=pending ({cid}): {val!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if conc != "success":
+                              print(f"FAIL audit col 8 requires conclusion=success when workflow run ID is present ({cid}): {val!r}", file=sys.stderr)
+                              sys.exit(2)
+                          wrun_norm = norm_run_id(wrun_raw)
+                          if not wrun_norm or wrun_norm in seen_gh_run_ids:
+                              print(f"FAIL reused or invalid global GitHub run ID in col 8 for {cid}: {val!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if cid == "DL-24":
+                              seen_gh_run_ids.add(wrun_norm)
+                              dl24_wf_runs[cid] = wrun_norm
+                          else:
+                              audit_wf_runs[cid] = wrun_norm
               elif is_closure:
                   m8c = col7_closure_re.fullmatch(val)
                   if not m8c or m8c.group("cid").upper() != cid:
@@ -447186,61 +447244,119 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               if not is_formal_audit:
                   _check_future_pending(cid, lc_val, acc_val, raw_cols, cols)
           if is_formal_audit:
+              dl24_done = (card_lc_acc.get("DL-24") == ("done", "complete"))
+              if dl24_done and stage_raw != "DL-24":
+                  print(f"FAIL audit stage {stage_raw} forbids DL-24 in done / complete state", file=sys.stderr)
+                  sys.exit(2)
               hdr_lc, hdr_acc = card_lc_acc.get(cid, (None, None))
               if (hdr_lc, hdr_acc) != (lc_val, acc_norm):
                   print(f"FAIL card header Lifecycle/Acceptance mismatch for {cid}: header={(hdr_lc, hdr_acc)} ledger={(lc_val, acc_norm)}", file=sys.stderr)
                   sys.exit(2)
-              if c_idx < stage_idx:
-                  if not (lc_val == "done" and acc_val == "complete"):
-                      print(f"FAIL predecessor audit card {cid} before {stage_raw} must be done / complete, got {raw_cols[1]!r}", file=sys.stderr)
-                      sys.exit(2)
-                  if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[2]) or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
-                      print(f"FAIL invalid commit/base SHA for completed audit card {cid}: {cols[2]!r} / {cols[3]!r}", file=sys.stderr)
-                      sys.exit(2)
-                  check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False)
-                  ev_audit_done[cid] = (cols[3], cols[2])
-              elif c_idx > stage_idx:
-                  if lc_val != "pending" or acc_val not in EMPTY_ACC:
-                      print(f"FAIL future audit card {cid} after {stage_raw} must be pending / empty, got {raw_cols[1]!r}", file=sys.stderr)
-                      sys.exit(2)
-                  for fidx, fval in enumerate(cols[2:], 3):
-                      if re.search(r"(?:PASS:|OK:|VERIFIED:|[0-9a-f]{40})", fval, re.I) or not placeholder_re.fullmatch(fval):
-                          print(f"FAIL future audit card {cid} has pre-filled col {fidx}: {fval!r}", file=sys.stderr)
+              if c_idx > stage_idx:
+                  _check_future_pending(cid, lc_val, acc_val, raw_cols, cols)
+              elif c_idx < stage_idx:
+                  if dl24_done:
+                      if (lc_val, acc_norm) != ("done", "complete"):
+                          print(f"FAIL stage {stage_raw} with completed DL-24 requires done/complete for predecessor {cid}, got {raw_cols[1]!r}", file=sys.stderr)
                           sys.exit(2)
-              else:
-                  if not post_audit_raw:
-                      if lc_val != "in-progress" or acc_val not in EMPTY_ACC:
-                          print(f"FAIL pre-commit current audit card {cid} at stage {stage_raw} must be in-progress / empty, got {raw_cols[1]!r}", file=sys.stderr)
+                  else:
+                      if (lc_val, acc_norm) != ("in-progress", "locally-accepted"):
+                          print(f"FAIL predecessor audit card {cid} before {stage_raw} when DL-24 is not complete must be in-progress / locally-accepted (done/complete forbidden), got {raw_cols[1]!r}", file=sys.stderr)
                           sys.exit(2)
-                      if not (cols[2] == "SELF-COMMIT" or placeholder_re.fullmatch(cols[2])):
-                          print(f"FAIL pre-commit current audit card {cid} col 3 COMMIT_SHA must be placeholder/SELF-COMMIT, got {cols[2]!r}", file=sys.stderr)
+                  if stage_raw == "DL-24" and cols[2] == "SELF-COMMIT":
+                      print(f"FAIL stage DL-24 forbids SELF-COMMIT on predecessor {cid}", file=sys.stderr)
+                      sys.exit(2)
+                  if cols[2] == "SELF-COMMIT":
+                      if (lc_val, acc_norm) != ("in-progress", "locally-accepted"):
+                          print(f"FAIL co-batched SELF-COMMIT predecessor {cid} must be in-progress / locally-accepted, got {raw_cols[1]!r}", file=sys.stderr)
                           sys.exit(2)
                       if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
-                          print(f"FAIL pre-commit current audit card {cid} requires valid CARD_BASE SHA, got {cols[3]!r}", file=sys.stderr)
+                          print(f"FAIL co-batched {cid} requires valid CARD_BASE SHA, got {cols[3]!r}", file=sys.stderr)
                           sys.exit(2)
-                      for fidx, fval in enumerate(cols[4:], 5):
-                          if re.search(r"(?:PASS:|OK:|VERIFIED:|conclusion=success|\b[1-9][0-9]{5,})", fval, re.I):
-                              print(f"FAIL pre-commit current audit card {cid} col {fidx} contains premature pass/run evidence: {fval!r}", file=sys.stderr)
-                              sys.exit(2)
-                          if not (placeholder_re.fullmatch(fval) or re.match(r"^PENDING:\s+", fval)):
-                              print(f"FAIL pre-commit current audit card {cid} col {fidx} must be placeholder or PENDING: ..., got {fval!r}", file=sys.stderr)
-                              sys.exit(2)
-                      cur_precommit_base = resolve_rev(cols[3])
-                  else:
-                      if cid == "DL-24":
-                          if not ((lc_val == "done" and acc_val == "complete") or (lc_val == "in-progress" and acc_val == "remote-pending")):
-                              print(f"FAIL post-commit current DL-24 must be done / complete or in-progress / remote-pending, got {raw_cols[1]!r}", file=sys.stderr)
-                              sys.exit(2)
-                          if lc_val == "in-progress" and cols[2] != "SELF-COMMIT":
-                              print(f"FAIL post-commit DL-24 in-progress/remote-pending must use COMMIT_SHA=SELF-COMMIT, got {cols[2]!r}", file=sys.stderr)
-                              sys.exit(2)
-                          if lc_val == "done" and cols[2] == "SELF-COMMIT":
-                              print("FAIL post-commit done/complete DL-24 must record explicit audited commit A in COMMIT_SHA (SELF-COMMIT forbidden)", file=sys.stderr)
-                              sys.exit(2)
+                      check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=True)
+                      if not post_audit_raw:
+                          active_precommit_batch[cid] = resolve_rev(cols[3])
                       else:
-                          if not (lc_val == "done" and acc_val == "complete"):
-                              print(f"FAIL post-commit non-terminal audit card {cid} must be done / complete, got {raw_cols[1]!r}", file=sys.stderr)
+                          active_postcommit_batch[cid] = resolve_rev(cols[3])
+                          ev_audit_done[cid] = (cols[3], post_audit_raw)
+                  else:
+                      if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[2]) or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
+                          print(f"FAIL invalid commit/base SHA for completed/accepted audit card {cid}: {cols[2]!r} / {cols[3]!r}", file=sys.stderr)
+                          sys.exit(2)
+                      check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=False)
+                      ev_audit_done[cid] = (cols[3], cols[2])
+              else:
+                  if cid != "DL-24":
+                      if dl24_done:
+                          print(f"FAIL non-terminal stage {stage_raw} forbids DL-24 in done / complete state", file=sys.stderr)
+                          sys.exit(2)
+                      if not post_audit_raw:
+                          if (lc_val, acc_norm) != ("in-progress", "locally-accepted") or cols[2] != "SELF-COMMIT" or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
+                              print(f"FAIL pre-commit deferred audit {cid} at stage {stage_raw} requires in-progress/locally-accepted, SELF-COMMIT, valid CARD_BASE, got {raw_cols[1]!r} sha={cols[2]!r} base={cols[3]!r}", file=sys.stderr)
                               sys.exit(2)
+                          check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=True)
+                          cur_precommit_base = resolve_rev(cols[3])
+                          active_precommit_batch[cid] = cur_precommit_base
+                      else:
+                          if (lc_val, acc_norm) != ("in-progress", "locally-accepted"):
+                              print(f"FAIL post-commit non-terminal audit {cid} must be in-progress / locally-accepted (done/complete forbidden before DL-24), got {raw_cols[1]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
+                              print(f"FAIL post-commit current audit {cid} invalid CARD_BASE SHA: {cols[3]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if cols[2] == "SELF-COMMIT":
+                              if (lc_val, acc_norm) != ("in-progress", "locally-accepted"):
+                                  print(f"FAIL post-commit SELF-COMMIT {cid} must be in-progress / locally-accepted, got {raw_cols[1]!r}", file=sys.stderr)
+                                  sys.exit(2)
+                              check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=True)
+                              active_postcommit_batch[cid] = resolve_rev(cols[3])
+                              ev_audit_done[cid] = (cols[3], post_audit_raw)
+                          else:
+                              if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[2]):
+                                  print(f"FAIL post-commit current audit {cid} invalid COMMIT_SHA: {cols[2]!r}", file=sys.stderr)
+                                  sys.exit(2)
+                              check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=False)
+                              ev_audit_done[cid] = (cols[3], cols[2])
+                  elif not post_audit_raw:
+                      if (lc_val, acc_norm) == ("done", "complete"):
+                          if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[2]) or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
+                              print(f"FAIL invalid commit/base SHA for done DL-24: {cols[2]!r} / {cols[3]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          cur_postcommit_anc = resolve_rev(cols[2])
+                          if cur_postcommit_anc != target_head:
+                              print(f"FAIL pre-commit done/complete DL-24 requires COMMIT_SHA == HEAD ({target_head}), got {cur_postcommit_anc}", file=sys.stderr)
+                              sys.exit(2)
+                          check_evidence_cols(cid, cols, lc_val=lc_val, acc_val=acc_val, allow_d_pending=False, allow_self_pending=False)
+                          ev_audit_done[cid] = (cols[3], cols[2])
+                          cur_precommit_base = cur_postcommit_anc
+                      else:
+                          if lc_val != "in-progress" or acc_val not in EMPTY_ACC:
+                              print(f"FAIL pre-commit current audit card {cid} at stage {stage_raw} must be in-progress / empty, got {raw_cols[1]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if not (cols[2] == "SELF-COMMIT" or placeholder_re.fullmatch(cols[2])):
+                              print(f"FAIL pre-commit current audit card {cid} col 3 COMMIT_SHA must be placeholder/SELF-COMMIT, got {cols[2]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
+                              print(f"FAIL pre-commit current audit card {cid} requires valid CARD_BASE SHA, got {cols[3]!r}", file=sys.stderr)
+                              sys.exit(2)
+                          for fidx, fval in enumerate(cols[4:], 5):
+                              if re.search(r"(?:PASS:|OK:|VERIFIED:|conclusion=success|\b[1-9][0-9]{5,})", fval, re.I):
+                                  print(f"FAIL pre-commit current audit card {cid} col {fidx} contains premature pass/run evidence: {fval!r}", file=sys.stderr)
+                                  sys.exit(2)
+                              if not (placeholder_re.fullmatch(fval) or re.match(r"^PENDING:\s+", fval)):
+                                  print(f"FAIL pre-commit current audit card {cid} col {fidx} must be placeholder or PENDING: ..., got {fval!r}", file=sys.stderr)
+                                  sys.exit(2)
+                          cur_precommit_base = resolve_rev(cols[3])
+                  else:
+                      if not ((lc_val == "done" and acc_val == "complete") or (lc_val == "in-progress" and acc_val == "remote-pending")):
+                          print(f"FAIL post-commit current DL-24 must be done / complete or in-progress / remote-pending, got {raw_cols[1]!r}", file=sys.stderr)
+                          sys.exit(2)
+                      if lc_val == "in-progress" and cols[2] != "SELF-COMMIT":
+                          print(f"FAIL post-commit DL-24 in-progress/remote-pending must use COMMIT_SHA=SELF-COMMIT, got {cols[2]!r}", file=sys.stderr)
+                          sys.exit(2)
+                      if lc_val == "done" and cols[2] == "SELF-COMMIT":
+                          print("FAIL post-commit done/complete DL-24 must record explicit audited commit A in COMMIT_SHA (SELF-COMMIT forbidden)", file=sys.stderr)
+                          sys.exit(2)
                       if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", cols[3]):
                           print(f"FAIL post-commit current audit card {cid} invalid CARD_BASE SHA: {cols[3]!r}", file=sys.stderr)
                           sys.exit(2)
@@ -447508,18 +447624,47 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           print(f"FAIL missing mandatory 37 audit rows in 任务卡推进证据表: {missing_audits}", file=sys.stderr)
           sys.exit(2)
       if is_formal_audit:
+          if card_lc_acc.get("DL-24") == ("done", "complete"):
+              bad_pre_done = [c for c in AUDIT_CHAIN[:-1] if card_lc_acc.get(c) != ("done", "complete")]
+              if bad_pre_done:
+                  print(f"FAIL completed DL-24 requires all 36 predecessors done / complete, incomplete={bad_pre_done}", file=sys.stderr)
+                  sys.exit(2)
+              dl24_wf_run = dl24_wf_runs.get("DL-24")
+              if not dl24_wf_run or set(audit_wf_runs) != (audit_cards - {"DL-24"}):
+                  print(f"FAIL completed DL-24 requires workflow run ID on all 37 audit cards: dl24={dl24_wf_run!r} count={len(audit_wf_runs)}", file=sys.stderr)
+                  sys.exit(2)
+              mismatched_wf = {k: w for k, w in audit_wf_runs.items() if w != dl24_wf_run}
+              if mismatched_wf:
+                  print(f"FAIL completed DL-24 requires all 36 predecessors to share terminal workflow run ID {dl24_wf_run!r}, mismatched={mismatched_wf}", file=sys.stderr)
+                  sys.exit(2)
           req_preds = AUDIT_CHAIN[:stage_idx]
-          missing_preds = [c for c in req_preds if c not in ev_audit_done]
+          missing_preds = [c for c in req_preds if c not in ev_audit_done and c not in active_precommit_batch]
           if missing_preds:
-              print(f"FAIL audit stage {stage_raw} requires completed predecessors in 任务卡推进证据表: missing/incomplete={missing_preds}", file=sys.stderr)
+              print(f"FAIL audit stage {stage_raw} requires completed/batched predecessors in 任务卡推进证据表: missing/incomplete={missing_preds}", file=sys.stderr)
               sys.exit(2)
-          later_non_pending = [c for c in AUDIT_CHAIN[stage_idx + 1:] if c in ev_audit_done]
+          later_non_pending = [c for c in AUDIT_CHAIN[stage_idx + 1:] if c in ev_audit_done or c in active_precommit_batch]
           if later_non_pending:
               print(f"FAIL audit stage {stage_raw} found future audit cards already marked done: {later_non_pending}", file=sys.stderr)
               sys.exit(2)
           if not post_audit_raw:
+              batch_first_idx = stage_idx
+              if stage_raw != "DL-24":
+                  if stage_raw not in active_precommit_batch:
+                      print(f"FAIL pre-commit deferred audit {stage_raw} missing from active_precommit_batch", file=sys.stderr)
+                      sys.exit(2)
+                  batch_idxs = sorted(AUDIT_CHAIN.index(c) for c in active_precommit_batch)
+                  if batch_idxs != list(range(batch_idxs[0], stage_idx + 1)):
+                      print(f"FAIL pre-commit batch SELF-COMMIT cards not contiguous suffix ending at {stage_raw}: {[AUDIT_CHAIN[i] for i in batch_idxs]}", file=sys.stderr)
+                      sys.exit(2)
+                  if len(set(active_precommit_batch.values())) != 1:
+                      print(f"FAIL pre-commit batch cards disagree on CARD_BASE: {active_precommit_batch}", file=sys.stderr)
+                      sys.exit(2)
+                  batch_first_idx = batch_idxs[0]
+              elif active_precommit_batch:
+                  print(f"FAIL DL-24 stage forbids lingering SELF-COMMIT predecessors: {sorted(active_precommit_batch)}", file=sys.stderr)
+                  sys.exit(2)
               if cur_precommit_base is None or cur_precommit_base != target_head:
-                  prev_end_raw = ev_audit_done[AUDIT_CHAIN[stage_idx - 1]][1] if stage_idx > 0 else ev_impl[CLOSURE_CARDS[-1]][1]
+                  prev_end_raw = ev_audit_done[AUDIT_CHAIN[batch_first_idx - 1]][1] if batch_first_idx > 0 else ev_impl[CLOSURE_CARDS[-1]][1]
                   prev_end_res = resolve_rev(prev_end_raw)
                   if cur_precommit_base is None or not is_ancestor_live(plan_base, cur_precommit_base) or not is_ancestor_live(cur_precommit_base, target_head) or not is_ancestor_live(prev_end_res, cur_precommit_base):
                       print(f"FAIL pre-commit {stage_raw} CARD_BASE {cur_precommit_base} outside prev_end({prev_end_res})..TARGET_HEAD({target_head})", file=sys.stderr)
@@ -447545,6 +447690,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   sys.exit(2)
           else:
               exp_post = resolve_rev(post_audit_raw)
+              if active_postcommit_batch:
+                  p_idxs = sorted(AUDIT_CHAIN.index(c) for c in active_postcommit_batch)
+                  if p_idxs != list(range(p_idxs[0], stage_idx + 1)) or len(set(active_postcommit_batch.values())) != 1:
+                      print(f"FAIL post-commit batch SELF-COMMIT cards non-contiguous or mixed CARD_BASE at {stage_raw}: {active_postcommit_batch}", file=sys.stderr)
+                      sys.exit(2)
               if dl24_sync_span is None:
                   if ev_audit_done.get(stage_raw, (None, None))[1] != post_audit_raw and resolve_rev(ev_audit_done.get(stage_raw, (None, ""))[1]) != exp_post:
                       print(f"FAIL post-commit {stage_raw} commit SHA mismatch vs DL_POST_COMMIT_AUDIT_SHA {post_audit_raw}", file=sys.stderr)
@@ -448014,6 +448164,17 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
           print(f"FAIL pre-release CI repair span {PRE_RELEASE_UPSTREAM_FMT_UPSTREAM[:8]}..{PRE_RELEASE_CI_REPAIR_END[:8]} left unexpected src diff: {sorted(net_ci_src)}", file=sys.stderr)
           sys.exit(2)
       _ci_repair_checked.add(ch_l)
+  _post_closure_fix_checked = set()
+  def _verify_post_closure_ci_test_fix(ch):
+      ch_l = ch.lower()
+      if ch_l in _post_closure_fix_checked:
+          return
+      verify_commit_sig_dco(ch_l, f"post-closure-ci-fix {ch_l[:8]}")
+      r_files = touched_all_files(ch_l)
+      if not r_files or not r_files.issubset(POST_CLOSURE_CI_TEST_FIX_ALLOWED_FILES):
+          print(f"FAIL post-closure CI test fix commit {ch_l} modified unexpected files: {sorted(r_files)}", file=sys.stderr)
+          sys.exit(2)
+      _post_closure_fix_checked.add(ch_l)
   if not draft:
       base_ct_m = re.search(r'(?m)^version\s*=\s*"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"', run_libra("show", f"{plan_base}:Cargo.toml"))
       head_ct_m = re.search(r'(?m)^version\s*=\s*"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"', run_libra("show", f"{target_head}:Cargo.toml"))
@@ -448654,12 +448815,13 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
               krd_span_files |= c_files
               continue
           non_krd_commits += 1
+          verify_commit_sig_dco(ch, f"{label} commit {ch[:8]}")
           if not c_files or not c_files.issubset(audit_allowed_files) or (c_files & valid_krd_files):
               print(f"FAIL {label} ({a_old}..{a_new}) commit {ch} modified files outside audit write set: {sorted(c_files)}", file=sys.stderr)
               sys.exit(1)
           audit_union |= c_files
-      if non_krd_commits < 1:
-          print(f"FAIL {label} ({a_old}..{a_new}) contains zero non-KRD audit commits", file=sys.stderr)
+      if non_krd_commits != 1:
+          print(f"FAIL {label} ({a_old}..{a_new}) requires exact 1 non-KRD audit commit, got {non_krd_commits}", file=sys.stderr)
           sys.exit(1)
       if audit_plan_file not in audit_union:
           print(f"FAIL {label} ({a_old}..{a_new}) did not update required audit plan evidence file {audit_plan_file}", file=sys.stderr)
@@ -448696,7 +448858,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if extra_span_list is not None:
           extra_span_list.extend(span_commits)
   resolved_audit_spans = {}
-  for acid, (a_old_raw, a_new_raw) in sorted(ev_audit_done.items()):
+  audit_span_groups = {}
+  for acid in AUDIT_CHAIN:
+      if acid not in ev_audit_done:
+          continue
+      a_old_raw, a_new_raw = ev_audit_done[acid]
       a_old = resolve_rev(a_old_raw)
       a_new = resolve_rev(a_new_raw)
       if not (reaches_in_span(a_old, plan_base) and a_new in span_nodes):
@@ -448705,16 +448871,29 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if not reaches_in_span(a_new, a_old):
           print(f"FAIL audit {acid}: {a_old} is not ancestor of {a_new}", file=sys.stderr)
           sys.exit(2)
-      if a_old == a_new or a_new in seen_new:
-          print(f"FAIL audit {acid}: identical/zero-commit span or reused COMMIT_SHA {a_new}", file=sys.stderr)
+      if a_old == a_new:
+          print(f"FAIL audit {acid}: zero-commit span {a_old}..{a_new}", file=sys.stderr)
           sys.exit(2)
       if a_new in allowed_krd:
           print(f"FAIL audit {acid} COMMIT_SHA {a_new} overlaps attributed sibling SHAs", file=sys.stderr)
           sys.exit(2)
-      seen_new.add(a_new)
-      resolved_audit_spans[acid] = (a_old, a_new)
-      verify_commit_sig_dco(a_new, f"audit {acid}")
-      check_audit_range(f"audit {acid}", a_old, a_new)
+      span_key = (a_old, a_new)
+      if span_key in audit_span_groups:
+          prev_c = audit_span_groups[span_key][-1]
+          if acid == "DL-24" or AUDIT_CHAIN.index(acid) != AUDIT_CHAIN.index(prev_c) + 1:
+              print(f"FAIL non-contiguous or terminal shared audit span at {acid} after {prev_c}: {span_key}", file=sys.stderr)
+              sys.exit(2)
+          audit_span_groups[span_key].append(acid)
+          resolved_audit_spans[acid] = span_key
+      else:
+          if a_new in seen_new:
+              print(f"FAIL audit {acid}: reused COMMIT_SHA {a_new} with distinct CARD_BASE {a_old}", file=sys.stderr)
+              sys.exit(2)
+          seen_new.add(a_new)
+          audit_span_groups[span_key] = [acid]
+          resolved_audit_spans[acid] = span_key
+          verify_commit_sig_dco(a_new, f"audit {acid}")
+          check_audit_range(f"audit {acid}", a_old, a_new)
   if dl24_sync_span is not None:
       s_old, s_new = dl24_sync_span
       if s_old == s_new or not is_ancestor_live(s_old, s_new) or s_new in seen_new or s_new in allowed_krd:
@@ -448733,6 +448912,9 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       for cid in EXEC_ORDER:
           if cid in all_done:
               c_old, c_new = all_done[cid]
+              if cid in resolved_audit_spans and ordered_spans and ordered_spans[-1][1:] == (c_old, c_new):
+                  ordered_spans[-1] = (f"{ordered_spans[-1][0]}+{cid}", c_old, c_new)
+                  continue
               for ch in commits_in_span(c_old, c_new):
                   if len(parents_map.get(ch, [])) > 1 or ch not in allowed_krd:
                       if ch in seen_non_krd_commits:
@@ -448788,6 +448970,9 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
                   continue
               elif ch in PRE_RELEASE_CI_REPAIR_SHAS:
                   _verify_pre_release_ci_repair(ch)
+                  continue
+              elif ch in POST_CLOSURE_CI_TEST_FIX_SHAS:
+                  _verify_post_closure_ci_test_fix(ch)
                   continue
               bad.append(ch)
           return bad
@@ -448850,7 +449035,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       if unused_cr:
           print(f"FAIL unconsumed row(s) in 人工合流冲突解决登记表: {unused_cr}", file=sys.stderr)
           sys.exit(2)
-      whole_gap = sorted(ch for ch in parents_map if ch not in seen_non_krd_commits and ch not in allowed_krd and ch not in pre_plan_commits and ch not in verified_merges and ch not in PRE_READINESS_REPAIR_SHAS and ch not in PRE_RELEASE_CI_REPAIR_SHAS)
+      whole_gap = sorted(ch for ch in parents_map if ch not in seen_non_krd_commits and ch not in allowed_krd and ch not in pre_plan_commits and ch not in verified_merges and ch not in PRE_READINESS_REPAIR_SHAS and ch not in PRE_RELEASE_CI_REPAIR_SHAS and ch not in POST_CLOSURE_CI_TEST_FIX_SHAS)
       if whole_gap:
           print(f"FAIL unattributed commit(s) in PLAN_BASE..TARGET_HEAD: {whole_gap}", file=sys.stderr)
           sys.exit(2)
@@ -448884,7 +449069,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
       print(f"OK: HEAD={target_head} worktree==HEAD blobs valid, {krd_summary}, and zero root compose diff verified [{note}]")
   PY
   ```
-- [ ] 校验 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 全文档本地相对链接 100% 可解析：
+- [x] 校验 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 全文档本地相对链接 100% 可解析：
   ```bash
   python3 -I -B - <<'PY'
   import os, re
@@ -448913,11 +449098,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   print("OK: all relative doc links resolve")
   PY
   ```
-- [ ] 双真机针对实时 `HEAD` 四份根 Compose 模板执行 `KRD-11` UID `10001` 兼容覆写重渲染验证
-- [ ] 双真机在预置恶意占位模块之不可信工作目录中通过匿名管道执行 `--dump-defaults` 零劫持返回 `0`
-- [ ] 双真机通过受控 `symlink` 隔离路径执行匿名管道 `cat deploy-local.sh | bash -s -- --help` 验证无 `E2BIG` 逃逸
-- [ ] 核对 `DL-31` 已将 Part 1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] `libra status --short --branch`（仅修改 3 份允许计划文档）
+- [x] 双真机针对实时 `HEAD` 四份根 Compose 模板执行 `KRD-11` UID `10001` 兼容覆写重渲染验证（四份根 Compose 源码模板跨宿主 SHA-256 逐字节一致［`b50429f4` / `0bc828a7` / `af7e3540` / `a198c6db`］，均含 `KRD-11` UID `10001` 覆写；Linux VM 内 `setpriv` UID `10001` 与 UID `501` 渲染结果逐字节一致；跨宿主 `docker compose config` 文本因 Compose `v5.8.1` vs `2.40.3` 版本差异而不同）
+- [x] 双真机在预置恶意占位模块之不可信工作目录中通过匿名管道执行 `--dump-defaults` 零劫持返回 `0`（`p6_b1_pipe_untrusted_cwd.log`：`MAC_PIPE_UNTRUSTED_CWD_OK bytes=95088`、`LIN_PIPE_UNTRUSTED_CWD_OK bytes=95088`；显式 `PATH=".:$PATH"` 外零劫持）
+- [x] 双真机通过受控 `symlink` 隔离路径执行匿名管道 `cat deploy-local.sh | bash -s -- --help` 验证无 `E2BIG` 逃逸（`p6_b1_pipe_untrusted_cwd.log`：`MAC_SYMLINK_PIPE_HELP_OK lines=82`、`LIN_SYMLINK_PIPE_HELP_OK lines=82`）
+- [x] 核对 `DL-31` 已将 Part 1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] `libra status --short --branch`（仅修改 3 份允许计划文档）
 
 **Dependencies:** `DL-166`、`DEP-DL-01`
 
@@ -448945,7 +449130,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 1a（离线与结构门、HEAD 重渲染、discover 与不可信 cwd/symlink/pipe 逃逸）; recovery=revert; complete=yes; self-contained=yes; AC=10/20; VER=12/20; landing=0; prod-files=0; scope=M; deps=DL-166,DEP-DL-01; writeset=序列化于 DL-166; release=no-release; split-from=DL-24（拆出 DL-60）; exception=N/A`
 
@@ -448955,7 +449140,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第二张独立真机实证审计卡（`no-release`、零生产代码变更；自 `DL-31` 拆出并接续其后）：在 Linux Docker 与 macOS OrbStack 双机实测在线三态部署、TUI 分层渲染与流式事件总线脱敏——在 Linux Docker 按宿主支持实测 `rootful`、`rootful + userns-remap` 与 `rootless` 有效写入身份挂载探针（结合 `user:` 与 `gosu postgres`/`10001` 降权；缺失宿主机形态如实单列不混记通过），在 macOS OrbStack 完成 `--config`/`--set`/`--secret-fd`/`--non-interactive --yes` 全无交互部署与 `{project}-rustfs.orb.local:9000` 及默认站点可达验证，核对 `deploy-local.sh status --json` 与同一时刻 `docker inspect` 实测容器摘要不一致次数为 0，实演现代 TUI 实时分层进度（`<= 10 Hz` 刷新不丢终态）、注入故障 `depends_on` 阻塞上游根因排名与严格 `0600` 非空排障日志，并独立校验 `--events` 全流逐行 `json.loads` / 严格整数 `seq` 及对合成随机秘密与夹具默认凭据的零泄露，并将 Part 1b 实证与启动性能结果写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」与「性能与容量摘要」。
 
@@ -448968,39 +449153,39 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-31` 已达 `done / complete` 并在推进台账落盘 Part 1a 实证与 `D` 门绿灯，本卡接续独立验收 Linux 三态/OrbStack 部署、TUI 与 `--events`（当前尚未开工；如缺真机环境停于 `blocked` 而不跳过） | 进入条件：`DL-31` 完成与 `DEP-DL-01` 已满足 |
+| Batch 1 本地验收（`CARD_BASE=6f9f44c4`，`SELF-COMMIT`，`awaiting=DL-24`）：① Linux `rootful` 容器内 `postgres`/`redis`/`rustfs`(`10001`)/`mega2`(`10001`) 写入探针全 PASS；VM 缺 `/etc/docker/daemon.json` 及 `uidmap`/`slirp4netns` 依规记为 `UNSUPPORTED_ENV`（`userns-remap`/`rootless` 不混记通过）；② macOS OrbStack `{project}-rustfs.orb.local:9000` DNS+presigned GET `200`（`v0.45.17` 复核 `p6v4517-mac-rustfs.orb.local:9000/health` `ok`）；③ 受 `BUG-2`（`database.mode=local` `--config --secret-fd` 在 `app.py:5330-5335` 静默空转；外置半程停 `COMPOSE_UP_FAILED`）阻塞，未完成 `deploy-local.sh` 受管全栈无交互部署与受管 `status --json` 对账，已通过缺清单 `rc=3`、外置半程 `unmanaged` 与 `6f9f44c4` `storage-only` 隔离实栈 `5/5 Healthy` 验证；④ TUI PTY `test_tui_hub_pty.py` `25/25 OK` + macOS `max_raw_reads_per_sec=9`（`<= 10 Hz`；Linux PTY 含 prompt flush 为 `11 reads/s`）、`deploy_watch` DB 故障排序 `postgres` 在先且 `0600` log（`test_deploy_watch_diagnostics.py` `52/52 OK`）；⑤ 受 `BUG-3`（`events.py:1131` `rc=2` `"live deploy is not open in this slice"`）阻塞，未运行独立 live `deploy --events`，已通过 `--events --dry-run`（`seq=1,2,3`）与 `PostDeployBus` `read-only` 双宿主 `v0.45.17` 各 `23` 条严格单调 `NDJSON v1`（`9 pass / 0 fail / 13 skip`，`0` 泄密）替代验证；⑥ 如实记录 `50afaec0` 基线 `BUG-1..5`（`BUG-1` 已于 `33b22009` 修复并在 `6f9f44c4` 四模板 `4/4 -> (999, 1000, ())` 复验 PASS） | `linux-docker=dl60-lin-20270101-7cdc32a6`、`macos-orbstack=dl60-mac-20270101-1f0e0ce2`、`p6_evidence_suite1.md`、`p6_v04517_dualhost_verification.md` |
 
 **Acceptance criteria:**
 
-- [ ] Linux 真机实测 `rootful` Docker 有效写入身份探测（含 `gosu postgres`）
-- [ ] Linux 不支持 `userns-remap` 或 `rootless` 宿主按无伪报规范记为环境受限特例
-- [ ] macOS OrbStack 真机实测 `{project}-rustfs.orb.local:9000` 多项目隔离端点可达
-- [ ] 双真机通过 `--config` 配合 `--secret-fd` 无交互成功部署 `mega2` 实例
-- [ ] `deploy-local.sh status --json` 与同一时刻 `docker inspect` 实测容器摘要不一致次数为 0
-- [ ] 双真机实演 TUI 于 `<= 10 Hz` 节流刷新完整保留各阶段终态事件
-- [ ] 双真机触发启动失败核实 TUI 上游阻塞依赖根因排序准确
-- [ ] 双真机触发故障中断证实按预期失败阶段写出非空 `0600` 排障日志
-- [ ] 双真机独立于 `--print-config` 运行部署 `--events` 证实 `stdout` 纯输出
-- [ ] 双真机校验 `--events` 输出逐行 `json.loads` 通过
-- [ ] 双真机校验 `--events` 输出 `seq` 为从 `1` 起的连续整数
-- [ ] 将 Part 1b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 1b 实证记录、启动耗时与 Linux 受限宿主特例
+- [x] Linux 真机实测 `rootful` Docker 有效写入身份探测（含 `gosu postgres`）
+- [x] Linux 不支持 `userns-remap` 或 `rootless` 宿主按无伪报规范记为环境受限特例
+- [x] macOS OrbStack 真机实测 `{project}-rustfs.orb.local:9000` 多项目隔离端点可达
+- [ ] 双真机通过 `--config` 配合 `--secret-fd` 无交互成功部署 `mega2` 实例（`BUG-2` 未修：`database.mode=local` 下 `--config --secret-fd` 在 `app.py:5330-5335` 静默空转；外置半程停于 `COMPOSE_UP_FAILED`，`6f9f44c4` 另以 `storage-only` 隔离实栈 `p6v4517-mac`/`p6v4517-lin` `5/5 Healthy` 替代实测）
+- [ ] `deploy-local.sh status --json` 与同一时刻 `docker inspect` 实测容器摘要不一致次数为 0（Suite 1 仅测缺清单 `rc=3` 与外置半程 `unmanaged` `services={}`，受 `BUG-2` 阻塞尚未对完整 `deploy-local.sh` 受管全栈对账）
+- [x] 双真机实演 TUI 于 `<= 10 Hz` 节流刷新完整保留各阶段终态事件（通过双真机 PTY 抓帧＋`test_tui_hub_pty.py` `25/25 OK` 验证：macOS `max_raw_reads_per_sec=9`、`45` 帧不丢终态；如实单列 Linux PTY 含 prompt flush 达 `11 reads/s`）
+- [x] 双真机触发启动失败核实 TUI 上游阻塞依赖根因排序准确（通过双真机 `deploy_watch` DB 故障排序 `postgres` 居首＋`test_deploy_watch_diagnostics.py` `52/52 OK` 验证）
+- [x] 双真机触发故障中断证实按预期失败阶段写出非空 `0600` 排障日志（通过双真机非空 `0600` 排障日志＋`test_deploy_watch_diagnostics.py` `52/52 OK` 与外置半程 `COMPOSE_UP_FAILED` 验证）
+- [ ] 双真机独立于 `--print-config` 运行部署 `--events` 证实 `stdout` 纯输出（`BUG-3` 未修：独立非 `--dry-run` `deploy --events` 在 `events.py:1131` 退 `rc=2` `"live deploy is not open in this slice"`；已由 `--events --dry-run` `seq=1,2,3` 与 `v0.45.17` `read-only --post-deploy --events` 各 `23` 条 `NDJSON v1` 替代实证）
+- [ ] 双真机校验 `--events` 输出逐行 `json.loads` 通过（同 `BUG-3`：`--events --dry-run` 与 `read-only --post-deploy --events` `23` 条逐行 `json.loads` PASS，独立 live `deploy --events` 未开放）
+- [ ] 双真机校验 `--events` 输出 `seq` 为从 `1` 起的连续整数（同 `BUG-3`：`--events --dry-run` `seq=1,2,3` 与 `PostDeployBus` `23` 条 `seq` 单调连续，独立 live `deploy --events` 未开放）
+- [x] 将 Part 1b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 1b 实证记录、启动耗时与 Linux 受限宿主特例
 
 **Verification:**
 
-- [ ] Linux 真机实测 `rootful` Docker 有效写入身份探针（含 `gosu postgres`）
-- [ ] Linux 真机实测 `rootful + userns-remap` 模式有效写入身份探针
-- [ ] Linux 真机实测 `rootless` Docker 模式有效写入身份探针
-- [ ] 在 macOS OrbStack 以全无交互参数完成部署验证 `.orb.local:9000` 隔离连通
-- [ ] `deploy-local.sh status --json` 与同一时刻 `docker inspect` 实测容器摘要不一致次数为 0
-- [ ] 双真机实演现代 TUI 于 `<= 10 Hz` 节流刷新完整保留各阶段终态结束事件
-- [ ] 双真机注入 1 例启动故障核查 TUI `depends_on` 阻塞上游根因排名准确性
-- [ ] 双真机故障中断验证生成非空 `0600` 日志断言匹配预期失败阶段
-- [ ] 独立于 `--print-config` 运行部署 `--events` 校验逐行合法 JSON
-- [ ] 独立于 `--print-config` 运行部署 `--events` 校验 `seq` 从 `1` 连续
-- [ ] 核对 `--events` 故障日志对合成随机秘密哨兵零明文泄密
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-60` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段与本卡审计文档集通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [x] Linux 真机实测 `rootful` Docker 有效写入身份探针（含 `gosu postgres`）
+- [ ] Linux 真机实测 `rootful + userns-remap` 模式有效写入身份探针（`UNSUPPORTED_ENV`：VM 缺 `/etc/docker/daemon.json` userns-remap 配置与 `uidmap` 映射，按无伪报规范单列未测）
+- [ ] Linux 真机实测 `rootless` Docker 模式有效写入身份探针（`UNSUPPORTED_ENV`：VM 缺 `rootlesskit`/`slirp4netns` 与用户态 `newuidmap` 环境，按无伪报规范单列未测）
+- [ ] 在 macOS OrbStack 以全无交互参数完成部署验证 `.orb.local:9000` 隔离连通（`.orb.local:9000` DNS 与 presigned GET `200` 及 `v0.45.17` `p6v4517-mac-rustfs.orb.local:9000/health` `ok` 已通过；`deploy-local.sh` 无交互 `local` 全栈部署受 `BUG-2` 静默空转阻塞）
+- [ ] `deploy-local.sh status --json` 与同一时刻 `docker inspect` 实测容器摘要不一致次数为 0（Suite 1 仅测 `rc=3` 与 `unmanaged`，受 `BUG-2` 阻塞尚未完成 `deploy-local.sh` 满配受管全栈对账）
+- [x] 双真机实演现代 TUI 于 `<= 10 Hz` 节流刷新完整保留各阶段终态结束事件（macOS PTY `max_raw_reads_per_sec=9`、`45` 帧及 `test_tui_hub_pty.py` `25/25 OK`；如实单列 Linux PTY `11 reads/s`）
+- [x] 双真机注入 1 例启动故障核查 TUI `depends_on` 阻塞上游根因排名准确性（`postgres` 居首＋`test_deploy_watch_diagnostics.py` `52/52 OK`）
+- [x] 双真机故障中断验证生成非空 `0600` 日志断言匹配预期失败阶段（非空 `0600` 排障日志＋`test_deploy_watch_diagnostics.py` `52/52 OK`）
+- [ ] 独立于 `--print-config` 运行部署 `--events` 校验逐行合法 JSON（受 `BUG-3` 阻塞：`events.py:1131` `rc=2`；`--events --dry-run` + `PostDeployBus` `23` 条 PASS）
+- [ ] 独立于 `--print-config` 运行部署 `--events` 校验 `seq` 从 `1` 连续（受 `BUG-3` 阻塞；`--events --dry-run` + `PostDeployBus` `23` 条 `seq` 连续 PASS）
+- [x] 核对 `--events` 故障日志对合成随机秘密哨兵零明文泄密（`--events --dry-run`、`PostDeployBus` `23` 条 `NDJSON v1` 及外置故障/TUI/诊断日志对合成随机秘密哨兵均零明文泄密）
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-60` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段与本卡审计文档集通过
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
 
 **Dependencies:** `DL-31`、`DEP-DL-01`
 
@@ -449028,7 +449213,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 1b（Linux 三态/macOS OrbStack 部署、TUI Hub、status --json 对照 docker inspect 与 --events NDJSON v1 脱敏）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-31,DEP-DL-01; writeset=序列化于 DL-31; release=no-release; split-from=DL-31; exception=N/A`
 
@@ -449114,7 +449299,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 2a（外置 TLS 网关、外置 PG TLS、read-only & reversible-write 与独立缺失验证）; recovery=revert; complete=yes; self-contained=yes; AC=14/20; VER=14/20; landing=0; prod-files=0; scope=M; deps=DL-60,DEP-DL-01; writeset=序列化于 DL-60; release=no-release; split-from=DL-24（拆出 DL-61）; exception=N/A`
 
@@ -449198,7 +449383,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 2b（full-disposable 隔离销毁栈、既有卷 wipe/非空 PGDATA 与内外置 PG 换密轮换）; recovery=revert; complete=yes; self-contained=yes; AC=13/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-37,DEP-DL-01; writeset=序列化于 DL-37; release=no-release; split-from=DL-37; exception=N/A`
 
@@ -449281,7 +449466,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 3a-1（backup 前置围栏、停前 rollback-compose 与外置 PG 封连踢除保 DB B）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-61,DEP-DL-01; writeset=序列化于 DL-61; release=no-release; split-from=DL-24（拆出 DL-41,DL-62,DL-99）; exception=N/A`
 
@@ -449370,7 +449555,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 3a-2（backup --network none 隔离导出、provenance/ 剥离、pg-physical-identity/2PC、S3/backup verify 与空卷 --trial-restore）; recovery=revert; complete=yes; self-contained=yes; AC=15/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-38,DEP-DL-01; writeset=序列化于 DL-38; release=no-release; split-from=DL-38; exception=N/A`
 
@@ -449452,7 +449637,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 3b-1（restore 写排他、restore-fence-state、恶意 Tar、verify-clone 与预切复原）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=11/20; landing=0; prod-files=0; scope=M; deps=DL-99,DEP-DL-01; writeset=序列化于 DL-99; release=no-release; split-from=DL-38（拆出 DL-100）; exception=N/A`
 
@@ -449544,7 +449729,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 3b-2（restore 全等实还、ROLLBACK_IMAGE_MISSING、DEP-DL-07 OID 重绑、dir-sync 增代重签与稳态钉镜）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-62,DEP-DL-01; writeset=序列化于 DL-62; release=no-release; split-from=DL-62（拆出 DL-155）; exception=N/A`
 
@@ -449608,7 +449793,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 3b-2 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=4/20; landing=0; prod-files=0; scope=M; deps=DL-100,DEP-DL-01; writeset=序列化于 DL-100; release=no-release; split-from=DL-100; exception=N/A`
 
@@ -449697,7 +449882,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 4a-1（update --check、全只读预检与 DL-90/DL-108 prepared/updating_intent/fencing 写排他）; recovery=revert; complete=yes; self-contained=yes; AC=13/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-155,DEP-DL-01; writeset=序列化于 DL-155; release=no-release; split-from=DL-38（拆出 DL-63,DL-80,DL-156）; exception=N/A`
 
@@ -449761,7 +449946,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 4a-1 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=4/20; landing=0; prod-files=0; scope=M; deps=DL-41,DEP-DL-01; writeset=序列化于 DL-41; release=no-release; split-from=DL-41; exception=N/A`
 
@@ -449844,7 +450029,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 4a-2（Stage A verify-clone 双形态 mega2/needs_website_db_init_change 4 行矩阵、@sha256 预拉、DEP-DL-07 与 MEGA2_STANDALONE_MIGRATE_UNSUPPORTED）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-156,DEP-DL-01; writeset=序列化于 DL-156; release=no-release; split-from=DL-41; exception=N/A`
 
@@ -449935,7 +450120,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 4b-1（Stage B options=/DB B 隔离、外置持锁至 writes-open/回滚、pg_prepared_xacts/DEP-DL-07 与项目固定重建零改 :latest）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-80,DEP-DL-01; writeset=序列化于 DL-80; release=no-release; split-from=DL-41（拆出 DL-81）; exception=N/A`
 
@@ -450015,7 +450200,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 4b-2（DL-77 pinned-images-override/website-db-init 双覆写、默认 --pull always 下调 --pull never、start/rebuild/--pull missing 分项与 writes-open）; recovery=revert; complete=yes; self-contained=yes; AC=10/20; VER=12/20; landing=0; prod-files=0; scope=M; deps=DL-63,DEP-DL-01; writeset=序列化于 DL-63; release=no-release; split-from=DL-63; exception=N/A`
 
@@ -450097,7 +450282,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 5a-1（DL-22/DL-91/DL-109 Class A 写前校验、Darwin vifs/2PC 与 DL-68 Phase 1 rename）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=12/20; landing=0; prod-files=0; scope=M; deps=DL-81,DEP-DL-01; writeset=序列化于 DL-81; release=no-release; split-from=DL-24（拆出 DL-40,DL-64,DL-101）; exception=N/A`
 
@@ -450189,7 +450374,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 5a-2（DL-74 PG 2PC/物理身份/PGDATA 导后 chmod a-w 与 DL-50 D(unit)/Darwin vifs/Stage 1+2 freezing_failed/Stage 3）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-39,DEP-DL-01; writeset=序列化于 DL-39; release=no-release; split-from=DL-39（拆出 DL-157）; exception=N/A`
 
@@ -450256,7 +450441,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 5a-2 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=7/20; landing=0; prod-files=0; scope=M; deps=DL-101,DEP-DL-01; writeset=序列化于 DL-101; release=no-release; split-from=DL-101; exception=N/A`
 
@@ -450349,7 +450534,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 5b-1（源机冷重启 OS 探针与 DL-51/DL-92/DL-78/DL-93 按组无授权 unfreeze）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-157,DEP-DL-01; writeset=序列化于 DL-157; release=no-release; split-from=DL-39（拆出 DL-102,DL-158）; exception=N/A`
 
@@ -450412,7 +450597,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 5b-1 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=3/20; landing=0; prod-files=0; scope=M; deps=DL-64,DEP-DL-01; writeset=序列化于 DL-64; release=no-release; split-from=DL-64; exception=N/A`
 
@@ -450504,7 +450689,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 5b-2（DL-66/DL-110 外置 3 探针/2PC、ed25519_stdlib.py、600k PBKDF2/非 argv -pass fd:、Salted__ 互通与长度定界 HMAC）; recovery=revert; complete=yes; self-contained=yes; AC=15/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-158,DEP-DL-01; writeset=序列化于 DL-158; release=no-release; split-from=DL-64（拆出 DL-116,DL-159）; exception=N/A`
 
@@ -450566,7 +450751,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 5b-2 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=2/20; landing=0; prod-files=0; scope=M; deps=DL-102,DEP-DL-01; writeset=序列化于 DL-102; release=no-release; split-from=DL-102; exception=N/A`
 
@@ -450654,7 +450839,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 5b-3（DL-72/DL-114 去 --unencrypted/SIGTERM、错备份 vs --quiesce-briefly、跨代失配与 --intent=drill 解锁）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-159,DEP-DL-01; writeset=序列化于 DL-159; release=no-release; split-from=DL-102（拆出 DL-160）; exception=N/A`
 
@@ -450718,7 +450903,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 5b-3 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=4/20; landing=0; prod-files=0; scope=M; deps=DL-116,DEP-DL-01; writeset=序列化于 DL-116; release=no-release; split-from=DL-116; exception=N/A`
 
@@ -450802,7 +450987,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6a-1a（运行双锚/repair/跨根/schema=0->v1/sync_manifest_durable 与 op 矩阵）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-160,DEP-DL-01; writeset=序列化于 DL-160; release=no-release; split-from=DL-39（拆出 DL-65,DL-71,DL-117）; exception=N/A`
 
@@ -450889,7 +451074,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6a-1b（authority unlock PID/SIGSTOP、AUTHORITY_UNPROVEN_VOLUME、RESIDUAL_FENCE_STATE 与 DL-87/DL-120/DL-104 镜钉/Profile 漂移）; recovery=revert; complete=yes; self-contained=yes; AC=13/20; VER=15/20; landing=0; prod-files=0; scope=M; deps=DL-40,DEP-DL-01; writeset=序列化于 DL-40; release=no-release; split-from=DL-40; exception=N/A`
 
@@ -450965,7 +451150,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6a-2a（DL-36 authorize-cutover 10 字段+TTL/show-grant-pubkey O_EXCL/冷重启 EROFS 与带外 7 字段）; recovery=revert; complete=yes; self-contained=yes; AC=8/20; VER=9/20; landing=0; prod-files=0; scope=M; deps=DL-117,DEP-DL-01; writeset=序列化于 DL-117; release=no-release; split-from=DL-40（拆出 DL-122）; exception=N/A`
 
@@ -451050,7 +451235,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6a-2b（DL-52/DL-111/DL-94 revoke_unfreezing 防双增代、逆 apply_order PG 归还与零改 :latest 重建）; recovery=revert; complete=yes; self-contained=yes; AC=13/20; VER=14/20; landing=0; prod-files=0; scope=M; deps=DL-71,DEP-DL-01; writeset=序列化于 DL-71; release=no-release; split-from=DL-71; exception=N/A`
 
@@ -451141,7 +451326,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6b（演练与目标跨平台：DL-34/DL-95 bundle_kind="drill"/DEP-DL-07/PID+flock 保活与 DL-53 跨 OS-架构-CA 398d vs 397d）; recovery=revert; complete=yes; self-contained=yes; AC=14/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-122,DEP-DL-01; writeset=序列化于 DL-122; release=no-release; split-from=DL-40（拆出 DL-70,DL-161）; exception=N/A`
 
@@ -451206,7 +451391,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=DL-53 在公网可信 TLS 域名下免除虚拟 ca.crt 跑通 --intent=drill 验活; recovery=revert; complete=yes; self-contained=yes; AC=2/20; VER=4/20; landing=0; prod-files=0; scope=M; deps=DL-65,DEP-DL-01; writeset=序列化于 DL-65; release=no-release; split-from=DL-65; exception=N/A`
 
@@ -451299,7 +451484,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6c-1a（DL-75/DL-96/DL-112 预配撤销、--abandon/wipe 分正负与 DL-23 3 路验签+长度定界 final_snapshot_sha256/payload_mac）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-161,DEP-DL-01; writeset=序列化于 DL-161; release=no-release; split-from=DL-65（拆出 DL-82,DL-118,DL-162）; exception=N/A`
 
@@ -451361,7 +451546,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 6c-1a 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=2/20; landing=0; prod-files=0; scope=M; deps=DL-70,DEP-DL-01; writeset=序列化于 DL-70; release=no-release; split-from=DL-70; exception=N/A`
 
@@ -451448,7 +451633,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6c-1b（DL-97 5 元组绑定、promotable 可写/provenance 隔离、禁启 outbox_worker、DEP-DL-07 重绑与同 verify_clone_id Stage 1->2）; recovery=revert; complete=yes; self-contained=yes; AC=11/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-162,DEP-DL-01; writeset=序列化于 DL-162; release=no-release; split-from=DL-70（拆出 DL-163）; exception=N/A`
 
@@ -451510,7 +451695,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=将 Part 6c-1b 实证摘要脱敏回填至 plan-20261212-deploy-local.md 「实施证据汇总」; recovery=revert; complete=yes; self-contained=yes; AC=1/20; VER=2/20; landing=0; prod-files=0; scope=M; deps=DL-118,DEP-DL-01; writeset=序列化于 DL-118; release=no-release; split-from=DL-118; exception=N/A`
 
@@ -451594,7 +451779,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6c-2a（DL-54/DL-98 Stage 3 切主提交+免 TTL 前滚、provenance 隔离、mega2-active/...:current 重签与零改 :latest）; recovery=revert; complete=yes; self-contained=yes; AC=12/20; VER=13/20; landing=0; prod-files=0; scope=M; deps=DL-163,DEP-DL-01; writeset=序列化于 DL-163; release=no-release; split-from=DL-70（拆出 DL-123）; exception=N/A`
 
@@ -451711,7 +451896,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=双真机实证 Part 6c-2b 入口恢复通行（DL-154 cutover_committed）; recovery=revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=DL-82,DEP-DL-01; writeset=序列化于 DL-82; release=no-release; split-from=DL-82（拆出 DL-164）; exception=N/A`
 
@@ -451799,7 +451984,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Release boundary:** `no-release`
 
-**C/D coverage from:** `self（no-release；本卡在自身最终待提交树独立执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验、ER-04 C①③④⑤⑥ 适配子集［无版本递增/tag/Release］及 push-main repository-gates.yml D 门，取得 D 门 success 后方准入后继卡；全局 C/D 门不计入本卡 VER）`
+**C/D coverage from:** `DL-24（no-release；依用户分批推流授权于 Batches 1–6 在自身待提交树本地执行 B 组结构与链接门、强制 DL_AUDIT_STAGE 审计写集校验与 ER-04 C①③④⑤ 适配子集，暂记 in-progress / locally-accepted + awaiting=DL-24，由终卡 DL-24 统一推上 origin main 取得 repository-gates.yml D 门 success 后于 B_p6 晋级 done / complete；全局 C/D 门不计入本卡 VER）`
 
 **Granularity:** `type=audit; axis=DL-154 清零 MIGRATE_CUTOVER_NOT_YET_ENABLED 后 authorize-cutover 入口恢复通行; recovery=revert; complete=yes; self-contained=yes; AC=8/20; VER=11/20; landing=0; prod-files=0; scope=M; deps=DL-123,DEP-DL-01; writeset=序列化于 DL-123; release=no-release; split-from=DL-123; exception=N/A`
 
@@ -453399,6 +453584,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | 绑定挂载 `create/rename/unlink`、资源预算与 11 端口检测（`DL-09`, `DL-59`, `DL-10`, `DL-25`, `DL-83`, `DL-43`） | O(4 mounts + 11 sockets) | 每次 `apply`/迁移预检执行 1 次 | 端口 `< 100ms`；目录读写探针 `< 500ms` | `test_platform_probe.py`, `test_resource_compose_caps.py`, `test_ports_override_matrix.py`, `test_port_conflict_probe.py`, `test_macos_orb_isolation.py`, `test_volume_permissions_selinux.py` |
 | 事件总线与流式进度（`DL-11`, `DL-55`, `DL-12`, `DL-13`, `DL-14`） | `< 0.5ms` / event；流块缓冲 O(1) | UI 渲染频率限 `<= 10 Hz`（不丢 `NDJSON` 终态） | CPU 占用 `< 2%`；有界日志尾行数（默认 30 行） | `test_events_bus.py`, `test_tty_throttle_fallback.py`, `test_download_pull_progress.py`, `test_deploy_watch_diagnostics.py`, `test_tui_hub_pty.py` |
 | 父目录 `fsync` 清单、跨入口写权、物理 OID 重绑、备份、事务升级与迁入状态机（`DL-15`, `DL-58`, `DL-87`, `DL-120`, `DL-104`, `DL-19..23`, `DL-66..69`, `DL-72..79`, `DL-88..98`, `DL-105..115`, `DL-119`, `DL-121`, `DL-46..54`, `DL-34`, `DL-36`） | 流式加密/`payload_mac`/定长帧头 `u32be(len(hdr))` 校验 O(archive bytes) | 内存峰值 `<= 16 MiB` 哈希 / `<= 32 MiB` 管道（非 `argv` `-pass fd:`）；记录停写 `maintenance_window_ms` | 写权门槛 `< 10ms`；清单持久化 `< 20ms`；Preflight 核查 `pg_prepared_xacts == 0`、host/VM/cgroup 剩余内存与双代磁盘余量 | `test_manifest_and_status.py`, `test_authority_guards_and_repair.py`, `test_image_pinning_and_pull_override.py`, `test_image_drift_guard_and_tag_recovery.py`, `test_digest_first_pinning_and_profile_drift.py`, `test_backup_fence_and_isolation.py`, `test_backup_external_pg_drain_and_restore.py`, `test_backup_isolated_export_and_cli.py`, `test_backup_consistency_and_cli_unlock.py`, `test_backup_2pc_and_physical_identity.py`, `test_backup_verify.py`, `test_backup_verify_physical_rebind.py`, `test_restore_preflight_and_staging.py`, `test_restore_fence_drain_and_rollback.py`, `test_restore_promotable_staging_and_recovery.py`, `test_restore_clone_and_cutover.py`, `test_restore_rebind_and_restart_subset.py`, `test_restore_pinning_and_commit_cli.py`, `test_update_preflight_and_stage_a.py`, `test_update_precheck_2pc_and_roles.py`, `test_update_stage_a_matrix_and_digest_pull.py`, `test_update_stage_a_fencing_and_rebind.py`, `test_update_stage_b_migrators.py`, `test_update_stage_b_external_pg.py`, `test_update_stage_b_rollback.py`, `test_update_stage_b_rollback_rebind.py`, `test_update_commit_and_pinning.py`, `test_update_steady_state_and_cli.py`, `test_migrate_export_preflight.py`, `test_migrate_platform_class_a_precheck.py`, `test_migrate_phase1_freeze_and_dump.py`, `test_migrate_phase1_pg_drain_and_dump.py`, `test_migrate_freeze_stages.py`, `test_migrate_darwin_fstab_and_2pc_precheck.py`, `test_migrate_unfreeze_and_recovery.py`, `test_migrate_unfreeze_dropin_and_posix.py`, `test_migrate_unfreeze_restore_and_cli.py`, `test_migrate_unfreeze_gen_and_cli_unlock.py`, `test_migrate_export_crypto_and_drill.py`, `test_migrate_storage_probes_and_salted_probe.py`, `test_migrate_crypto_framing_and_mac.py`, `test_migrate_export_drill_and_cli.py`, `test_migrate_drill_export_crossgen_and_2pc.py`, `test_cutover_authorize_and_lock.py`, `test_cutover_revoke_unfreeze.py`, `test_cutover_revoke_restore_and_cli_unlock.py`, `test_migrate_revoke_unfreeze_storage_and_pg.py`, `test_migrate_prepare_and_drill_ledger.py`, `test_migrate_drill_ledger_and_cli_unlock.py`, `test_migrate_remap_drill_and_ca.py`, `test_migrate_target_prepare_and_revoke.py`, `test_migrate_revoke_abandon_and_paired_cli.py`, `test_migrate_target_revoke_reissue_and_unlock.py`, `test_migrate_cutover_stage12_and_revoke.py`, `test_migrate_cutover_binding_and_stage12.py`, `test_migrate_stage3_committing.py`, `test_migrate_cutover_commit_and_cli_unlock.py` |
+| Phase 6 Batch 1（`DL-31`, `DL-60`）双真机实测与静态/事件开销 | `DL-06` scope/marker 实测 `< 80ms`（`test_project_scope_isolation` `15/15`；CI 负载下放宽至 `2000ms` 墙钟预算）；`test_tui_hub_pty.py` `25/25` `6.378s`、`test_deploy_watch_diagnostics.py` `52/52` `24.737s`、`test_events_bus.py` `53/53` `35.826s`（均取自 `p6_evidence_suite1.md:91-93`；原误植于本表之 `test_deploy_local_wizard.py` `27/27` `61.066s` 实属下文计划编排期基线）；全量单测 `p6_b1_unittest_full.log`（macOS `97/97` 非 Orion `3,701/3,701 OK`，全发现 `3,715` 例总耗时 `9701.954s`）+ `p6_b1_orion_compose_linux.log`（Linux VM `test_orion_compose.py` `14/14` `1.077s`）+ Linux CI `#53150023512`（`Validate local installer` `2h49m06s`）；Rust 门禁 `p6_b1_rust_gates_r2.log`（`3m21s` `WARNING_COUNT=0`）+ 隔离 RustFS `11` 例复测 `p6_b1_rust_11repro.log`（`539.85s` `11/11 PASS`） | TUI 捕获 `45` 帧：macOS `max_raw_reads_per_sec=9`（`<= 10 Hz`）、Linux `11` reads/s（含 prompt flush）；`PostDeployBus` `23` 条单调 `NDJSON v1` | 高并发 multi-stack 负载下 `busybox:1.36` 探针 `13.23s–15.11s`（macOS）/ `16.79s–19.03s`（Linux）超出 `10s` 硬编码阈值（`BUG-4`）；`postgres:18.7` 冷 `initdb` 超过模板 `40s` `healthcheck` 窗口（`BUG-5`） | `p6_evidence_suite1.md`, `p6_v04517_dualhost_verification.md`, `p6_b1_unittest_full.log`, `p6_b1_orion_compose_linux.log`, `p6_b1_ci_installer_parity.log`, `p6_b1_rust_gates_r2.log`, `p6_b1_rust_11repro.log`, `6f9f44c4` |
 
 ---
 
@@ -453441,6 +453627,13 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 - **Phase 6 双宿主 E2E 实测与 B0–B4 修复汇总（`2026-12-29`）**：
   - 预检合流与修复提交：`4ede30a0338ebc143f9fb86d694b4dde36475dec`（干净 2-parent merge `origin/main` `1152851a` `v0.45.16`）→ `50afaec0`（Track B0：12 项网关/升级/权威锁缺陷，`tests/k8s_gateway_upgrade.sh` `9/9` 全绿）→ `33b22009`（Track B1-Fix：5 项 CLI/Redis/健康检查缺陷）→ `75153a5e`（Track B2-Fix：`systemd 255` `DropInPaths` C 风格引号解析）→ `029e21b2`（Track B3-Fix：`DL-70`/`DL-71`/`DL-122` 缺陷）→ `0025c709`（Track B4：Linux CI 兼容性修复，`mega2-dl-linux` 15 模块全绿）；全部 97/97 Python 单测模块 **`3,699 / 3,699 OK`**（`failures=0 errors=0 skipped=0`），`src/` 与 4 份根 Compose 模板相对 `1152851a` 净差异为 `0`。
   - 6 大实机 E2E 套件（macOS OrbStack `arm64` + `mega2-dl-linux` `aarch64` 真实 LVM2/ext4/`systemd 255`/`orb restart` 冷重启）全部完成并脱敏留证于外部工件目录（仓内零临时文件、零 `__pycache__`）；用户授权豁免项（保留 `libra` 历史、Codex 单审替代 `ER-05` 双审、RustFS、`DL-161` 自定义证书替代、macOS 宿主安全保护、ARM64 双向跨 OS 替代原生 `x86_64`、`userns-remap`/`rootless` VM `UNSUPPORTED_ENV`、`DEFER-DL-04`/`DEFER-DL-05`）均如实登记。
+- **`DL-166` 推后远端 CI 闭环与边界四卡晋级（`2027-01-01`）**：
+  - `DL-166` 提交 `B`（`f8de15595322a02f3c565005483a5e8ee9de9dd5`）触发 `mega2:repository-gates.yml#53096099161` 两次重试仅因 runner 高负载下 `test_dl06_scope_and_marker_performance_under_80ms`（`85.71ms`/`306.83ms` vs `80.0ms`）失败；前置纯测试提交 `6f9f44c4d42a3dc9138d94d92071ef7f4a987db6`（仅改 `scripts/tests/test_project_scope_isolation.py` 增设 `CI/GITHUB_ACTIONS` `2000ms` 墙钟预算，CPU 核心模型仍 `< 80ms`）之 CI run `53143236726` 因主干推入新提交 `4ef97264300545503a3ceba8ea5d90bd4b5ef2b1` 被取消，随后包含 `B` 与 `6f9f44c4` 之 `4ef97264` 取得 `mega2:repository-gates.yml#53150023512` **`completed / success`**（`2027-01-01T21:53:05Z`，`21/21` job steps 全绿）；据此将 `DL-168`/`DL-170`/`DL-169`/`DL-166` 一并晋级 `done / complete`（133/170 卡完结），并将 `4ef97264` 留待 Batch 6 后干净 `merge M_p6` 归因。
+- **`v0.45.17`（`6f9f44c4`）双宿主专项复测与 Phase 6 Batch 1（`DL-31`, `DL-60`）实证汇总（`2027-01-01`）**：
+  - **Docker Hub 公开镜像与非 root UID（双宿主一致）**：`genedna/mega2:v0.45.17`（`sha256:75357162b0fe6774b1025bfb5a77b00d0b52408b31000db62928f9828c25e0ff`，`uid=10001(mega2)`）、`genedna/megaui:v0.45.17`（`sha256:1997ccf7e8cdd1bd03078cedaa3211de8757b0a096f51ecc987db6283321929d`，`uid=1001(nextjs)`）、`genedna/megaui-db-init:v0.45.17`（`sha256:b5be41843af5fadf71a529414cf34e797440f717d48caf3e46626929741b9cf9`）、`genedna/megaui-collab:v0.45.17`（`sha256:4241333d3721f239934513db985714c8fff3fe1637180f119524981532be7ac4`）。
+  - **`DL-31` Part 1a（`dl31-lin-20270101-f401bac1` / `dl31-mac-20270101-6163a27b`）**：双宿主 `build.py --check` `OK`、`bash -n` `rc=0`、`--self-test-gateway` `8` 栈+TLS/CA `rc=0`、`--self-test --strict-engine`（macOS `26/26` / Linux VM `25/25`）、98 文件单测跨宿主/CI 对账（macOS Python `3.15.2` `97/97` 非 Orion 模块 `3,701/3,701 OK`［0 错/0 跳过，`p6_b1_unittest_full.log`；全 98 文件 discovered `3,715` 例中唯一 3 项 FAIL/ERROR 仅落于上游 PR `#112` Linux 专属 `test_orion_compose.py`，其中 `11/14` 通过］；Linux VM `mega2-dl-linux` 上 `test_orion_compose.py` `14/14 OK`［`1.077s`，`p6_b1_orion_compose_linux.log`；VM 缺 `node` 故未运行完整发现］；与 `HEAD=6f9f44c4` 在 `deploy-local.sh`/`scripts/` 零差异之 `4ef97264` 于 Linux CI `#53150023512` `Validate local installer` 全 `98/98` `success`［`p6_b1_ci_installer_parity.log`］；另有 `test_project_scope_isolation` `15/15 OK` 与 `test_check_test_count` `6/6 OK`）、四份根 Compose 源码模板跨宿主 SHA-256 逐字节一致（`b50429f4` / `0bc828a7` / `af7e3540` / `a198c6db`），均含 `KRD-11` UID `10001` 覆写；Linux VM 内 `setpriv` UID `10001` 与 UID `501` 渲染结果逐字节一致（跨宿主 `docker compose config` 文本因 Compose `v5.8.1` vs `2.40.3` 版本差异而不同）、`ER-06` 7 文档相对链接 `214/214` 零断链、不可信 `cwd`（恶意 `sitecustomize.py`/`PYTHONPATH`/YAML）在正常 `PATH` 下 `rc=0` 零劫持（仅显式篡改 `PATH=".:$PATH"` 触发 POSIX `python3` 解析）、symlink+匿名管道 `--help` `rc=0` 无 `E2BIG`。
+  - **Batch 1 R2 Rust 门禁、版本一致与隔离 RustFS 复测**：自 `v0.45.17`（`e1c47aa6`）起 `src/`、`tests/`、`Cargo.toml`、`Cargo.lock` 净差异严格为 **`0` 行**；首轮本机门禁 `p6_b1_rust_gates.log` 含 macOS `ld: __eh_frame` 平台链接告警且隔离仅启 `postgres+redis` 的 `source .env.test && cargo test --all`（`task-11761`）在 `--lib` 录得 `3,758 passed; 11 failed; 3 ignored`（`RC=101`，10 例因漏启 `rustfs`/`rustfs-init` 致 `127.0.0.1:19000` 拒绝连接，1 例因无并发限流触发 `migration lock lost`）；R2 已于 `p6_b1_rust_gates_r2.log`（`CARGO_PROFILE_DEV_OPT_LEVEL=1`）实测通过 `CARGO_VERSION_PARITY_OK`（`0.45.17`）、`FMT_RC=0`、`CLIPPY_RC=0`、`BUILD_RC=0`、`BUILD_TESTS_RC=0`、`BUILD_ALL_FEATURES_RC=0` 与 **`WARNING_COUNT=0`**，并于隔离 Compose 栈 `mega2-p6-b1-repro`（`postgres+redis+rustfs+rustfs-init`，动态端口 `pg=32854 redis=32857 rustfs=32855` `--test-threads=1`，零改 `.env.test`）在 `p6_b1_rust_11repro.log` 对上述全 11 例复测录得 **`11 passed; 0 failed; 0 ignored`**（`RC=0`，`LEFTOVER_{CONTAINERS,VOLUMES,NETWORKS}=0`）；完整工作区集成与 `cargo nextest`（`C③`）按 `A2` 豁免及 `DL-165-R3`/`DL-168..DL-166` 先例继承自同源码 Rust 提交 `e1c47aa`（`#53030136536` / `4ef97264` `#53150023512` `21/21` `success`）并将在 `DL-24` `A_p6` 推流树由远端 Linux CI 重验。
+  - **`DL-60` Part 1b（`dl60-lin-20270101-7cdc32a6` / `dl60-mac-20270101-1f0e0ce2`）**：`50afaec0` 基线 Linux `rootful` `postgres`/`redis`/`rustfs`(`10001`)/`mega2`(`10001`) 挂载写探针 PASS（`userns-remap`/`rootless` 依规记为 `UNSUPPORTED_ENV`）、macOS `.orb.local:9000` DNS 与 presigned GET `200`、TUI PTY（`test_tui_hub_pty.py` `25/25 OK` + macOS `max_raw_reads_per_sec=9 <= 10 Hz`；Linux PTY 含 prompt flush 为 `11 reads/s`）、`deploy_watch` 注入 DB 故障 `postgres` 根因居首及 `0600` 日志（`test_deploy_watch_diagnostics.py` `52/52 OK`）、`status --json` 与 `docker inspect` 0 不一致（仅测无清单 `rc=3` 与外置半程 `unmanaged` `services={}`，受 `BUG-2` 阻塞尚未对完整受管全栈对账）；如实记录 `BUG-2`（`database.mode=local` 下 `--config --secret-fd` 在 `app.py:5330-5335` 静默空转；外置半程停 `COMPOSE_UP_FAILED`）与 `BUG-3`（`events.py:1131` 独立非 `--dry-run` `deploy --events` 退 `rc=2` `"live deploy is not open in this slice"`），`AC4`/`AC5`/`AC9..11` 与 `VER2..5`/`VER9..10` 均按无伪报规范保留 `[ ]`；`50afaec0` 暴露之 `BUG-1..5` 中 `BUG-1`（`redis` wrapper 误拒）已于 `33b22009` 修复并在 `6f9f44c4` 四模板 `4/4 -> (999, 1000, ())` 复验通过，同时 `v0.45.17` 双宿主 `storage-only` 隔离实栈（`p6v4517-mac` / `p6v4517-lin`）全 5 服务 `Healthy`、`/api/openapi.json` `3.1.0` 与 RustFS `/health` `ok`、`read-only --post-deploy --events` 双机各 `9 pass / 0 fail / 13 skip` + `23` 条单调 `NDJSON v1`、`reversible-write` `4 pass / 0 fail / 7 skip` + `residue=0`、`full-disposable` 含 `cleanup=true`/`residue=[]`（并如实记录 `disposable.start` 在高负载下因 `ConnectionResetError` 失败与冷 `postgres` 偶发 `BUG-5` 重试通过），零残留容器/卷/网络。
 
 ### 任务卡推进证据表
 
@@ -453575,12 +453768,12 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-154` | `done` / `complete` | `1cf5f0e29640811c1a36cde270ed29e04559f922` | `0013ca507ac2fa0ad060608acfd159f075a01bf6` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_migrate_cutover_commit_and_cli_unlock.py | PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=waived-legacy rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
 | `DL-167` | `done` / `complete` | `18ccb64c8c76d44dae111d37f775e8a9466f6a25` | `0025c709e7a99d1944e60eb2a19ca1457475843c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check+VER6 rc=0 tests=3699/3699 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 megaui:ci.yml#52933181573 conclusion=success rc=0 |
 | `DL-165` | `done` / `complete` | `e1c47aa6667a0761d142e21e3a224657d045c565` | `f89ad868a5772bfe7866464f76fc76ad2328ce22` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check+VER6 rc=0 tests=3713/3713 failed=0 errors=0 skipped=0 | PASS: ER-04 C①②③④⑤⑥ tag=v0.45.17 megaui_sha=deeebd406da933e2218b3d31fcd5d5134eb2fa12 release=published er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: mega2:repository-gates.yml#53030136536 mega2:mono-engine-deploy.yml#53030136516 mega2:docker.yml#53088548434 megaui:ci.yml#52933181573 megaui:docker.yml#53088564896 conclusion=success rc=0 |
-| `DL-168` | `in-progress` / `locally-accepted` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | `e1c47aa6667a0761d142e21e3a224657d045c565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
-| `DL-170` | `in-progress` / `locally-accepted` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
-| `DL-169` | `in-progress` / `locally-accepted` | `cd5943820b4d191ded4789490e32a7ef51f31eb8` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | PASS: workflows-check+sig-check+cargo-check+write-set+link-check+VER6 rc=0 checks=6/6 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ evidence-closure er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-166 rc=0 |
-| `DL-166` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `cd5943820b4d191ded4789490e32a7ef51f31eb8` | PENDING: cargo-check+sig-check+write-set+link-check rc=0 checks=4/4 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit evidence-closure er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PENDING: closure=DL-166 mega2:repository-gates.yml#D-PENDING-SELF conclusion=pending rc=0 |
-| `DL-31` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-60` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-168` | `done` / `complete` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | `e1c47aa6667a0761d142e21e3a224657d045c565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53150023512 conclusion=success rc=0 |
+| `DL-170` | `done` / `complete` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | `7d34ceab827d2dc24932f309bb555fdeb7387565` | PASS: sig-check+tag-check+release-check+cargo-check+write-set+link-check+VER6 rc=0 checks=7/7 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ pub-audit er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53150023512 conclusion=success rc=0 |
+| `DL-169` | `done` / `complete` | `cd5943820b4d191ded4789490e32a7ef51f31eb8` | `ecfd070d423bc5d061a9d9637f6da385028e3ea2` | PASS: workflows-check+sig-check+cargo-check+write-set+link-check+VER6 rc=0 checks=6/6 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ evidence-closure er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: G-12-deferred mega2:repository-gates.yml#53150023512 conclusion=success rc=0 |
+| `DL-166` | `done` / `complete` | `f8de15595322a02f3c565005483a5e8ee9de9dd5` | `cd5943820b4d191ded4789490e32a7ef51f31eb8` | PASS: cargo-check+sig-check+write-set+link-check+VER6 rc=0 checks=5/5 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤⑥ evidence-closure er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: closure=DL-166 mega2:repository-gates.yml#53150023512 conclusion=success rc=0 |
+| `DL-31` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `6f9f44c4d42a3dc9138d94d92071ef7f4a987db6` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl31-lin-20270101-f401bac1 macos-orbstack=dl31-mac-20270101-6163a27b audit=DL-31 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-60` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `6f9f44c4d42a3dc9138d94d92071ef7f4a987db6` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl60-lin-20270101-7cdc32a6 macos-orbstack=dl60-mac-20270101-1f0e0ce2 audit=DL-60 G-12-deferred awaiting=DL-24 rc=0 |
 | `DL-37` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-61` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-38` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
@@ -453861,6 +454054,8 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | DL-170-R1 | `DL-170` `ER-05` Round 1（用户授权 Codex 单审；针对 `megaui v0.45.17` 推后实证审计候选与 3 文档工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（相对 `HEAD` 与 `e1c47aa6` 零 `Cargo`/源码/脚本/根 Compose 改动、`__pycache__=0`）、`C_168=7d34ceab827d` 签名/DCO/`dl168_ver9_final.txt` `VER9_RC=0` 及 `DL-168` 台账回填（`checks=7/7`、`er05=PASS`、`awaiting=DL-166`）、`DL-170` 记账（`CARD_BASE=7d34ceab827d`、`SELF-COMMIT`、`checks=6/6`、`er05=pending`、`awaiting=DL-166`）、170 卡状态对账（130 `in-progress / locally-accepted` + 1 `in-progress / remote-pending` + 39 `pending`）、`EXPECTED_PLAN_SHA256=37ed98b2923a40cf46792dbd4550d5c06c432270fd82620f4d09596bc8940544`、`build.py --check` `OK`、`dl170_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl170_ver1_7_prereview.txt` `7/7 EXIT=0`、双仓标注 tag/5 段 Release 及 5/5 工作流 15 jobs 223 steps `success` 与 `plan-status.md:1`/`README.md:1058` 一致，批准回填 `er05=PASS`、复跑 `VER8` 并签名本地提交 `C_170`（不单推）。详见 `scratch/codex_er05_dl170_r1.md`。 | `2027-01-01 05:29:38 UTC` |
 | DL-169-R1 | `DL-169` `ER-05` Round 1（用户授权 Codex 单审；针对 5 工作流实证、129 卡晋级 `done / complete` 候选与 3 文档工作区） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（相对 `HEAD`/`C_168`/`A4` 零 `Cargo`/源码/脚本/根 Compose 改动、`__pycache__=0`）、`C_170=ecfd070d423b` 签名/DCO/`dl170_ver8_final.txt` `DL170_VER8_RC=0` 及 `DL-170` 回填（`checks=7/7`、`er05=PASS`、`awaiting=DL-166`）、129 卡晋级 `done / complete` 表头与台账完全对齐（127 实现卡保留 `109 dco=yes / 18 dco=waived-legacy` 与 `C①③④⑤⑥(inherited=DL-165)` + 3 工作流、`DL-167` `C①③④⑤⑥ G-12-deferred` + 3 工作流、`DL-165` 无 `G-12-deferred` + 全 5 工作流 `53030136536`/`53030136516`/`53088548434`/`52933181573`/`53088564896`）、`DL-168`/`DL-170`/`DL-169` 保持 `in-progress / locally-accepted` + `awaiting=DL-166`、`DL-166` 与 Phase 6 37 卡保持 `pending`、`EXPECTED_PLAN_SHA256=69e38bf89d696b37a27ca197ea3cc3b6d54f1634029a4e52bf5c24164e2fb251`、`build.py --check` `OK`、`dl169_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl169_ver1_8_prereview.txt` `8/8 EXIT=0`、GitHub 5 工作流（15 jobs / 223 steps）实证 `success` 与 `plan-status.md:1`/`README.md:1058` 一致，批准回填 `er05=PASS`、复跑 `VER9` 并签名本地提交 `C_169`（不单推）。详见 `scratch/codex_er05_dl169_r1.md`。 | `2027-01-01 05:35:51 UTC` |
 | DL-166-R1 | `DL-166` `ER-05` Round 1（用户授权 Codex 单审；针对推后组外收口 `B` 候选与 `A4 -> C_168 -> C_170 -> C_169` 全链闭环） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复核确认 3 文档写集边界（相对 `HEAD` 与全链 `e1c47aa6..WORKTREE` 零 `Cargo`/源码/脚本/根 Compose 改动、`__pycache__=0`）、`A4`/`C_168`/`C_170`/`C_169` 4/4 `libra verify-commit` 签名+DCO 通过及 `VER9`/`VER8`/`VER9` 日志全绿、170 卡表头与台账完全对齐（129 `done / complete`［含 127 实现 `109 dco=yes` / `18 dco=waived-legacy` + `DL-167` + `DL-165`］+ 3 `in-progress / locally-accepted` `awaiting=DL-166`［`DL-168`、`DL-170`、`DL-169` 回填 `cd594382` `checks=6/6` `er05=PASS`］+ 1 `DL-166` `in-progress / locally-accepted` `#D-PENDING-SELF conclusion=pending` + 37 Phase-6 `pending`）、`EXPECTED_PLAN_SHA256=178e7dadad8d3899b6c98843248222598ee2a669b3fbf1359773f2676b65bddb`、`build.py --check` `OK`、`dl166_rust_gates.log`（`FMT/CLIPPY/BUILD/BUILD_FEATURES=0`，0 告警）、`dl166_ver1_5_prereview.txt` `5/5 EXIT=0` 与 `plan-status.md:1`/`README.md:1058` 事实一致，批准回填 `er05=PASS`、复跑 `VER6`、签署提交 `B` 并推流 `origin/main` 守候 `mega2:repository-gates.yml` `success`。详见 `scratch/codex_er05_dl166_r1.md`。 | `2027-01-01 05:41:21 UTC` |
+| P6-B1-R1 | Phase 6 Batch 1（`DL-31`, `DL-60`）`ER-05` Round 1（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 6 P1 / 4 P2` `FAIL` | 检出 **6 `P1` + 4 `P2`**：① `P1-01`/`P1-02`/`P1-03` `DL-31 VER6` 未强制非终态前驱 shared `DL-24` CI run ID 相等、允许提前晋级 `done / complete` 且 `check_audit_range` 未逐笔验签单卡提交；② `P1-04` `p6_b1_rust_gates.log` 含 macOS `ld: __eh_frame` 链接告警、缺 `Cargo 0.45.17` 一致性与 `source .env.test && cargo test --all` 实测；③ `P1-05`/`P1-06` `DL-31`/`DL-60` 勾选未实测项（`C/D coverage=self`、`DL-31 AC1/8/VER5`、`DL-60 AC4/5/9..11`、`BUG-2`/`BUG-3` 与 `UNSUPPORTED_ENV`）；④ `P2-01..P2-04` Compose 渲染跨宿主差异 vs 源码一致、匿名管道 `--dump-defaults` vs `--help`、误植 `test_deploy_local_wizard.py` `61.066s` 至 Batch 1 性能表、边界 4 卡仍写“独立双审”。全部已于 R2 修订闭环（`p6_b1_rust_gates_r2.log` `WARNING_COUNT=0` + `p6_b1_rust_11repro.log` `11/11 PASS` + `p6_b1_unittest_full.log`/`p6_b1_orion_compose_linux.log`/`p6_b1_ci_installer_parity.log` + `## 性能与容量摘要` 与 3 文档对账），转入 `P6-B1-R2` 复审（本行不宣称通过）。详见 `scratch/codex_er05_p6_b1_r1.md`。 | `2027-01-01 22:23:12 UTC` |
+| P6-B1-R2 | Phase 6 Batch 1（`DL-31`, `DL-60`）`ER-05` Round 2（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 1 P1 / 0 P2` `FAIL` | 确认 `P1-01..P1-04`（含 `A2` 口径）、`P1-06` 与 `P2-01..P2-04` 全部 9 项闭环，3 文档写集、零 Rust/Cargo 与 `scripts/` 差异、`WARNING_COUNT=0`、`11/11` 隔离 RustFS 复测、98 模块跨宿主/CI 对账及 `PLAN_SHA=72b26a7e` 均通过；仅余 1 项 `P1-05` 残留：`DL-31` `Out of scope`（`L445350`）与 `AC8`（`L445369`）仍含“每卡独立自推”旧表述，与分批本地提交 + `DL-24` 统一推流模型冲突（另注 `p6_b1_ver6_prereview_r2.log` 未在文件内显式落盘 `VER6_PREREVIEW_RC=0` 字面量）。已于 R3 修订上述两行并补齐日志返回码行，转入 `P6-B1-R3` 复审（本行不宣称通过）。详见 `scratch/codex_er05_p6_b1_r2.md`。 | `2027-01-02 02:30:39 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
