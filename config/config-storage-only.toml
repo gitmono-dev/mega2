@@ -298,8 +298,13 @@ endpoint_url = "http://127.0.0.1:29000"
 
 # Traces archive (plan-20261015). Stays off. server_id is required only when
 # enabled, and the process never generates it.
+# public_read (default true) lets anyone read /api/v1/traces/* without a
+# credential, a traces binding, or viewRepo, including traces of private
+# projects. Set it to false to require them. Traces Git and all writes always
+# need authorization. Changes apply on config reload.
 [traces]
 enabled = false
+public_read = true
 
 [cedar]
 # Authorization enforcement: "off" | "shadow" | "enforce".

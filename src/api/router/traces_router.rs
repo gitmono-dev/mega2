@@ -1,4 +1,5 @@
-//! Authenticated traces read API. Credentials and read decisions match traces Git.
+//! Traces read API. Public while `[traces] public_read` is true (the default);
+//! otherwise credentials and read decisions match traces Git.
 
 use axum::{
     Extension, Json,
@@ -729,11 +730,20 @@ mod tests {
 
     use super::*;
     use crate::{
-        api::{MonoApiServiceState, oauth::api_store::BrowserSessionStore},
+        api::{
+            MonoApiServiceState,
+            oauth::{
+                api_store::{BrowserSessionStore, CountingSessionStore},
+                model::LoginUser,
+            },
+        },
         api_model::traces::TracesCapabilityLimits,
         ceres::api_service::cache::GitObjectCache,
         config::{PushAuth, PushTokenConfig, testing::isolated_config},
-        jupiter::tests::{test_redis_manager, test_storage_with_config},
+        jupiter::{
+            storage::Storage,
+            tests::{test_redis_manager, test_storage_with_config},
+        },
     };
 
     const SERVER_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -776,6 +786,7 @@ mod tests {
         let mut config = isolated_config(dir.path().join("config"));
         config.traces.enabled = true;
         config.traces.server_id = Some(SERVER_ID.to_owned());
+        config.traces.public_read = false;
         config.git.push_auth = Some(PushAuth::Token);
         config.git.push_tokens = vec![
             token("wide", "wide-secret", None),
@@ -823,6 +834,166 @@ mod tests {
         (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
     }
 
+    const BOT_SECRET: &str = "spb05-test-hmac-secret-at-least-32-bytes-long!!";
+
+    fn sign_bot_jwt(scopes: &[&str], prefixes: &[&str], delegator: &str) -> String {
+        use base64::Engine;
+        use ring::hmac;
+
+        let now = chrono::Utc::now().timestamp();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","typ":"JWT","kid":"k1"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "iss": "megaui",
+                "aud": "mega2",
+                "jti": Uuid::new_v4().to_string(),
+                "iat": now,
+                "exp": now + 60,
+                "bot_id": "bot-spb05",
+                "bot_slug": "trace-reader",
+                "delegator_username": delegator,
+                "grant_id": "grant-spb05",
+                "scopes": scopes,
+                "path_prefixes": prefixes
+            })
+            .to_string(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, BOT_SECRET.as_bytes());
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(hmac::sign(&key, signing_input.as_bytes()).as_ref());
+        format!("{signing_input}.{sig}")
+    }
+
+    /// One indexed checkpoint; returns stream id, session id, session key, and
+    /// checkpoint id.
+    async fn seed_stream_data(
+        storage: &Storage,
+        owner_id: &str,
+        target_id: &str,
+        session_key: &str,
+        text: &str,
+    ) -> (String, String, String, String) {
+        let mono = storage.mono_storage();
+        let db = mono.get_connection();
+        let now = chrono::Utc::now().fixed_offset();
+        let stream_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_stream::ActiveModel {
+            id: Set(stream_id.clone()),
+            principal_id: Set(owner_id.to_owned()),
+            target_id: Set(target_id.to_owned()),
+            source_repo_id: Set("src-spb05".to_string()),
+            epoch_id: Set(Uuid::new_v4().to_string()),
+            hash_kind: Set("sha1".to_string()),
+            tip_oid: Set(Some("a".repeat(40))),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("stream");
+
+        let session_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_session::ActiveModel {
+            id: Set(session_id.clone()),
+            stream_id: Set(stream_id.clone()),
+            session_key: Set(session_key.to_owned()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("session");
+
+        let checkpoint_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_checkpoint::ActiveModel {
+            id: Set(checkpoint_id.clone()),
+            stream_id: Set(stream_id.clone()),
+            checkpoint_key: Set("cp-1".to_string()),
+            original_tree: Set("c".repeat(40)),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("checkpoint");
+
+        let resource_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_resource::ActiveModel {
+            id: Set(resource_id.clone()),
+            stream_id: Set(stream_id.clone()),
+            checkpoint_id: Set(checkpoint_id.clone()),
+            ordinal: Set(0),
+            byte_start: Set(0),
+            byte_end: Set(text.len() as i64),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("resource");
+
+        let fragment_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_fragment::ActiveModel {
+            id: Set(fragment_id.clone()),
+            stream_id: Set(stream_id.clone()),
+            content_digest: Set("d".repeat(64)),
+            index_version: Set(1),
+            body: Set(text.to_owned()),
+            ascii_fold: Set(text.to_ascii_lowercase()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("fragment");
+
+        crate::callisto::trace_fragment::membership::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            fragment_id: Set(fragment_id),
+            stream_id: Set(stream_id.clone()),
+            checkpoint_id: Set(checkpoint_id.clone()),
+            resource_id: Set(resource_id.clone()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("membership");
+
+        use sea_orm::ConnectionTrait;
+        use sha2::{Digest, Sha256};
+
+        use crate::jupiter::{
+            service::trace_object_service::{IdleControl, RawObjectType, raw_object_oid},
+            storage::trace_object_storage::put_raw,
+        };
+        let bytes = text.as_bytes();
+        let size = bytes.len();
+        let digest = hex::encode(Sha256::digest(bytes));
+        let oid = raw_object_oid("sha1", RawObjectType::Blob, bytes, &IdleControl)
+            .await
+            .unwrap();
+        put_raw(
+            &storage.git_service.obj_storage,
+            &stream_id,
+            "sha1",
+            &oid,
+            bytes,
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(&format!("
+            INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
+              VALUES ('{stream_id}','{stream_id}',1,'{stream_id}',repeat('a',40),'indexed');
+            INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream_id}',1,1);
+            INSERT INTO trace_snapshot_session(stream_id,session_key,session_id)
+              VALUES ('{stream_id}','libra:{session_key}','{session_id}');
+            INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,
+                redacted,resource_id,content_digest,byte_len,status)
+              VALUES ('{stream_id}',1,'{checkpoint_id}',1,'{session_id}','agent',true,'{resource_id}','{digest}',{size},'complete');
+            INSERT INTO trace_object(id,stream_id,hash_kind,oid,visible)
+              VALUES ('{stream_id}','{stream_id}','sha1','{oid}',true);
+            INSERT INTO trace_snapshot_part(stream_id,generation,checkpoint_id,ordinal,oid,byte_start,byte_end)
+              VALUES ('{stream_id}',1,'{checkpoint_id}',0,'{oid}',0,{size});")).await.unwrap();
+        (stream_id, session_id, session_key.to_owned(), checkpoint_id)
+    }
+
     #[tokio::test]
     async fn capabilities_base_requires_a_traces_credential_and_projects_protocol_limits() {
         let (app, _, _dir) = traces_app().await;
@@ -862,6 +1033,7 @@ mod tests {
         let mut config = isolated_config(dir.path().join("config"));
         config.traces.enabled = true;
         config.traces.server_id = Some(SERVER_ID.to_owned());
+        config.traces.public_read = false;
         config.git.push_auth = None;
         let storage = test_storage_with_config(dir.path(), config).await;
         let mono = storage.mono_storage();
@@ -1125,61 +1297,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
-    #[tokio::test]
-    async fn spb05_all_9_traces_read_routes_bot_allowed_uniform_404_missing_scope_403_and_pat_zero_regression()
-     {
-        use axum::middleware;
-        use base64::Engine;
-        use ring::hmac;
-
-        use crate::contract::policy::guard::bot_assertion::{
-            BOT_ASSERTION_HEADER, bot_assertion_guard,
-        };
-
-        let secret = "spb05-test-hmac-secret-at-least-32-bytes-long!!";
-        let sign_jwt = |scopes: &[&str], prefixes: &[&str], delegator: &str| -> String {
-            let now = chrono::Utc::now().timestamp();
-            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(r#"{"alg":"HS256","typ":"JWT","kid":"k1"}"#);
-            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-                serde_json::json!({
-                    "iss": "megaui",
-                    "aud": "mega2",
-                    "jti": Uuid::new_v4().to_string(),
-                    "iat": now,
-                    "exp": now + 60,
-                    "bot_id": "bot-spb05",
-                    "bot_slug": "trace-reader",
-                    "delegator_username": delegator,
-                    "grant_id": "grant-spb05",
-                    "scopes": scopes,
-                    "path_prefixes": prefixes
-                })
-                .to_string(),
-            );
-            let signing_input = format!("{header}.{payload}");
-            let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-            let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(hmac::sign(&key, signing_input.as_bytes()).as_ref());
-            format!("{signing_input}.{sig}")
-        };
-
-        let dir = tempfile::tempdir().expect("dir");
-        let mut config = isolated_config(dir.path().join("config"));
-        config.traces.enabled = true;
-        config.traces.server_id = Some(SERVER_ID.to_owned());
-        config.cedar.enforcement = "enforce".to_owned();
-        config.bot_auth.enabled = true;
-        config.bot_auth.kid = Some("k1".to_owned());
-        config.bot_auth.hmac_secret =
-            Some(crate::config::secret::SecretString::new(secret.to_owned()));
-        config.git.push_auth = Some(PushAuth::Token);
-        config.git.push_tokens = vec![token("wide", "wide-secret", None)];
-
-        let storage = test_storage_with_config(dir.path(), config).await;
-        let db = storage.mono_storage().get_connection().clone();
-        bind(&db, "wide").await;
-
+    fn seed_bot_acl(storage: &Storage) {
         let acl_json = serde_json::json!({
             "users": {
                 r#"User::"app-reader""#: { "euid": r#"User::"app-reader""#, "parents": [r#"UserGroup::"app_reader""#] }
@@ -1208,6 +1326,36 @@ mod tests {
             .entity_store
             .ensure(&acl_json)
             .expect("ensure entity store");
+    }
+
+    #[tokio::test]
+    async fn spb05_all_9_traces_read_routes_bot_allowed_uniform_404_missing_scope_403_and_pat_zero_regression()
+     {
+        use axum::middleware;
+
+        use crate::contract::policy::guard::bot_assertion::{
+            BOT_ASSERTION_HEADER, bot_assertion_guard,
+        };
+
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = isolated_config(dir.path().join("config"));
+        config.traces.enabled = true;
+        config.traces.server_id = Some(SERVER_ID.to_owned());
+        config.traces.public_read = false;
+        config.cedar.enforcement = "enforce".to_owned();
+        config.bot_auth.enabled = true;
+        config.bot_auth.kid = Some("k1".to_owned());
+        config.bot_auth.hmac_secret = Some(crate::config::secret::SecretString::new(
+            BOT_SECRET.to_owned(),
+        ));
+        config.git.push_auth = Some(PushAuth::Token);
+        config.git.push_tokens = vec![token("wide", "wide-secret", None)];
+
+        let storage = test_storage_with_config(dir.path(), config).await;
+        let db = storage.mono_storage().get_connection().clone();
+        bind(&db, "wide").await;
+
+        seed_bot_acl(&storage);
 
         let target_app = crate::jupiter::storage::trace_target_storage::insert_active(
             &db,
@@ -1236,128 +1384,22 @@ mod tests {
         .await
         .expect("principal");
 
-        let seed_stream_data = |target_id: String, session_key: &str, text: &str| {
-            let db = db.clone();
-            let objects = storage.git_service.obj_storage.clone();
-            let owner_id = owner_id.clone();
-            let session_key = session_key.to_string();
-            let text = text.to_string();
-            async move {
-                let stream_id = Uuid::new_v4().to_string();
-                crate::callisto::trace_stream::ActiveModel {
-                    id: Set(stream_id.clone()),
-                    principal_id: Set(owner_id),
-                    target_id: Set(target_id),
-                    source_repo_id: Set("src-spb05".to_string()),
-                    epoch_id: Set(Uuid::new_v4().to_string()),
-                    hash_kind: Set("sha1".to_string()),
-                    tip_oid: Set(Some("a".repeat(40))),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("stream");
-
-                let session_id = Uuid::new_v4().to_string();
-                crate::callisto::trace_session::ActiveModel {
-                    id: Set(session_id.clone()),
-                    stream_id: Set(stream_id.clone()),
-                    session_key: Set(session_key.clone()),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("session");
-
-                let checkpoint_id = Uuid::new_v4().to_string();
-                crate::callisto::trace_checkpoint::ActiveModel {
-                    id: Set(checkpoint_id.clone()),
-                    stream_id: Set(stream_id.clone()),
-                    checkpoint_key: Set("cp-1".to_string()),
-                    original_tree: Set("c".repeat(40)),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("checkpoint");
-
-                let resource_id = Uuid::new_v4().to_string();
-                crate::callisto::trace_resource::ActiveModel {
-                    id: Set(resource_id.clone()),
-                    stream_id: Set(stream_id.clone()),
-                    checkpoint_id: Set(checkpoint_id.clone()),
-                    ordinal: Set(0),
-                    byte_start: Set(0),
-                    byte_end: Set(text.len() as i64),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("resource");
-
-                let fragment_id = Uuid::new_v4().to_string();
-                crate::callisto::trace_fragment::ActiveModel {
-                    id: Set(fragment_id.clone()),
-                    stream_id: Set(stream_id.clone()),
-                    content_digest: Set("d".repeat(64)),
-                    index_version: Set(1),
-                    body: Set(text.clone()),
-                    ascii_fold: Set(text.to_ascii_lowercase()),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("fragment");
-
-                crate::callisto::trace_fragment::membership::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    fragment_id: Set(fragment_id),
-                    stream_id: Set(stream_id.clone()),
-                    checkpoint_id: Set(checkpoint_id.clone()),
-                    resource_id: Set(resource_id.clone()),
-                    created_at: Set(now),
-                }
-                .insert(&db)
-                .await
-                .expect("membership");
-
-                use sea_orm::ConnectionTrait;
-                use sha2::{Digest, Sha256};
-
-                use crate::jupiter::{
-                    service::trace_object_service::{IdleControl, RawObjectType, raw_object_oid},
-                    storage::trace_object_storage::put_raw,
-                };
-                let bytes = text.as_bytes();
-                let size = bytes.len();
-                let digest = hex::encode(Sha256::digest(bytes));
-                let oid = raw_object_oid("sha1", RawObjectType::Blob, bytes, &IdleControl)
-                    .await
-                    .unwrap();
-                put_raw(&objects, &stream_id, "sha1", &oid, bytes)
-                    .await
-                    .unwrap();
-                db.execute_unprepared(&format!("
-                    INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
-                      VALUES ('{stream_id}','{stream_id}',1,'{stream_id}',repeat('a',40),'indexed');
-                    INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream_id}',1,1);
-                    INSERT INTO trace_snapshot_session(stream_id,session_key,session_id)
-                      VALUES ('{stream_id}','libra:{session_key}','{session_id}');
-                    INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,
-                        redacted,resource_id,content_digest,byte_len,status)
-                      VALUES ('{stream_id}',1,'{checkpoint_id}',1,'{session_id}','agent',true,'{resource_id}','{digest}',{size},'complete');
-                    INSERT INTO trace_object(id,stream_id,hash_kind,oid,visible)
-                      VALUES ('{stream_id}','{stream_id}','sha1','{oid}',true);
-                    INSERT INTO trace_snapshot_part(stream_id,generation,checkpoint_id,ordinal,oid,byte_start,byte_end)
-                      VALUES ('{stream_id}',1,'{checkpoint_id}',0,'{oid}',0,{size});")).await.unwrap();
-                (stream_id, session_id, session_key, checkpoint_id)
-            }
-        };
-
-        let (stream_app, session_id_app, session_key_app, cp_app) =
-            seed_stream_data(target_app.id.clone(), "sess-app-1", "hello visible trace").await;
-        let (stream_secret, session_id_secret, session_key_secret, cp_secret) =
-            seed_stream_data(target_secret.id.clone(), "sess-sec-1", "top secret trace").await;
+        let (stream_app, session_id_app, session_key_app, cp_app) = seed_stream_data(
+            &storage,
+            &owner_id,
+            &target_app.id,
+            "sess-app-1",
+            "hello visible trace",
+        )
+        .await;
+        let (stream_secret, session_id_secret, session_key_secret, cp_secret) = seed_stream_data(
+            &storage,
+            &owner_id,
+            &target_secret.id,
+            "sess-sec-1",
+            "top secret trace",
+        )
+        .await;
 
         let state = MonoApiServiceState {
             entity_store: storage.entity_store.clone(),
@@ -1394,7 +1436,7 @@ mod tests {
             }
         };
 
-        let bot_jwt = sign_jwt(&["traces:read"], &["/project/app"], "app-reader");
+        let bot_jwt = sign_bot_jwt(&["traces:read"], &["/project/app"], "app-reader");
 
         // 1. All 9 Traces read routes work for authorized Bot on /project/app.
         let ok_uris = [
@@ -1512,7 +1554,7 @@ mod tests {
         }
 
         // 3. Missing traces:read scope returns 403 Forbidden from outer bot_assertion_guard.
-        let wrong_scope_jwt = sign_jwt(&["code:read"], &["/project/app"], "app-reader");
+        let wrong_scope_jwt = sign_bot_jwt(&["code:read"], &["/project/app"], "app-reader");
         for uri in [
             "/api/v1/traces/capabilities".to_string(),
             "/api/v1/traces/targets/resolve?path=/project/app".to_string(),
@@ -1533,5 +1575,407 @@ mod tests {
         )
         .await;
         assert_eq!(pat_status, StatusCode::OK);
+    }
+
+    /// Shipped read visibility: only `enabled` and `server_id` are set under
+    /// `[traces]`. Cedar enforces, `/project/app` is private, and the web user
+    /// has neither a binding nor any role.
+    struct PublicApp {
+        app: axum::Router,
+        storage: Storage,
+        sessions: CountingSessionStore,
+        target_id: String,
+        stream_id: String,
+        stream_secret: String,
+        session_id: String,
+        session_key: String,
+        checkpoint_id: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl PublicApp {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut config = isolated_config(dir.path().join("config"));
+            config.traces.enabled = true;
+            config.traces.server_id = Some(SERVER_ID.to_owned());
+            config.cedar.enforcement = "enforce".to_owned();
+            config.bot_auth.enabled = true;
+            config.bot_auth.kid = Some("k1".to_owned());
+            config.bot_auth.hmac_secret = Some(crate::config::secret::SecretString::new(
+                BOT_SECRET.to_owned(),
+            ));
+            let storage = test_storage_with_config(dir.path(), config).await;
+            seed_bot_acl(&storage);
+
+            let db = storage.mono_storage().get_connection().clone();
+            let target = crate::jupiter::storage::trace_target_storage::insert_active(
+                &db,
+                "native",
+                "/project/app",
+                None,
+            )
+            .await
+            .expect("target");
+            let owner_id = Uuid::new_v4().to_string();
+            crate::callisto::trace_principal::ActiveModel {
+                id: Set(owner_id.clone()),
+                created_at: Set(chrono::Utc::now().fixed_offset()),
+            }
+            .insert(&db)
+            .await
+            .expect("principal");
+            let (stream_id, session_id, session_key, checkpoint_id) =
+                seed_stream_data(&storage, &owner_id, &target.id, "sess-1", "public trace").await;
+
+            let secret = crate::jupiter::storage::trace_target_storage::insert_active(
+                &db,
+                "native",
+                "/project/secret",
+                None,
+            )
+            .await
+            .expect("secret target");
+            let (stream_secret, ..) = seed_stream_data(
+                &storage,
+                &owner_id,
+                &secret.id,
+                "sess-secret",
+                "secret trace",
+            )
+            .await;
+
+            let sessions = CountingSessionStore::new(vec![Ok(Some(LoginUser {
+                website_user_id: "web-unbound".to_owned(),
+                username: "web-unbound".to_owned(),
+                ..LoginUser::default()
+            }))]);
+            let state = MonoApiServiceState {
+                entity_store: storage.entity_store.clone(),
+                storage: storage.clone(),
+                session_store: BrowserSessionStore::Counting(sessions.clone()),
+                git_object_cache: Arc::new(GitObjectCache {
+                    connection: test_redis_manager().await,
+                    prefix: String::new(),
+                }),
+                listen_addr: "127.0.0.1:0".to_owned(),
+            };
+            Self {
+                app: routers().with_state(state).into(),
+                storage,
+                sessions,
+                target_id: target.id,
+                stream_id,
+                stream_secret,
+                session_id,
+                session_key,
+                checkpoint_id,
+                _dir: dir,
+            }
+        }
+
+        fn stream_uri(&self, suffix: &str) -> String {
+            format!("/traces/streams/{}{suffix}", self.stream_id)
+        }
+
+        fn checkpoint_uri(&self, suffix: &str) -> String {
+            self.stream_uri(&format!(
+                "/sessions/{}/checkpoints/{}{suffix}",
+                self.session_id, self.checkpoint_id
+            ))
+        }
+
+        fn secret_uris(&self) -> [String; 2] {
+            [
+                "/traces/targets/resolve?path=/project/secret".to_owned(),
+                format!("/traces/streams/{}/sessions", self.stream_secret),
+            ]
+        }
+
+        fn search_uri(&self) -> String {
+            self.stream_uri("/search?q=public")
+        }
+
+        /// Every read route except search.
+        fn read_uris(&self) -> Vec<String> {
+            vec![
+                "/traces/capabilities".to_owned(),
+                "/traces/targets/resolve?path=/project/app".to_owned(),
+                format!("/traces/targets/{}/streams", self.target_id),
+                self.stream_uri("/sessions"),
+                self.stream_uri(&format!("/sessions/{}", self.session_key)),
+                self.stream_uri(&format!("/sessions/{}/checkpoints", self.session_id)),
+                self.checkpoint_uri(""),
+                self.checkpoint_uri("/transcript"),
+                self.checkpoint_uri("/thinking"),
+            ]
+        }
+
+        async fn send(&self, uri: &str, header: Option<(&str, &str)>) -> (StatusCode, String) {
+            let mut request = Request::get(uri);
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            send(self.app.clone(), request.body(Body::empty()).unwrap()).await
+        }
+
+        /// The fixture has no trigram index, so an admitted search is 503.
+        async fn assert_all_readable(&self, header: Option<(&str, &str)>) {
+            for uri in self.read_uris().into_iter().chain(self.secret_uris()) {
+                let (status, body) = self.send(&uri, header).await;
+                assert_eq!(status, StatusCode::OK, "{header:?} {uri}: {body}");
+                if uri.ends_with("/transcript") {
+                    assert!(body.contains("public trace"), "{body}");
+                }
+            }
+            let (status, body) = self.send(&self.search_uri(), header).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{header:?}: {body}"
+            );
+            assert!(body.contains("search_unavailable"), "{body}");
+        }
+
+        fn reload_public_read(&self, public_read: bool) {
+            let mut config = self.storage.config().as_ref().clone();
+            config.traces.public_read = public_read;
+            let report = self.storage.config_handle().reload(config).expect("reload");
+            assert_eq!(report.applied_fields, vec!["traces.public_read"]);
+            assert!(!report.requires_restart(), "{report:?}");
+        }
+    }
+
+    async fn send(app: axum::Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
+    }
+
+    const WEB_COOKIE: (&str, &str) = ("cookie", "better-auth.session_token=synthetic");
+
+    #[tokio::test]
+    async fn public_read_default_serves_every_route_without_credentials() {
+        let f = PublicApp::new().await;
+        f.assert_all_readable(None).await;
+        f.assert_all_readable(Some(("authorization", "Bearer unknown-token")))
+            .await;
+        let db = f.storage.mono_storage().get_connection().clone();
+        let bindings = crate::callisto::trace_credential_binding::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(bindings.is_empty(), "{bindings:?}");
+
+        let request = Request::post("/traces/capabilities")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(f.app.clone(), request).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn public_read_serves_unbound_web_cookie_until_reload_restores_strict_auth() {
+        let f = PublicApp::new().await;
+        f.assert_all_readable(Some(WEB_COOKIE)).await;
+        assert_eq!(f.sessions.call_count(), 0, "no session lookup is needed");
+        f.storage
+            .entity_store
+            .swap("{")
+            .expect_err("invalid snapshot marks the store dirty");
+        assert!(f.storage.entity_store.is_dirty());
+        f.assert_all_readable(Some(WEB_COOKIE)).await;
+
+        // The same requests are refused once an operator turns the switch off.
+        f.reload_public_read(false);
+        let mut uris = f.read_uris();
+        uris.push(f.search_uri());
+        for uri in &uris {
+            let (status, body) = f.send(uri, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+            let (status, body) = f.send(uri, Some(WEB_COOKIE)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+        assert_eq!(f.sessions.call_count(), uris.len());
+
+        f.reload_public_read(true);
+        f.assert_all_readable(None).await;
+    }
+
+    #[tokio::test]
+    async fn public_read_keeps_missing_404_and_invalid_400() {
+        let f = PublicApp::new().await;
+        let missing = Uuid::new_v4().to_string();
+        let scoped = |stream: &str, session: &str, checkpoint: &str| {
+            let base = format!("/traces/streams/{stream}/sessions/{session}/checkpoints");
+            vec![
+                format!("{base}/{checkpoint}"),
+                format!("{base}/{checkpoint}/transcript"),
+                format!("{base}/{checkpoint}/thinking"),
+            ]
+        };
+        let mut not_found = vec![
+            "/traces/targets/resolve?path=/project/missing".to_owned(),
+            format!("/traces/targets/{missing}/streams"),
+            format!("/traces/streams/{missing}/sessions"),
+            format!("/traces/streams/{missing}/sessions/{}", f.session_key),
+            format!(
+                "/traces/streams/{missing}/sessions/{}/checkpoints",
+                f.session_id
+            ),
+            format!("/traces/streams/{missing}/search?q=public"),
+            f.stream_uri("/sessions/missing"),
+            f.stream_uri(&format!("/sessions/{missing}/checkpoints")),
+        ];
+        not_found.extend(scoped(&missing, &f.session_id, &f.checkpoint_id));
+        not_found.extend(scoped(&f.stream_id, &missing, &f.checkpoint_id));
+        not_found.extend(scoped(&f.stream_id, &f.session_id, &missing));
+        for uri in &not_found {
+            let (status, body) = f.send(uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+
+        let streams = format!("/traces/targets/{}/streams", f.target_id);
+        let checkpoints = f.stream_uri(&format!("/sessions/{}/checkpoints", f.session_id));
+        for (uri, code) in [
+            ("/traces/capabilities?x=1".to_owned(), "invalid_parameter"),
+            ("/traces/targets/resolve".to_owned(), "invalid_parameter"),
+            (
+                "/traces/targets/resolve?path=/project/../app".to_owned(),
+                "invalid_parameter",
+            ),
+            (format!("{streams}?limit=0"), "invalid_parameter"),
+            (format!("{streams}?cursor=bad"), "invalid_cursor"),
+            (f.stream_uri("/sessions?other=value"), "invalid_parameter"),
+            (f.stream_uri("/sessions?cursor=bad"), "invalid_cursor"),
+            (
+                f.stream_uri(&format!("/sessions/{}?x=1", f.session_key)),
+                "invalid_parameter",
+            ),
+            (format!("{checkpoints}?limit=0"), "invalid_parameter"),
+            (format!("{checkpoints}?cursor=bad"), "invalid_cursor"),
+            (f.checkpoint_uri("?x=1"), "invalid_parameter"),
+            (
+                f.checkpoint_uri("/transcript?max_bytes=0"),
+                "invalid_parameter",
+            ),
+            (f.checkpoint_uri("/transcript?cursor=bad"), "invalid_cursor"),
+            (f.checkpoint_uri("/thinking?cursor=bad"), "invalid_cursor"),
+            (f.stream_uri("/search?q="), "invalid_parameter"),
+            (
+                f.stream_uri("/search?q=public&limit=0"),
+                "invalid_parameter",
+            ),
+        ] {
+            let (status, body) = f.send(&uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(body.contains(code), "{uri}: {body}");
+        }
+
+        // Deactivating the target hides it and everything below it.
+        let db = f.storage.mono_storage().get_connection().clone();
+        crate::jupiter::storage::trace_target_storage::deactivate_by_id(&db, &f.target_id)
+            .await
+            .expect("deactivate");
+        let mut hidden = f.read_uris();
+        hidden.retain(|uri| uri != "/traces/capabilities");
+        hidden.push(f.search_uri());
+        assert_eq!(hidden.len(), 9);
+        for uri in &hidden {
+            let (status, body) = f.send(uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert!(body.contains("unknown_scope"), "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_read_preserves_delegated_bot_scope_and_target_checks() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::{
+            ActionEnum,
+            guard::bot_assertion::{BOT_ASSERTION_HEADER, BotScope, bot_assertion_guard},
+            scope::{CanonicalPathPrefix, RequestScope},
+        };
+
+        let f = PublicApp::new().await;
+        let mut uris = f.read_uris();
+        uris.push(f.search_uri());
+
+        // The outer guard refuses the assertion before any handler runs.
+        let guarded = axum::Router::new().nest("/api/v1", f.app.clone()).layer(
+            axum::middleware::from_fn_with_state(f.storage.clone(), bot_assertion_guard),
+        );
+        let guarded_get = |uri: &str, scopes: &[&str]| {
+            let request = Request::get(format!("/api/v1{uri}"))
+                .header(
+                    BOT_ASSERTION_HEADER,
+                    sign_bot_jwt(scopes, &["/project/app"], "app-reader"),
+                )
+                .body(Body::empty())
+                .unwrap();
+            send(guarded.clone(), request)
+        };
+        for uri in &uris {
+            let (status, body) = guarded_get(uri, &["code:read"]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        }
+
+        // The handlers refuse it on their own as well.
+        let prefixes = vec![CanonicalPathPrefix::new("/project/app").expect("prefix")];
+        let mut bot = DelegatedBotContext {
+            jti: "jti-public".to_owned(),
+            bot_id: "bot-public".to_owned(),
+            bot_slug: "trace-reader".to_owned(),
+            delegator_username: "app-reader".to_owned(),
+            grant_id: "grant-public".to_owned(),
+            scopes: HashSet::from([BotScope::CodeRead]),
+            path_prefixes: prefixes.clone(),
+            request_scope: RequestScope::restricted(
+                HashSet::from([ActionEnum::ViewRepo]),
+                prefixes,
+            ),
+            iat: 1_796_400_000,
+            exp: 1_796_400_060,
+            kid: "k1".to_owned(),
+        };
+        let direct_get = |uri: &str, bot: &DelegatedBotContext| {
+            let request = Request::get(uri)
+                .extension(bot.clone())
+                .body(Body::empty())
+                .unwrap();
+            send(f.app.clone(), request)
+        };
+        for uri in &uris {
+            let (status, body) = direct_get(uri, &bot).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert!(body.contains("unknown_scope"), "{uri}: {body}");
+        }
+        bot.scopes = HashSet::from([BotScope::TracesRead]);
+        for uri in f.read_uris() {
+            // The guard allowlist excludes thinking, even for scoped bots.
+            let expected = if uri.ends_with("/thinking") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            let (status, body) = guarded_get(&uri, &["traces:read"]).await;
+            assert_eq!(status, expected, "{uri}: {body}");
+            let (status, body) = direct_get(&uri, &bot).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+
+        let missing = "/traces/targets/resolve?path=/project/missing";
+        let expected = direct_get(missing, &bot).await;
+        assert_eq!(expected.0, StatusCode::NOT_FOUND);
+        assert!(expected.1.contains("unknown_scope"));
+        assert_eq!(guarded_get(missing, &["traces:read"]).await, expected);
+        for uri in f.secret_uris() {
+            assert_eq!(guarded_get(&uri, &["traces:read"]).await, expected, "{uri}");
+            assert_eq!(direct_get(&uri, &bot).await, expected, "{uri}");
+        }
     }
 }

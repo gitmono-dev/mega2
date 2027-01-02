@@ -2582,6 +2582,7 @@ mod disabled_http {
                 )
                 .env("MEGA_TRACES__ENABLED", enabled.to_string())
                 .env("MEGA_TRACES__SERVER_ID", TRACE_SERVER_ID)
+                .env("MEGA_TRACES__PUBLIC_READ", "false")
                 .env("MEGA_NOTIFICATION__ENABLED", "false")
                 .env("MEGA_BUCK__ENABLE_SESSION_CLEANUP", "false")
                 .env("MEGA_ARTIFACTS_GC__ENABLE", "false")

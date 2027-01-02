@@ -1540,6 +1540,7 @@ pub(crate) mod tests {
                     enabled: true,
                     server_id: Some("abcdef01-2345-4678-89ab-cdef01234567".to_owned()),
                     scope: Some("operator-label-not-scope-identity".to_owned()),
+                    public_read: true,
                 },
                 token,
                 stream_id,
