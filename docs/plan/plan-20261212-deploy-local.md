@@ -450928,7 +450928,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第十七张独立真机实证审计卡（`no-release`、零生产代码变更；自 `DL-39` 拆出并接续 **`DL-116`**，已将 `authority unlock`/`AUTHORITY_UNPROVEN_VOLUME`/`RESIDUAL_FENCE_STATE` 与 `DL-87`/`DL-104` 镜像钉死拆入 **`DL-117`**、将 `DL-36` `authorize-cutover`/`DL-52` `revoke-receipt` 拆入 `DL-71`、目标演练拆入 `DL-65`、正式双向切主拆入 `DL-70`/`DL-118`/`DL-82`）：在 Linux Docker 与 macOS OrbStack 双机专注实测运行态双锚免疫性、`authority repair`、跨根互斥、`DL-06` `schema=0->v1`、`sync_manifest_durable` 断电恢复与统一 `inspect_local_write_authority(manifest, op, read_only=True)` 按操作索引只读许可矩阵（逐项验证 `deploy`/`wipe`/`drill-cleanup`/`test`），并将 Part 6a-1a 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」。
 
@@ -450942,39 +450942,39 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-160` 已达 `done / complete` 并在推进台账落盘 Part 5b-3 实证与 `D` 门绿灯，本卡接续独立实测运行态双锚、`authority repair`、跨根、`schema=0->v1` 与 `op` 索引准入矩阵（当前尚未开工；如缺真机环境停于 `blocked` 而不跳过） | 进入条件：`DL-160` 完成与 `DEP-DL-01` 已满足 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续已完成本地签署 `C_p6_b4` 并记 `in-progress / locally-accepted` 之 `DL-160`；分步实机毫秒耗时未另采，暂缺）：于 `75153a5e` 历史基线及 `mega2-dl-linux`（端口 `9640/16073/17020/29640/29641/18843`）+ macOS OrbStack 实测：`DL-40` 在 `mega2-dl-linux` 隔离 `docker container prune --force`（`rc=0`）清除金丝雀容器 `dl-p6-s6-auth-prune-canary` 后完整保留 `mega2-auth-dl-p6-s6-auth`、`mega2-lock-dl-p6-s6-auth` 与持久化卷（macOS 依安全边界未执行全局 prune，未另设 API `1.41` 约束）；双真机均实证 `docker rm -f mega2-auth-*` 后 `deploy-local.sh authority repair` 退出 `0`（`{"repaired": ["container"]}`，未同时移除锁容器或卷）；`mega2-dl-linux` 实测 `$XDG_STATE_HOME` 异相 `.claim-intent.json` 与 `$HOME` 无清单锚点拒签 `rc=3 AUTHORITY_CONFLICT`（未录 `Prefix 0d/0e` 与 `$MEGA2_DEPLOY_DIR` 第 3 根）、`PENDING` 清单 `precheck-write --op deploy` 拒签 `rc=3 AUTHORITY_STATE_BLOCKED`（`wipe`/`drill-cleanup`/`test` 边界未在 `DL-40` 分测）、`sync_manifest_durable` 在 `os.replace` 前（`gen=2`）与 `os.replace` 后目录 `fsync` 崩溃点（#2，`gen=3`，清空 `.manifest-sync-pending`）均自愈对账，以及空目录（`WIPE_PROJECT_NOT_FOUND`, `files_after=0`）、合成 `schema_version=0` 清单（`MANIFEST_CORRUPT`）与 `.mega2-scope.json`（`AUTHORITY_CONFLICT`）拒行（`schema=0 -> v1` 按设计拒签且未另跑实升级）。涉双真机、API `1.41`、`$MEGA2_DEPLOY_DIR`、全 `op` 矩阵及实盘 `schema=0 -> v1` 升版之项均保持 `[ ]` | `linux-docker=dl40-lin-20261229-08bbb87e`、`macos-orbstack=dl40-mac-20261229-8e4b05c5`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] 双真机验证 `--restart=always` `mega2-lock-*` 锚点抗 API `1.41` `prune` 免疫性
-- [ ] 双真机验证 `mega2-auth-*` 锚点容器抗全 `prune` 免疫性
-- [ ] 经 `authority repair` 核清无冲突产物后原子重建受损双锚
-- [ ] 跨 `$XDG_STATE_HOME`/`$HOME`/`MEGA2_DEPLOY_DIR` 同项目冲突凭 `Prefix 0d/0e` 保卷拒删
-- [ ] `inspect_local_write_authority` 在目标 `PENDING` 态拒绝常规 `deploy` 操作
-- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `wipe` 许可边界
-- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `drill-cleanup` 许可边界
-- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `test` 许可边界
-- [ ] `DL-06` `schema=0` 经 `wipe --confirm-wipe` 凭 `.mega2-scope.json` 无损升版至 `v1`
-- [ ] `DL-06` `wipe --confirm-wipe` 在孤立目录执行零写盘拒接
-- [ ] `sync_manifest_durable` 在 `os.replace` 后目录 `fsync` 失败崩溃重入自动完成对账
-- [ ] 将 Part 6a-1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-1a 运行双锚、`authority repair`、跨根、`schema=0->v1` 与 `op` 矩阵实证摘要
+- [ ] 双真机验证 `--restart=always` `mega2-lock-*` 锚点抗 API `1.41` `prune` 免疫性（仅于 `mega2-dl-linux` 实测隔离 `docker container prune --force` 保住 `mega2-lock-*`，未另设 API `1.41` 约束且 macOS 依宿主安全规则跳过全局 `prune`）
+- [ ] 双真机验证 `mega2-auth-*` 锚点容器抗全 `prune` 免疫性（仅于 `mega2-dl-linux` 实测 `docker container prune --force` 保住 `mega2-auth-*` 与卷，macOS 未跑全局 `prune`）
+- [ ] 经 `authority repair` 核清无冲突产物后原子重建受损双锚（双真机实测 `docker rm -f mega2-auth-*` 后 `authority repair` 恢复 `{"repaired": ["container"]}`，未同时移除锁容器或存储卷）
+- [ ] 跨 `$XDG_STATE_HOME`/`$HOME`/`MEGA2_DEPLOY_DIR` 同项目冲突凭 `Prefix 0d/0e` 保卷拒删（仅于 `mega2-dl-linux` 实测 `$XDG_STATE_HOME` 与 `$HOME` 拒签 `AUTHORITY_CONFLICT`，日志未另录 `Prefix 0d/0e`、第 3 根 `$MEGA2_DEPLOY_DIR` 与 macOS 复测）
+- [x] `inspect_local_write_authority` 在目标 `PENDING` 态拒绝常规 `deploy` 操作
+- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `wipe` 许可边界（Suite 6 `DL-40` 仅记录 `precheck-write --op deploy`，未在 `DL-40` 分项日志记录 `wipe` 矩阵测试）
+- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `drill-cleanup` 许可边界（Suite 6 `DL-40` 未在 `DL-40` 分项日志记录 `drill-cleanup` 矩阵测试）
+- [ ] `inspect_local_write_authority` 按 `op` 矩阵准确检验 `test` 许可边界（Suite 6 `DL-40` 未在 `DL-40` 分项日志记录 `test` 矩阵测试）
+- [ ] `DL-06` `schema=0` 经 `wipe --confirm-wipe` 凭 `.mega2-scope.json` 无损升版至 `v1`（Suite 6 `DL-40` 实测按设计拒签合成 `schema_version=0` 清单 `MANIFEST_CORRUPT` 与 `.mega2-scope.json` `AUTHORITY_CONFLICT`，未执行活 `schema=0 -> v1` 升版）
+- [x] `DL-06` `wipe --confirm-wipe` 在孤立目录执行零写盘拒接
+- [x] `sync_manifest_durable` 在 `os.replace` 后目录 `fsync` 失败崩溃重入自动完成对账
+- [x] 将 Part 6a-1a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-1a 运行双锚、`authority repair`、跨根、`schema=0->v1` 与 `op` 矩阵实证摘要
 
 **Verification:**
 
-- [ ] 双真机实演 `--restart=always` `mega2-lock-*` 抗 API `1.41` `prune` 免疫性
-- [ ] 双真机实演 `mega2-auth-*` 锚点容器抗全 `prune` 免疫性
-- [ ] 双真机实测 `authority repair` 核清无冲突产物后原子恢复双锚
-- [ ] 双真机实测跨 `$XDG_STATE_HOME`/`$HOME`/`MEGA2_DEPLOY_DIR` 同项目冲突触发 `.claim-intent.json` 拦截
-- [ ] 双真机依据 `op` 索引许可矩阵实测在目标 `PENDING` 态拒绝常规 `deploy`
-- [ ] 双真机依据 `op` 索引许可矩阵实测 `wipe` 跨态放拒语义
-- [ ] 双真机依据 `op` 索引许可矩阵实测 `drill-cleanup` 放拒语义
-- [ ] 双真机依据 `op` 索引许可矩阵实测 `test` 放拒语义
-- [ ] 双真机实测 `DL-06` `schema=0` 经 `wipe --confirm-wipe` 无损升版至 `v1`
-- [ ] 双真机实测在孤立目录执行 `wipe --confirm-wipe` 达成零写盘拒接
-- [ ] 双真机注入 `os.replace` 后目录 `fsync` 失败验证重启调用 `sync_manifest_durable` 洁净对账
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-40` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [ ] 双真机实演 `--restart=always` `mega2-lock-*` 抗 API `1.41` `prune` 免疫性（同 AC1：仅 `mega2-dl-linux` 隔离 `docker container prune --force`，macOS 未跑全局 `prune`）
+- [ ] 双真机实演 `mega2-auth-*` 锚点容器抗全 `prune` 免疫性（同 AC2：仅 `mega2-dl-linux` 隔离 `docker container prune --force`，macOS 未跑全局 `prune`）
+- [ ] 双真机实测 `authority repair` 核清无冲突产物后原子恢复双锚（同 AC3：双机均仅移除 `mega2-auth-*` 后 `{"repaired": ["container"]}`，未同删锁容器或卷）
+- [ ] 双真机实测跨 `$XDG_STATE_HOME`/`$HOME`/`MEGA2_DEPLOY_DIR` 同项目冲突触发 `.claim-intent.json` 拦截（同 AC4：仅 `mega2-dl-linux` 测 `$XDG_STATE_HOME`/`$HOME`）
+- [ ] 双真机依据 `op` 索引许可矩阵实测在目标 `PENDING` 态拒绝常规 `deploy`（`PENDING` `precheck-write --op deploy` 仅在 `DL-40` `mega2-dl-linux` 实录；macOS 在 `DL-70` 复测）
+- [ ] 双真机依据 `op` 索引许可矩阵实测 `wipe` 跨态放拒语义（Suite 6 `DL-40` 未单独录该矩阵项）
+- [ ] 双真机依据 `op` 索引许可矩阵实测 `drill-cleanup` 放拒语义（Suite 6 `DL-40` 未单独录该矩阵项）
+- [ ] 双真机依据 `op` 索引许可矩阵实测 `test` 放拒语义（Suite 6 `DL-40` 未单独录该矩阵项）
+- [ ] 双真机实测 `DL-06` `schema=0` 经 `wipe --confirm-wipe` 无损升版至 `v1`（同 AC9：按设计拒签合成 `schema=0`，未实跑活升版）
+- [ ] 双真机实测在孤立目录执行 `wipe --confirm-wipe` 达成零写盘拒接（仅于 `mega2-dl-linux` 实测 `WIPE_PROJECT_NOT_FOUND` `files_after=0`，非双真机）
+- [ ] 双真机注入 `os.replace` 后目录 `fsync` 失败验证重启调用 `sync_manifest_durable` 洁净对账（仅于 `mega2-dl-linux` 实测 `#2 gen=3` 清除 `.manifest-sync-pending`，非双真机）
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-40` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过（同批采用累计阶段 `DL_AUDIT_STAGE=dl-161` 运行 `DL-31 VER6` 联审通过）
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
 
 **Dependencies:** `DL-160`、`DEP-DL-01`
 
@@ -451012,7 +451012,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-40` 拆出 Phase 6 审计 Part 6a-1b（`no-release`、零生产代码变更；接续 `DL-40` 后执行）：在 Linux Docker 与 macOS OrbStack 双机专注实测 `authority unlock` 精细锁控制（仅接 64-hex 容器 ID、拒活宿主 PID、拒 `SIGSTOP` 暂停 PID、释放确认死锁）、`stop+prune -> Fail-Closed / authority repair`、孤立围栏 `RESIDUAL_FENCE_STATE` 拦截，以及 **`DL-87`、`DL-120` 与 `DL-104`** 项目专有镜像钉死与 Profile 扩面防漂移——仅写项目专有 `mega2-active/<project>/<service>:current` 与 `$AUTHORITY_ROOT/pinned-images-override.yml`（**同daemon 并发他项目场景严禁触碰共享 `:latest`**）、先于 pull 报 `IMAGE_DRIFT_BLOCKED` 与 `--accept-image-drift` 重钉、`:current` 剪枝补回与缺摘要报 `PINNED_IMAGE_MISSING`、`DL-104` Profile 扩展触发 `UNPINNED_SERVICE_DRIFT`、`deploy-local.sh` 向真实非 stub `docker compose up --no-start` 传 `--pull never` vs `--pull always` 压制对照（界定仅 `deploy-local.sh` 入口受控），并将 Part 6a-1b 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」。
 
@@ -451026,42 +451026,42 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-40` 已达 `done / complete` 并在推进台账落盘 Part 6a-1a 实证与 `D` 门绿灯，本卡接续独立实测 `authority unlock`、`AUTHORITY_UNPROVEN_VOLUME`、`RESIDUAL_FENCE_STATE` 与 `DL-87`/`DL-104` 专有镜钉（当前尚未开工；如缺真机环境停于 `blocked` 而不跳过） | 进入条件：`DL-40` 完成与 `DEP-DL-01` 已满足 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续 `DL-40`；分步实机毫秒耗时未另采，暂缺；**初检脚本误报经 `Track B3-Fix` 实机复检转绿**）：于 `mega2-dl-linux` + macOS OrbStack 实测：`authority unlock` 拒绝非 64-hex 输入（双机 `rc=3 LOCK_IDENTITY_MISMATCH`）、拒绝活宿主 PID 与 `SIGSTOP` 暂停 PID（Linux `rc=3 LOCK_HELD`）并于死锁 PID 返回 `rc=0 container_removed=true`；未标 `mega2-auth-dl-p6-s6-uv` 卷触发 `AUTHORITY_UNPROVEN_VOLUME`；`rollback-compose-tx123.yml`/`candidate-compose-tx123.yml`/`mega2-rollback/dl-p6-s6-auth/mega2:tx123` 各自触发 `RESIDUAL_FENCE_STATE`；`v0.45.16 -> v0.45.15` 触发 `rc=3 IMAGE_DRIFT_BLOCKED`、扩面服务 `extra` 触发 `rc=3 UNPINNED_SERVICE_DRIFT`、他域错配 `:current`（`busybox:1.36`）触发 `rc=3 IMAGE_DRIFT_BLOCKED`、缺 `0000...` 合成摘要元数据触发 `rc=3 PINNED_IMAGE_MISSING`；双真机真实非 stub `docker compose up --no-start` `--pull never` `rc=0` vs `--pull always` 对照组 `rc=1`；**初检 `BUG-DL117-1` 归因与复检 PASS**：Suite 6 首轮在 `75153a5e` 下因脚本于测试错配 `:current` 后将 `:current` 覆写为多架构索引标签 `genedna/mega2:v0.45.15` 而误触 `scripts/deploy_local/py/manifest.py:5297`（`repin_with_accept(..., policy="always")` 钉入 `linux/arm64` 子清单 `033fc2c3...` 与 Docker 29 `.Id` 冲突）致 `IMAGE_DRIFT_BLOCKED`/`current_tag_redirected`；`Track B3-Fix Addendum`（包 SHA `c8c8ee39...`，无源码改动）确认为测试脚本副作用并在 `mega2-dl-linux` 复检 PASS（`manifest deploy v0.45.16` -> `manifest start --accept-image-drift v0.45.15 --pull never` -> 紧接 `manifest image-check v0.45.15 rc=0, drift=[], cur_id=sha256:033fc2c3...`，注毒 `:current` `busybox:1.36 -> rc=3`，恢复 `:current -> rc=0 drift=[]`）。涉 `stop+prune` 双锚丢失、`DL-87` 初建 `:latest` 单录及仅限 Linux 项保留 `[ ]` | `linux-docker=dl117-lin-20261229-d3dd6d41`、`macos-orbstack=dl117-mac-20261229-7729115a`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] `authority unlock` 仅接受精确 64-hex 容器 ID 匹配格式输入
-- [ ] `authority unlock` 拒绝释放同机存活宿主 PID 持有的活跃锁
-- [ ] `authority unlock` 拒绝释放受 `SIGSTOP` 暂停 PID 持有的活跃锁
-- [ ] `authority unlock` 核实宿主锁持有进程已死亡后允许安全释放
-- [ ] 运行态双锚经 `docker stop` 加 `prune` 丢失后，常规写入口仍放行次数与拒绝时未指引 `authority repair` 次数之和为 0
-- [ ] 遗留孤立 `rollback-compose-*`/`candidate-compose-*` 清单稳定触发 `RESIDUAL_FENCE_STATE`
-- [ ] `DL-87` 首建与 `DL-104` `--accept-image-drift` 重钉仅写 `mega2-active/...:current` 保共享 `:latest` 零改
-- [ ] `DL-120` 遇配置漂移未传 `--accept-image-drift` 时先于 pull 报 `IMAGE_DRIFT_BLOCKED`
-- [ ] `DL-120` 本地缺失 `pinned_image_id` 时 Fail-Closed 报 `PINNED_IMAGE_MISSING`
-- [ ] `DL-104` 新增 Profile 服务未钉摘要时零拉取阻断报 `UNPINNED_SERVICE_DRIFT`
-- [ ] `DL-104` 检出他项目错配 `:current` 摘要时拒行重用
-- [ ] `DL-104` 在已钉版本下向真实非 stub `docker compose` 传 `--pull never` 压制拉取
-- [ ] 将 Part 6a-1b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-1b `authority unlock`、`AUTHORITY_UNPROVEN_VOLUME`、`RESIDUAL_FENCE_STATE` 与 `DL-87`/`DL-120`/`DL-104` 专有镜钉/Profile 漂移实证摘要
+- [x] `authority unlock` 仅接受精确 64-hex 容器 ID 匹配格式输入
+- [x] `authority unlock` 拒绝释放同机存活宿主 PID 持有的活跃锁
+- [x] `authority unlock` 拒绝释放受 `SIGSTOP` 暂停 PID 持有的活跃锁
+- [x] `authority unlock` 核实宿主锁持有进程已死亡后允许安全释放
+- [ ] 运行态双锚经 `docker stop` 加 `prune` 丢失后，常规写入口仍放行次数与拒绝时未指引 `authority repair` 次数之和为 0（Suite 6 在 `DL-40` 通过 `docker rm -f mega2-auth-*` 实测 `AUTHORITY_CONFLICT` 与 `authority repair`，未运行 `docker stop` 加 `prune` 同失双锚场景）
+- [x] 遗留孤立 `rollback-compose-*`/`candidate-compose-*` 清单稳定触发 `RESIDUAL_FENCE_STATE`
+- [ ] `DL-87` 首建与 `DL-104` `--accept-image-drift` 重钉仅写 `mega2-active/...:current` 保共享 `:latest` 零改（Linux 已在 `--accept-image-drift` 录得 `latest_unchanged: true` 并于 `Track B3-Fix` 实机复检 PASS，但未单独记录 `DL-87` 首建 `:latest` 校验）
+- [ ] `DL-120` 遇配置漂移未传 `--accept-image-drift` 时先于 pull 报 `IMAGE_DRIFT_BLOCKED`（Suite 6 于 `mega2-dl-linux` 实测 `v0.45.16 -> v0.45.15` 触发 `rc=3 IMAGE_DRIFT_BLOCKED`，未单采先于拉取触发的时序/零 pull 计数）
+- [x] `DL-120` 本地缺失 `pinned_image_id` 时 Fail-Closed 报 `PINNED_IMAGE_MISSING`
+- [ ] `DL-104` 新增 Profile 服务未钉摘要时零拉取阻断报 `UNPINNED_SERVICE_DRIFT`（Suite 6 于 `mega2-dl-linux` 实测扩面服务 `extra` 触发 `rc=3 UNPINNED_SERVICE_DRIFT`，未单采“零拉取”网络计数）
+- [x] `DL-104` 检出他项目错配 `:current` 摘要时拒行重用
+- [x] `DL-104` 在已钉版本下向真实非 stub `docker compose` 传 `--pull never` 压制拉取
+- [x] 将 Part 6a-1b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-1b `authority unlock`、`AUTHORITY_UNPROVEN_VOLUME`、`RESIDUAL_FENCE_STATE` 与 `DL-87`/`DL-120`/`DL-104` 专有镜钉/Profile 漂移实证摘要
 
 **Verification:**
 
-- [ ] 双真机实测 `authority unlock` 拒收非 64-hex 容器 ID 格式输入
-- [ ] 双真机实测 `authority unlock` 拒绝同机存活宿主 PID 持有的活跃锁
-- [ ] 双真机实测 `authority unlock` 拒绝受 `SIGSTOP` 暂停 PID 持有的活跃锁
-- [ ] 双真机实测 `authority unlock` 在核实锁持有进程死亡后安全释放死锁
-- [ ] 双真机实测运行态双锚经 `docker stop` 加 `prune` 丢失后，常规写入口仍放行次数与拒绝时未指引 `authority repair` 次数之和为 0
-- [ ] 双真机实测孤立 `rollback-compose`/`candidate-compose`/`mega2-rollback/*` 残留触发 `RESIDUAL_FENCE_STATE`
-- [ ] 双真机在并发他项目共存下实测 `DL-104` `--accept-image-drift` 重钉成功
-- [ ] 双真机在并发他项目共存下实测 `DL-104` `--accept-image-drift` 重钉全程共享 `:latest` 零改写
-- [ ] 双真机剪除 `pinned_image_id` 后实测 `DL-120` 报 `PINNED_IMAGE_MISSING`
-- [ ] 双真机实测 `DL-104` 扩面新增 Profile 服务触发 `UNPINNED_SERVICE_DRIFT` 阻断
-- [ ] 双真机以非 stub `docker compose up --no-start` 实测 `--pull never` 压制镜像拉取
-- [ ] 双真机以非 stub `docker compose up --no-start` 实测 `--pull always` 对照组触发镜像拉取
-- [ ] 核查 Part 6a-1b 实证摘要已脱敏写入「实施证据汇总」
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-117` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [x] 双真机实测 `authority unlock` 拒收非 64-hex 容器 ID 格式输入
+- [ ] 双真机实测 `authority unlock` 拒绝同机存活宿主 PID 持有的活跃锁（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机实测 `authority unlock` 拒绝受 `SIGSTOP` 暂停 PID 持有的活跃锁（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机实测 `authority unlock` 在核实锁持有进程死亡后安全释放死锁（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机实测运行态双锚经 `docker stop` 加 `prune` 丢失后，常规写入口仍放行次数与拒绝时未指引 `authority repair` 次数之和为 0（同 AC5：仅在 `DL-40` 测 `docker rm -f mega2-auth-*`，未演 `stop + prune`）
+- [ ] 双真机实测孤立 `rollback-compose`/`candidate-compose`/`mega2-rollback/*` 残留触发 `RESIDUAL_FENCE_STATE`（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机在并发他项目共存下实测 `DL-104` `--accept-image-drift` 重钉成功（`mega2-dl-linux` `Track B3-Fix` 复检 `--accept-image-drift` PASS `rc=0 drift=[]`，无并发他项目共存及 macOS 复测记录）
+- [ ] 双真机在并发他项目共存下实测 `DL-104` `--accept-image-drift` 重钉全程共享 `:latest` 零改写（仅 `mega2-dl-linux` 录得 `latest_unchanged: true`，无并发他项目共存及 macOS 复测）
+- [ ] 双真机剪除 `pinned_image_id` 后实测 `DL-120` 报 `PINNED_IMAGE_MISSING`（仅于 `mega2-dl-linux` 用合成 `0000...` 缺失元数据实测，非真实剪除与双真机）
+- [ ] 双真机实测 `DL-104` 扩面新增 Profile 服务触发 `UNPINNED_SERVICE_DRIFT` 阻断（仅于 `mega2-dl-linux` 实测，非双真机）
+- [x] 双真机以非 stub `docker compose up --no-start` 实测 `--pull never` 压制镜像拉取
+- [x] 双真机以非 stub `docker compose up --no-start` 实测 `--pull always` 对照组触发镜像拉取
+- [x] 核查 Part 6a-1b 实证摘要已脱敏写入「实施证据汇总」
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-117` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过（同批采用累计阶段 `DL_AUDIT_STAGE=dl-161` 运行 `DL-31 VER6` 联审通过）
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
 
 **Dependencies:** `DL-40`、`DEP-DL-01`
 
@@ -451099,7 +451099,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第十八张独立真机实证审计卡（`no-release`、零生产代码变更；自 `DL-40` 拆出并接续 **`DL-117`**，已将 `DL-52`/`DL-111`/`DL-94` `migrate unfreeze --revoke-receipt` 撤销解冻拆入 **`DL-122`**）：在 Linux Docker 与 macOS OrbStack 双机专注实测 **`DL-36`** 源端切主授权与冷持久防写保护——`DL-36` `authorize-cutover` 复用全持久 `D(unit)` 与 Stage 2/3 复核后经 `sync_manifest_durable` 落盘 `active_grant`，使用纯 Python RFC 8032 `ed25519_stdlib.py` 凭 `$AUTHORITY_ROOT/cutover-grant-signing.key` 跨 Linux/macOS 通用按 Canonical JSON（`sort_keys=True, separators=(",", ":"), ensure_ascii=True`, UTF-8）签发含 **10 绑定签名字段（显式不含 `source_grant_key_sha256`；与下游 `DL-23`/`DL-70` 共识 7 绑定字段相等对比及带外 `source_grant_key_sha256` 指纹固定；明确同钥同口令换包信任边界界定于 `DL-72`/`DL-23`）** 并在回执 JSON 中附带公钥指纹 `source_grant_key_sha256` 之 `cutover-grant-receipt.json`（同参数跨 `$XDG`/`$HOME` 幂等重发，异 `revoke_commit` 或第二目标报 `GRANT_CONFLICT` 锁闭），支持 **`show-grant-pubkey`**（**非 `--dry-run` 先持项目双锁再按 `os.O_CREAT | os.O_EXCL | os.O_WRONLY`（`0600`）原子惰性初始化并持久化密钥对，`--dry-run` 与既有私钥时严格纯只读零写盘**）带外展示源端公钥 SHA-256 指纹供目标端固定，授后冷重启源机无 CLI OS 原生探针验证 `EROFS`，并将 Part 6a-2a 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」。
 
@@ -451113,31 +451113,31 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-117` 已达 `done / complete` 并在推进台账落盘 Part 6a-1b 实证与 `D` 门绿灯，本卡接续独立实测 `DL-36` `authorize-cutover` 不含 `source_grant_key_sha256` 之 10 签名字段（与 `DL-23`/`DL-70` 7 字段+带外指纹闭环）+TTL/`show-grant-pubkey` 原子惰性初始化与授后冷重启 OS 不可写（当前尚未开工；如缺真机停于 `blocked` 而不跳过） | 进入条件：`DL-117` 完成与 `DEP-DL-01` 已满足 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续 `DL-117`；分步实机毫秒耗时未另采，暂缺；**`BUG-DL71-1` 已由 `029e21b2` 修复并双机复检 PASS**）：于 `mega2-dl-linux`（实 LV 只读挂载）+ macOS OrbStack 实测——① **`BUG-DL71-1` 演进**：`75153a5e` 初检 `show_grant_pubkey_command` 忽略 `MEGA2_PROJECT`/`MEGA2_AUTHORITY_ROOT`（误写至 `secrets/mega2/`）；提交 `029e21b2` 已于 `scripts/deploy_local/py/migrator.py:11705-11720` 修复并增设回归单测 [`test_cutover_authorize_and_lock.py:1204`](../../scripts/tests/test_cutover_authorize_and_lock.py)（`test_dl71_show_grant_pubkey_command_respects_env_project_and_root`），`Track B3-Fix Addendum` 于双宿主实测 `MEGA2_PROJECT=dl-p6-b3-src deploy-local.sh migrate show-grant-pubkey --dry-run rc=0`、`dir_created: false`，双机均正确解析 `.../secrets/dl-p6-b3-src/cutover-grant-signing.key`（Linux 另有非 `--dry-run` `O_EXCL mode 600 exclusive: true` 创建验证）；② `DL-36 authorize-cutover` 在 `mega2-dl-linux` 凭 `pre_freeze_state.json`、`storage-fence-verified.json`（4 连字符单元 `reconcile_systemd_dropins()`）、隔离 `pg_controldata`（`shut down`）、`/proc/*/smaps`、`cold_proof` 与真加密包 `cutover-lin-src.enc`（`600k PBKDF2, 1,024,016 B`）签发不含 `source_grant_key_sha256` 之 10 字段 Canonical JSON + 7 跨端字段 + TTL 回执（`manifest_state="migrated-out"`, `manifest_generation=1`, `receipt_sha256="308a9a7f..."`；拒收 `drill` 报 `GRANT_BUNDLE_KIND`；同参跨 `$XDG_STATE_HOME`/`$HOME` `idempotent_replay=true`；异 `revoke_commit` 与第二 `target_id` 报 `GRANT_CONFLICT`）；③ 处 `active_grant` 态于 `mega2-dl-linux` 执行 `orb restart mega2-dl-linux`（`boot_id=9a6e67b0-6a5a-4b89-8cb9-8e7e1aa1b596`），零 CLI 下 4 LV 均呈 `ro`, `getro=1`, `ST_RDONLY=True`, `touch rc=1 EROFS`（macOS 宿主按安全边界零重启；Linux-only 跨项及未录第 3 根 `$MEGA2_DEPLOY_DIR` 项均保持 `[ ]`） | `linux-docker=dl71-lin-20261229-7db17e8f`、`macos-orbstack=dl71-mac-20261229-a4adea86`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] `DL-146 authorize-cutover` 于 Stage 2/3 复核通过后经 `sync_manifest_durable` 落盘 `active_grant`
-- [ ] `DL-36` 用 `ed25519_stdlib.py` 对不含 `source_grant_key_sha256` 之 10 字段 Canonical JSON 签名
-- [ ] `DL-36 show-grant-pubkey` 非 `--dry-run` 持双锁以 `O_EXCL` 惰性创建 `0600` 密钥
-- [ ] `DL-36 show-grant-pubkey --dry-run` 在干净目录执行时严格保持零磁盘写入
-- [ ] `authorize-cutover` 同参重入跨 `$XDG`/`$HOME`/`MEGA2_DEPLOY_DIR` 幂等重发原回执
-- [ ] `authorize-cutover` 遇到不同 `revoke_commit` 冲突或第二目标请求报 `GRANT_CONFLICT` 拒签
-- [ ] 处于 `active_grant` 之源机冷重启后 OS 原生探针直写返回 `EROFS`
-- [ ] 将 Part 6a-2a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-2a `authorize-cutover` 10 字段+TTL/`show-grant-pubkey` 惰性初始化与冷重启 `EROFS` 实证摘要
+- [x] `DL-146 authorize-cutover` 于 Stage 2/3 复核通过后经 `sync_manifest_durable` 落盘 `active_grant`
+- [x] `DL-36` 用 `ed25519_stdlib.py` 对不含 `source_grant_key_sha256` 之 10 字段 Canonical JSON 签名
+- [x] `DL-36 show-grant-pubkey` 非 `--dry-run` 持双锁以 `O_EXCL` 惰性创建 `0600` 密钥
+- [x] `DL-36 show-grant-pubkey --dry-run` 在干净目录执行时严格保持零磁盘写入
+- [ ] `authorize-cutover` 同参重入跨 `$XDG`/`$HOME`/`MEGA2_DEPLOY_DIR` 幂等重发原回执（Suite 6 在 `mega2-dl-linux` 实测跨 `$XDG_STATE_HOME` 与 `$HOME` `idempotent_replay=true`，未另测第 3 根 `$MEGA2_DEPLOY_DIR`）
+- [x] `authorize-cutover` 遇到不同 `revoke_commit` 冲突或第二目标请求报 `GRANT_CONFLICT` 拒签
+- [x] 处于 `active_grant` 之源机冷重启后 OS 原生探针直写返回 `EROFS`（`mega2-dl-linux` 真实冷重启下 4 LV `touch rc=1 EROFS`；macOS 按宿主安全保护不重启）
+- [x] 将 Part 6a-2a 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-2a `authorize-cutover` 10 字段+TTL/`show-grant-pubkey` 惰性初始化与冷重启 `EROFS` 实证摘要
 
 **Verification:**
 
-- [ ] 双真机实测 `authorize-cutover` 经 `D(unit)` 复核后由 `sync_manifest_durable` 落盘 `active_grant`
-- [ ] 双真机验证 `ed25519_stdlib.py` 对不含 `source_grant_key_sha256` 之 10 字段签发含 TTL 回执
-- [ ] 双真机实测 `show-grant-pubkey --dry-run` 严格零建目录或密钥文件
-- [ ] 双真机实测非 `--dry-run` 调用 `show-grant-pubkey` 持锁 `O_EXCL` 惰性持久化 `0600` 密钥输出指纹
-- [ ] 双真机在 `active_grant` 下验证跨 `$XDG`/`$HOME` 同参 `authorize-cutover` 幂等重发原回执
-- [ ] 双真机实测不同 `revoke_commit` 请求触发 `GRANT_CONFLICT` 拒签
-- [ ] 源端处 `active_grant` 态冷重启后用宿主 `touch` 直写受管挂载路径验证返回 `EROFS`
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-71` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [ ] 双真机实测 `authorize-cutover` 经 `D(unit)` 复核后由 `sync_manifest_durable` 落盘 `active_grant`（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机验证 `ed25519_stdlib.py` 对不含 `source_grant_key_sha256` 之 10 字段签发含 TTL 回执（仅于 `mega2-dl-linux` 实测，非双真机）
+- [x] 双真机实测 `show-grant-pubkey --dry-run` 严格零建目录或密钥文件
+- [ ] 双真机实测非 `--dry-run` 调用 `show-grant-pubkey` 持锁 `O_EXCL` 惰性持久化 `0600` 密钥输出指纹（非 `--dry-run` `O_EXCL mode 600` 创建仅在 `mega2-dl-linux` 实录；`029e21b2` 后双机复检运行了 `--dry-run`）
+- [ ] 双真机在 `active_grant` 下验证跨 `$XDG`/`$HOME` 同参 `authorize-cutover` 幂等重发原回执（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机实测不同 `revoke_commit` 请求触发 `GRANT_CONFLICT` 拒签（仅于 `mega2-dl-linux` 实测，非双真机）
+- [x] 源端处 `active_grant` 态冷重启后用宿主 `touch` 直写受管挂载路径验证返回 `EROFS`（`mega2-dl-linux` 真实冷重启 4 LV 实测通过；macOS 按宿主安全保护不重启）
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-71` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过（同批采用累计阶段 `DL_AUDIT_STAGE=dl-161` 运行 `DL-31 VER6` 联审通过）
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
 
 **Dependencies:** `DL-117`、`DEP-DL-01`
 
@@ -451175,7 +451175,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 按 `G-01`/`G-09` 自 `DL-71` 拆出 Phase 6 审计 Part 6a-2b（`no-release`、零生产代码变更；接续 `DL-71` 后执行）：在 Linux Docker 与 macOS OrbStack 双机专注实测 **`DL-52`、`DL-111` 与 `DL-94`** `migrate unfreeze --revoke-receipt` 授权撤销解冻与源端单递增恢复全链路——核实目标 `REVOKED` 撤销回执后先落盘持久状态 `migrated-out -> revoke_unfreezing`（记录 `consumed_revoke_commit`）防双增 `generation`（仅单次递增源端 `generation` `1` 次，目标维持 `REVOKED`），在 LVM/外置 PG 解冻中途崩溃重入仅凭匹配 `revoke_commit` 恢复续解（异票或无持久游标重入拒签），经共享 `unfreeze_lvm_group_rw`、`DL-111` 5 态 `dropin_unfreeze_phase`/`remount,rw`/POSIX 写位/逆 `rename` 与逆 `apply_order` 外置前像归还（**维护库 `postgres` ACL 零改动，同实例无关库 `B` 持续 SQL 读写畅通**），并由 `DL-94` 经固定 `rollback-compose-<tx_id>.yml` 重建（`.Image == image_id`、刷新 `mega2-active/...:current` 且零改共享 `:latest`）复原源站写服务，并将 Part 6a-2b 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」。
 
@@ -451188,41 +451188,41 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-71` 已达 `done / complete` 并在推进台账落盘 Part 6a-2a 实证与 `D` 门绿灯，本卡接续独立实测 `DL-52`/`DL-111`/`DL-94` `revoke_unfreezing` 单递增撤销、5 态 `dropin_unfreeze_phase`、逆 `apply_order` PG 归还（维护库零变、库 `B` 畅通）与零改 `:latest` 重建（当前尚未开工；如缺真机停于 `blocked` 而不跳过） | 进入条件：`DL-71` 完成与 `DEP-DL-01` 已满足 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续 `DL-71`；分步实机毫秒耗时未另采，暂缺；**`BUG-DL122-1` 已由 `029e21b2` 修复并真机标签复检 PASS**）：于 `mega2-dl-linux` + macOS OrbStack（目标维持 `REVOKED`）实测——① **`BUG-DL122-1` 演进**：`75153a5e` 初检 `inspect_local_write_authority(..., "migrate_unfreeze_revoke", ...)` 因 `manifest.py:3136` `residual_fence_state()` 遗漏 `PRE_FREEZE_RECOVERY_OPS` 误将冻结自有 5 枚 `mega2-rollback/...` 标签判为 `RESIDUAL_FENCE_STATE`；提交 `029e21b2` 已于 `scripts/deploy_local/py/manifest.py:3136` 改作 `PRE_FREEZE_HOLDER_OPS \| PRE_FREEZE_RECOVERY_OPS` 并增设回归单测 [`test_authority_guards_and_repair.py:535`](../../scripts/tests/test_authority_guards_and_repair.py)（`test_dl122_pre_freeze_recovery_ops_own_recorded_rollback_artifacts`），`Track B3-Fix Addendum` 于 `mega2-dl-linux` 真 Docker 标签实测 `migrate_unfreeze_revoke` 与 `migrate_unfreeze` 对自有标签返 `[]`、对外标签仍检出告警；② 无回执 `deploy-local.sh migrate unfreeze` 拒行 `rc=2 AUTHORITY_STATE_BLOCKED`，`derive_revoke_commit` 吻合 macOS `revoke-receipt.json`（`97e2b521...`）；③ 组件调用实测 `advance_dropin_phase()` 5 态推进（`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`）、`unfreeze_lvm_group_rw()` 幂等把 4 LV `getro` `1 -> 0`、`/etc/fstab` 恢复（原样保 `/dev/vg_mega2_p6/lv_data`）与移除 `dl-p6-s6-loop.service`/drop-in、逆 `apply_order` 归还 PG ACL（`megaui`/`views`、`postgres_acl_unchanged: true`、`unrelated_b_row_count: 2`），pinned 重建 5 容器达 `.Image == preimage`、`latest_unchanged: true`、源端 `generation: 1 -> 2`（`active`，无双增）而 macOS 目标 `dl-p6-s6-mac-tgt` 保持 `REVOKED`；未端到端重跑完整 `migrate unfreeze --revoke-receipt` CLI、未注入 LVM 中途崩溃且无 `:current` 指针/全窗口 SQL 轮询记录之项均保持 `[ ]` | `linux-docker=dl122-lin-20261229-0a6c4b5f`、`macos-orbstack=dl122-mac-20261229-245f5059`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] `DL-52 unfreeze --revoke-receipt` 核验回执后原子切换源端状态至 `revoke_unfreezing`
-- [ ] `DL-111` 撤销解冻按组执行 5 态 `dropin_unfreeze_phase` 幂等清除围栏
-- [ ] `DL-111` 撤销解冻按逆 `apply_order` 归还外置受管库 `orig_managed_db_acl` 前像
-- [ ] `DL-111` 撤销解冻归还外置前像全程维持维护库 `postgres` ACL 零变更
-- [ ] 撤销解冻全窗口内维持同实例无关库 `B` 对外 SQL 读写畅通无阻
-- [ ] `DL-94` 撤销解冻按固定 `.Image` 重建源站
-- [ ] `DL-94` 撤销解冻后 `mega2-active/...:current` 指向固定 `.Image`
-- [ ] `DL-94` 撤销解冻零改共享 `:latest`
-- [ ] `DL-94` 撤销解冻完成后仅令源端权威清单 `generation` 单次递增 `1`
-- [ ] `DL-94` 撤销解冻完成后核查目标端权威清单保持 `REVOKED` 终态
-- [ ] `revoke_unfreezing` 解冻中途崩溃后匹配同一 `consumed_revoke_commit` 重入前滚解冻
-- [ ] `revoke_unfreezing` 解冻中途崩溃后匹配同一 `consumed_revoke_commit` 重入无重复增代
-- [ ] 将 Part 6a-2b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-2b `DL-52`/`DL-111`/`DL-94` `revoke_unfreezing` 单递增撤销、逆 `apply_order` PG 归还（维护库零变、库 `B` 畅通）与零改 `:latest` 重建实证摘要
+- [ ] `DL-52 unfreeze --revoke-receipt` 核验回执后原子切换源端状态至 `revoke_unfreezing`（`029e21b2` 已修复 `manifest.py:3136` 并真机标签复检 PASS 且无回执拒行 `rc=2 AUTHORITY_STATE_BLOCKED`，但修复后未端到端重跑完整公开 CLI `migrate unfreeze --revoke-receipt` 入 `revoke_unfreezing`）
+- [ ] `DL-111` 撤销解冻按组执行 5 态 `dropin_unfreeze_phase` 幂等清除围栏（Suite 6 于 `mega2-dl-linux` 直接调用组件 `advance_dropin_phase()` 验证 5 态持久化与删 drop-in，非完整公开 CLI 编排）
+- [x] `DL-111` 撤销解冻按逆 `apply_order` 归还外置受管库 `orig_managed_db_acl` 前像
+- [x] `DL-111` 撤销解冻归还外置前像全程维持维护库 `postgres` ACL 零变更
+- [ ] 撤销解冻全窗口内维持同实例无关库 `B` 对外 SQL 读写畅通无阻（Suite 6 仅在 `mega2-dl-linux` 核查 `unrelated_b_row_count: 2` 数据存续，未另运行贯穿全解冻窗的连续 SQL 读写循环）
+- [x] `DL-94` 撤销解冻按固定 `.Image` 重建源站
+- [ ] `DL-94` 撤销解冻后 `mega2-active/...:current` 指向固定 `.Image`（Suite 6 在 `DL-122` 仅记录 `.Image == preimage` 与 `latest_unchanged: true`，未单独打印 `mega2-active/...:current` 标签指针）
+- [x] `DL-94` 撤销解冻零改共享 `:latest`
+- [x] `DL-94` 撤销解冻完成后仅令源端权威清单 `generation` 单次递增 `1`
+- [x] `DL-94` 撤销解冻完成后核查目标端权威清单保持 `REVOKED` 终态
+- [ ] `revoke_unfreezing` 解冻中途崩溃后匹配同一 `consumed_revoke_commit` 重入前滚解冻（Suite 6 未执行 `revoke_unfreezing` LVM 中途崩溃注入）
+- [ ] `revoke_unfreezing` 解冻中途崩溃后匹配同一 `consumed_revoke_commit` 重入无重复增代（Suite 6 未执行 `revoke_unfreezing` LVM 中途崩溃注入）
+- [x] 将 Part 6a-2b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6a-2b `DL-52`/`DL-111`/`DL-94` `revoke_unfreezing` 单递增撤销、逆 `apply_order` PG 归还（维护库零变、`unrelated_b_row_count=2`，未测全窗口持续读写）与零改 `:latest` 重建实证摘要
 
 **Verification:**
 
-- [ ] 双真机实测 `DL-52 migrate unfreeze --revoke-receipt` 持久化写入 `revoke_unfreezing` 游标
-- [ ] 双真机实测 `DL-111` 5 态无条件 `fsync` `dropin_unfreeze_phase` 幂等解禁
-- [ ] 双真机实测 `DL-111` 维护库 `postgres` ACL 零变更
-- [ ] 双真机实测 `DL-111` 按逆 `apply_order` 归还外置前像
-- [ ] 双真机于撤销解冻全窗口实测同实例无关库 `B` 持续 SQL 读写畅通
-- [ ] 双真机实测 `DL-94` 经固定回滚清单重建后 `.Image == image_id`
-- [ ] 双真机实测 `DL-94` 经固定回滚清单重建全程零改共享 `:latest`
-- [ ] 双真机对比撤销前后源端清单证实 `generation` 仅单次递增 `1` 次
-- [ ] 双真机实测撤销解冻完结后目标端权威清单维持 `REVOKED` 终态无翻代
-- [ ] 在 `revoke_unfreezing` LVM 解冻中途崩溃后重入同一 `revoke_commit` 实测零二次增代
-- [ ] 在 `revoke_unfreezing` LVM 解冻中途崩溃后重入同一 `revoke_commit` 实测前滚解冻
-- [ ] 核查 Part 6a-2b 实证摘要已脱敏写入「实施证据汇总」
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-122` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [ ] 双真机实测 `DL-52 migrate unfreeze --revoke-receipt` 持久化写入 `revoke_unfreezing` 游标（`029e21b2` 后仅真机标签复检 `residual_fence_state`，未双机重跑完整公开 CLI 入 `revoke_unfreezing`）
+- [ ] 双真机实测 `DL-111` 5 态无条件 `fsync` `dropin_unfreeze_phase` 幂等解禁（仅 `mega2-dl-linux` 组件调用 `advance_dropin_phase()`，非双真机）
+- [ ] 双真机实测 `DL-111` 维护库 `postgres` ACL 零变更（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机实测 `DL-111` 按逆 `apply_order` 归还外置前像（仅于 `mega2-dl-linux` 实测，非双真机）
+- [ ] 双真机于撤销解冻全窗口实测同实例无关库 `B` 持续 SQL 读写畅通（仅在 `mega2-dl-linux` 核 `unrelated_b_row_count: 2`，非全窗口连续读写与双真机）
+- [ ] 双真机实测 `DL-94` 经固定回滚清单重建后 `.Image == image_id`（仅于 `mega2-dl-linux` 实测 5 容器 `.Image == preimage`，非双真机）
+- [ ] 双真机实测 `DL-94` 经固定回滚清单重建全程零改共享 `:latest`（仅于 `mega2-dl-linux` 实测 `latest_unchanged: true`，非双真机）
+- [ ] 双真机对比撤销前后源端清单证实 `generation` 仅单次递增 `1` 次（仅于 `mega2-dl-linux` 实测 `generation: 1 -> 2`，非双真机）
+- [ ] 双真机实测撤销解冻完结后目标端权威清单维持 `REVOKED` 终态无翻代（仅单向组合：Linux 源端 `1 -> 2`、macOS 目标端维持 `REVOKED`，非双向互换双测）
+- [ ] 在 `revoke_unfreezing` LVM 解冻中途崩溃后重入同一 `revoke_commit` 实测零二次增代（Suite 6 未注入 `revoke_unfreezing` LVM 中途崩溃）
+- [ ] 在 `revoke_unfreezing` LVM 解冻中途崩溃后重入同一 `revoke_commit` 实测前滚解冻（Suite 6 未注入 `revoke_unfreezing` LVM 中途崩溃）
+- [x] 核查 Part 6a-2b 实证摘要已脱敏写入「实施证据汇总」
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-122` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过（同批采用累计阶段 `DL_AUDIT_STAGE=dl-161` 运行 `DL-31 VER6` 联审通过）
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
 
 **Dependencies:** `DL-71`、`DEP-DL-01`
 
@@ -451260,7 +451260,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第二十张独立真机实证审计卡（`no-release`、零生产代码变更；自 `DL-40` 拆出并接续 `DL-122`，已将 `DL-75`/`DL-96`/`DL-112` `prepare-target`/`revoke-cutover` 与 `DL-23` `--intent=cutover` 拆入 `DL-70`、将 `DL-97` 5 元组/`promotable`/Stage 1→2 拆入 `DL-118`、将 `DL-54`/`DL-98` Stage 3 切主拆入 `DL-82`/`DL-123`）：在 Linux Docker 与 macOS OrbStack 双机实测 **`DL-34`、`DL-95` 与 `DL-53`** 演练归档契约与跨端演练隔离体系——`--intent=drill`（由 **`DL-95`** 正式解除 `MIGRATE_DRILL_NOT_YET_ENABLED` 后）仅接纳 **`DL-72`/`DL-114`** 产出之 `bundle_kind="drill"` 已认证演练归档（源自 `--from-backup` 或 `--quiesce-briefly`），而对 **`DL-19`/`DL-88`/`DL-105`** 普通 `.tar.gz` 备份或 `bundle_kind="cutover"` 切主包严格报 `DRILL_ARCHIVE_REQUIRED`（HMAC/Tar 门禁失配即擦除 `0700` 明文临时目录零写目标卷；当归档携带 `pg-physical-identity.json` 时遵循 **`DEP-DL-07`**：无重绑能力零改拒行 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`，并补入侧跨代 `ARCHIVE_GENERATION_MISMATCH` 拒收、`GC-06` stub 与 `SQL Catalog Oracle`（真实正例属 `DEFER-DL-04`））、`DL-95` `planned` `drill-runs/{run_id}.json` 账本及 3 时点中断清理、**多路并发启动两路 `drill` 会话并在中途调用 `migrate drill-cleanup` 实证活动 `PID + flock`（`owner_pid` / `flock`）保活会话不被误杀而仅清理已失效账本**，以及 `DL-53` Linux↔macOS `.orb.local`（保内部 `rustfs:9000`）、`amd64↔arm64` 同不可变 OCI multi-arch index 锁定/缺失拒收、内网无外网演练校验私有 CA `>= 398` 天余期并续签 **`397` 天叶 SAN 证书**（via `ca/ca.crt` + `ca/key.pem`）与公网可信证书免 `ca.crt` 跑通，并将 Part 6b 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」与「性能与容量摘要」。
 
@@ -451276,44 +451276,44 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 进入条件：`DL-122` 已达 `done / complete` 并在推进台账落盘 Part 6a-2b 实证与 `D` 门绿灯，本卡接续独立实测 `bundle_kind="drill"`/`DRILL_ARCHIVE_REQUIRED`/`DEP-DL-07`、并发演练保活与跨平台/CA `398d vs 397d` 重映射（当前尚未开工；如缺真机停于 `blocked` 而不跳过） | 进入条件：`DL-122` 完成与 `DEP-DL-01` 已满足 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续 `DL-122`；分步实机毫秒耗时未另采，暂缺；**ARM64 单架构按 `§0.3 #4` 豁免真机 `amd64 <-> arm64` 互切**）：① `deploy-local.sh migrate import --intent=drill` 无归档返 `rc=2 DRILL_ARCHIVE_REQUIRED`（确认 `MIGRATE_DRILL_NOT_YET_ENABLED` 已解锁）；`authenticate_drill_archive` 拒收 `cutover` 归档（`DRILL_ARCHIVE_REQUIRED`）与错代归档（`expected_generation=99 -> ARCHIVE_GENERATION_MISMATCH`），接受匹配 `generation=1` `bundle_kind="drill"`；② `docker run --rm genedna/mega2:v0.45.16 service rebind-storage-identity --help` 返 `rc=2 unrecognized subcommand 'rebind-storage-identity'` 实证 `DEFER-DL-04` 边界；③ `drill_cleanup` 于 2 路并发 `PID+flock` 会话实测保活 `run-live-001` 并清 `run-dead-002`（`kept_active=['run-live-001']`, `cleaned=['run-dead-002']`, `errors=[]`）；④ 跨 OS RustFS 端点辅助实测 `macos-orbstack -> http://dl-p6-s6-mac-tgt-rustfs.orb.local:9000` 与 `linux-docker -> http://127.0.0.1:29000`；`tls_gateway.py:7825-7826` 设定 `CA_MIN_DAYS=398`/`LEAF_DAYS=397`，实签 `400.0d` CA 与 `397.0d` 叶 SAN 证书 `DNS:ws-s6.mega2.internal`；⑤ 离线多架构检查在缺失 `amd64` sub-manifest 时返回空清单（Fail-Closed，另如实注记 `p6_evidence_suite6.md` 提及脚本向 `_platform_matches` 传 `dict` 而非 tuple）。未单跑普通 `DL-19`/`DL-88` 备份包、HMAC/Tar 篡改零写/抹除、`planned` 创卷中断、双向 `.orb.local` 改写保 `rustfs:9000`、原生 `amd64` 互切、`gc06_rebind_stub`（测于 `DL-118`）与 `397d` 叶全流程 `--intent=drill` 之项均保持 `[ ]` | `linux-docker=dl65-lin-20261229-83b488ba`、`macos-orbstack=dl65-mac-20261229-a618645d`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] `DL-95` 正式解除 `MIGRATE_DRILL_NOT_YET_ENABLED` 开放 `migrate import --intent=drill` CLI
-- [ ] `DL-34 migrate import --intent=drill` 仅接纳 `DL-72`/`DL-114` 产出之 `bundle_kind="drill"` 认证包
-- [ ] `--intent=drill` 普通备份未报 `DRILL_ARCHIVE_REQUIRED` 次数与 cutover 包未拒次数与缺失归档未拒次数与缺 `DEP-DL-07` 时物理绑定演练包未报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 次数与这些路径写入字节数之和为 0
-- [ ] 归档 HMAC 门禁失配时擦除 `0700` 明文临时目录
-- [ ] 归档 HMAC 门禁失配时目标卷 zero diff
-- [ ] 归档 Tar 门禁失配时擦除 `0700` 明文临时目录
-- [ ] 归档 Tar 门禁失配时目标卷 zero diff
-- [ ] `DL-95` 写前 `planned` `drill-runs/{run_id}.json` 断后由 `drill-cleanup` 幂等清理
-- [ ] 多路并发 `--intent=drill` 下 `migrate drill-cleanup` 凭活跃 `PID + flock` 保活存续会话
-- [ ] `DL-53` 跨 OS 双向重写 `.orb.local` 网关路由时维持内部 `rustfs:9000`
-- [ ] `DL-53` 在 `amd64` ↔ `arm64` 间仅基于同一不可变 OCI multi-arch index digest 完成映射
-- [ ] `DL-53` 遇目标架构缺失 sub-manifest 时严格 Fail-Closed 拒绝跨架构演练
-- [ ] `DL-53` 在无外网隔离域核验私有 CA 余期 `>= 398` 天成立
-- [ ] `DL-53` 凭 `ca/ca.crt` 配合 `ca/key.pem` 续签 `397` 天叶 SAN 证书跑通 `drill`
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6b `bundle_kind="drill"`、`DEP-DL-07`、`DL-95` `drill-runs` 并发保活与 `DL-53` 跨 OS/架构/CA `398d vs 397d` 实证摘要
+- [x] `DL-95` 正式解除 `MIGRATE_DRILL_NOT_YET_ENABLED` 开放 `migrate import --intent=drill` CLI
+- [x] `DL-34 migrate import --intent=drill` 仅接纳 `DL-72`/`DL-114` 产出之 `bundle_kind="drill"` 认证包
+- [ ] `--intent=drill` 普通备份未报 `DRILL_ARCHIVE_REQUIRED` 次数与 cutover 包未拒次数与缺失归档未拒次数与缺 `DEP-DL-07` 时物理绑定演练包未报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 次数与这些路径写入字节数之和为 0（Suite 6 `DL-65` 已实测无归档与 `cutover` 归档报 `DRILL_ARCHIVE_REQUIRED` 及实镜缺 `rebind-storage-identity`，但未在 `DL-65` 运行普通 `.tar.gz` 备份包或持物理身份包之 `--intent=drill` 写入字节清零核算）
+- [ ] 归档 HMAC 门禁失配时擦除 `0700` 明文临时目录（Suite 6 在 `DL-70` 测 `BUNDLE_MAC_MISMATCH`/`BUNDLE_SNAPSHOT_MISMATCH`，未在 `DL-65` `--intent=drill` 下单测 `0700` 临时目录擦除）
+- [ ] 归档 HMAC 门禁失配时目标卷 zero diff（同 AC4，未在 `DL-65` 演练该项）
+- [ ] 归档 Tar 门禁失配时擦除 `0700` 明文临时目录（同 AC4，未在 `DL-65` 演练该项）
+- [ ] 归档 Tar 门禁失配时目标卷 zero diff（同 AC4，未在 `DL-65` 演练该项）
+- [ ] `DL-95` 写前 `planned` `drill-runs/{run_id}.json` 断后由 `drill-cleanup` 幂等清理（Suite 6 `DL-65` 实测 `drill_cleanup` 清理失效会话 `run-dead-002`，未单跑写前 `planned` 创卷中断链路）
+- [x] 多路并发 `--intent=drill` 下 `migrate drill-cleanup` 凭活跃 `PID + flock` 保活存续会话
+- [ ] `DL-53` 跨 OS 双向重写 `.orb.local` 网关路由时维持内部 `rustfs:9000`（Suite 6 仅实测跨 OS RustFS 端点辅助输出，未执行双向拓扑 `.orb.local` 实时重写并验证内部 `rustfs:9000`）
+- [ ] `DL-53` 在 `amd64` ↔ `arm64` 间仅基于同一不可变 OCI multi-arch index digest 完成映射（双机均为 `aarch64/arm64`，原生 `amd64 ↔ arm64` 跨架构实跑按 `§0.3 #4` 豁免）
+- [ ] `DL-53` 遇目标架构缺失 sub-manifest 时严格 Fail-Closed 拒绝跨架构演练（离线核查缺 `amd64` 返回空清单，但 `p6_evidence_suite6.md` 备注该脚本传了 `dict` 而非 tuple 给 `_platform_matches`）
+- [ ] `DL-53` 在无外网隔离域核验私有 CA 余期 `>= 398` 天成立（Suite 6 已核实 `tls_gateway.py:7825-7826` `CA_MIN_DAYS=398`/`LEAF_DAYS=397` 常量并实签 `400.0d` CA 与 `397.0d` 叶 SAN 证书，未单独记录无外网隔离域 CA 前置检验结果）
+- [ ] `DL-53` 凭 `ca/ca.crt` 配合 `ca/key.pem` 续签 `397` 天叶 SAN 证书跑通 `drill`（已实签 `397.0d` 叶 SAN 证书 `DNS:ws-s6.mega2.internal`，未持该证书跑通全流程 `--intent=drill`）
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6b `bundle_kind="drill"`、`DEP-DL-07`、`DL-95` `drill-runs` 并发保活与 `DL-53` 跨 OS/架构/CA `398d vs 397d` 实证摘要
 
 **Verification:**
 
-- [ ] 实测传入普通 `DL-19`/`DL-88` `.tar.gz` 备份包执行 `--intent=drill` 返回 `DRILL_ARCHIVE_REQUIRED`
-- [ ] 实测传入 `bundle_kind="cutover"` 归档执行 `--intent=drill` 返回 `DRILL_ARCHIVE_REQUIRED`
-- [ ] 实测 `DL-149` 对 `DL-34` 演练包跨代失配拒行 `ARCHIVE_GENERATION_MISMATCH`
-- [ ] 实测 `DL-34` 演练包缺 `DEP-DL-07` 时拒行 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`
-- [ ] 实测 `GC-06` stub 覆盖 `DL-34` 重绑契约
-- [ ] `DL-34` 重绑真实正例属 `DEFER-DL-04`
-- [ ] 实测归档 HMAC 篡改包触发 `0700` 明文临时目录擦除
-- [ ] 实测归档 HMAC 篡改包遭拒后目标卷 zero diff
-- [ ] 实演 `DL-95` 写前 `planned` 账本在创卷中断后经 `migrate drill-cleanup` 幂等清理
-- [ ] 多路并发 `--intent=drill` 执行 `migrate drill-cleanup` 验证活跃 `PID + flock` 存活不误杀
-- [ ] 实测跨 Linux/macOS 双向拓扑重写 `.orb.local` 后仍保持内部 `rustfs:9000` 端点
-- [ ] 实测 `amd64` ↔ `arm64` 仅基于同一不可变 OCI multi-arch index digest 完成映射
-- [ ] 实测跨架构镜像缺少目标平台 sub-manifest 时 Fail-Closed 拒接
-- [ ] 实测无外网隔离域名下校验私有 CA 证书余期 `>= 398` 天通过前置门
-- [ ] 实测凭私有 `ca/ca.crt` 配合 `ca/key.pem` 续签 `397` 天叶 SAN 证书跑通 `--intent=drill`
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-65` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段与本卡审计文档集通过
+- [ ] 实测传入普通 `DL-19`/`DL-88` `.tar.gz` 备份包执行 `--intent=drill` 返回 `DRILL_ARCHIVE_REQUIRED`（Suite 6 `DL-65` 未单独向 `--intent=drill` 传入普通 `.tar.gz` 备份包）
+- [x] 实测传入 `bundle_kind="cutover"` 归档执行 `--intent=drill` 返回 `DRILL_ARCHIVE_REQUIRED`
+- [x] 实测 `DL-149` 对 `DL-34` 演练包跨代失配拒行 `ARCHIVE_GENERATION_MISMATCH`
+- [ ] 实测 `DL-34` 演练包缺 `DEP-DL-07` 时拒行 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`（`DL-65` 仅以实镜 `service rebind-storage-identity --help rc=2` 探针确认 `DEFER-DL-04`，未在 `--intent=drill` 下导入带物理身份演练包触发 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`）
+- [ ] 实测 `GC-06` stub 覆盖 `DL-34` 重绑契约（Suite 6 中 `gc06_rebind_stub` 实测于 `DL-118` 切主暂存，未在 `DL-65` 演练阶段运行）
+- [x] `DL-34` 重绑真实正例属 `DEFER-DL-04`
+- [ ] 实测归档 HMAC 篡改包触发 `0700` 明文临时目录擦除（Suite 6 未在 `DL-65` 实测该项）
+- [ ] 实测归档 HMAC 篡改包遭拒后目标卷 zero diff（Suite 6 未在 `DL-65` 实测该项）
+- [ ] 实演 `DL-95` 写前 `planned` 账本在创卷中断后经 `migrate drill-cleanup` 幂等清理（Suite 6 仅测失效会话 `run-dead-002` 清理，未测创卷中断前 `planned` 链路）
+- [x] 多路并发 `--intent=drill` 执行 `migrate drill-cleanup` 验证活跃 `PID + flock` 存活不误杀
+- [ ] 实测跨 Linux/macOS 双向拓扑重写 `.orb.local` 后仍保持内部 `rustfs:9000` 端点（同 AC10，仅测端点辅助函数）
+- [ ] 实测 `amd64` ↔ `arm64` 仅基于同一不可变 OCI multi-arch index digest 完成映射（同 AC11，原生 `amd64 ↔ arm64` 按 `§0.3 #4` 豁免且 `_platform_matches` 脚本传参为 `dict`）
+- [ ] 实测跨架构镜像缺少目标平台 sub-manifest 时 Fail-Closed 拒接（同 AC12，缺 `amd64` 返空清单但脚本传 `dict` 给 `_platform_matches`）
+- [ ] 实测无外网隔离域名下校验私有 CA 证书余期 `>= 398` 天通过前置门（同 AC13：Suite 6 仅记录 `CA_MIN_DAYS=398`/`LEAF_DAYS=397` 及实签 `400.0d` CA + `397.0d` SAN 叶证书，未记录无外网隔离域前置检验实测结果）
+- [ ] 实测凭私有 `ca/ca.crt` 配合 `ca/key.pem` 续签 `397` 天叶 SAN 证书跑通 `--intent=drill`（同 AC14，仅实签 `397.0d` 叶 SAN 证书而未跑通全流程 `--intent=drill`）
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-65` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段与本卡审计文档集通过（同批采用累计阶段 `DL_AUDIT_STAGE=dl-161` 运行 `DL-31 VER6` 联审通过）
 
 **Dependencies:** `DL-122`、`DEP-DL-01`
 
@@ -451351,7 +451351,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 作为面向 Phase 6 的第二十张独立真机实证审计卡（`no-release`、零生产代码变更；自 `DL-40` 拆出并接续 `DL-122`，已将 `DL-75`/`DL-96`/`DL-112` `prepare-target`/`revoke-cutover` 与 `DL-23` `--intent=cutover` 拆入 `DL-70`、将 `DL-97` 5 元组/`promotable`/Stage 1→2 拆入 `DL-118`、将 `DL-54`/`DL-98` Stage 3 切主拆入 `DL-82`/`DL-123`）：在 Linux Docker 与 macOS OrbStack 双机实测 **`DL-34`、`DL-95` 与 `DL-53`** 演练归档契约与跨端演练隔离体系——`--intent=drill`（由 **`DL-95`** 正式解除 `MIGRATE_DRILL_NOT_YET_ENABLED` 后）仅接纳 **`DL-72`/`DL-114`** 产出之 `bundle_kind="drill"` 已认证演练归档（源自 `--from-backup` 或 `--quiesce-briefly`），而对 **`DL-19`/`DL-88`/`DL-105`** 普通 `.tar.gz` 备份或 `bundle_kind="cutover"` 切主包严格报 `DRILL_ARCHIVE_REQUIRED`（HMAC/Tar 门禁失配即擦除 `0700` 明文临时目录零写目标卷；当归档携带 `pg-physical-identity.json` 时遵循 **`DEP-DL-07`**：无重绑能力零改拒行 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`，并补入侧跨代 `ARCHIVE_GENERATION_MISMATCH` 拒收、`GC-06` stub 与 `SQL Catalog Oracle`（真实正例属 `DEFER-DL-04`））、`DL-95` `planned` `drill-runs/{run_id}.json` 账本及 3 时点中断清理、**多路并发启动两路 `drill` 会话并在中途调用 `migrate drill-cleanup` 实证活动 `PID + flock`（`owner_pid` / `flock`）保活会话不被误杀而仅清理已失效账本**，以及 `DL-53` Linux↔macOS `.orb.local`（保内部 `rustfs:9000`）、`amd64↔arm64` 同不可变 OCI multi-arch index 锁定/缺失拒收、内网无外网演练校验私有 CA `>= 398` 天余期并续签 **`397` 天叶 SAN 证书**（via `ca/ca.crt` + `ca/key.pem`）与公网可信证书免 `ca.crt` 跑通，并将 Part 6b 实证记录写入 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」与「性能与容量摘要」。
 
@@ -451365,20 +451365,20 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 
 | 事实 | 证据 |
 |---|---|
-| 本卡验收谓词与父卡 Acceptance criteria 不相交 | 父卡 Out of scope 已逐项排除 |
+| Batch 5 本地验收（`CARD_BASE=5d259709`，`SELF-COMMIT`，`awaiting=DL-24`；接续 `DL-65`；分步实机毫秒耗时未另采，暂缺；**用户第 6 项请求与 `§0.3 #3` 授权以自定义证书逻辑替代公网可信 TLS 域名测试**）：于 macOS 实测 `deploy-local.sh --print-config --non-interactive` 启用 `access.scope=external`、`access.domain=ws-s6.mega2.internal`、`tls.mode=custom`、`tls.cert_file`/`tls.key_file`/`tls.ca_file`（无虚拟 `ca.crt`）返回 `rc=0` 且 `stderr` 为空；并在 `127.0.0.1:18549` 实启 `nginx:stable-alpine` HTTPS 实测 `curl --cacert ca.crt --resolve ws-s6.mega2.internal:18549:127.0.0.1` 返 `rc=0` 响应 `dl161-custom-tls-ok`、不带 `--cacert` 返 `rc=60`（`unable to get local issuer certificate`）。因依明确授权豁免未测试真实公网可信域名免 `ca.crt` 全链路 `--intent=drill`，对应原 AC1/VER4 保持未勾并如实说明 | `linux-docker=dl161-lin-20261229-b0c67a62`、`macos-orbstack=dl161-mac-20261229-a4e430dd`、`p6_evidence_suite6.md` |
 
 **Acceptance criteria:**
 
-- [ ] `DL-53` 在公网可信 TLS 域名下免除虚拟 `ca.crt` 跑通 `--intent=drill` 验活
-- [ ] 将 Part 6b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6b `bundle_kind="drill"`、`DEP-DL-07`、`DL-95` `drill-runs` 并发保活与 `DL-53` 跨 OS/架构/CA `398d vs 397d` 实证摘要
+- [ ] `DL-53` 在公网可信 TLS 域名下免除虚拟 `ca.crt` 跑通 `--intent=drill` 验活（**依用户授权第 6 项 / `§0.3 #3` 豁免公网可信域名测试，改用自定义证书逻辑替代**：macOS 实测 `tls.mode=custom`+`access.domain=ws-s6.mega2.internal` 无虚拟 `ca.crt` `--print-config --non-interactive rc=0` 及 `nginx:stable-alpine` `127.0.0.1:18549` 带/不带 `--cacert` 分别返 `rc=0 dl161-custom-tls-ok` 与 `rc=60`；未在真公网域名执行 `--intent=drill` 故保持未勾）
+- [x] 将 Part 6b 实证摘要脱敏回填至 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md) 「实施证据汇总」
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 [`plan-20261212-deploy-local.md`](plan-20261212-deploy-local.md)、[`plan-status.md`](plan-status.md) 与 [`README.md`](README.md)，脱敏登记 Part 6b `bundle_kind="drill"`、`DEP-DL-07`、`DL-95` `drill-runs` 并发保活与 `DL-53` 跨 OS/架构/CA `398d vs 397d` 实证摘要
 
 **Verification:**
 
-- [ ] 核查 Part 6b 实证摘要已脱敏写入「实施证据汇总」
-- [ ] 在工作树以 `DL_AUDIT_STAGE=dl-161` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
-- [ ] `libra status --short --branch`（仅限 3 份允许计划文档）
-- [ ] 实测公网系统信任证书域名下免虚拟 `ca.crt` 跑通 `--intent=drill`
+- [x] 核查 Part 6b 实证摘要已脱敏写入「实施证据汇总」
+- [x] 在工作树以 `DL_AUDIT_STAGE=dl-161` 与先验 `EXPECTED_PLAN_SHA256` 运行 `DL-31 VER6` 校验全前置阶段审计通过
+- [x] `libra status --short --branch`（仅限 3 份允许计划文档）
+- [ ] 实测公网系统信任证书域名下免虚拟 `ca.crt` 跑通 `--intent=drill`（同 AC1：依用户第 6 项授权以 `tls.mode=custom` 替代并在 `nginx:stable-alpine` `127.0.0.1:18549` 实测 `rc=0`/`rc=60`，未测真公网系统信任域名 `--intent=drill`）
 
 **Dependencies:** `DL-65`、`DEP-DL-01`
 
@@ -453603,6 +453603,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | Phase 6 Batch 2（`DL-37`, `DL-61`, `DL-38`, `DL-99`, `DL-62`, `DL-100`, `DL-155`）双真机 Suite 2/3 与暖 Rust 门 | 流式 `backup verify` 40 MiB 包（`102,415` B gzip）：`peak_buffer=65536`、`tracemalloc_peak=0.559 MiB`（macOS）/ `0.420 MiB`（Linux）（均 `< 32 MiB`）；Batch 2 暖 Rust 门 `p6_b2_rust_gates.log`（`FMT_RC=0`, `CLIPPY_RC=0`, `BUILD*=0`, `WARNING_COUNT=0`, `Cargo 0.45.17`, `RUST_CARGO_DIFF_E1C47AA6=0`, `CODE_SCRIPTS_DIFF_6F9F44C4=0`）；Suite 2 单测 `test_reversible_absence_and_cleanup.py` `28/28`（`7.654s`）、`test_postdeploy_external_tls.py` `21/21`（`2.949s`）、`test_secrets_rotation_pending.py` `99/99`（`13.983s`）；**各卡预算所涉实机单次分项耗时（外置 TLS、`read-only`/`reversible-write`、`full-disposable`、换密、`backup` 预检/封连/导出、`verify`、`--trial-restore`、`verify-clone`、`restore` 还原与 `dir-sync`）：Suite 2/3 未分步采样（暂缺，仅 Suite 2 录总窗 `19:30Z–20:01Z`）** | `--network none` `pgdata` 导出 `50,000,384` B（macOS）/ `66,381,824` B（Linux），`pg_dump_len=6,134` B；外置 PG `unrelated_b` 封连窗持续读写零错（`8`/`9`/`5`/`6` 次）；`sync_manifest_durable` `gen=2->3`；`ru_maxrss`（bash+Python 解包 6 MiB 脚本）`139.14 MiB`（macOS）/ `106.66 MiB`（Linux） | 流式缓冲区 `< 32 MiB`（实测整 CLI `ru_maxrss` 超过 `32 MiB` 如实单列）；冷 `postgres:18.7` initdb 触发 `S2-FIND-4`（`40s` `healthcheck`/`90s` wait 超时）；实机分步毫秒耗时暂缺 | `p6_evidence_suite2.md`, `p6_evidence_suite3.md`, `p6_b2_rust_gates.log`, `e6e71a86` |
 | Phase 6 Batch 3（`DL-41`, `DL-156`, `DL-80`, `DL-63`, `DL-81`）双真机 Suite 4 与暖 Rust 门 | Batch 3 暖 Rust 门 `p6_b3_rust_gates.log`（`FMT_RC=0`, `CLIPPY_RC=0`, `BUILD*=0`, `WARNING_COUNT=0`, `Cargo 0.45.17`, `RUST_CARGO_DIFF_E1C47AA6=0`, `CODE_SCRIPTS_DIFF_6F9F44C4=0`）；**各卡预算及 `maintenance_window_ms` 所涉实机单次分项耗时（只读预检、候选隔离、Stage A `verify-clone`、Stage B 迁库/回滚、稳态重启与 `writes-open`）：Suite 4 未分步采样（暂缺）** | 外置 Stage B `statement_timeout=10s`、`unrelated_b` 实时写入 `{'ok': 4, 'err': 0}`；`sync_manifest_durable` `wo_gen=2->3`（`MANIFEST_DIR_SYNC_PENDING`）；`dl_pinned_pull_flag` `4/4 -> (0, 'never')` | 实机分步毫秒耗时与 `maintenance_window_ms` 暂缺；`50afaec0` 历史基线 `BUG-S4-01`（`UNKNOWN_ARGUMENT`）已于 `33b2200`/当前 `HEAD 1979e49a` `app.py:3965-3984` 修复，双真机端到端未重跑复验 | `p6_evidence_suite4.md`, `p6_b3_rust_gates.log`, `1979e49a` |
 | Phase 6 Batch 4（`DL-39`, `DL-101`, `DL-157`, `DL-64`, `DL-158`, `DL-102`, `DL-159`, `DL-116`, `DL-160`）双真机 Suite 5 与暖 Rust 门 | Batch 4 暖 Rust 门 `p6_b4_rust_gates.log`（`HEAD=8692b3db`, `FMT_RC=0`, `CLIPPY_RC=0`, `BUILD*=0`, `WARNING_COUNT=0`, `Cargo 0.45.17`, `RUST_CARGO_DIFF_E1C47AA6=0`, `CODE_SCRIPTS_DIFF_6F9F44C4=0`）；**各卡预算所涉实机单次分项耗时（Class A 6 层对账、Phase 1 提交、Stage 2/3、冷重启 OS 检验/按组解冻、`600,000` PBKDF2/AES-256-CBC/Encrypt-then-MAC 及 `--from-backup`/`--quiesce-briefly`）：Suite 5 未分步采样（暂缺，仅总执行窗 `20:13Z–20:32Z`）** | `KDF_ITERS=600000`、65B `passphrase_line`（`K_enc` hex）、16B `Salted__` 行为探针（LibreSSL `3.3.6` 48B vs OpenSSL `3.0.13`/`4.1.1` 32B）、`/proc/*/smaps` `captured=2418, writable=0`、PG `1.1s` `tup_delta=0`、`unrelated_b` `ok=13 err=0`、POSIX 1043 权限恢复 | 实机分步毫秒耗时暂缺；`33b2200` 历史基线 `BUG-1`（`platform_probe.py:1826-1836` 未解 `\x2d`）已由 `75153a5` 于 `HEAD 8692b3db` `platform_probe.py:1832-1887` 修复，Ubuntu 24.04 `systemd 255` 未重跑复验；`vg_dl_p6_s5` 卸除去活留供 Suite 6 | `p6_evidence_suite5.md`, `p6_b4_rust_gates.log`, `8692b3db` |
+| Phase 6 Batch 5（`DL-40`, `DL-117`, `DL-71`, `DL-122`, `DL-65`, `DL-161`）双真机 Suite 6 前半及 `Track B3-Fix` 复检与暖 Rust 门 | Batch 5 暖 Rust 门 `p6_b5_rust_gates.log`（`HEAD=5d259709`, `FMT_RC=0`, `CLIPPY_RC=0`, `BUILD*=0`, `WARNING_COUNT=0`, `Cargo 0.45.17`, `RUST_CARGO_DIFF_E1C47AA6=0`, `CODE_SCRIPTS_DIFF_6F9F44C4=0`）；**各卡预算所涉实机单次分项耗时（运行双锚/repair/跨根、`authority unlock`/镜钉、`authorize-cutover`/冷重启 `EROFS`、`revoke_unfreezing`/`.Image` 重建与 `bundle_kind="drill"` 验包）：Suite 6 未分步采样（暂缺，仅记 `分步实机毫秒耗时未另采，暂缺`）** | `cutover-lin-src.enc`（`1,024,016 B`、`600k PBKDF2`）、`CA_MIN_DAYS=398` 实签 `400.0d` CA + `LEAF_DAYS=397` 实签 `397.0d` SAN 叶证书、`sync_manifest_durable` `#2 gen=3`、5 容器重建 `.Image == preimage`、`DL-122` `unrelated_b_row_count=2` | 实机分步毫秒耗时暂缺；`DL-101` 于 `75153a5` 真机 `systemd 255` `reconcile_systemd_dropins()` 复检 PASS；`029e21b2` 修复 `DL-71`/`DL-122` 并获 `Track B3-Fix` 复检 PASS；`§0.3 #3` 豁免公网 TLS 以 `tls.mode=custom` 替代、`§0.3 #4` 豁免原生 `x86_64` | `p6_evidence_suite6.md`, `p6_b5_rust_gates.log`, `5d259709` |
 
 ---
 
@@ -453664,6 +453665,11 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
   - **基线、门禁、环境与清场边界**：`HEAD=8692b3db67a8a294e33ea3b079432930f9d4ed7f`（`C_p6_b3`）下 `p6_b4_rust_gates.log` 验证 `RUST_CARGO_DIFF_E1C47AA6=0`、`CODE_SCRIPTS_DIFF_6F9F44C4=0`、`CARGO_VERSION_PARITY_OK: Cargo.toml=0.45.17 Cargo.lock=0.45.17`、`FMT_RC=0`、`CLIPPY_RC=0`、`BUILD_RC=0`、`BUILD_TESTS_RC=0`、`BUILD_ALL_FEATURES_RC=0`、`WARNING_COUNT=0`；Batch 4 双真机 Suite 5 于 `33b2200` 历史基线（Docker Hub 预拉 `--pull never` `postgres:18.7-alpine3.24` / `redis:8.10.1-alpine3.23` / `rustfs/rustfs@sha256:69bd3c4d...` / `busybox:1.36`）实测，并在等价源码 `6f9f44c4`/CI `#53150023512` 维持单测全绿（本地 `p6_b1_unittest_full.log` 3,715 例中目标 `test_migrate_*` 全通，仅 `test_orion_compose` 因宿主机差异 1F/2E）。各卡分步实机毫秒耗时未在 Suite 5 分步采样（暂缺，总执行窗 `20:13Z–20:32Z`）。**macOS 安全边界**：macOS 从未重启、未改 `/private/etc/fstab`，所有 Darwin `vifs`/`flock`/`vi :w` 测试仅在 `/tmp/dl-p6/s5-mac-classa/` 隔离夹具完成；**清场边界**：已清 `dl-p6-s5-*` 容器/网络/tag/`dl-p6-s5-loop.service`/Linux 自有 `fstab` 行（还原第 1 行既有 `vg_mega2_p6`）与 `/tmp/dl-p6/s5-*`（且 `PYCACHE_COUNT=0`），既有 `mega2-auth-krd53-*`/`dw113-git*`/`mega2-it*` 与 `vg_mega2_p6` 零触碰，唯 **`vg_dl_p6_s5`**（`/var/lib/dl-p6-lvm/disk.img` 4 个空 ext4 逻辑卷）已卸载、执行 `vgchange -an` 去活并解除 loop 映射，刻意留存供 Suite 6 复用（不作全盘零残留笼统宣称）。
   - **Part 5a（`DL-39`, `DL-101`, `DL-157`）**：`DL-39` 于 `mega2-dl-linux` 实测 Class A `src_path == mp` / 共享路径 / 外部文件 `stray_unmanaged.txt` 零写盘拒签（`pre_freeze_state.json` 未生成；允许 `lost+found`；核对 `ALLOWED_MOUNT_METADATA` 含 macOS 元文件）、`15999` `CREATEROLE`/0 `postgres` ACL 改动/2PC 拒行、macOS 隔离夹具模拟 `vifs`（`FSTAB_LOCK_BUSY`）零 `O_CREAT` 及 `DL-68` `rollback-compose-s5-lin-tx-001.yml` + 组内原子 `rename`；`DL-101` 实测 `pg_controldata` `shut down`（`0700` `--network none` `postgres:18.7`）、写 `0600` `pg-physical-identity.json`、导后 `chmod -R a-w`（1043 相对权限录于 `orig_modes.json`）、冻结 `views` 2PC 拒行、6 层 `D(unit)` 与 `lvchange -p r`（`getro=1, attr=-ri-ao----`）及 `/tmp/dl-p6/s5-mac-classa/` Darwin 夹具 `vi :w` 拒行，**同时真实检出并区分历史 `BUG-1` vs `HEAD`**：`33b2200` 下 `platform_probe.py:1826-1836` `parse_dropin_paths()` 未解 `\x2d` 致 `reconcile_systemd_dropins()` 报 `STORAGE_FENCE_UNPROVABLE`，而提交 `75153a5` 已在当前 `HEAD 8692b3db` `platform_probe.py:1832-1887` 完成修复，仅未重跑 Ubuntu 24.04 `systemd 255` 真机复验；`DL-157` 实测 macOS 非 root `lsof -n -P -F ftpan` + `ctypes` RW `mmap`（关 fd 仍报 `DARWIN_LSOF_FTXT_PRESENT`，`munmap` 归零）、Linux Stage 3 `mountinfo=ro`/`ST_RDONLY=1`/`touch=EROFS`、`/proc/*/smaps` `captured=2418 writable=0` 及 Linux `os.link EEXIST -> FSTAB_CREATE_CONFLICT`。
   - **Part 5b（`DL-64`, `DL-158`, `DL-102`, `DL-159`, `DL-116`, `DL-160`）**：`DL-64`/`DL-158` 实测 `orb restart mega2-dl-linux` 冷重启（**`ENV-2`**：OrbStack `ConditionVirtualization=container` 跳过 `udev`，首轮入 `emergency.target`，补加 `noauto` + `dl-p6-s5-loop.service` 后第 7 次轮询达 `systemd=running, loop=active, docker=active`），零 CLI 干预下原生 `mount ro`/`ST_RDONLY=1`/`f_flag=4097`/`getro=1`/`attr=-ri-ao----`/`touch rc=1 EROFS`，再经直接调用实测 `dropin_unfreeze_phase` 5 态幂等、`unfreeze_lvm_group_rw` `getro=0`、`restore_fstab_host`（先拒 `,noauto` 带外变更后对齐选项保留 2 条既有项）、PG 逆 `apply_order` 归还、基础版本标签（`postgres:18.7-alpine3.24`/`redis:8.10.1-alpine3.23`/`busybox:1.36`）零改写之 pinned 重启（未另建同宿 `:latest` 浮动探针标签）、`1043` POSIX 恢复、4 哨兵存活、`_image_repo_digests(None, "") -> ROLLBACK_IMAGE_MISSING` 及 `Class B +0 / unfreeze 0->1`（macOS 从未重启故对应项保持 `[ ]`）；`DL-102`/`DL-159` 实测外置 PG `15999` 3 探针含 `views`（`REVOKE CONNECT` `42501`、只读通道 `25006`、`1.1s` `tup_delta=0, stats_reset_changed=0`、`unrelated_b` R/W `ok=13 err=0`、`0 postgres ACL diff`、2PC 拒行）、16B `Salted__` 行为探针（LibreSSL `3.3.6` 48B vs OpenSSL `3.0.13`/`4.1.1` 32B，AST `0` 版本分支）、RFC 8032 §7.1 + `0600` `O_EXCL`、`KDF_ITERS=600000` `-pass fd:`、固定向量 `0a00ff`+29×`01` 三向加解密（macOS LibreSSL `3.3.6` → macOS OpenSSL `4.1.1`、macOS LibreSSL `3.3.6` ↔ Linux OpenSSL `3.0.13`）、`u32be(len(hdr))` 定界防 `("AB","CD")/("ABC","D")`、`open_bundle` 错口令 `openssl_calls=0` `BUNDLE_MAC_MISMATCH` 与内置 `BUNDLE_PAYLOAD_MAC_MISMATCH`；`DL-116`/`DL-160` 实测双机公开 CLI `--unencrypted`/普通 `0644` `--passphrase-file`（`PASSPHRASE_FILE_PERMISSIONS`）/裸 `--intent=drill`/篡改与异源 `tar.gz`（macOS 另单测 `0644` FIFO 零读阻塞与有效锚 `DRILL_BACKUP_PROJECT_MISMATCH`；另实测 `PASSPHRASE_SOURCE_CONFLICT` 但日志未标宿主）、macOS `ps` & Linux `/proc/<pid>/cmdline` 零泄露、Linux `install_sigterm_wipe`（`rc=143, staging_residue=0`）、`PG=5 vs RustFS=4`（`DRILL_CROSS_GENERATION_MISMATCH`）、`views` 尾 2PC、`--quiesce-briefly` 中止复原、live `--quiesce-briefly` + `--from-backup`（macOS 公开 CLI `rc=0 source_storage_changed=0` vs Linux `run_drill_export`）产出含 `qualified-v1` `pg-physical-identity.json` 之 `bundle_kind="drill"`（`kdf_iters=600000`），并实测澄清 **`intent=cutover` 两口径**：公开 CLI 实返 `CUTOVER_BUNDLE_REQUIRED` 而 `run_drill_export(options={"intent": "cutover", ...})` 仍返 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。（全批涉单宿/夹具/未跑公开编排项均保持 `[ ]`，仅以已验证存在并通过的 `scripts/tests/test_migrate_*.py` 指出组件级单测位置，不宣称等价双真机端到端。）
+- **Phase 6 Batch 5（`DL-40`, `DL-117`, `DL-71`, `DL-122`, `DL-65`, `DL-161`）Part 6a/6b 双真机与 `Track B3-Fix` 实证汇总（`p6_evidence_suite6.md`, `p6_b5_rust_gates.log`）**：
+  - **基线、门禁、耗时与豁免说明**：`HEAD=5d25970917dd0c6dbec2b89aa6323eb24f60ced7`（`C_p6_b4`）下 `p6_b5_rust_gates.log` 验证 `RUST_CARGO_DIFF_E1C47AA6=0`、`CODE_SCRIPTS_DIFF_6F9F44C4=0`、`CARGO_VERSION_PARITY_OK: Cargo.toml=0.45.17 Cargo.lock=0.45.17`、`FMT_RC=0`、`CLIPPY_RC=0`、`BUILD_RC=0`、`BUILD_TESTS_RC=0`、`BUILD_ALL_FEATURES_RC=0`、`WARNING_COUNT=0`；Batch 5 实证采集于 Suite 6（`75153a5e69b639b3019731209715cd4be65f5e6b`，`2026-12-29`，预拉 Docker Hub `--pull never` `genedna/*:v0.45.16 == :latest`, `v0.45.15`, `nginx:stable-alpine`, `postgres:18.7-alpine3.24`, `redis:8.10.1-alpine3.23`, `busybox:1.36` 与 pinned RustFS）及后续 `Track B3-Fix Addendum`（含 `029e21b2` 修复，同步包 SHA `c8c8ee39...`）。分步实机毫秒耗时未在 Suite 6 分步采样（暂缺）；继续恪守 macOS 安全豁免（不重启、不改 `/private/etc/fstab`、不执行全局 `prune`）、`§0.3 #4` 豁免原生 `x86_64`/`amd64 <-> arm64` 实跑及 `§0.3 #3`（用户第 6 项授权）豁免公网可信 TLS 域名测试改以自定义证书逻辑替代。
+  - **`DL-101` 真机复检 PASS（`75153a5e`）**：在 `mega2-dl-linux` `systemd 255` 对真实连字符挂载单元 `var-lib-dl\x2dp6\x2dlvm-s6\x2dsrc-postgres.mount` 执行 `reconcile_systemd_dropins()` 实测 `matched: 1`、`volatile: []` 及负例失配 `STORAGE_FENCE_UNPROVABLE`，证实前序 `BUG-1` 已真机闭环（保留原 Suite 5 历史注记）。
+  - **Part 6a-1a/1b/2a/2b（`DL-40`, `DL-117`, `DL-71`, `DL-122`）**：`DL-40` 在 Linux 隔离 `docker container prune --force` 清金丝雀保留双锚与卷，双真机 `authority repair` 恢复移锚（`{"repaired": ["container"]}`），Linux `$XDG_STATE_HOME`/`$HOME` 跨根、`PENDING` `deploy`、`sync_manifest_durable` `#2 gen=3`、空 dir/`schema_version=0` 拒行通过；`DL-117` 实测 `64-hex`（双机）、活/暂停/死 PID、`AUTHORITY_UNPROVEN_VOLUME`、`RESIDUAL_FENCE_STATE`、漂移/扩面/错配 `:current`/缺 pin 阻断及双机非 stub `docker compose up --no-start` `--pull never rc=0` vs `--pull always rc=1`，并将初检 `BUG-DL117-1`（`manifest.py:5297`）于 `Track B3-Fix` 归因确认系测试脚本覆写 `:current` 副作用且于 `mega2-dl-linux` 复检 PASS（`manifest image-check rc=0 drift=[]`）；`DL-71` 经 `029e21b2` 修复 `migrator.py:11705-11720`（回归单测 `test_cutover_authorize_and_lock.py:1204`）双机复检 `show-grant-pubkey --dry-run rc=0` 通过，Linux 实测 `authorize-cutover` 10+7 字段+TTL、`GRANT_CONFLICT` 及真 `orb restart mega2-dl-linux` 冷重启后 4 LV 原生 `ST_RDONLY=True`/`touch rc=1 EROFS`；`DL-122` 经 `029e21b2` 修复 `manifest.py:3136` `PRE_FREEZE_HOLDER_OPS | PRE_FREEZE_RECOVERY_OPS`（回归单测 `test_authority_guards_and_repair.py:535`）于 Linux 真 Docker 标签复检 PASS，组件实测 5 态 `dropin_unfreeze_phase`、LVM `getro 1->0`、`/etc/fstab` 保既有卷恢复、逆 `apply_order` PG 归还（`0 postgres ACL diff`, `unrelated_b_row_count=2`）、5 容器 `.Image == preimage`、`latest_unchanged=True`、源 `generation 1->2` 而目标保持 `REVOKED`。
+  - **Part 6b（`DL-65`, `DL-161`）与 Suite 6 末态清场**：`DL-65` 实测裸 `--intent=drill -> DRILL_ARCHIVE_REQUIRED`、`cutover`/`expected_generation=99` 拒行、`service rebind-storage-identity --help rc=2`（`DEFER-DL-04`）、`drill_cleanup` 2 路 `PID+flock` 并发保活（`kept_active=['run-live-001']`, `cleaned=['run-dead-002']`）、跨 OS 端点、`tls_gateway.py:7825-7826`（`CA_MIN_DAYS=398`, `LEAF_DAYS=397`）实签 `400.0d` CA + `397.0d` SAN 叶证书及离线缺 `amd64` 返空清单（备注脚本向 `_platform_matches` 传 `dict`）；`DL-161` 依 `§0.3 #3` 自定义证书替代在 macOS 实测 `tls.mode=custom`+`access.domain=ws-s6.mega2.internal`（无虚拟 `ca.crt`）`--print-config rc=0` 及 `nginx:stable-alpine` `127.0.0.1:18549` 带/不带 `--cacert` 返 `rc=0 dl161-custom-tls-ok` / `rc=60`；**Suite 6 末态清场核实**：双机 `dl-p6-s6-*` 容器/卷/网络/镜像、Linux `vg_dl_p6_s5` 全 4 LV/VG/loop、`/var/lib/dl-p6-lvm/disk.img` 与 `systemd` drop-in 全清，Linux `/etc/fstab` 还原仅余既有 `/dev/vg_mega2_p6/lv_data`，macOS `/tmp/dl-p6` 清空且仓内 `PYCACHE_COUNT=0`（既有 `mega2-auth-krd53-*`/`dw113-git*`/`mega2-it*` 与 `vg_mega2_p6` 全数完好）。
 
 ### 任务卡推进证据表
 
@@ -453816,21 +453822,21 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-80` | `in-progress` / `locally-accepted` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | `1979e49aa3503225b2be28b37978eb73d5e14dcb` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl80-lin-20261229-5b63d8e0 macos-orbstack=dl80-mac-20261229-1a94c3f5 audit=DL-80 G-12-deferred awaiting=DL-24 rc=0 |
 | `DL-63` | `in-progress` / `locally-accepted` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | `1979e49aa3503225b2be28b37978eb73d5e14dcb` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl63-lin-20261229-f720b9c1 macos-orbstack=dl63-mac-20261229-3c85e1a7 audit=DL-63 G-12-deferred awaiting=DL-24 rc=0 |
 | `DL-81` | `in-progress` / `locally-accepted` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | `1979e49aa3503225b2be28b37978eb73d5e14dcb` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl81-lin-20261229-6e49a2d8 macos-orbstack=dl81-mac-20261229-9b17f5c3 audit=DL-81 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-39` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl39-lin-20261229-9e5d3dc3 macos-orbstack=dl39-mac-20261229-ac169527 audit=DL-39 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-101` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl101-lin-20261229-68312c78 macos-orbstack=dl101-mac-20261229-a3eb818c audit=DL-101 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-157` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl157-lin-20261229-56a18137 macos-orbstack=dl157-mac-20261229-337669b0 audit=DL-157 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-64` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl64-lin-20261229-df0388db macos-orbstack=dl64-mac-20261229-9c9ca026 audit=DL-64 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-158` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl158-lin-20261229-4d4a745d macos-orbstack=dl158-mac-20261229-70254f37 audit=DL-158 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-102` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl102-lin-20261229-36f4d5f7 macos-orbstack=dl102-mac-20261229-c8064c8d audit=DL-102 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-159` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl159-lin-20261229-b75e3a59 macos-orbstack=dl159-mac-20261229-7aacc8af audit=DL-159 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-116` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl116-lin-20261229-99be7fd2 macos-orbstack=dl116-mac-20261229-46078975 audit=DL-116 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-160` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl160-lin-20261229-afa26c8f macos-orbstack=dl160-mac-20261229-ea9432c3 audit=DL-160 G-12-deferred awaiting=DL-24 rc=0 |
-| `DL-40` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-117` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-71` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-122` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-65` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
-| `DL-161` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
+| `DL-39` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl39-lin-20261229-9e5d3dc3 macos-orbstack=dl39-mac-20261229-ac169527 audit=DL-39 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-101` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl101-lin-20261229-68312c78 macos-orbstack=dl101-mac-20261229-a3eb818c audit=DL-101 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-157` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl157-lin-20261229-56a18137 macos-orbstack=dl157-mac-20261229-337669b0 audit=DL-157 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-64` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl64-lin-20261229-df0388db macos-orbstack=dl64-mac-20261229-9c9ca026 audit=DL-64 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-158` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl158-lin-20261229-4d4a745d macos-orbstack=dl158-mac-20261229-70254f37 audit=DL-158 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-102` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl102-lin-20261229-36f4d5f7 macos-orbstack=dl102-mac-20261229-c8064c8d audit=DL-102 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-159` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl159-lin-20261229-b75e3a59 macos-orbstack=dl159-mac-20261229-7aacc8af audit=DL-159 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-116` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl116-lin-20261229-99be7fd2 macos-orbstack=dl116-mac-20261229-46078975 audit=DL-116 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-160` | `in-progress` / `locally-accepted` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | `8692b3db67a8a294e33ea3b079432930f9d4ed7f` | PASS: link-check+VER6 rc=0 checks=2/2 failed=0 errors=0 skipped=0 | PASS: ER-04 C①③④⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl160-lin-20261229-afa26c8f macos-orbstack=dl160-mac-20261229-ea9432c3 audit=DL-160 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-40` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl40-lin-20261229-08bbb87e macos-orbstack=dl40-mac-20261229-8e4b05c5 audit=DL-40 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-117` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl117-lin-20261229-d3dd6d41 macos-orbstack=dl117-mac-20261229-7729115a audit=DL-117 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-71` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl71-lin-20261229-7db17e8f macos-orbstack=dl71-mac-20261229-a4adea86 audit=DL-71 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-122` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl122-lin-20261229-0a6c4b5f macos-orbstack=dl122-mac-20261229-245f5059 audit=DL-122 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-65` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl65-lin-20261229-83b488ba macos-orbstack=dl65-mac-20261229-a618645d audit=DL-65 G-12-deferred awaiting=DL-24 rc=0 |
+| `DL-161` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `5d25970917dd0c6dbec2b89aa6323eb24f60ced7` | PENDING: link-check rc=0 checks=1/1 failed=0 errors=0 skipped=0 VER6=pending-self | PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=PASS gpgsig=pending dco=pending rc=0 | PASS: ER-06 docs=docs/plan/README.md,docs/plan/plan-20261212-deploy-local.md,docs/plan/plan-status.md links=ok synced rc=0 | PASS: linux-docker=dl161-lin-20261229-b0c67a62 macos-orbstack=dl161-mac-20261229-a4e430dd audit=DL-161 G-12-deferred awaiting=DL-24 rc=0 |
 | `DL-70` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-162` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
 | `DL-118` | `pending` / （空） | 待执行 | 待冻结 | 待运行 | 待运行 | 待按卡同步 | 待执行 |
@@ -454096,6 +454102,8 @@ Result 仅允许 `PASS` 或 `FAIL`。所有 P0/P1 未清零前禁止进入实现
 | P6-B3-R4 | Phase 6 Batch 3（`DL-41`, `DL-156`, `DL-80`, `DL-63`, `DL-81`）`ER-05` Round 4（用户授权 Codex 单审） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复审确认 R3→R4 仅改 `DL-41` 口径与 `P6-B3-R3` 审阅记录（先验 R4 `PLAN_SHA=d4b092a7805b06b03aed20d82bd1dad70b09a88747a8f401bd4cf34ffef31241`），唯一遗留 `P2-01` 彻底闭环，`plan-status.md:1`/`README.md:1058`、`DL-41..DL-81` `er05=pending`、`p6_b3_ver6_prereview_r4.log`（`CHECK_DOCS_RC=0`, `VER6_PREREVIEW_RC=0`）及独立复跑 `check_p6_docs.py`（10 文档 1,515 链接）、`build.py --check`、`bash -n` 全部通过；随后完成 `difflib` 两阶段翻转（`DIFFLIB_TWO_PHASE_OK rows=5`）、`p6_b3_ver6_final_precommit.log`（`FINAL_PLAN_SHA=46bb27e67920c1989fadd0964d4e7918110150edd189e330fe4f8c67cb6c75d3`, `CHECK_DOCS_RC=0`, `VER6_FINAL_PRECOMMIT_RC=0`）、签署本地提交 `C_p6_b3=8692b3db67a8a294e33ea3b079432930f9d4ed7f`（`gpg: Good signature` + `Signed-off-by: Eli Ma <eli@patch.sh>`，不推送）与 `p6_b3_ver6_postcommit.log`（`VER6_POSTCOMMIT_RC=0`, `audit_rows=14`, `CLEAN_RC=0`）。详见 `scratch/codex_er05_p6_b3_r4.md`。 | `2027-01-02 03:54:50 UTC` |
 | P6-B4-R1 | Phase 6 Batch 4（`DL-39`, `DL-101`, `DL-157`, `DL-64`, `DL-158`, `DL-102`, `DL-159`, `DL-116`, `DL-160`）`ER-05` Round 1（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 4 P2` `FAIL` | 确认 R1 候选 `8c2b473496fb65567ca2ca8b4836120c3633664a553bf8419c96b1cae1a12352` 机械门、`C_p6_b3` 签名与回填、18 唯一 ID、`parse_dropin_paths()` 历史与现行修复区分及 macOS/`ENV-2`/`cutover`/Suite 6 留卷边界全部通过；检出 **2 `P1` + 4 `P2`**，已按全部 6 项在 R2 完成文本修订待复审：① `P1-01`（`DL-101`）：停止宣称 `DL-116` 已实证 `qualified_metadata_family` 字面键名（改引 `qualified-v1` 下 `dbs`/`mega2_bound.bound=true`/`schema` 实录及 `test_migrate_phase1_pg_drain_and_dump.py` `test_dl144_identity_carries_the_qualified_metadata_family_binding` 覆盖并保持 `[ ]`）；② `P1-02`（`DL-102` VER12/14）：移除 `test_migrate_crypto_framing_and_mac.py` 含独立 `salt` 篡改或签名回执绑定的不当宣称并保持 `[ ]`；③ `P2-01`（`DL-116` 与「实施证据汇总」）：将 `0644` FIFO 零读阻塞明确限定为 macOS 单测（Linux 未测 FIFO）；④ `P2-02`（`DL-64` VER10）：与 AC10/Current evidence 对齐（仅基础版本标签未变，未单建浮动 `:latest` 探针）；⑤ `P2-03`（`DL-102`/`DL-159`/「实施证据汇总」）：拆解连写 `↔`，明确列出 LibreSSL `3.3.6` → macOS OpenSSL `4.1.1` 与 LibreSSL `3.3.6` ↔ Linux OpenSSL `3.0.13` 三向实测方向；⑥ `P2-04`（`DL-101` AC1）：分离 `DL-102` 2PC 负例/静默计数实测与 `prepared=0` 夹具单测覆验。详见 `scratch/codex_er05_p6_b4_r1.md`。 | `2027-01-02 04:15:17 UTC` |
 | P6-B4-R2 | Phase 6 Batch 4（`DL-39`, `DL-101`, `DL-157`, `DL-64`, `DL-158`, `DL-102`, `DL-159`, `DL-116`, `DL-160`）`ER-05` Round 2（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 0 P1 / 2 P2` `FAIL` | 确认 R2 候选 `e2b75c240a1e9c8aeec76adafec265f94dbde1d8f52a533b728c790e0c986263` 机械门、`P6-B4-R1` 记录、全部 `P0`/`P1` 与 R1 4/6 项均已彻底闭环，仅余 2 项归因表述 `P2`：① `DL-101` AC1 分开归因 `DL-101`（`views` `1 row(s)`）与 `DL-102`（2PC 拒行与静默计数）；② `DL-116` 与「实施证据汇总」将未标宿主之 `PASSPHRASE_SOURCE_CONFLICT` 完全移出 macOS 单测清单。均已在 R3 完成修订待复审。详见 `scratch/codex_er05_p6_b4_r2.md`。 | `2027-01-02 04:20:48 UTC` |
+| P6-B4-R3 | Phase 6 Batch 4（`DL-39`, `DL-101`, `DL-157`, `DL-64`, `DL-158`, `DL-102`, `DL-159`, `DL-116`, `DL-160`）`ER-05` Round 3（用户授权 Codex 单审） | `PASS` | Codex `0 P0 / 0 P1 / 0 P2` `PASS` | 独立只读复审确认 R2→R3 仅改 3 处归因表述与 `P6-B4-R2` 审阅行（先验 R3 `PLAN_SHA=4880f077821a361eab64c5bb3f2821621745501ee97b6cd9a59ec3e81d84857f`），2 项 `P2` 彻底闭环，`plan-status.md:1`/`README.md:1058`、Batch 4 `er05=pending`、`p6_b4_ver6_prereview_r3.log`（`CHECK_DOCS_RC=0`, `VER6_PREREVIEW_RC=0`）及独立复跑 `check_p6_docs.py`（10 文档 1,516 链接）、`build.py --check`、`bash -n` 全部通过；随后完成 O(N) 两阶段翻转（`DIFFLIB_TWO_PHASE_OK rows=9`）、`p6_b4_ver6_final_precommit.log`（`FINAL_PLAN_SHA=de69011e03d00f6bd882aa650d5c06cf239ee6fc32c61fa9da574d6713599a52`, `CHECK_DOCS_RC=0`, `VER6_FINAL_PRECOMMIT_RC=0`）、签署本地提交 `C_p6_b4=5d25970917dd0c6dbec2b89aa6323eb24f60ced7`（`gpg: Good signature` + `Signed-off-by: Eli Ma <eli@patch.sh>`，不推送）与 `p6_b4_ver6_postcommit.log`（`VER6_POSTCOMMIT_RC=0`, `audit_rows=23`, `CLEAN_RC=0`）。详见 `scratch/codex_er05_p6_b4_r3.md`。 | `2027-01-02 04:25:12 UTC` |
+| P6-B5-R1 | Phase 6 Batch 5（`DL-40`, `DL-117`, `DL-71`, `DL-122`, `DL-65`, `DL-161`）`ER-05` Round 1（用户授权 Codex 单审） | `FAIL` | Codex `0 P0 / 2 P1 / 1 P2` `FAIL` | 确认 R1 候选 `0720f799119d7f3db1f8865666cad1a11af77cff359b0748f951a1eefd4422a3` Batch 4 回填、`P6-B4-R3`、`C_p6_b4` 签名/DCO、12 唯一 ID（累计 58）、`p6_b5_rust_gates.log`/`p6_b5_ver6_prereview_r1.log`、`check_p6_docs.py`（1,518 链接）、`build.py --check`/`bash -n` 与 3 文档写集均通过；检出 **2 `P1` + 1 `P2`**，全部在 R2 完成文本修订待复审：① `P1`（`DL-117` AC8/AC10）：因 Suite 6 未单采“先于拉取”与“零拉取”计数，取消 AC8 与 AC10 勾选并如实注记；② `P1`（`DL-65` AC13/VER14）：因 Suite 6 仅核 `CA_MIN_DAYS=398`/`LEAF_DAYS=397` 与实签 `400.0d` CA/`397.0d` 叶证书而未记录无外网隔离 CA 前置检验结果，取消 AC13 与 VER14 勾选并如实注记；③ `P2`（`DL-122` ER-06 行）：将 `库 B 畅通` 改为 `unrelated_b_row_count=2，未测全窗口持续读写`，与未勾之 AC5 完全一致。详见 `scratch/codex_er05_p6_b5_r1.md`。 | `2027-01-02 04:41:27 UTC` |
 
 > **当前状态（`2026-12-19 04:17:07 UTC`：R36 + R37ag 双审 `PASS` 落地，启动 Phase 0 `DL-01..DL-154` 串行实施）**：`v1.12`（164 卡）已由提交 `4cf38086` 获 R36 双审 `PASS`。**`DEP-DL-08` 受控重冻结实证**：`libra diff b6794ac6..4cf38086 -- deploy-local.sh linux-*.yml macos-*.yml` 全部为零差异、`DL-02` 行号锚点精确有效、`FROZEN_PLAN_BASE` 重定至 `4cf38086bcca92186245d8dcbfa30b21b43063c5`（`Cargo.toml` `0.45.12`）。依具名用户 `2026-12-16 02:29:50 UTC` 书面授权及 R37a–R37af 审计意见转入 R37ag，全篇现为 **170 卡（`DL-01..DL-170`：127 impl [`plan release child of REL-DL-01` / `N/A`] + 2 release [`DL-165` 为 `plan release point of REL-DL-01` / `patch`；`DL-166` 为 `independent` / `N/A` 组外仅证据收口，均 `immutable-release`] + 41 audit [`DL-167` 就绪、`DL-168` `mega2` 实证、`DL-170` `megaui` 实证、`DL-169` 5 工作流与 129 卡晋级 + 37 Phase-6 `DL-31..DL-24`，均 `no-release`]，169 条 DAG 边，96 个测试文件，零 `EX-*` 豁免）**；并登记 `DEFER-DL-05`（`DEP-DL-06` `KRD-23` 实兵正例）。R37ag 修订案已于 `2026-12-19 04:17:07 UTC` 获 Codex + Claude Code 独立双审 `PASS` 落地提交，开始按 `IMPL_EXEC_ORDER` 启动 Phase 0 串行实施（真仓 D 门与 37 审计卡将在 Phase 6 逐一实测闭环）。
 
